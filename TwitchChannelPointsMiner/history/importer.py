@@ -286,6 +286,13 @@ class JournalImporter(object):
             position = newline + 1
         return lines, offset + position
 
+    @property
+    def stalled(self):
+        """True while a journal file can't be read (the last poll stopped
+        at it)."""
+
+        return self._stall is not None
+
     def _read_failed(self, name, is_newest, names, error):
         now = self.monotonic()
         if self._stall is None or self._stall[0] != name:

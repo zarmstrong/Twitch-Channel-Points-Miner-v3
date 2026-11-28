@@ -153,7 +153,7 @@ class HistoryRecorder(threading.Thread):
                     return False
                 self._warn("Unable to import the History journal; retrying")
                 return False
-            self._import_analytics()
+            self._import_analytics(getattr(self.importer, "stalled", False) is True)
             self._maybe_apply_retention()
             return True
 
@@ -161,7 +161,11 @@ class HistoryRecorder(threading.Thread):
         if self.backfill is not None:
             self.backfill.failing = failing
 
-    def _import_analytics(self):
+    def _import_analytics(self, journal_stalled=False):
+        """``journal_stalled``: the journal import stopped at a file it
+        can't read.  That holds up this import only while there is no
+        journal record to start from."""
+
         if self.backfill is None:
             return
         try:
@@ -169,7 +173,10 @@ class HistoryRecorder(threading.Thread):
                 # Imported rows older than the retention window are pruned
                 # now rather than after a day.
                 self._last_retention = None
-            self._set_import_failing(False)
+            self._set_import_failing(
+                self.backfill.read_failed is True
+                or (journal_stalled and self.backfill.blocked_by_journal is True)
+            )
         except Exception as error:
             self._set_import_failing(True)
             try:

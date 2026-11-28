@@ -808,6 +808,131 @@ def test_the_status_says_when_the_import_keeps_failing(
     assert totals(recorder.store)["gained"] == 5
 
 
+def _block_reads(monkeypatch, suffix):
+    """Make opening a file whose path ends with ``suffix`` fail until
+    ``blocked["on"]`` is cleared."""
+
+    real_open = open
+    blocked = {"on": True}
+
+    def blocked_open(path, *args, **kwargs):
+        if blocked["on"] and str(path).endswith(suffix):
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", blocked_open)
+    return blocked
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_an_analytics_file_that_cannot_be_read_shows_as_failing(
+    analytics, tracked, monkeypatch, automatic
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked, automatic=automatic)
+    if not automatic:
+        recorder.request_import()
+    blocked = _block_reads(monkeypatch, "alice.json")
+    recorder.poll_once()
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    # Caught and retried inside the import, but it doesn't move.
+    assert status["failing"] is True
+    assert status["complete"] is False
+    assert status["requested"] is (not automatic)
+
+    blocked["on"] = False
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    assert status["failing"] is False
+    assert status["complete"] is True
+    assert totals(recorder.store)["gained"] == 5
+
+
+def test_an_analytics_folder_that_cannot_be_listed_shows_as_failing(
+    analytics, tracked, monkeypatch
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    recorder.importer.poll()
+    real_listdir = os.listdir
+
+    def listdir(path):
+        if os.path.samefile(path, analytics.root):
+            raise PermissionError(13, "Permission denied")
+        return real_listdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backfill_module.os, "listdir", listdir)
+        recorder.poll_once()
+        assert recorder.backfill.status()["failing"] is True
+    recorder.poll_once()
+    assert recorder.backfill.status()["failing"] is False
+    assert recorder.backfill.status()["complete"] is True
+
+
+def test_a_busy_file_lock_is_not_a_failure(analytics, tracked):
+    import threading
+
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked, step_seconds=0.0)
+    lock = threading.Lock()
+    recorder.backfill._file_mutex = lock
+    with lock:
+        # The miner is writing the file: the next poll reads it.
+        recorder.poll_once()
+        status = recorder.backfill.status()
+        assert status["complete"] is False
+        assert status["failing"] is False
+    recorder.backfill.step_seconds = 1.0
+    recorder.poll_once()
+    assert recorder.backfill.status()["complete"] is True
+
+
+def test_a_journal_that_cannot_be_read_before_its_first_record_shows_as_failing(
+    analytics, tracked, monkeypatch
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    blocked = _block_reads(monkeypatch, segment_name(1, 1))
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    # The journal import catches the error and retries; the analytics
+    # import can't start without its first record.
+    assert status["waiting_for_journal"] is True
+    assert status["failing"] is True
+
+    blocked["on"] = False
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    assert status["waiting_for_journal"] is False
+    assert status["failing"] is False
+    assert status["complete"] is True
+
+
+def test_a_journal_that_cannot_be_read_later_does_not_hold_up_the_import(
+    analytics, tracked, monkeypatch
+):
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    recorder.poll_once()
+    tracked["names"] = ["alice", "bob"]
+    analytics.write("bob", [entry(T0 - 300, 5), entry(T0 - 200, 9)])
+    analytics.record("watch_end", at=T0 + 100, streamer="bob")
+    _block_reads(monkeypatch, segment_name(1, 1))
+    recorder.poll_once()
+    assert recorder.importer.stalled is True
+    status = recorder.backfill.status()
+    # The boundary is known, so the analytics import goes on.
+    assert status["failing"] is False
+    assert status["complete"] is True
+    assert totals(recorder.store, "bob")["gained"] == 4
+
+
 def test_a_request_survives_a_restart_until_the_import_is_done(analytics, tracked):
     analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
     analytics.record("run_start")

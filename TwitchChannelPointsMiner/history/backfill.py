@@ -78,7 +78,12 @@ def reason_code(label):
 
 
 class _Retry(Exception):
-    """A file that cannot be read now; try again on a later poll."""
+    """A file that cannot be read now; try again on a later poll.
+    ``io_error`` is False when only the miner's lock on it was busy."""
+
+    def __init__(self, io_error=False):
+        super().__init__()
+        self.io_error = io_error
 
 
 class AnalyticsBackfill(object):
@@ -123,6 +128,11 @@ class AnalyticsBackfill(object):
         # import (the journal import or this one failed), so the dashboard
         # shows that instead of progress that never moves.
         self.failing = False
+        # The last poll's outcome, for the recorder: a file or the folder
+        # could not be read (not a busy lock), or there was no journal
+        # record to start from.
+        self.read_failed = False
+        self.blocked_by_journal = False
 
     # -- state ---------------------------------------------------------------
     @staticmethod
@@ -328,6 +338,8 @@ class AnalyticsBackfill(object):
         finished the import for the streamers it knows of and rows were
         imported (retention should then run)."""
 
+        self.read_failed = False
+        self.blocked_by_journal = False
         requested = self._requested()
         if not (self.automatic or requested):
             return False
@@ -342,6 +354,7 @@ class AnalyticsBackfill(object):
             return False
         boundary = self._boundary()
         if boundary is None:
+            self.blocked_by_journal = True
             return False
         # The analytics data keeps whole seconds: an entry in the boundary's
         # own second may come after the journal's first record.
@@ -359,7 +372,8 @@ class AnalyticsBackfill(object):
         file_deletes = self.importer._load_deletes()
         try:
             files = self._files()
-        except _Retry:
+        except _Retry as retry:
+            self.read_failed = retry.io_error
             return False
         if boundary != self._snapshot_boundary:
             # A rebuilt database with a later boundary: a file read earlier
@@ -380,8 +394,9 @@ class AnalyticsBackfill(object):
                         name, state, cutoff, file_deletes, files, payloads, deadline
                     )
                     added += rows
-            except _Retry:
-                pass
+            except _Retry as retry:
+                if retry.io_error:
+                    self.read_failed = True
             states[name] = state
             if state["done"]:
                 payloads.pop(name, None)
@@ -409,7 +424,7 @@ class AnalyticsBackfill(object):
         try:
             names = os.listdir(self.analytics_path)
         except OSError as error:
-            raise _Retry() from error
+            raise _Retry(io_error=True) from error
         files = {}
         for name in sorted(names):
             if not name.endswith(".json"):
@@ -447,7 +462,7 @@ class AnalyticsBackfill(object):
                 logger.warning(
                     "Unable to read %s for History; retrying: %s", filename, error
                 )
-            raise _Retry() from error
+            raise _Retry(io_error=True) from error
 
     def _read_bytes(self, path, deadline):
         """The file's bytes, read under the miner's lock for it: the miner
