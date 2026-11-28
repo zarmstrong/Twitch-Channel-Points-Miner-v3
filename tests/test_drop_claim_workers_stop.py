@@ -382,3 +382,58 @@ def test_attempts_stop_before_a_retry_once_told_to(monkeypatch):
     )
     assert isinstance(result, attempt_module.ErrorResult)
     assert len(attempts) == 1
+
+
+def test_attempts_do_not_wait_for_a_retry_once_told_to_stop(monkeypatch):
+    # Stopped when an attempt fails: the wait before the retry is skipped.
+    attempt_module = importlib.import_module(
+        "TwitchChannelPointsMiner.utils.AttemptStrategy"
+    )
+    sleeps = []
+    monkeypatch.setattr(attempt_module.time, "sleep", sleeps.append)
+
+    def attempt():
+        raise ValueError("down")
+
+    result = attempt_module.AttemptStrategy(
+        attempts=3, attempt_interval_seconds=30
+    ).make_attempts(
+        attempt,
+        lambda result: None,
+        lambda error: True,
+        lambda error: None,
+        should_stop=lambda: True,
+    )
+    assert isinstance(result, attempt_module.ErrorResult)
+    assert sleeps == []
+
+
+def test_attempts_wait_for_a_retry_with_the_given_wait(monkeypatch):
+    attempt_module = importlib.import_module(
+        "TwitchChannelPointsMiner.utils.AttemptStrategy"
+    )
+
+    def no_sleep(seconds):
+        raise AssertionError("time.sleep used in place of the given wait")
+
+    monkeypatch.setattr(attempt_module.time, "sleep", no_sleep)
+    waits = []
+    attempts = []
+
+    def attempt():
+        attempts.append(1)
+        raise ValueError("down")
+
+    result = attempt_module.AttemptStrategy(
+        attempts=3, attempt_interval_seconds=7
+    ).make_attempts(
+        attempt,
+        lambda result: None,
+        lambda error: True,
+        lambda error: None,
+        should_stop=lambda: False,
+        wait=waits.append,
+    )
+    assert isinstance(result, attempt_module.ErrorResult)
+    assert len(attempts) == 3
+    assert waits == [7, 7]

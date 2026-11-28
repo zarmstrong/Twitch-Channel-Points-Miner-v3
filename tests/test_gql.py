@@ -5557,3 +5557,43 @@ def test_twitch_stops_drop_claim_retries_when_it_stops():
     assert stop() is False
     twitch.running = False
     assert stop() is True
+
+
+def test_a_stop_ends_the_wait_before_a_drop_claim_retry():
+    # A claim waiting to retry ends as soon as the miner stops, without
+    # waiting out the interval or sending the retry.
+    import threading
+    from unittest.mock import MagicMock
+
+    twitch = Twitch("someone", "agent", gql_factory=MagicMock())
+    posts = []
+    first_post = threading.Event()
+
+    def post(url, json, headers):
+        posts.append(json["operationName"])
+        first_post.set()
+        raise requests.exceptions.ConnectionError("down")
+
+    gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=3, attempt_interval_seconds=60),
+        post_request=post,
+    )
+    gql.claims_cancelled = twitch.gql.claims_cancelled
+    gql.claims_wait = twitch.gql.claims_wait
+    raised = []
+
+    def claim():
+        try:
+            gql.claim_drop_rewards("instance-1")
+        except RetryError as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=claim, daemon=True)
+    thread.start()
+    assert first_post.wait(5)
+    twitch.stop_drop_claim_workers()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(raised) == 1
+    assert posts == ["DropsPage_ClaimDropRewards"]
