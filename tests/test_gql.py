@@ -5567,12 +5567,18 @@ def test_a_stop_ends_the_wait_before_a_drop_claim_retry():
 
     twitch = Twitch("someone", "agent", gql_factory=MagicMock())
     posts = []
-    first_post = threading.Event()
+    waits = []
+    waiting = threading.Event()
 
     def post(url, json, headers):
         posts.append(json["operationName"])
-        first_post.set()
         raise requests.exceptions.ConnectionError("down")
+
+    def claims_wait(seconds):
+        # The wait Twitch installs, entered for the retry.
+        waits.append(seconds)
+        waiting.set()
+        return twitch.gql.claims_wait(seconds)
 
     gql = GQL(
         client_session(),
@@ -5580,7 +5586,7 @@ def test_a_stop_ends_the_wait_before_a_drop_claim_retry():
         post_request=post,
     )
     gql.claims_cancelled = twitch.gql.claims_cancelled
-    gql.claims_wait = twitch.gql.claims_wait
+    gql.claims_wait = claims_wait
     raised = []
 
     def claim():
@@ -5591,9 +5597,13 @@ def test_a_stop_ends_the_wait_before_a_drop_claim_retry():
 
     thread = threading.Thread(target=claim, daemon=True)
     thread.start()
-    assert first_post.wait(5)
+    assert waiting.wait(5)
+    # Still waiting for the retry: the wait blocks until a stop.
+    thread.join(0.2)
+    assert thread.is_alive()
     twitch.stop_drop_claim_workers()
     thread.join(5)
     assert not thread.is_alive()
+    assert waits == [60]
     assert len(raised) == 1
     assert posts == ["DropsPage_ClaimDropRewards"]

@@ -437,3 +437,30 @@ def test_attempts_wait_for_a_retry_with_the_given_wait(monkeypatch):
     assert isinstance(result, attempt_module.ErrorResult)
     assert len(attempts) == 3
     assert waits == [7, 7]
+
+
+def test_attempts_stop_after_a_wait_a_stop_ended(monkeypatch):
+    # The stop came during the wait for a retry: no further attempt.
+    attempt_module = importlib.import_module(
+        "TwitchChannelPointsMiner.utils.AttemptStrategy"
+    )
+    stopped = []
+    attempts = []
+
+    def attempt():
+        attempts.append(1)
+        raise ValueError("down")
+
+    result = attempt_module.AttemptStrategy(
+        attempts=3, attempt_interval_seconds=7
+    ).make_attempts(
+        attempt,
+        lambda result: None,
+        lambda error: True,
+        lambda error: None,
+        should_stop=lambda: bool(stopped),
+        wait=lambda seconds: stopped.append(seconds),
+    )
+    assert isinstance(result, attempt_module.ErrorResult)
+    assert len(attempts) == 1
+    assert stopped == [7]
