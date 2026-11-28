@@ -1352,7 +1352,7 @@ function renderWebConfig(config) {
     $('#update-check-interval').val(config.updates.interval_hours);
     $('#update-check-startup-only').prop('checked', config.updates.startup_only);
     $('#android-login-enabled').prop('checked', Boolean(config.login && config.login.android));
-    renderHistorySettings(config.history || {});
+    renderHistorySettings(config.history);
     toggleUpdateInterval();
     renderNotificationSettings(config);
 }
@@ -1813,50 +1813,41 @@ function saveLoginSettings(event) {
     }, 'Login settings were saved. Restart the miner to apply them.', button);
 }
 
-// The History settings as loaded; only the fields changed from these are
-// saved, so a value the dashboard can't read (null) is left alone.
-var loadedHistorySettings = {};
+// The History settings as loaded (normalizeHistorySettings() in
+// history_settings.js); only the fields changed from these are saved.  null
+// until a config has rendered, so a save before that writes nothing.
+var loadedHistorySettings = null;
 
 function renderHistorySettings(history) {
-    loadedHistorySettings = history;
-    var retention = history.retention_days;
+    loadedHistorySettings = normalizeHistorySettings(history);
+    var form = historySettingsForm(loadedHistorySettings);
     $('#history-retention-days')
-        .val(retention === null || retention === undefined ? '' : retention)
-        .attr('placeholder', retention === null ? 'Set in config.py' : '');
+        .val(form.retentionValue)
+        .attr('placeholder', form.retentionPlaceholder)
+        .attr('max', form.retentionMax === '' ? null : form.retentionMax);
     $('#history-import-analytics')
-        .prop('checked', history.import_analytics === true)
-        // An unreadable value shows as neither; clicking it sets one.
-        .prop('indeterminate', history.import_analytics === null);
-    var override = history.retention_env_override;
-    var note = '';
-    if (override !== null && override !== undefined) {
-        note = 'TCPM_HISTORY_RETENTION_DAYS=' + override +
-            ' is set, so History uses that value instead of this one.';
-    } else if (history.retention_env_ignored) {
-        note = 'TCPM_HISTORY_RETENTION_DAYS is set but isn\'t a whole number of days, ' +
-            'so History ignores it and uses this value.';
-    }
-    $('#history-retention-override').text(note).toggle(Boolean(note));
+        .prop('checked', form.importChecked)
+        .prop('indeterminate', form.importIndeterminate);
+    $('#history-retention-override').text(form.note).toggle(Boolean(form.note));
 }
 
-function historySettingsChanges() {
-    var values = {};
-    var retention = $('#history-retention-days').val().trim();
-    if (retention !== '' && Number(retention) !== loadedHistorySettings.retention_days) {
-        values.retention_days = Number(retention);
-    }
+function historySettingsFormValues() {
     var importBox = $('#history-import-analytics');
-    if (!importBox.prop('indeterminate') &&
-            importBox.prop('checked') !== loadedHistorySettings.import_analytics) {
-        values.import_analytics = importBox.prop('checked');
-    }
-    return values;
+    return {
+        retention: $('#history-retention-days').val(),
+        importChecked: importBox.prop('checked'),
+        importIndeterminate: importBox.prop('indeterminate')
+    };
 }
 
 function saveHistorySettings(event) {
     event.preventDefault();
     var button = $(this).find('button[type="submit"]');
-    var values = historySettingsChanges();
+    var values = historySettingsChanges(loadedHistorySettings, historySettingsFormValues());
+    if (values === null) {
+        showConfigMessage('The History settings have not loaded yet. Reload the page and try again.', true);
+        return;
+    }
     if (!Object.keys(values).length) {
         showConfigMessage('No History settings were changed.', false);
         return;

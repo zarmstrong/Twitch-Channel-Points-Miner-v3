@@ -3424,6 +3424,7 @@ def test_managed_web_config_reads_history_settings(tmp_path, monkeypatch):
         "import_analytics": True,
         "retention_env_override": None,
         "retention_env_ignored": False,
+        "retention_max_days": 36500,
     }
 
     _write_history_config(
@@ -3437,6 +3438,7 @@ def test_managed_web_config_reads_history_settings(tmp_path, monkeypatch):
         "import_analytics": False,
         "retention_env_override": 30,
         "retention_env_ignored": False,
+        "retention_max_days": 36500,
     }
 
 
@@ -3480,6 +3482,8 @@ def test_managed_web_config_reads_the_retention_override_like_history(
         ("True", 730),
         ("None", 730),
         ('"abc"', 730),
+        # An infinite float: History ignores it rather than failing to start.
+        ("1e999", 730),
         ("DAYS", None),
     ],
 )
@@ -3495,6 +3499,17 @@ def test_managed_web_config_shows_the_retention_history_runs_with(
         # The same value History's own reader uses.
         value = ast.literal_eval(configured)
         assert _history_retention_days(value) == shown
+
+
+def test_history_settings_use_historys_own_default_and_variable_name():
+    import TwitchChannelPointsMiner.history as history
+
+    # Taken from History, so the box can't disagree with what it reads.
+    assert config_editor.HISTORY_RETENTION_DEFAULT is history.DEFAULT_RETENTION_DAYS
+    assert config_editor.HISTORY_RETENTION_ENV_VAR is history.RETENTION_ENV_VAR
+    assert config_editor.parse_retention_days is history.parse_retention_days
+    source = Path(history.__file__).read_text(encoding="utf-8")
+    assert source.count('"TCPM_HISTORY_RETENTION_DAYS"') == 1
 
 
 @pytest.mark.parametrize(

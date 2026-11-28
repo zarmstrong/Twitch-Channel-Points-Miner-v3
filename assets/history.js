@@ -174,6 +174,24 @@
             ? ' ' + numberFormat.format(waiting) + (waiting === 1 ? ' streamer' : ' streamers') + ' left.'
             : '';
         if (status.requested === true || status.automatic === true) {
+            // Neither moves until History's thread can import again, so the
+            // box reads at the idle interval.
+            if (status.failing === true) {
+                return {
+                    text: 'The import of the existing analytics data is retrying after an error; ' +
+                        'the miner\'s log has the details.' + left,
+                    showButton: false,
+                    polling: false
+                };
+            }
+            if (status.waiting_for_journal === true) {
+                return {
+                    text: 'The import of the existing analytics data starts once History ' +
+                        'has recorded the miner\'s first entry.' + left,
+                    showButton: false,
+                    polling: false
+                };
+            }
             return {
                 text: 'Importing the existing analytics data…' + left,
                 showButton: false,

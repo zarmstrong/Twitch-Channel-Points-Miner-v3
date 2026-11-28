@@ -119,6 +119,10 @@ class AnalyticsBackfill(object):
         # rebuilt after corruption starts with an empty meta table: the
         # next poll saves the request in it again.
         self._active_request = False
+        # Set by the recorder: True while its last poll could not run this
+        # import (the journal import or this one failed), so the dashboard
+        # shows that instead of progress that never moves.
+        self.failing = False
 
     # -- state ---------------------------------------------------------------
     @staticmethod
@@ -173,6 +177,22 @@ class AnalyticsBackfill(object):
                 (len(META_STATE_PREFIX), META_STATE_PREFIX),
             )
         }
+
+    def _boundary_known(self, connection):
+        """Whether ``_boundary()`` would return a boundary now, without
+        saving one."""
+
+        if self._meta_time(connection, META_BOUNDARY) is not None:
+            return True
+        if (
+            connection.execute("SELECT 1 FROM journal_cursor WHERE id = 1").fetchone()
+            is None
+        ):
+            return False
+        return (
+            self._meta_time(connection, META_JOURNAL_FIRST_AT) is not None
+            or earliest_held(connection) is not None
+        )
 
     def _boundary(self):
         """The saved boundary, saving it first when the import starts; None
@@ -256,6 +276,7 @@ class AnalyticsBackfill(object):
 
         with self.store._read_connection() as connection:
             boundary = self._meta_time(connection, META_BOUNDARY)
+            boundary_known = self._boundary_known(connection)
             states = self._states(connection)
             imported = self._meta(connection, META_IMPORTED) == "1"
             requested = not self.automatic and (
@@ -292,6 +313,10 @@ class AnalyticsBackfill(object):
             "streamers_waiting": waiting,
             "automatic": self.automatic,
             "requested": requested,
+            # The import starts from History's first journal record: until
+            # there is one, nothing can be imported.
+            "waiting_for_journal": not boundary_known,
+            "failing": self.failing is True,
             # Every streamer History records has been imported (or had
             # nothing to import); False while that is unknown.
             "complete": waiting == 0,

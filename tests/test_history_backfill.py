@@ -750,6 +750,64 @@ def test_with_the_automatic_import_off_only_a_request_imports(analytics, tracked
     assert status["requested"] is False
 
 
+@pytest.mark.parametrize("automatic", [True, False])
+def test_the_status_says_when_the_import_waits_for_the_first_journal_record(
+    analytics, tracked, automatic
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    recorder = recorder_for(analytics, tracked, automatic=automatic)
+    if not automatic:
+        assert recorder.request_import()["waiting_for_journal"] is True
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    # Nothing can import yet: the box says so instead of showing progress.
+    assert status["waiting_for_journal"] is True
+    assert status["boundary"] is None
+    assert status["requested"] is (not automatic)
+    assert status["complete"] is False
+
+    analytics.record("run_start")
+    recorder.importer.poll()
+    # The journal's first record is in, before the import saved a boundary.
+    assert recorder.backfill.status()["waiting_for_journal"] is False
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    assert status["waiting_for_journal"] is False
+    assert status["complete"] is True
+    assert totals(recorder.store)["gained"] == 5
+
+
+@pytest.mark.parametrize("step", ["journal", "analytics"])
+def test_the_status_says_when_the_import_keeps_failing(
+    analytics, tracked, monkeypatch, step
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked, automatic=False)
+    recorder.request_import()
+
+    def fail(*args, **kwargs):
+        raise OSError("disk unavailable")
+
+    target = recorder.importer if step == "journal" else recorder.backfill
+    with monkeypatch.context() as patch:
+        patch.setattr(target, "poll", fail)
+        recorder.poll_once()
+        recorder.poll_once()
+        status = recorder.backfill.status()
+        # The request waits on a step that fails: the box says so.
+        assert status["failing"] is True
+        assert status["requested"] is True
+        assert status["complete"] is False
+        assert recorder.request_import()["failing"] is True
+
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    assert status["failing"] is False
+    assert status["complete"] is True
+    assert totals(recorder.store)["gained"] == 5
+
+
 def test_a_request_survives_a_restart_until_the_import_is_done(analytics, tracked):
     analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
     analytics.record("run_start")
@@ -1077,6 +1135,8 @@ def test_health_reports_the_import(analytics, tracked):
         "streamers_waiting": 0,
         "automatic": True,
         "requested": False,
+        "waiting_for_journal": False,
+        "failing": False,
         "complete": True,
     }
 
@@ -1240,6 +1300,10 @@ def test_a_legacy_database_counts_the_daily_totals_retention_kept(analytics, tra
 
     analytics.record("run_start", at=T0, run=2)
     recorder.backfill = recorder_for(analytics, tracked).backfill
+    # Not saved yet, but the import can start from what the database holds.
+    status = recorder.backfill.status()
+    assert status["boundary"] is None
+    assert status["waiting_for_journal"] is False
     recorder.poll_once()
 
     # The journal counted the second entry's day already.

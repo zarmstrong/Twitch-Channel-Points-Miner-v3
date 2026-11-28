@@ -14,11 +14,20 @@ import threading
 import tokenize
 from pathlib import Path
 
+from TwitchChannelPointsMiner.history import (
+    DEFAULT_RETENTION_DAYS,
+    RETENTION_ENV_VAR,
+    parse_retention_days,
+)
+
 CONFIG_FILE_MUTEX = threading.Lock()
-# History's raw-row retention: 0 keeps them forever; the cap catches typos.
-HISTORY_RETENTION_DEFAULT = 730
+# History's own default and variable name, so the box shows what it reads.
+HISTORY_RETENTION_DEFAULT = DEFAULT_RETENTION_DAYS
+HISTORY_RETENTION_ENV_VAR = RETENTION_ENV_VAR
+# The most the Config tab saves for History's retention (0 keeps raw rows
+# forever); the cap catches typos.  A larger value set in config.py is shown
+# but can't be typed in the box.
 HISTORY_RETENTION_MAX_DAYS = 36500
-HISTORY_RETENTION_ENV_VAR = "TCPM_HISTORY_RETENTION_DAYS"
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTING_DEFAULTS = {
@@ -454,15 +463,8 @@ def _history_retention_value(value):
     """The retention History runs with for a configured value, read the way
     ``history._history_retention_days`` reads it."""
 
-    if value is None:
-        return HISTORY_RETENTION_DEFAULT
-    try:
-        if isinstance(value, bool):
-            raise ValueError(value)
-        days = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return HISTORY_RETENTION_DEFAULT
-    return days if days >= 0 else HISTORY_RETENTION_DEFAULT
+    days = None if value is None else parse_retention_days(value)
+    return HISTORY_RETENTION_DEFAULT if days is None else days
 
 
 def _history_settings(analytics_node):
@@ -485,6 +487,9 @@ def _history_settings(analytics_node):
         "retention_env_override": override,
         # Set but invalid: History ignores it (and logs a warning).
         "retention_env_ignored": ignored,
+        # The most the form saves; a larger configured value is shown in a
+        # note instead of in the box.
+        "retention_max_days": HISTORY_RETENTION_MAX_DAYS,
     }
 
 
@@ -497,13 +502,8 @@ def _history_retention_override():
     raw = os.environ.get(HISTORY_RETENTION_ENV_VAR)
     if raw in (None, ""):
         return None, False
-    try:
-        days = int(raw)
-    except (TypeError, ValueError):
-        return None, True
-    if days < 0:
-        return None, True
-    return days, False
+    days = parse_retention_days(raw)
+    return days, days is None
 
 
 def _overrides_path(config_path):

@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 # Raw History rows are kept this many days by default (0 keeps them forever).
 DEFAULT_RETENTION_DAYS = 730
+# Overrides ANALYTICS_CONFIG's history_retention_days when it is valid.
+RETENTION_ENV_VAR = "TCPM_HISTORY_RETENTION_DAYS"
 
 
 class HistoryUnavailableError(RuntimeError):
@@ -44,29 +46,38 @@ _atexit_registered = False
 _streamer_source = None
 
 
+def parse_retention_days(value):
+    """A retention window in whole days (0 or more), or ``None`` for an
+    invalid value.  The dashboard's Config tab reads the settings with it
+    too, so it shows what History runs with."""
+
+    if isinstance(value, bool):
+        return None
+    try:
+        days = int(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: an infinite float (``1e999`` in config.py).
+        return None
+    return days if days >= 0 else None
+
+
 def _retention_days(value, source):
     """Return a valid retention window, or ``None`` for an invalid value."""
 
-    try:
-        if isinstance(value, bool):
-            raise ValueError(value)
-        days = int(value)
-        if days < 0:
-            raise ValueError(value)
-    except (TypeError, ValueError):
+    days = parse_retention_days(value)
+    if days is None:
         logger.warning(
             "Ignoring invalid %s=%r; using the History retention default",
             source,
             value,
         )
-        return None
     return days
 
 
 def _history_retention_days(configured=None):
-    raw = os.environ.get("TCPM_HISTORY_RETENTION_DAYS")
+    raw = os.environ.get(RETENTION_ENV_VAR)
     if raw not in (None, ""):
-        days = _retention_days(raw, "TCPM_HISTORY_RETENTION_DAYS")
+        days = _retention_days(raw, RETENTION_ENV_VAR)
         if days is not None:
             return days
     if configured is not None:
@@ -340,12 +351,14 @@ def get_store():
 __all__ = [
     "DEFAULT_RETENTION_DAYS",
     "HistoryUnavailableError",
+    "RETENTION_ENV_VAR",
     "can_import",
     "delete_streamer_history",
     "get_store",
     "history_streamers",
     "import_status",
     "is_recording",
+    "parse_retention_days",
     "request_import",
     "set_history_streamers",
     "start_history",

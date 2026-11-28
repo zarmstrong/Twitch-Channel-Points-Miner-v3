@@ -17,6 +17,8 @@ const status = (fields) => ({
   streamers_waiting: 2,
   automatic: false,
   requested: false,
+  waiting_for_journal: false,
+  failing: false,
   complete: false,
   ...fields,
 });
@@ -59,6 +61,36 @@ test('a requested import before its first step says it is importing', () => {
   assert.equal(view.showButton, false);
   assert.equal(view.polling, true);
   assert.match(view.text, /^Importing/);
+});
+
+test('an import waiting for History\'s first record says so and reads slowly', () => {
+  for (const fields of [{ requested: true }, { automatic: true }]) {
+    const view = importControlState(status({ ...fields, boundary: null, waiting_for_journal: true }));
+    assert.equal(view.showButton, false);
+    // Not the 5 s import interval: nothing moves until the miner records.
+    assert.equal(view.polling, false);
+    assert.equal(importPollDelay(view, false), 30000);
+    assert.match(view.text, /starts once History has recorded the miner's first entry/);
+    assert.doesNotMatch(view.text, /^Importing/);
+  }
+  // Not requested yet: the button is offered, and the request is kept.
+  const idle = importControlState(status({ boundary: null, waiting_for_journal: true }));
+  assert.equal(idle.showButton, true);
+});
+
+test('an import that keeps failing says so and reads slowly', () => {
+  for (const fields of [{ requested: true }, { automatic: true }]) {
+    const view = importControlState(
+      status({ ...fields, failing: true, waiting_for_journal: true }),
+    );
+    assert.equal(view.showButton, false);
+    assert.equal(view.polling, false);
+    assert.match(view.text, /retrying after an error/);
+    assert.match(view.text, /2 streamers left/);
+  }
+  // Done is done, even while a later step fails.
+  const done = importControlState(status({ automatic: true, failing: true, complete: true }));
+  assert.match(done.text, /has been imported/);
 });
 
 test('no status (History not running) offers no button', () => {

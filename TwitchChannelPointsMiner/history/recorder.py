@@ -141,6 +141,8 @@ class HistoryRecorder(threading.Thread):
             try:
                 self.importer.poll()
             except Exception as error:
+                # The analytics import waits for the journal import.
+                self._set_import_failing(True)
                 try:
                     if self.store.recover_if_corrupt(error):
                         return False
@@ -155,6 +157,10 @@ class HistoryRecorder(threading.Thread):
             self._maybe_apply_retention()
             return True
 
+    def _set_import_failing(self, failing):
+        if self.backfill is not None:
+            self.backfill.failing = failing
+
     def _import_analytics(self):
         if self.backfill is None:
             return
@@ -163,7 +169,9 @@ class HistoryRecorder(threading.Thread):
                 # Imported rows older than the retention window are pruned
                 # now rather than after a day.
                 self._last_retention = None
+            self._set_import_failing(False)
         except Exception as error:
+            self._set_import_failing(True)
             try:
                 if self.store.recover_if_corrupt(error):
                     return

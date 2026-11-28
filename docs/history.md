@@ -89,7 +89,10 @@ resumes where it stopped. Once every streamer History records has been imported,
 the button is hidden and the box says so. A streamer added to the
 configuration later shows the button again; it isn't imported until it is
 clicked. With the automatic import on, the box shows the import's progress
-instead of the button. While the miner is stopped (the Windows app can keep
+instead of the button. Until History has recorded the miner's first entry, the
+import can't start, and the box says it is waiting for that. If the import
+keeps failing, the box says it is retrying, and the miner's log has the
+error. While the miner is stopped (the Windows app can keep
 the dashboard open), History takes no import request, and the box says so.
 
 `GET /history/import` reports whether the import is done (`complete`), and
@@ -117,7 +120,9 @@ rollups. Raw rows are kept for 730 days by default. Set
 Config tab's **History** box, to change the window; `0` keeps raw rows
 forever. A change takes effect after a restart. The box saves only the
 settings you change; a value it can't read (a variable, for example) shows
-as "Set in config.py" and is left alone. The
+as "Set in config.py" and is left alone. The box saves at most 36500 days; a
+larger value set in `config.py` is shown in a note under the box and is kept
+until you enter another. The
 `TCPM_HISTORY_RETENTION_DAYS` environment variable overrides the configured
 value, and the Config tab says so when it is set. Daily rollups are kept
 forever, so lifetime totals remain available after raw rows are pruned.
@@ -286,6 +291,6 @@ before it, so `days=1` is today only.
 | `GET /history/events?type=<type>` | Recent events |
 | `GET /history/activity?days=30` | Activity heatmap data |
 | `GET /history/health` | Database readiness, the journal import status and the analytics data import's progress (`analytics_import`); `recording` is `false` while History is not running |
-| `GET /history/import` | Whether the analytics data has been imported: `complete` once every streamer History records is done; also `automatic`, `requested`, `streamers_waiting`, `streamers_done`, `imported` and `boundary` |
+| `GET /history/import` | Whether the analytics data has been imported: `complete` once every streamer History records is done; also `automatic`, `requested`, `waiting_for_journal` (no journal record to start from yet), `failing` (History's last attempt failed), `streamers_waiting`, `streamers_done`, `imported` and `boundary` |
 | `POST /history/import` | Start the analytics data import, as described in [Importing existing analytics data](#importing-existing-analytics-data); returns the same status |
 | `DELETE /history/streamer/<name>` | Delete one streamer's History, as described in [Deleting a streamer](#deleting-a-streamer) |
