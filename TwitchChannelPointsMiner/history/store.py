@@ -827,9 +827,7 @@ class HistoryStore(object):
                 "today": self._drop_count(connection, day_start(today), window_end),
                 "lifetime": self._drop_count(connection, None, None),
             }
-            games_since = connection.execute(
-                "SELECT value FROM meta WHERE key = ?", (META_GAMES_SINCE,)
-            ).fetchone()
+            games_since = self._games_since(connection)
             imported_before = connection.execute("""
                 SELECT boundary.value FROM meta AS boundary
                 JOIN meta AS imported ON imported.key = 'backfill_imported'
@@ -854,12 +852,9 @@ class HistoryStore(object):
             "today": dict(today_row, drops=drop_counts["today"]),
             "window": dict(window, drops=drop_counts["window"]),
             "lifetime": dict(lifetime, drops=drop_counts["lifetime"]),
-            # Watch time and points before this have no game (the database
-            # was made before History recorded games); None when it never
-            # lacked them.
-            "games_since": (
-                _float_or_none(games_since[0]) if games_since is not None else None
-            ),
+            # Watch time and points before this have no game; None when they
+            # never lacked one.
+            "games_since": games_since,
             "active_watch_sessions": int(active_watch),
             "live_streams": int(live_streams),
             "last_point_at": last_point,
@@ -873,6 +868,31 @@ class HistoryStore(object):
                 else None
             ),
         }
+
+    @staticmethod
+    def _games_since(connection):
+        """When watch time and points started having a game, or None.
+
+        The later of when this database gained game totals (a database made
+        before History recorded games) and where the imported analytics data
+        ends (it has points without a game).
+        """
+
+        times = [
+            _float_or_none(row[0])
+            for row in connection.execute(
+                """
+                SELECT value FROM meta WHERE key = ?
+                UNION ALL
+                SELECT boundary.value FROM meta AS boundary
+                JOIN meta AS imported ON imported.key = 'backfill_imported'
+                WHERE boundary.key = 'backfill_boundary' AND imported.value = '1'
+                """,
+                (META_GAMES_SINCE,),
+            ).fetchall()
+        ]
+        times = [value for value in times if value is not None]
+        return max(times) if times else None
 
     @staticmethod
     def _drop_count(connection, start, end, streamer=None):
@@ -1528,13 +1548,11 @@ class HistoryStore(object):
                 _window_end(now),
                 streamer,
             )
-            since = connection.execute(
-                "SELECT value FROM meta WHERE key = ?", (META_GAMES_SINCE,)
-            ).fetchone()
+            since = self._games_since(connection)
         return {
             "days": int(days),
             "games": games,
-            "games_since": _float_or_none(since[0]) if since is not None else None,
+            "games_since": since,
         }
 
     def drops(

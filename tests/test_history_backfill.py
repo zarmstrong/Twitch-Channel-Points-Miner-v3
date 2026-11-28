@@ -709,6 +709,22 @@ def test_the_overview_says_when_imported_history_ends(analytics, tracked):
     assert recorder.store.overview(now=T0)["imported_before"] == T0
 
 
+def test_the_games_note_covers_imported_points_on_a_new_database(analytics, tracked):
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    recorder.poll_once()
+    # A new database: games were recorded from the start.
+    assert recorder.store.overview(now=T0)["games_since"] is None
+    assert recorder.store.games(now=T0)["games_since"] is None
+
+    tracked["names"] = ["alice", "bob"]
+    analytics.write("bob", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    recorder.poll_once()
+    # The imported points have no game.
+    assert recorder.store.overview(now=T0)["games_since"] == T0
+    assert recorder.store.games(now=T0)["games_since"] == T0
+
+
 def test_health_reports_the_import(analytics, tracked):
     from flask import Flask
 
