@@ -167,9 +167,13 @@ class HistoryRecorder(threading.Thread):
         return True
 
     def _recover(self, error):
-        """``store.recover_if_corrupt`` for an import that failed; True when
-        the caller should stop (the database was rebuilt or can't be)."""
+        """After an import failed: True when the caller should stop, because
+        the database is a newer build's or its version can't be read (any
+        error may come from an upgrade made since the last check), or it
+        was rebuilt after corruption, or couldn't be."""
 
+        if not self._still_usable():
+            return True
         try:
             return self.store.recover_if_corrupt(error)
         except HistorySchemaTooNewError as refusal:
@@ -217,16 +221,16 @@ class HistoryRecorder(threading.Thread):
                     return False
                 self._warn("Unable to import the History journal; retrying")
                 return False
-            self._import_analytics()
-            if not self.store.ready:
-                # The analytics import found the database unusable.
+            if not self._import_analytics():
                 return False
             self._maybe_apply_retention()
             return True
 
     def _import_analytics(self):
+        """False when the poll should stop here (see ``_recover``)."""
+
         if self.backfill is None:
-            return
+            return True
         try:
             if self.backfill.poll():
                 # Imported rows older than the retention window are pruned
@@ -234,8 +238,9 @@ class HistoryRecorder(threading.Thread):
                 self._last_retention = None
         except Exception as error:
             if self._recover(error):
-                return
+                return False
             self._warn("Unable to import the analytics data into History; retrying")
+        return True
 
     def drain(self):
         """One last import (the miner stopped)."""

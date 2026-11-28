@@ -589,20 +589,28 @@ def test_a_database_upgraded_while_running_turns_history_off(running, caplog):
 
 
 @pytest.mark.parametrize("step", ["journal", "analytics"])
-def test_a_corruption_error_on_an_upgraded_database_moves_nothing(
-    running, monkeypatch, step
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sqlite3.DatabaseError("database disk image is malformed"),
+        sqlite3.OperationalError("no such column: points_gained"),
+    ],
+    ids=["corrupt", "other"],
+)
+def test_an_import_failing_on_an_upgraded_database_changes_nothing(
+    running, monkeypatch, step, failure
 ):
-    # Upgraded between the recorder's check and the import, which then sees
-    # a corruption error: the newer build's file is not moved aside.
+    # Upgraded between the recorder's check and the import, which then
+    # fails: the newer build's file is not moved aside, and History turns
+    # off.
     earn(running.journal, running.clock, 25)
     recorder = running.recorder
-    malformed = sqlite3.DatabaseError("database disk image is malformed")
     seen = {}
 
     def fail():
         upgrade(running.path)
         seen.update(database_files(running.tmp_path))
-        raise malformed
+        raise failure
 
     if step == "journal":
         monkeypatch.setattr(recorder.importer, "poll", fail)
@@ -651,3 +659,49 @@ def test_deletes_without_a_running_recorder_warn_once(recorded, monkeypatch, cap
     ]
     assert len(warnings) == 1
     assert "newer version" in warnings[0].getMessage()
+
+
+def test_an_import_failing_while_the_version_is_unreadable_stops_the_poll(
+    running, monkeypatch
+):
+    recorder = running.recorder
+
+    def fail():
+        monkeypatch.setattr(
+            HistoryStore,
+            "_stored_version",
+            lambda self: (_ for _ in ()).throw(
+                sqlite3.OperationalError("database is locked")
+            ),
+        )
+        raise sqlite3.OperationalError("no such column: points_gained")
+
+    recorder.backfill = SimpleNamespace(poll=fail)
+    monkeypatch.setattr(
+        recorder.store, "apply_retention", lambda **kwargs: pytest.fail("pruned")
+    )
+    recorder._last_retention = None
+    assert recorder.poll_once() is False
+    assert recorder.refused is None
+
+
+def test_the_history_tab_delete_on_an_upgraded_database_says_why(running, caplog):
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+    app = Flask(__name__)
+    history_web.register_history(app)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(history, "_recorder", running.recorder)
+        with caplog.at_level(logging.WARNING):
+            response = app.test_client().delete("/history/streamer/alice")
+            assert response.status_code == 503
+            assert "newer version" in response.get_json()["error"]
+            # Refused from then on: the tab says why on every request.
+            response = app.test_client().get("/history/overview")
+            assert response.status_code == 503
+            assert "newer version" in response.get_json()["error"]
+    warnings = [
+        record for record in caplog.records if record.levelno >= logging.WARNING
+    ]
+    assert [record.getMessage() for record in warnings] == [running.recorder.refused]
+    assert database_files(running.tmp_path) == database
