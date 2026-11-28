@@ -921,6 +921,41 @@ def test_a_journal_that_cannot_be_read_before_its_first_record_shows_as_failing(
     assert status["complete"] is True
 
 
+def test_a_journal_folder_that_cannot_be_listed_before_its_first_record_shows_as_failing(
+    analytics, tracked, monkeypatch, caplog
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    recorder = recorder_for(analytics, tracked)
+    # The delete cutoffs are read and cached on the first poll.
+    recorder.poll_once()
+    analytics.record("run_start")
+    real_listdir = os.listdir
+
+    def listdir(path):
+        if os.path.samefile(path, analytics.journal):
+            raise PermissionError(13, "Permission denied")
+        return real_listdir(path)
+
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+        patch.setattr(backfill_module.os, "listdir", listdir)
+        recorder.poll_once()
+        recorder.poll_once()
+        status = recorder.backfill.status()
+        # Not an empty journal: the record is there but can't be found.
+        assert status["waiting_for_journal"] is True
+        assert status["failing"] is True
+    logged = [
+        r for r in caplog.records if "Unable to list the History journal" in r.message
+    ]
+    assert len(logged) == 1
+
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    assert status["failing"] is False
+    assert status["complete"] is True
+    assert totals(recorder.store)["gained"] == 5
+
+
 def test_an_unreadable_journal_file_removed_before_its_first_record_is_not_failing(
     analytics, tracked, monkeypatch
 ):
@@ -1093,6 +1128,32 @@ def test_a_saved_request_is_cleared_once_the_import_is_automatic(analytics, trac
     automatic.poll_once()
     manual = recorder_for(analytics, tracked, automatic=False)
     assert manual.backfill.status()["requested"] is False
+
+
+def test_a_saved_request_is_cleared_while_the_journal_import_fails(
+    analytics, tracked, monkeypatch
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    tracked["names"] = None
+    manual = recorder_for(analytics, tracked, automatic=False)
+    manual.request_import()
+
+    automatic = recorder_for(analytics, tracked)
+
+    def fail():
+        raise OSError("journal unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(automatic.importer, "poll", fail)
+        assert automatic.poll_once() is False
+
+    # Back to the manual import: the old request doesn't import by itself.
+    tracked["names"] = ["alice"]
+    manual = recorder_for(analytics, tracked, automatic=False)
+    assert manual.backfill.status()["requested"] is False
+    manual.poll_once()
+    assert points(manual.store) == []
 
 
 def test_a_request_with_the_automatic_import_on_is_cleared(analytics, tracked):

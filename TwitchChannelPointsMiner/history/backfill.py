@@ -263,6 +263,14 @@ class AnalyticsBackfill(object):
             connection.execute("DELETE FROM meta WHERE key = ?", (META_REQUESTED,))
         self._active_request = False
 
+    def drop_obsolete_request(self):
+        """With the automatic import on, clear a request saved while it was
+        off; the recorder calls this on every poll, even when the journal
+        import fails, so the request can't outlive a switch back."""
+
+        if self.automatic:
+            self._requested()
+
     def _requested(self):
         """Whether an import was requested and isn't finished; saves a
         request this process knows of when the database lost it.  With the

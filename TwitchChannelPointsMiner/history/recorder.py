@@ -138,6 +138,7 @@ class HistoryRecorder(threading.Thread):
             if not self.store.ready and not self._initialize():
                 return False
             self._sync_active_run()
+            self._drop_obsolete_request()
             try:
                 self.importer.poll()
             except Exception as error:
@@ -156,6 +157,15 @@ class HistoryRecorder(threading.Thread):
             self._import_analytics(getattr(self.importer, "stalled", False) is True)
             self._maybe_apply_retention()
             return True
+
+    def _drop_obsolete_request(self):
+        if self.backfill is None:
+            return
+        try:
+            self.backfill.drop_obsolete_request()
+        except Exception:
+            # The analytics import's own poll clears it too.
+            self._warn("Unable to clear the analytics import request; retrying")
 
     def _set_import_failing(self, failing):
         if self.backfill is not None:
