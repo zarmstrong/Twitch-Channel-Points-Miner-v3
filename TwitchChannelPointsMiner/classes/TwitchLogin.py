@@ -529,22 +529,48 @@ class TwitchLogin(object):
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
 
-        if response.status_code == 200:
+        if response.status_code != 200:
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                f"Twitch answered with HTTP {response.status_code}"
+            )
+            return False
+        try:
             json_response = response.json()
-            # Twitch answers {"data": {"user": null}} when no account has
-            # this login name, so every level may be missing or null.
-            data = json_response.get("data") or {}
-            user = data.get("user") or {}
-            user_id = user.get("id")
-            if user_id is not None:
-                self.user_id = user_id
-                return True
-            if "user" in data and data["user"] is None:
-                logger.error(
-                    f"Twitch has no account with the username {self.username!r}. "
-                    "Set username to your Twitch login name (the one in your "
-                    "channel's URL, not your display name) and try again."
-                )
+        except ValueError:
+            json_response = None
+        if not isinstance(json_response, dict):
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch sent an unexpected response"
+            )
+            return False
+        # Twitch answers {"data": {"user": null}} when no account has this
+        # login name, so every level may be missing or null.
+        data = json_response.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if user_id is not None:
+            self.user_id = user_id
+            return True
+        if json_response.get("errors"):
+            # A failed lookup also leaves the user null; that says nothing
+            # about whether the account exists.
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch returned an error. Try again later."
+            )
+        elif isinstance(data, dict) and "user" in data and user is None:
+            logger.error(
+                f"Twitch has no account with the username {self.username!r}. "
+                "Set username to your Twitch login name (the one in your "
+                "channel's URL, not your display name) and try again."
+            )
+        else:
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch sent an unexpected response"
+            )
         return False
 
     def get_auth_token(self):

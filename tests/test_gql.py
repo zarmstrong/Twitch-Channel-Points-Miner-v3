@@ -767,7 +767,9 @@ def test_login_refreshes_shared_gql_client_version(monkeypatch, tmp_path):
     twitch.campaign_lookup_unavailable = False
     twitch.unevaluated_category_slugs = set()
     twitch.cookies_file = str(tmp_path / "missing-cookies.json")
-    twitch.twitch_login = SimpleNamespace(login_flow=lambda: False)
+    twitch.twitch_login = SimpleNamespace(
+        login_flow=lambda: True, save_cookies=lambda cookies_file: None
+    )
     refreshed = []
     monkeypatch.setattr(
         Twitch,

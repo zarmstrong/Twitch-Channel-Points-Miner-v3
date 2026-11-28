@@ -1871,11 +1871,15 @@ class Twitch(object):
                 # The login was stopped for a restart; run() returns next.
                 return
             elif self.__client_id() == ANDROID_CLIENT_ID:
-                # Unlike the TV flow, nothing here can wait for the user:
-                # without a token every request would fail.
+                # Without a token every request would fail.
                 raise WrongCookiesException(
                     "Android login failed; see the messages above"
                 )
+            else:
+                # The TV flow only gives up after an error (for example a
+                # username Twitch doesn't know); running on would start
+                # mining without an account id or a saved login.
+                raise WrongCookiesException("TV login failed; see the messages above")
         else:
             self.twitch_login.load_cookies(self.cookies_file)
             self.twitch_login.set_token(self.twitch_login.get_auth_token())
