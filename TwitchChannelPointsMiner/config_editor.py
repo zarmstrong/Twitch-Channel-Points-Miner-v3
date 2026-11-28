@@ -3,6 +3,7 @@
 """Source-preserving edits for dashboard-managed Python configuration."""
 
 import ast
+import codecs
 import collections
 import contextlib
 import errno
@@ -16,6 +17,12 @@ import tempfile
 import threading
 import tokenize
 from pathlib import Path
+
+from TwitchChannelPointsMiner.config_migration import (
+    import_binding,
+    module_header_end,
+    rebound_names,
+)
 
 # Held by every public writer of config.py for its whole read-modify-write,
 # so one can't write over another's change with an older copy. Reentrant:
@@ -594,7 +601,7 @@ def _write_web_overrides(config_path, data):
 def _write_config_categories(config_path, categories):
     path = Path(config_path)
     encoded = _read_config_bytes(path)
-    tree, _streamers, category_node = _config_lists(encoded.decode("utf-8"))
+    tree, _streamers, category_node = _config_lists(encoded.decode("utf-8-sig"))
     _require_dict_edit_allowed(
         _assignment(tree, "MINE_CONFIG"), "MINE_CONFIG", "categories"
     )
@@ -614,8 +621,8 @@ def _write_config_categories(config_path, categories):
     end = _byte_offset(
         encoded_lines, category_node.end_lineno, category_node.end_col_offset
     )
-    line = encoded_lines[category_node.lineno - 1]
-    indentation = line[: len(line) - len(line.lstrip())].decode("utf-8")
+    line = _line_text(encoded_lines, category_node.lineno)
+    indentation = line[: len(line) - len(line.lstrip())]
     if categories:
         newline = _newline(encoded)
         rendered = (
@@ -665,8 +672,9 @@ def _read_config_bytes(config_path):
 
 def _read_config_source(config_path):
     # Python's parser reads \r\n and \r line breaks itself, so the text
-    # doesn't need read_text()'s newline translation.
-    return _read_config_bytes(config_path).decode("utf-8")
+    # doesn't need read_text()'s newline translation. utf-8-sig drops a BOM,
+    # which Python skips when it runs config.py but ast.parse(str) rejects.
+    return _read_config_bytes(config_path).decode("utf-8-sig")
 
 
 def _store_config_bytes(path, updated):
@@ -918,10 +926,31 @@ def _set_dict_items(config_path, assignment_name, values):
             _insert_config_item(config_path, dictionary, f"{name!r}: {rendered}")
 
 
+def _bom_length(encoded_lines, lineno):
+    """Bytes of a UTF-8 BOM before ast's column 0 on this line.
+
+    Python skips a BOM at the start of the file, and ast doesn't count it
+    in the first line's columns.
+    """
+    if lineno == 1 and encoded_lines and encoded_lines[0].startswith(codecs.BOM_UTF8):
+        return len(codecs.BOM_UTF8)
+    return 0
+
+
 def _byte_offset(encoded_lines, lineno, col_offset):
     # ast columns are UTF-8 byte offsets, and bytes.splitlines() breaks lines
     # exactly where the tokenizer does (unlike str.splitlines()).
-    return sum(len(line) for line in encoded_lines[: lineno - 1]) + col_offset
+    return (
+        sum(len(line) for line in encoded_lines[: lineno - 1])
+        + _bom_length(encoded_lines, lineno)
+        + col_offset
+    )
+
+
+def _line_text(encoded_lines, lineno):
+    """The text of a line as ast sees it (without the file's BOM)."""
+    line = encoded_lines[lineno - 1]
+    return line[_bom_length(encoded_lines, lineno) :].decode("utf-8")
 
 
 def _container_children(container):
@@ -1004,7 +1033,7 @@ def _insert_item_bytes(encoded, container, rendered, inline=False):
         )
     # bytes.splitlines() breaks only on CR and LF, so the line number lines up
     # with ast's even when the file has form feeds or U+2028 in it.
-    container_line = encoded_lines[container.lineno - 1].decode("utf-8")
+    container_line = _line_text(encoded_lines, container.lineno)
     base_indent = container_line[: len(container_line) - len(container_line.lstrip())]
     indentation = base_indent + "    "
     newline = _newline(encoded)
@@ -1024,8 +1053,12 @@ def _insert_item_bytes(encoded, container, rendered, inline=False):
 
 
 def _newline(encoded):
-    """The line break config.py uses, so edits don't mix CRLF and LF."""
-    return "\r\n" if b"\r\n" in encoded else "\n"
+    """The line break config.py uses, so edits don't mix CRLF, CR and LF."""
+    if b"\r\n" in encoded:
+        return "\r\n"
+    if b"\r" in encoded and b"\n" not in encoded:
+        return "\r"
+    return "\n"
 
 
 def _call_keyword(call, name):
@@ -1218,11 +1251,13 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
             encoded = _with_config_import(
                 encoded,
                 "from TwitchChannelPointsMiner.classes.Chat import ChatPresence",
+                ("STREAMERS",),
             )
         encoded = _with_config_import(
             encoded,
             "from TwitchChannelPointsMiner.classes.entities.Streamer import "
             "Streamer, StreamerSettings",
+            ("STREAMERS",),
         )
 
     if encoded != original:
@@ -1241,7 +1276,7 @@ def _streamer_key(node):
 
 
 def _streamers_list(encoded):
-    return _config_lists(encoded.decode("utf-8"))[1]
+    return _config_lists(encoded.decode("utf-8-sig"))[1]
 
 
 def _node_span(encoded_lines, node):
@@ -1465,7 +1500,7 @@ def _reorder_list_items(encoded, container, order):
             if comment and end == closing:
                 # The closing bracket follows on this line: move it to its
                 # own line, so the comment doesn't swallow it.
-                line = encoded_lines[container.lineno - 1].decode("utf-8")
+                line = _line_text(encoded_lines, container.lineno)
                 indent = line[: len(line) - len(line.lstrip())]
                 replacement += f"{_newline(encoded)}{indent}".encode("utf-8")
         else:
@@ -1862,7 +1897,7 @@ def _write_logger_settings(config_path, values):
     _require_logger_settings_editable(config_path)
     if {"console_level", "file_level"} & set(values):
         # The levels are written as logging.<LEVEL>.
-        _ensure_config_import(config_path, "import logging")
+        _ensure_config_import(config_path, "import logging", ("MINER_CONFIG",))
     _write_call_keywords(
         config_path,
         lambda tree: _dict_item(_assignment(tree, "MINER_CONFIG"), "logger_settings"),
@@ -1942,8 +1977,15 @@ def _is_constructor_call(node, constructor, tree, module):
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == constructor
-        and _imports_binding(tree, f"from {module} import {constructor}")
+        and _imports_constructor(tree, f"from {module} import {constructor}")
     )
+
+
+def _imports_constructor(tree, statement):
+    """Whether config.py imports this before MINER_CONFIG uses it, and binds
+    the name no other way before then (ConfigEditError when it may)."""
+    _require_import_unshadowed(tree, statement, ("MINER_CONFIG",))
+    return _has_config_import(tree, statement, ("MINER_CONFIG",))
 
 
 def _require_consistent_email_tls(existing, values):
@@ -2027,6 +2069,7 @@ def _write_notification(config_path, provider, values):
         _ensure_config_import(
             config_path,
             f"from TwitchChannelPointsMiner.classes.{constructor} import {constructor}",
+            ("MINER_CONFIG",),
         )
         rendered = ast.unparse(_notification_expression(provider, values, None))
         _write_call_keywords(
@@ -2051,194 +2094,156 @@ def _write_notification(config_path, provider, values):
     )
 
 
-_EDITED_ASSIGNMENTS = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
+def _import_bindings(node):
+    """(level, module, imported name, bound name) for each name node binds."""
+    if isinstance(node, ast.ImportFrom):
+        return {
+            (node.level, node.module, alias.name, alias.asname or alias.name)
+            for alias in node.names
+        }
+    if isinstance(node, ast.Import):
+        return {
+            (0, None, alias.name, alias.asname or alias.name.split(".")[0])
+            for alias in node.names
+        }
+    return set()
 
 
-def _is_wanted_alias(node, alias, wanted):
-    """Whether this alias of an import statement is the wanted import."""
-    if type(node) is not type(wanted):
-        return False
-    if isinstance(node, ast.ImportFrom) and (
-        node.module != wanted.module or node.level != wanted.level
-    ):
-        return False
-    return (alias.name, alias.asname or alias.name) in {
-        (item.name, item.asname or item.name) for item in wanted.names
-    }
-
-
-_TYPE_PARAMETERS = tuple(
-    getattr(ast, name)
-    for name in ("TypeVar", "ParamSpec", "TypeVarTuple")
-    if hasattr(ast, name)
-)
-
-
-def _names_bound(node):
-    """Every name a node binds, deletes or declares, at any depth.
-
-    Bodies of functions and classes count too, as do parameters, exception
-    and pattern names, and global or nonlocal declarations. Returns None
-    for a star import, which may bind any name.
-    """
-    names = set()
-    for current in ast.walk(node):
-        if isinstance(current, ast.Name) and not isinstance(current.ctx, ast.Load):
-            names.add(current.id)
-        elif isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(current.name)
-        elif isinstance(current, ast.arg):
-            names.add(current.arg)
-        elif isinstance(current, ast.ExceptHandler) and current.name:
-            names.add(current.name)
-        elif isinstance(current, (ast.MatchAs, ast.MatchStar)) and current.name:
-            names.add(current.name)
-        elif isinstance(current, ast.MatchMapping) and current.rest:
-            names.add(current.rest)
-        elif isinstance(current, (ast.Global, ast.Nonlocal)):
-            names.update(current.names)
-        elif _TYPE_PARAMETERS and isinstance(current, _TYPE_PARAMETERS):
-            # def f[T](), class C[T], type X[T] = ... (Python 3.12+)
-            names.add(current.name)
-        elif isinstance(current, ast.alias):
-            if current.name == "*":
-                return None
-            names.add(current.asname or current.name.split(".")[0])
-    return names
-
-
-def _require_builtin_unshadowed(config_path, name):
-    """Refuse writing a builtin's name that config.py may bind to something else."""
-    for node in ast.parse(_read_config_source(config_path)).body:
-        bound = _names_bound(node)
-        if bound is None or name in bound:
-            raise ConfigEditError(
-                f"config.py binds {name} (or may, through a star import), so the "
-                f"dashboard can't write {name}(...) safely. Make this change in "
-                "config.py instead."
-            )
-
-
-def _imports_binding(tree, statement):
-    """Whether config.py already imports this before the settings use it.
-
-    Matched on the parsed import, not the text: the same text with "as"
-    after it, or in a comment, doesn't bind the name the edit writes. The
-    import must be a top-level statement before the first config
-    assignment, where edits write the name. Raises ConfigEditError when
-    anything else in config.py binds, deletes or declares the name, or a
-    star import may: an import added at the top could then be undone
-    before a setting uses it. This is checked over the whole file rather
-    than proven statement by statement, so a config that only reuses the
-    name somewhere else is refused too.
-    """
-    wanted = ast.parse(statement).body[0]
-    names = {alias.asname or alias.name.split(".")[0] for alias in wanted.names}
-    first_use = min(
-        (
-            node.lineno
-            for node in tree.body
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id in _EDITED_ASSIGNMENTS
-                for target in node.targets
-            )
-        ),
-        default=None,
+def _assigns_to(node, names):
+    targets = node.targets if isinstance(node, ast.Assign) else []
+    if isinstance(node, ast.AnnAssign):
+        targets = [node.target]
+    return any(
+        isinstance(target, ast.Name) and target.id in names for target in targets
     )
-    imported = set()
-    changed = set()
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if alias.name == "*":
-                    changed |= names
-                    continue
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound not in names:
-                    continue
-                if not _is_wanted_alias(node, alias, wanted):
-                    changed.add(bound)
-                elif first_use is None or node.lineno < first_use:
-                    imported.add(bound)
-            continue
-        bound = _names_bound(node)
-        changed |= names if bound is None else names & bound
-    if changed:
-        name = ", ".join(sorted(changed))
-        raise ConfigEditError(
-            f"config.py also binds or removes {name} somewhere other than its "
-            f"import, so the dashboard can't tell whether {name} is available "
-            "to its settings. Make this change in config.py instead."
-        )
-    return imported >= names
 
 
-def _with_config_import(encoded, statement):
-    """Return encoded with the import statement added, unless it has it.
+def _first_use(tree, name, used_in):
+    """Index of the first top-level statement that reads name or that an edit
+    will write it into (an assignment to one of used_in)."""
+    for index, node in enumerate(tree.body):
+        if _assigns_to(node, used_in) or any(
+            isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
+        ):
+            return index
+    return len(tree.body)
 
-    The import goes on its own line before the first top-level statement
-    after the module docstring and any __future__ imports, so it lands after
-    a coding declaration and other leading comments, and never inside a
-    docstring. The result is checked: the save is refused unless the added
-    import binds its names before the config assignments.
+
+def _has_config_import(tree, statement, used_in=()):
+    """Whether every name statement binds is already imported in time.
+
+    Read from the parsed source, so a commented-out copy of the statement
+    doesn't count. An import counts only above the first statement that uses
+    the name; one further down runs too late.
     """
-    tree = ast.parse(encoded)
-    if _imports_binding(tree, statement):
-        return encoded
-    body = list(tree.body)
-    index = 0
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        index = 1
-    while (
-        index < len(body)
-        and isinstance(body[index], ast.ImportFrom)
-        and body[index].module == "__future__"
-    ):
-        index += 1
-    # Split bytes, so a U+2028 or form feed doesn't look like a line break.
-    lines = encoded.splitlines(keepends=True)
-    newline = _newline(encoded).encode("utf-8")
-    if index < len(body) and body[index].col_offset != 0:
-        # It shares a line with the docstring or a __future__ import, e.g.
-        # '"""doc"""; import x': a line of its own would go before them.
-        raise ConfigEditError(
-            "The dashboard couldn't add the import this change needs to "
-            f"config.py. Add `{statement}` near the top of config.py, then "
-            "try again."
-        )
-    line = body[index].lineno - 1 if index < len(body) else len(lines)
-    head = b"".join(lines[:line])
-    if head and not head.endswith((b"\n", b"\r")):
-        head += newline
-    updated = head + statement.encode("utf-8") + newline + b"".join(lines[line:])
+    for binding in _import_bindings(ast.parse(statement).body[0]):
+        level, module, _, bound = binding
+        above = tree.body[: _first_use(tree, bound, used_in)]
+        present = set()
+        for node in above:
+            present |= _import_bindings(node)
+        if binding not in present and (level, module, "*", "*") not in present:
+            return False
+    return True
+
+
+def _require_unshadowed(tree, expected, used_in):
+    """Refuse an edit that writes a reference to a name config.py may bind.
+
+    expected maps each bound name to the import binding (see import_binding)
+    the written reference relies on. A name the module also binds another
+    way (logging = ..., an alias, a def...) may not be that import where the
+    edit writes it, and adding the import could replace the config's own
+    value. The edit writes into a top-level assignment to one of used_in, so
+    only module-level bindings up to that statement can shadow it; a
+    function's own `import logging` or a parameter named logging can't.
+    """
+    edited = next(
+        (index for index, node in enumerate(tree.body) if _assigns_to(node, used_in)),
+        len(tree.body),
+    )
+    rebound = rebound_names(
+        ast.Module(body=tree.body[: edited + 1], type_ignores=[]),
+        expected,
+        module_scope=True,
+    )
+    for bound in expected:
+        if bound in rebound:
+            raise ConfigEditError(
+                f"config.py may bind {bound} itself (an assignment, another "
+                f"import or a wildcard import), so the dashboard can't safely "
+                f"write a {bound} reference. Edit it in config.py instead."
+            )
+
+
+def _require_import_unshadowed(tree, statement, used_in):
+    requested = ast.parse(statement).body[0]
+    _require_unshadowed(
+        tree,
+        {
+            binding[3]: binding
+            for binding in (
+                import_binding(requested, alias) for alias in requested.names
+            )
+        },
+        used_in,
+    )
+
+
+def _require_builtin_unshadowed(config_path, name, used_in):
+    """Refuse writing a builtin's name that config.py may bind to something else."""
+    _require_unshadowed(
+        ast.parse(_read_config_source(config_path)),
+        {name: (0, "builtins", name, name)},
+        used_in,
+    )
+
+
+def _with_config_import(encoded, statement, used_in=()):
+    """Add statement to config.py unless its names are already imported.
+
+    used_in names the top-level assignments the caller's edit writes the
+    imported names into, when that edit isn't in encoded yet.
+    """
     try:
-        updated_tree = ast.parse(updated)
-        added = _imports_binding(updated_tree, statement) and ast.get_docstring(
-            updated_tree, clean=False
-        ) == ast.get_docstring(tree, clean=False)
-    except SyntaxError:
-        added = False
-    if not added:
+        tree = ast.parse(encoded)
+    except (SyntaxError, ValueError) as error:
         raise ConfigEditError(
-            "The dashboard couldn't add the import this change needs to "
-            f"config.py. Add `{statement}` near the top of config.py, then "
-            "try again."
-        )
-    return updated
+            f"Refusing to edit a configuration that does not parse: {error}"
+        ) from error
+    _require_import_unshadowed(tree, statement, used_in)
+    if _has_config_import(tree, statement, used_in):
+        return encoded
+    # A BOM must stay the file's first bytes, and ast columns don't count it,
+    # so the import is placed in the file without it and the BOM put back.
+    bom = codecs.BOM_UTF8 if encoded.startswith(codecs.BOM_UTF8) else b""
+    encoded = encoded[len(bom) :]
+    # Below the shebang, encoding declaration, docstring and __future__
+    # imports, which must stay first, and above every other statement.
+    line, col_offset = module_header_end(encoded.decode("utf-8"), tree)
+    newline = _newline(encoded).encode("utf-8")
+    inserted = statement.encode("utf-8") + newline
+    # bytes.splitlines() breaks lines exactly where the tokenizer does, and
+    # ast columns are UTF-8 byte offsets.
+    lines = encoded.splitlines(keepends=True)
+    if col_offset:
+        # The first statement shares the header's last line, after a `;`.
+        lines[line] = lines[line][:col_offset] + inserted + lines[line][col_offset:]
+        return bom + b"".join(lines)
+    if line and not lines[line - 1].endswith((b"\n", b"\r")):
+        lines[line - 1] += newline
+    lines.insert(line, inserted)
+    return bom + b"".join(lines)
 
 
-def _ensure_config_import(config_path, statement):
+def _ensure_config_import(config_path, statement, used_in=()):
     path = Path(config_path)
     # Read bytes, so adding an import doesn't rewrite the file's line endings.
     encoded = _read_config_bytes(path)
-    updated = _with_config_import(encoded, statement)
+    updated = _with_config_import(encoded, statement, used_in)
     if updated != encoded:
+        # The placement follows physical lines, so a header continued with a
+        # backslash can still get a misplaced import. Refuse it unsaved.
         _require_parses(updated)
         _store_config_bytes(path, updated)
 
@@ -2433,6 +2438,7 @@ def _update_managed_web_config(config_path, payload):
             _ensure_config_import(
                 config_path,
                 "from TwitchChannelPointsMiner.classes.Settings import CategorySort",
+                ("MINE_CONFIG",),
             )
         _set_dict_items(config_path, "MINE_CONFIG", rendered)
     elif action == "update_sources":
@@ -2500,6 +2506,7 @@ def _update_managed_web_config(config_path, payload):
         _ensure_config_import(
             config_path,
             "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
+            ("MINER_CONFIG",),
         )
         _set_dict_items(
             config_path,
@@ -2545,7 +2552,7 @@ def _update_managed_web_config(config_path, payload):
         if "enabled" in values:
             miner_values["update_check"] = repr(values["enabled"])
         if values.get("startup_only") is True:
-            _require_builtin_unshadowed(config_path, "float")
+            _require_builtin_unshadowed(config_path, "float", ("MINER_CONFIG",))
             miner_values["update_check_interval_hours"] = 'float("inf")'
         elif "interval_hours" in values:
             miner_values["update_check_interval_hours"] = repr(values["interval_hours"])
