@@ -2491,9 +2491,16 @@ def _update_managed_web_config(config_path, payload):
             raise ConfigEditError("Category Drops override must be true or false.")
         source_names = SOURCE_ENUM_BY_NAME
         source = _read_config_source(config_path)
-        priority_node = _dict_item(
-            _assignment(ast.parse(source), "MINER_CONFIG"), "streamer_source_priority"
+        miner_node = _assignment(ast.parse(source), "MINER_CONFIG")
+        if not isinstance(miner_node, ast.Dict):
+            raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        # Before anything is read from the entry: a later ** mapping or
+        # computed key may set the priority the miner uses, even when the
+        # save would leave the literal entry as it is.
+        _require_dict_edit_allowed(
+            miner_node, "MINER_CONFIG", "streamer_source_priority"
         )
+        priority_node = _dict_item(miner_node, "streamer_source_priority")
         _require_readable_source_priority(priority_node)
         # Read the entry itself, not all of MINER_CONFIG: an unrelated key the
         # reader can't represent would make the whole dict unreadable. A

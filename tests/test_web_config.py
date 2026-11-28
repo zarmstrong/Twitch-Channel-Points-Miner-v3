@@ -5540,6 +5540,45 @@ def test_source_update_keeps_an_empty_priority_in_the_default_order(tmp_path, va
     ]
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        '    **{"streamer_source_priority": [StreamerSource.CATEGORIES]},\n',
+        '    str("streamer_source_priority"): [StreamerSource.CATEGORIES],\n',
+    ],
+    ids=["unpacking", "computed-key"],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"values": {"followers": True}},
+        {
+            "values": {name: True for name in config_editor.DEFAULT_SOURCE_ORDER},
+            "order": list(config_editor.DEFAULT_SOURCE_ORDER),
+        },
+    ],
+    ids=["toggle", "order"],
+)
+def test_source_update_refuses_an_overridden_empty_priority(
+    tmp_path, override, payload
+):
+    # The save would keep the literal [], but the miner uses the later entry.
+    config = tmp_path / "config.py"
+    before = _edited_config(
+        config,
+        (
+            '"streamer_source_priority": '
+            "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES],\n",
+            '"streamer_source_priority": [],\n' + override,
+        ),
+    )
+
+    with pytest.raises(ConfigEditError, match="streamer_source_priority"):
+        update_managed_web_config(config, {"action": "update_sources", **payload})
+
+    assert config.read_bytes() == before
+
+
 @pytest.mark.parametrize("migrate", [False, True], ids=["save", "migration"])
 def test_source_disable_starts_an_empty_priority_from_the_default_order(
     tmp_path, migrate
