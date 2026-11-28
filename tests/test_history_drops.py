@@ -1002,6 +1002,32 @@ def test_a_rebuilt_database_keeps_a_claim_made_after_a_delete(
     ] == [("d3", "alice")]
 
 
+def test_a_rebuilt_database_keeps_a_delete_made_before_any_journal_record(
+    folder, store
+):
+    folder.drops_data([captured(T0)])
+    recorder = recorder_for(folder, store)
+    recorder.delete_streamer("alice")  # at T0 + 60, nothing journalled yet
+    rebuild(store, folder)
+    recorder.poll_once()
+    assert len(rows(store, "SELECT * FROM drops")) == 1
+    # Twitch then reports the claim, made before the delete, on her channel.
+    folder.drop(at=T0 + 120, streamer="alice", already_claimed=True)
+    recorder.poll_once()
+    assert rows(store, "SELECT * FROM drops") == []
+
+
+def test_a_saved_delete_at_the_same_position_keeps_its_time(folder, importer, store):
+    importer.save_delete("alice", "", 0, T0 + 60)
+    store.delete_streamer("alice", "", 0, deleted_at=T0 + 60)
+    # A second delete, saved but never committed.
+    importer.save_delete("alice", "", 0, T0 + 500)
+    type(importer)(store, folder.journal).apply_saved_deletes()
+    assert rows(store, "SELECT deleted_at FROM deleted_streamers") == [
+        {"deleted_at": T0 + 500}
+    ]
+
+
 def test_deleted_claims_that_cannot_be_saved_are_imported_again(
     folder, importer, store, monkeypatch
 ):

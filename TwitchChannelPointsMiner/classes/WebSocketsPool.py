@@ -517,21 +517,15 @@ class WebSocketsPool:
                     elif channel_id:
                         # A channel the miner doesn't have, and only its id:
                         # a channel of the miner's noted earlier no longer
-                        # earns the drop.  A channel a drop session named
-                        # (it gives the login) is kept.
-                        noted = history_journal.JOURNAL.drop_channel(
-                            data.get("drop_id")
+                        # earns the drop.  A channel a drop session named (it
+                        # gives the login) is kept.
+                        history_journal.JOURNAL.forget_drop_channel(
+                            data.get("drop_id"),
+                            [
+                                getattr(streamer, "username", None)
+                                for streamer in list(ws.streamers)
+                            ],
                         )
-                        if noted is not None and any(
-                            str(getattr(streamer, "username", None) or "")
-                            .strip()
-                            .lower()
-                            == noted
-                            for streamer in list(ws.streamers)
-                        ):
-                            history_journal.JOURNAL.forget_drop_channel(
-                                data.get("drop_id"), noted
-                            )
             except Exception:
                 logger.debug("Unable to note a drop's channel", exc_info=True)
             return

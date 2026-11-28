@@ -308,6 +308,26 @@ def test_an_unwritten_claim_loses_a_channel_that_stopped_earning_it(
     assert record["streamer"] is None
 
 
+def test_an_unwritten_claim_loses_a_tracked_channel_after_its_note_is_forgotten(
+    journal, pubsub_streamer, monkeypatch
+):
+    from TwitchChannelPointsMiner.history import journal as journal_module
+
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    real_append = journal.append
+    monkeypatch.setattr(journal, "append", lambda kind, **fields: False)
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    monkeypatch.setattr(journal, "append", real_append)
+    for index in range(journal_module.DROP_CHANNELS_KEPT):
+        journal.note_drop_channel("someone", f"other-{index}")
+    assert journal.drop_channel("drop-1") is None
+    _drop_progress(ws, "9999", minutes=6)
+    journal.retry_unwritten_claims()
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
 def test_drop_progress_for_two_drops_at_one_time_names_both_channels(
     journal, pubsub_streamer
 ):

@@ -265,17 +265,28 @@ class JournalImporter(object):
             return
         with self.store._read_connection() as connection:
             applied = {
-                row["streamer"]: (row["segment"], row["offset"])
+                row["streamer"]: (
+                    (row["segment"], row["offset"]),
+                    row["deleted_at"],
+                )
                 for row in connection.execute(
-                    "SELECT streamer, segment, offset FROM deleted_streamers"
+                    "SELECT streamer, segment, offset, deleted_at "
+                    "FROM deleted_streamers"
                 )
             }
             cursor = self._cursor(connection) or ("", 0)
         for streamer, position in cutoffs.items():
-            if position <= applied.get(streamer, ("", 0)):
-                continue
             # When it ran, not now: a claim made after it is not its.
             deleted_at = self._delete_times.get(streamer)
+            if streamer in applied:
+                applied_position, applied_at = applied[streamer]
+                if position < applied_position or (
+                    position == applied_position
+                    and (deleted_at is None or deleted_at <= applied_at)
+                ):
+                    # Recorded already (a later delete at the same position
+                    # that did not commit is finished).
+                    continue
             if cursor <= position:
                 self.store.delete_streamer(
                     streamer, position[0], position[1], deleted_at=deleted_at
