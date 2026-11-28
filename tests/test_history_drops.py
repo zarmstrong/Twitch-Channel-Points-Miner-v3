@@ -1353,6 +1353,45 @@ def test_a_claim_whose_record_was_not_written_is_journalled_when_seen_again(
     ]
 
 
+@pytest.mark.parametrize("forgotten", [False, True])
+@pytest.mark.parametrize("broken", ["rewards", "journal", "lookup"])
+def test_a_journal_failure_does_not_stop_a_claim_retry(
+    journal, monkeypatch, forgotten, broken
+):
+    from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = claiming_twitch(monkeypatch)
+    real_append = journal.append
+    monkeypatch.setattr(journal, "append", lambda kind, **fields: False)
+    assert twitch.claim_drop(claimed_drop(), category_name_override="Game A")
+    monkeypatch.setattr(journal, "append", real_append)
+    if forgotten:
+        twitch.accepted_drop_claims.clear()
+    else:
+        twitch.accepted_drop_claims["instance-1"] -= (
+            twitch_module.ACCEPTED_CLAIM_RETRY_SECONDS + 1
+        )
+
+    def boom(*args, **kwargs):
+        raise ValueError("boom")
+
+    if broken == "rewards":
+        monkeypatch.setattr(Twitch, "_Twitch__drop_variant_entries_from_drop", boom)
+    elif broken == "journal":
+        monkeypatch.setattr(Twitch, "_Twitch__journal_drop_claim", boom)
+    else:
+        monkeypatch.setattr(journal, "has_unwritten_claim", boom)
+    sent = []
+    twitch.gql = SimpleNamespace(
+        claim_drop_rewards=lambda instance: sent.append(instance)
+        or SimpleNamespace(status="DROP_INSTANCE_ALREADY_FULFILLED", errors=[])
+    )
+    twitch.claim_drop(claimed_drop(), category_name_override="Game A")
+    # The claim request is still sent.
+    assert sent == ["instance-1"]
+
+
 def test_a_refused_or_unlinked_claim_is_not_journalled(journal, monkeypatch):
     from TwitchChannelPointsMiner.classes.Twitch import Twitch
 

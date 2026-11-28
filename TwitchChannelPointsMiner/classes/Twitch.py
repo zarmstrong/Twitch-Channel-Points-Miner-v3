@@ -12995,18 +12995,37 @@ class Twitch(object):
 
         def journal_claim(already_claimed):
             # Before the Drops data entry, which can only be written later.
-            variants = self.__drop_variant_entries_from_drop(drop)
-            self.__journal_drop_claim(
-                drop,
-                variants,
-                campaign=campaign,
-                campaign_name_override=campaign_name_override,
-                category_name_override=category_name_override,
-                campaign_id=self.__link_campaign_id(campaign, campaign_link)
-                or campaign_id_override,
-                already_claimed=already_claimed,
-            )
-            return variants
+            # Never raises: on the retry paths it runs before the claim
+            # request, which must still be sent.
+            try:
+                try:
+                    variants = self.__drop_variant_entries_from_drop(drop)
+                except Exception:
+                    logger.debug("Unable to read a drop's rewards", exc_info=True)
+                    variants = []
+                self.__journal_drop_claim(
+                    drop,
+                    variants,
+                    campaign=campaign,
+                    campaign_name_override=campaign_name_override,
+                    category_name_override=category_name_override,
+                    campaign_id=self.__link_campaign_id(campaign, campaign_link)
+                    or campaign_id_override,
+                    already_claimed=already_claimed,
+                )
+            except Exception:
+                logger.debug("Unable to journal a drop claim", exc_info=True)
+
+        def has_unwritten_claim():
+            try:
+                return bool(
+                    getattr(drop, "id", None)
+                ) and history_journal.JOURNAL.has_unwritten_claim(
+                    f"{drop.drop_instance_id}|{drop.id}"
+                )
+            except Exception:
+                logger.debug("Unable to read History's journal", exc_info=True)
+                return False
 
         accepted_at = self.accepted_drop_claims.get(instance_id)
         accepted_for = getattr(self, "accepted_claim_drop_ids", None)
@@ -13042,9 +13061,7 @@ class Twitch(object):
                 "unclaimed after Twitch accepted it",
                 extra={"emoji": ":package:"},
             )
-        elif getattr(drop, "id", None) and history_journal.JOURNAL.has_unwritten_claim(
-            f"{drop.drop_instance_id}|{drop.id}"
-        ):
+        elif has_unwritten_claim():
             # Twitch accepted it before, but History's record could not be
             # written then, and the accepted claim is no longer remembered
             # here: written now, whatever this request does.
@@ -13126,10 +13143,8 @@ class Twitch(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                variants = journal_claim(
-                    response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
-                )
-                for variant in variants:
+                journal_claim(response.status == "DROP_INSTANCE_ALREADY_CLAIMED")
+                for variant in self.__drop_variant_entries_from_drop(drop):
                     self.__save_drop_claim_analytics(
                         drop,
                         campaign=campaign,
