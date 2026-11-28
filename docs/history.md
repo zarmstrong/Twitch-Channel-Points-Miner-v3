@@ -60,13 +60,17 @@ channel and the drops credited to it.
   Twitch accepted, also of drops earned on channels the miner tracks only to
   farm Drops. A claim is counted once, also when a later run sees it again.
   A drop claimed by hand in the browser is counted only if the miner also
-  tried to claim it and Twitch answered that it already was.
+  tried to claim it and Twitch answered that it already was. Twitch doesn't
+  say when it was claimed, so it is dated when the miner was told, and can
+  land in a later day's counts than the claim.
 - **Channel:** a drop is credited to the channel Twitch last named for its
   progress (Twitch counts a drop's progress on one channel at a time, and can
   name a channel other than the one the miner asked about). The miner learns
   that while it watches, so a drop claimed before it saw any progress in this
   run, for example right after a restart, has no channel until Twitch or the
-  Drops data names one.
+  Drops data names one. Progress on a channel the miner doesn't track, such
+  as one watched in the browser, isn't credited to a tracked channel named
+  earlier.
   Selecting a channel in the drops list opens its drill-down, also for a
   channel History has no other records of.
 - **Quests** (reward campaigns) usually have no game. They're listed as
@@ -81,8 +85,9 @@ channel and the drops credited to it.
   recorded without its game or channel gets them when Twitch reports it with
   them.
 - **Older databases:** a database made by a build without game totals counts
-  them from the upgrade. The tab says from when. Drops imported from the Drops
-  data still show under their game.
+  them from the upgrade, and points imported from the analytics data have no
+  game. The tab says from when game totals start. Drops imported from the
+  Drops data still show under their game.
 
 ## Importing existing analytics data
 
@@ -235,7 +240,9 @@ There are two ways to delete a streamer's History from the dashboard:
   daily and all-time totals. A deleted drop stays deleted when Twitch reports
   its claim again later, and when the Drops data import runs again after the
   database is rebuilt: History saves the deleted claims beside the journal
-  with the delete. Their analytics data and the Points tab are not changed.
+  with the delete. A drop claimed before the delete but only credited to the
+  channel since (its channel wasn't known yet) is deleted too. Their
+  analytics data and the Points tab are not changed.
 - Deleting a streamer's analytics data on the Points tab also clears that
   streamer's History.
 
@@ -323,7 +330,7 @@ before it, so `days=1` is today only.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /history/overview?days=30` | Window and lifetime totals, including `drops`; `imported_before` is when the imported analytics data ends, if any was imported; `games_since` is when the game totals start, for a database that gained them later |
+| `GET /history/overview?days=30` | Window and lifetime totals, including `drops`; `imported_before` is when the imported analytics data ends, if any was imported; `games_since` is when the game totals start, for a database that gained them later or imported analytics data |
 | `GET /history/streamers?days=30` | Streamer list and live streak state |
 | `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it |
 | `GET /history/daily?days=30&streamer=<name>` | Daily chart series |
