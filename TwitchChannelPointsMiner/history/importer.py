@@ -111,6 +111,8 @@ class JournalImporter(object):
         self.batch_size = max(1, int(batch_size))
         self.stall_seconds = stall_seconds
         self._stall = None
+        # The last poll stopped at a file it couldn't read.
+        self._read_error = False
         self._last_ack = None
         self._bad_line_logged = False
         # Delete cutoffs from DELETES_FILE (loaded when first needed): all
@@ -203,6 +205,7 @@ class JournalImporter(object):
     def poll(self):
         """Import everything complete; returns the number of lines read."""
 
+        self._read_error = False
         self.apply_saved_deletes()
         names = list_segments(self.folder)
         if not names:
@@ -288,12 +291,13 @@ class JournalImporter(object):
 
     @property
     def stalled(self):
-        """True while a journal file can't be read (the last poll stopped
-        at it)."""
+        """True when the last poll stopped at a journal file it couldn't
+        read."""
 
-        return self._stall is not None
+        return self._read_error
 
     def _read_failed(self, name, is_newest, names, error):
+        self._read_error = True
         now = self.monotonic()
         if self._stall is None or self._stall[0] != name:
             self._stall = (name, now)

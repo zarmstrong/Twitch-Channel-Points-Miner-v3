@@ -851,7 +851,7 @@ def test_an_analytics_file_that_cannot_be_read_shows_as_failing(
 
 
 def test_an_analytics_folder_that_cannot_be_listed_shows_as_failing(
-    analytics, tracked, monkeypatch
+    analytics, tracked, monkeypatch, caplog
 ):
     analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
     analytics.record("run_start")
@@ -864,10 +864,17 @@ def test_an_analytics_folder_that_cannot_be_listed_shows_as_failing(
             raise PermissionError(13, "Permission denied")
         return real_listdir(path)
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
         patch.setattr(backfill_module.os, "listdir", listdir)
         recorder.poll_once()
+        recorder.poll_once()
         assert recorder.backfill.status()["failing"] is True
+    # The box points at the log: the error is in it, once.
+    logged = [
+        r for r in caplog.records if "Unable to list the analytics folder" in r.message
+    ]
+    assert len(logged) == 1
+    assert "Permission denied" in logged[0].getMessage()
     recorder.poll_once()
     assert recorder.backfill.status()["failing"] is False
     assert recorder.backfill.status()["complete"] is True
@@ -912,6 +919,24 @@ def test_a_journal_that_cannot_be_read_before_its_first_record_shows_as_failing(
     assert status["waiting_for_journal"] is False
     assert status["failing"] is False
     assert status["complete"] is True
+
+
+def test_an_unreadable_journal_file_removed_before_its_first_record_is_not_failing(
+    analytics, tracked, monkeypatch
+):
+    analytics.write("alice", [entry(T0 - 300, 100), entry(T0 - 200, 105)])
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    _block_reads(monkeypatch, segment_name(1, 1))
+    recorder.poll_once()
+    assert recorder.backfill.status()["failing"] is True
+
+    os.remove(os.path.join(analytics.journal, segment_name(1, 1)))
+    recorder.poll_once()
+    status = recorder.backfill.status()
+    # Nothing to read and nothing failing: it waits for the first record.
+    assert status["failing"] is False
+    assert status["waiting_for_journal"] is True
 
 
 def test_a_journal_that_cannot_be_read_later_does_not_hold_up_the_import(

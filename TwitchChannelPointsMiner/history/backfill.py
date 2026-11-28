@@ -133,6 +133,7 @@ class AnalyticsBackfill(object):
         # record to start from.
         self.read_failed = False
         self.blocked_by_journal = False
+        self._folder_error_logged = False
 
     # -- state ---------------------------------------------------------------
     @staticmethod
@@ -424,7 +425,15 @@ class AnalyticsBackfill(object):
         try:
             names = os.listdir(self.analytics_path)
         except OSError as error:
+            # Logged once until it can be listed again, like a file.
+            if not self._folder_error_logged:
+                self._folder_error_logged = True
+                logger.warning(
+                    "Unable to list the analytics folder for History; retrying: %s",
+                    error,
+                )
             raise _Retry(io_error=True) from error
+        self._folder_error_logged = False
         files = {}
         for name in sorted(names):
             if not name.endswith(".json"):
