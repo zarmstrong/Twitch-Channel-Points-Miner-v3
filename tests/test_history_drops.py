@@ -901,6 +901,29 @@ def test_a_delete_leaves_a_claim_credited_to_another_channel(folder, importer, s
     assert read_deleted_drops(folder.journal) == []
 
 
+@pytest.mark.parametrize("written_before", [True, False])
+def test_a_claim_learned_to_be_a_deleted_channels_stays_deleted(
+    folder, importer, store, written_before
+):
+    folder.drop(at=T0, drop_id="d2", streamer="bob")
+    if written_before:
+        # Journalled before its channel was known.
+        folder.drop(at=T0)
+    importer.poll()
+    store.delete_streamer("alice", segment_name(1, 1), 10**6, deleted_at=T0 + 60)
+    # Written again once a drop session named alice: claimed before her
+    # delete.  Or written only now (the journal could not write it then).
+    folder.drop(at=T0 + 120, run=2, streamer="alice", claimed_at=T0)
+    # A claim made after the delete is hers.
+    folder.drop(at=T0 + 180, run=2, drop_id="d3", claim_key="i-d3|d3", streamer="alice")
+    importer.poll()
+    assert sorted(
+        (row["drop_id"], row["streamer"]) for row in rows(store, "SELECT * FROM drops")
+    ) == [("d2", "bob"), ("d3", "alice")]
+    # Saved, so a rebuild keeps it deleted.
+    assert "c:i-d1|d1" in [drop[0] for drop in read_deleted_drops(folder.journal)]
+
+
 def recorder_for(folder, store):
     recorder = HistoryRecorder(
         store, folder.journal, monotonic=lambda: 0.0, clock=lambda: T0 + 60

@@ -1008,12 +1008,25 @@ class JournalImporter(object):
             return
         existing = connection.execute(
             """
-            SELECT dedupe_key, game, streamer FROM drops
+            SELECT dedupe_key, game, streamer, ts FROM drops
             WHERE source = 'journal' AND (dedupe_key = ? OR drop_id = ?)
             LIMIT 1
             """,
             (key, drop_id),
         ).fetchone()
+        if (
+            streamer
+            and (existing is None or existing["streamer"] is None)
+            and connection.execute(
+                "SELECT 1 FROM deleted_streamers WHERE streamer = ? AND deleted_at >= ?",
+                (streamer, existing["ts"] if existing is not None else claimed_at),
+            ).fetchone()
+        ):
+            # Claimed before its channel's history was deleted, and only
+            # known to be the channel's since (its channel was noted later,
+            # or the journal could not write it then): deleted with it.
+            self._delete_drop_claim(connection, record, at, streamer)
+            return
         if existing is not None:
             # Reported again.  Recorded without its game or channel before,
             # perhaps: now it is known.  A known one is kept.
