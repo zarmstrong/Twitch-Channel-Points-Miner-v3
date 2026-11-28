@@ -3615,6 +3615,29 @@ def test_managed_web_config_rejects_invalid_history_settings(tmp_path, values):
     assert config.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("analytics", ["none", "missing"])
+def test_managed_web_config_refuses_history_settings_without_an_analytics_dict(
+    tmp_path, analytics
+):
+    config = tmp_path / "config.py"
+    write_config(config)
+    if analytics == "missing":
+        source = config.read_text(encoding="utf-8")
+        assert "ANALYTICS_CONFIG = None\n" in source
+        config.write_text(
+            source.replace("ANALYTICS_CONFIG = None\n", ""), encoding="utf-8"
+        )
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError, match="ANALYTICS_CONFIG"):
+        update_managed_web_config(
+            config,
+            {"action": "update_history", "values": {"import_analytics": False}},
+        )
+
+    assert config.read_text(encoding="utf-8") == before
+
+
 @pytest.mark.parametrize(
     "analytics",
     [
