@@ -476,8 +476,13 @@ class HistoryStore(object):
         )
 
     def _backup_database(self):
-        """Move an unusable database aside so it can be rebuilt safely."""
+        """Move an unusable database aside so it can be rebuilt safely.
 
+        The version is read again first: a database another process has
+        upgraded since it was found unusable, or whose version can't be read,
+        is not moved (``check_version`` raises)."""
+
+        self.check_version()
         base = f"{self.path}.bak-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
         backup = base
         suffix = 1

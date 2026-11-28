@@ -740,3 +740,37 @@ def test_a_database_deleted_while_running_is_started_anew(running):
             os.remove(running.tmp_path / name)
     assert running.recorder.poll_once()
     assert points_gained(running.path) == 65
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        store_module.HistorySchemaError("schema version 3"),
+        sqlite3.DatabaseError("database disk image is malformed"),
+    ],
+    ids=["older", "corrupt"],
+)
+def test_a_database_upgraded_before_its_backup_is_left_unchanged(
+    tmp_path, monkeypatch, failure
+):
+    # Found unusable at startup, then upgraded by a newer build before it is
+    # moved aside: it stays where it is.
+    path = tmp_path / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("PRAGMA user_version=3")
+    real = HistoryStore._initialize_schema
+    seen = {}
+
+    def initialize_schema(self):
+        if not seen:
+            upgrade(str(path))
+            seen.update(files(tmp_path))
+            raise failure
+        return real(self)
+
+    monkeypatch.setattr(HistoryStore, "_initialize_schema", initialize_schema)
+    store = HistoryStore(str(path))
+    with pytest.raises(HistorySchemaTooNewError):
+        store.initialize()
+    assert store.ready is False
+    assert files(tmp_path) == seen
