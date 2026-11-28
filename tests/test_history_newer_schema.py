@@ -705,3 +705,38 @@ def test_the_history_tab_delete_on_an_upgraded_database_says_why(running, caplog
     ]
     assert [record.getMessage() for record in warnings] == [running.recorder.refused]
     assert database_files(running.tmp_path) == database
+
+
+def test_a_database_moved_aside_while_running_is_started_anew(running, monkeypatch):
+    # The version can't be read, and the user then moves the files aside as
+    # the warning says: History starts a new database and imports what the
+    # journal still holds.
+    earn(running.journal, running.clock, 25)
+    recorder = running.recorder
+    monkeypatch.setattr(
+        HistoryStore,
+        "_stored_version",
+        lambda self: (_ for _ in ()).throw(
+            sqlite3.OperationalError("database is locked")
+        ),
+    )
+    assert recorder.poll_once() is False
+    monkeypatch.undo()
+    aside = running.tmp_path / "aside"
+    aside.mkdir()
+    for name in os.listdir(running.tmp_path):
+        if name.startswith("history.sqlite3"):
+            os.replace(running.tmp_path / name, aside / name)
+    assert recorder.poll_once()
+    assert recorder.store.ready
+    # Rebuilt from the journal files still on disk.
+    assert points_gained(running.path) == 65
+
+
+def test_a_database_deleted_while_running_is_started_anew(running):
+    earn(running.journal, running.clock, 25)
+    for name in os.listdir(running.tmp_path):
+        if name.startswith("history.sqlite3"):
+            os.remove(running.tmp_path / name)
+    assert running.recorder.poll_once()
+    assert points_gained(running.path) == 65

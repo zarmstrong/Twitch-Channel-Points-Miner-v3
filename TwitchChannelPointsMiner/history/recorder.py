@@ -154,16 +154,22 @@ class HistoryRecorder(threading.Thread):
     def _still_usable(self):
         """Check the open database's version again before using it: a newer
         build may have upgraded it since (History then turns off for the
-        run).  False when it can't be used now."""
+        run).  False when it can't be used now.  When the version can't be
+        read, or the file is gone or no longer an SQLite database, the store
+        is no longer ready, so it is opened again (and checked) before the
+        next use."""
 
         try:
-            self.store.check_version()
+            version = self.store.check_version()
         except HistorySchemaTooNewError as error:
             self._refuse(error)
             return False
         except Exception:
+            self.store.ready = False
             self._warn("Unable to check the History database's version; retrying")
             return False
+        if version is None:
+            self.store.ready = False
         return True
 
     def _recover(self, error):
@@ -172,7 +178,7 @@ class HistoryRecorder(threading.Thread):
         error may come from an upgrade made since the last check), or it
         was rebuilt after corruption, or couldn't be."""
 
-        if not self._still_usable():
+        if not self._still_usable() or not self.store.ready:
             return True
         try:
             return self.store.recover_if_corrupt(error)
@@ -208,10 +214,9 @@ class HistoryRecorder(threading.Thread):
         with self._lock:
             if self.refused is not None:
                 return False
-            if not self.store.ready:
-                if not self._initialize():
-                    return False
-            elif not self._still_usable():
+            if self.store.ready and not self._still_usable():
+                return False
+            if not self.store.ready and not self._initialize():
                 return False
             self._sync_active_run()
             try:
@@ -281,17 +286,16 @@ class HistoryRecorder(threading.Thread):
                 return {}
             if self.refused is not None:
                 raise HistoryRefusedError(self.refused)
-            if not self.store.ready:
-                if not self._initialize():
-                    if self.refused is not None:
-                        raise HistoryRefusedError(self.refused)
-                    raise HistoryUnavailableError("History is still starting")
-            elif not self._still_usable():
+            if self.store.ready and not self._still_usable():
                 if self.refused is not None:
                     raise HistoryRefusedError(self.refused)
                 raise HistoryUnavailableError(
                     "History can't read its database's version"
                 )
+            if not self.store.ready and not self._initialize():
+                if self.refused is not None:
+                    raise HistoryRefusedError(self.refused)
+                raise HistoryUnavailableError("History is still starting")
             try:
                 self.importer.poll()
             except Exception:
