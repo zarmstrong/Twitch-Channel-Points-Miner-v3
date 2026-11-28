@@ -145,6 +145,8 @@ class JournalImporter(object):
         # of them, and those apply_saved_deletes may finish.
         self._file_deletes = None
         self._finishable_deletes = None
+        # When each of those deletes ran (``read_delete_cutoffs``).
+        self._delete_times = {}
         # The deleted claims saved there (see restore_deleted_drops).
         self._deleted_drops = None
         # The earliest record time of the batch being applied.
@@ -176,8 +178,10 @@ class JournalImporter(object):
             self.folder, streamer, segment, offset, deleted_at, drops=drops
         )
         for known in (cutoffs, finishable):
-            if streamer not in known or position > known[streamer]:
+            if streamer not in known or position >= known[streamer]:
                 known[streamer] = position
+        if finishable.get(streamer) == position:
+            self._delete_times[streamer] = float(deleted_at)
         deleted_drops.extend(tuple(drop) for drop in drops)
 
     def _load_deleted_drops(self):
@@ -222,7 +226,11 @@ class JournalImporter(object):
 
     def _load_finishable_deletes(self):
         if self._finishable_deletes is None:
-            self._finishable_deletes = read_delete_cutoffs(self.folder, finishable=True)
+            times = {}
+            self._finishable_deletes = read_delete_cutoffs(
+                self.folder, finishable=True, times=times
+            )
+            self._delete_times = times
         return self._finishable_deletes
 
     # -- reading -------------------------------------------------------------
@@ -266,15 +274,21 @@ class JournalImporter(object):
         for streamer, position in cutoffs.items():
             if position <= applied.get(streamer, ("", 0)):
                 continue
+            # When it ran, not now: a claim made after it is not its.
+            deleted_at = self._delete_times.get(streamer)
             if cursor <= position:
-                self.store.delete_streamer(streamer, position[0], position[1])
+                self.store.delete_streamer(
+                    streamer, position[0], position[1], deleted_at=deleted_at
+                )
             else:
                 logger.warning(
                     "History already holds records after %s's saved delete; "
                     "recording the delete without removing them",
                     streamer,
                 )
-                self.store.record_delete(streamer, position[0], position[1])
+                self.store.record_delete(
+                    streamer, position[0], position[1], deleted_at=deleted_at
+                )
 
     def poll(self):
         """Import everything complete; returns the number of lines read."""
@@ -1006,27 +1020,38 @@ class JournalImporter(object):
             new += self._remove_channelless_copies(connection, drop_id)
             self._save_deleted(new, at)
             return
+        if streamer:
+            # The claim as stored, from either source: when it was first
+            # recorded, and whether it has a channel.
+            stored = connection.execute(
+                """
+                SELECT MIN(ts) AS ts, MAX(streamer IS NOT NULL) AS credited
+                FROM drops WHERE dedupe_key = ? OR drop_id = ?
+                """,
+                (key, drop_id),
+            ).fetchone()
+            made = stored["ts"] if stored["ts"] is not None else claimed_at
+            if (
+                not stored["credited"]
+                and connection.execute(
+                    "SELECT 1 FROM deleted_streamers WHERE streamer = ? AND deleted_at >= ?",
+                    (streamer, made),
+                ).fetchone()
+            ):
+                # Claimed before its channel's history was deleted, and only
+                # known to be the channel's since (its channel was noted
+                # later, or the journal could not write it then): deleted
+                # with it.
+                self._delete_drop_claim(connection, record, at, streamer)
+                return
         existing = connection.execute(
             """
-            SELECT dedupe_key, game, streamer, ts FROM drops
+            SELECT dedupe_key, game, streamer FROM drops
             WHERE source = 'journal' AND (dedupe_key = ? OR drop_id = ?)
             LIMIT 1
             """,
             (key, drop_id),
         ).fetchone()
-        if (
-            streamer
-            and (existing is None or existing["streamer"] is None)
-            and connection.execute(
-                "SELECT 1 FROM deleted_streamers WHERE streamer = ? AND deleted_at >= ?",
-                (streamer, existing["ts"] if existing is not None else claimed_at),
-            ).fetchone()
-        ):
-            # Claimed before its channel's history was deleted, and only
-            # known to be the channel's since (its channel was noted later,
-            # or the journal could not write it then): deleted with it.
-            self._delete_drop_claim(connection, record, at, streamer)
-            return
         if existing is not None:
             # Reported again.  Recorded without its game or channel before,
             # perhaps: now it is known.  A known one is kept.

@@ -139,10 +139,11 @@ def journal_end(folder):
 CUTOFF_VERSION = 2
 
 
-def read_delete_cutoffs(folder, finishable=False):
+def read_delete_cutoffs(folder, finishable=False, times=None):
     """``streamer -> (segment, offset)``: the latest delete cutoff of each
     streamer, from ``DELETES_FILE``.  With ``finishable``, only cutoffs
-    written with ``CUTOFF_VERSION`` or later count.
+    written with ``CUTOFF_VERSION`` or later count.  ``times``, a dict, gets
+    ``streamer -> when that cutoff's delete ran`` (None if not saved).
 
     The file outlives the database, so a rebuilt one still skips what was
     deleted.  Raises ``OSError`` when it exists but cannot be read:
@@ -150,6 +151,8 @@ def read_delete_cutoffs(folder, finishable=False):
     """
 
     cutoffs = {}
+    if times is None:
+        times = {}
     try:
         with open(os.path.join(folder, DELETES_FILE), "rb") as handle:
             data = handle.read()
@@ -175,8 +178,14 @@ def read_delete_cutoffs(folder, finishable=False):
         # A delete before anything was journalled, ("", 0), is kept too: it
         # removes no journal line, but the analytics data import
         # (backfill.py) must skip the streamer.
-        if streamer and (streamer not in cutoffs or position > cutoffs[streamer]):
+        if streamer and (streamer not in cutoffs or position >= cutoffs[streamer]):
             cutoffs[streamer] = position
+            at = entry.get("at")
+            times[streamer] = (
+                float(at)
+                if isinstance(at, (int, float)) and not isinstance(at, bool)
+                else None
+            )
     return cutoffs
 
 

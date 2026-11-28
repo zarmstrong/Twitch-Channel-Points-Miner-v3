@@ -924,6 +924,19 @@ def test_a_claim_learned_to_be_a_deleted_channels_stays_deleted(
     assert "c:i-d1|d1" in [drop[0] for drop in read_deleted_drops(folder.journal)]
 
 
+def test_a_drop_data_claim_learned_to_be_a_deleted_channels_stays_deleted(
+    folder, importer, store
+):
+    # Imported from the Drops data without a channel, before the delete.
+    folder.drops_data([captured(T0)])
+    backfill_for(store, folder, importer).poll()
+    store.delete_streamer("alice", "", 0, deleted_at=T0 + 60)
+    # Twitch then reports the claim as already made, on alice's channel.
+    folder.drop(at=T0 + 120, streamer="alice", already_claimed=True)
+    importer.poll()
+    assert rows(store, "SELECT * FROM drops") == []
+
+
 def recorder_for(folder, store):
     recorder = HistoryRecorder(
         store, folder.journal, monotonic=lambda: 0.0, clock=lambda: T0 + 60
@@ -961,6 +974,32 @@ def test_a_rebuilt_database_keeps_deleted_claims_deleted(folder, store):
     assert [
         (row["drop_id"], row["source"]) for row in rows(store, "SELECT * FROM drops")
     ] == [("d2", "analytics")]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_rebuilt_database_keeps_a_claim_made_after_a_delete(
+    folder, store, monkeypatch, restarted
+):
+    folder.drop(at=T0, streamer="alice")
+    recorder = recorder_for(folder, store)
+    recorder.poll_once()
+    recorder.delete_streamer("alice")  # at T0 + 60
+    folder.drop(at=T0 + 120, run=2, drop_id="d3", claim_key="i-d3|d3", streamer="alice")
+    recorder.poll_once()
+    # Rebuilt later, with the journal still on disk.
+    store_module = importlib.import_module("TwitchChannelPointsMiner.history.store")
+    monkeypatch.setattr(store_module.time, "time", lambda: T0 + 1000)
+    assert store.recover_if_corrupt(
+        sqlite3.DatabaseError("database disk image is malformed")
+    )
+    if restarted:
+        recorder.importer = type(recorder.importer)(store, folder.journal)
+        recorder.backfill.importer = recorder.importer
+    for _ in range(2):
+        recorder.poll_once()
+    assert [
+        (row["drop_id"], row["streamer"]) for row in rows(store, "SELECT * FROM drops")
+    ] == [("d3", "alice")]
 
 
 def test_deleted_claims_that_cannot_be_saved_are_imported_again(
