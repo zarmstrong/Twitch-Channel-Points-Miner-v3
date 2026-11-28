@@ -248,6 +248,66 @@ def test_a_drop_progress_message_names_the_channel_credited(journal, pubsub_stre
     assert journal.drop_channel("drop-2") is None
 
 
+def _drop_progress(ws, channel_id, drop_id="drop-1", minutes=5):
+    WebSocketsPool.on_message(
+        ws,
+        _pubsub(
+            "user-drop-events",
+            "42",
+            {
+                "type": "drop-progress",
+                "data": {
+                    "drop_id": drop_id,
+                    "channel_id": channel_id,
+                    "current_progress_min": minutes,
+                    "required_progress_min": 60,
+                },
+            },
+        ),
+    )
+
+
+def test_drop_progress_on_a_channel_the_miner_lacks_forgets_its_own(
+    journal, pubsub_streamer
+):
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    assert journal.drop_channel("drop-1") == "alice"
+    # Twitch now counts the drop on a channel the miner doesn't have.
+    _drop_progress(ws, "9999", minutes=6)
+    assert journal.drop_channel("drop-1") is None
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
+def test_drop_progress_on_a_channel_the_miner_lacks_keeps_a_session_login(
+    journal, pubsub_streamer
+):
+    ws = _websocket([pubsub_streamer])
+    # A drop session named a channel the miner doesn't have.
+    journal.note_drop_channel("elsewhere", "drop-1")
+    _drop_progress(ws, "9999")
+    assert journal.drop_channel("drop-1") == "elsewhere"
+
+
+def test_an_unwritten_claim_loses_a_channel_that_stopped_earning_it(
+    journal, pubsub_streamer, monkeypatch
+):
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    real_append = journal.append
+    monkeypatch.setattr(journal, "append", lambda kind, **fields: False)
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    monkeypatch.setattr(journal, "append", real_append)
+    _drop_progress(ws, "9999", minutes=6)
+    # Forgotten as the drop's channel, so not written with it either.
+    assert journal.drop_channel("drop-1") is None
+    journal.retry_unwritten_claims()
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
 def test_drop_progress_for_two_drops_at_one_time_names_both_channels(
     journal, pubsub_streamer
 ):

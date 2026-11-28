@@ -1250,6 +1250,24 @@ class Journal(object):
                 if record["drop_id"] == drop_id:
                     self._unwritten_claims[claim_key] = (record, username)
 
+    def forget_drop_channel(self, drop_id, streamer):
+        """Twitch reported progress on ``drop_id`` for a channel the miner
+        doesn't have: ``streamer``, if it is still the channel noted for the
+        drop, no longer earns it.  A claim not written yet loses it too."""
+
+        username = _clean(streamer)
+        drop_id = str(drop_id or "").strip()
+        if not username or not drop_id:
+            return
+        with self._claims_lock:
+            with self._drop_lock:
+                if self._drop_channels.get(drop_id) != username:
+                    return
+                del self._drop_channels[drop_id]
+            for claim_key, (record, noted) in list(self._unwritten_claims.items()):
+                if record["drop_id"] == drop_id and noted == username:
+                    self._unwritten_claims[claim_key] = (record, None)
+
     def has_unwritten_claim(self, claim_key):
         """Whether a claim Twitch accepted could not be written to the journal
         yet (``record_drop`` writes it when it is reported again)."""
