@@ -560,6 +560,33 @@ def test_on_message_hands_over_a_repeated_drop_event_once(message_type, handler)
     getattr(websocket.twitch, handler).assert_called_once()
 
 
+@pytest.mark.parametrize("message_type, handler", DROP_EVENT_HANDLERS)
+@pytest.mark.parametrize(
+    "missing_drop_id",
+    [
+        pytest.param({}, id="no-drop-id"),
+        pytest.param({"drop_id": None}, id="null-drop-id"),
+        pytest.param({"drop_id": "  "}, id="blank-drop-id"),
+    ],
+)
+def test_on_message_tells_drops_apart_by_instance_without_a_drop_id(
+    message_type, handler, missing_drop_id
+):
+    websocket = _websocket([FakeStreamer("target", "2")])
+
+    for instance in ("instance-1", "instance-2", "instance-2"):
+        data = {**_drop_event_data("drop-1"), "drop_instance_id": instance}
+        del data["drop_id"]
+        WebSocketsPool.on_message(
+            websocket, _user_drop_event(message_type, {**data, **missing_drop_id})
+        )
+
+    assert [
+        call.args[0]["drop_instance_id"]
+        for call in getattr(websocket.twitch, handler).call_args_list
+    ] == ["instance-1", "instance-2"]
+
+
 def test_on_message_does_not_claim_on_drop_progress():
     streamers = [FakeStreamer("target", "2")]
     websocket = _websocket(streamers)

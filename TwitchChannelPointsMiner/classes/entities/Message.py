@@ -30,10 +30,14 @@ class Message(object):
         if self.topic == "user-drop-events" and isinstance(self.data, dict):
             # Per user, not per channel: messages for different drops can be
             # sent together (same type, channel and timestamp), so the drop
-            # tells them apart for WebSocketsPool's duplicate check.
+            # tells them apart for WebSocketsPool's duplicate check. A message
+            # without a drop id falls back to its drop instance id.
             drop_id = self.data.get("drop_id")
+            drop_instance_id = self.data.get("drop_instance_id")
             if isinstance(drop_id, str) and drop_id.strip():
                 self.identifier += f".{drop_id.strip()}"
+            elif isinstance(drop_instance_id, str) and drop_instance_id.strip():
+                self.identifier += f".instance.{drop_instance_id.strip()}"
 
     def __repr__(self):
         return f"{self.message}"
