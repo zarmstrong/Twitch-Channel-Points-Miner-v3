@@ -8,7 +8,6 @@ import collections
 import contextlib
 import errno
 import functools
-import io
 import json
 import os
 import re
@@ -974,7 +973,7 @@ def _scan_item_tail(segment):
     while index < len(segment):
         char = segment[index : index + 1]
         if char == b"#":
-            newline = segment.find(b"\n", index)
+            newline = _line_break_at(segment, index)
             index = len(segment) if newline == -1 else newline
             continue
         if char == b",":
@@ -1322,7 +1321,7 @@ def _redundant_paren_start(encoded, boundary, start, parens):
     while index < start:
         char = encoded[index : index + 1]
         if char == b"#":
-            newline = encoded.find(b"\n", index, start)
+            newline = _line_break_at(encoded, index, start)
             index = start if newline == -1 else newline
             continue
         if char == b"(":
@@ -1342,11 +1341,11 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
     Returns None for other layouts. start and end include the entry's
     redundant parentheses.
     """
-    line_start = encoded.rfind(b"\n", 0, start) + 1
+    line_start = _line_start(encoded, start)
     if encoded[line_start:start].strip(b" \t"):
         return None
-    newline = encoded.find(b"\n", end)
-    line_end = len(encoded) if newline == -1 else newline + 1
+    line_end = end + len(_line_tail(encoded, end))
+    line_end += len(_LINE_BREAK_RE.match(encoded, line_end)[0])
     if closing < line_end:
         if not is_last:
             return None
@@ -1362,9 +1361,12 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
 
 def _comments(encoded):
     """(line, text) for every comment in encoded."""
+    # BytesIO.readline splits only at LF, so a file with CR line breaks
+    # would read as one line. bytes.splitlines() breaks where Python does.
+    lines = iter(encoded.splitlines(keepends=True))
     return [
         (token.start[0], token.string)
-        for token in tokenize.tokenize(io.BytesIO(encoded).readline)
+        for token in tokenize.tokenize(lambda: next(lines, b""))
         if token.type == tokenize.COMMENT
     ]
 
@@ -1394,7 +1396,7 @@ def _remove_list_item(encoded, container, index):
         re.sub(rb"#[^\r\n]*", b"", encoded[end : end + item_end]).count(b")"),
     )
     end += item_end
-    lines = (encoded.count(b"\n", 0, start) + 1, encoded.count(b"\n", 0, end) + 1)
+    lines = (_line_number(encoded, start), _line_number(encoded, end))
 
     own_lines = _own_lines_span(encoded, start, end, closing, is_last, has_comma)
     if own_lines is not None:
@@ -1408,7 +1410,9 @@ def _remove_list_item(encoded, container, index):
             # Include the previous entry's redundant closing parentheses.
             previous_end = _node_span(encoded_lines, elements[index - 1])[1]
             previous_item_end, _ = _scan_item_tail(encoded[previous_end:start])
-            shares_line = b"\n" not in encoded[previous_end + previous_item_end : start]
+            shares_line = (
+                _line_break_at(encoded, previous_end + previous_item_end, start) == -1
+            )
         comma = _next_comma(encoded, end)
         if shares_line and b"#" in encoded[end:comma]:
             # A comment of the line shared with another entry comes before
@@ -1433,30 +1437,49 @@ def _remove_list_item(encoded, container, index):
             # comma, or from this entry's line when the comment follows it.
             comma = _next_comma(encoded, cut)
             if b"#" in encoded[comma:start]:
-                cut = encoded.rfind(b"\n", 0, start) + 1
+                cut = _line_start(encoded, start)
             else:
                 cut = comma
-                line_start = encoded.rfind(b"\n", 0, comma) + 1
+                line_start = _line_start(encoded, comma)
                 rest = _line_tail(encoded, end)
                 if not encoded[line_start:comma].strip() and not rest.strip():
                     # The comma's line held only this entry: drop the line.
                     cut = line_start
                     end += len(rest)
-                    end += 2 if encoded[end : end + 2] == b"\r\n" else 1
+                    end += len(_LINE_BREAK_RE.match(encoded, end)[0])
         start = cut
     elif has_comma:
         end = _next_comma(encoded, end) + 1
     return encoded[:start] + encoded[end:], lines
 
 
+# A line break as Python reads one: CRLF, a lone CR or LF. Matches the empty
+# string at the end of the file, where the last line may have none.
+_LINE_BREAK_RE = re.compile(rb"\r\n|\r|\n|$")
+
+
+def _line_break_at(encoded, start, end=None):
+    """Where the first CR or LF in encoded[start:end] is, or -1."""
+    match = re.compile(rb"[\r\n]").search(
+        encoded, start, len(encoded) if end is None else end
+    )
+    return -1 if match is None else match.start()
+
+
+def _line_start(encoded, position):
+    """Where the line holding position starts."""
+    return max(encoded.rfind(b"\n", 0, position), encoded.rfind(b"\r", 0, position)) + 1
+
+
+def _line_number(encoded, position):
+    """The 1-based line of position, counting CRLF as one line break."""
+    return len(re.findall(rb"\r\n|\r|\n", encoded[:position])) + 1
+
+
 def _line_tail(encoded, end):
     """The rest of the line after end, without its line break."""
-    line_end = len(encoded)
-    for newline in (b"\n", b"\r"):
-        position = encoded.find(newline, end)
-        if position != -1:
-            line_end = min(line_end, position)
-    return encoded[end:line_end]
+    newline = _line_break_at(encoded, end)
+    return encoded[end:] if newline == -1 else encoded[end:newline]
 
 
 def _reorder_list_items(encoded, container, order):
@@ -2061,11 +2084,12 @@ def _write_notification(config_path, provider, values):
             f"{constructor}(...), so the dashboard can't change it. Edit it "
             "in config.py instead."
         )
+    if existing is None and values.get("enabled") is not True:
+        # Nothing to write, so nothing that could fail to load.
+        return
     if provider == "email":
         _require_consistent_email_tls(existing, values)
     if existing is None:
-        if values.get("enabled") is not True:
-            return
         _ensure_config_import(
             config_path,
             f"from TwitchChannelPointsMiner.classes.{constructor} import {constructor}",
@@ -2310,10 +2334,16 @@ def _runtime_notification_events(values):
 
 
 def update_managed_web_config(config_path, payload):
+    """Apply one Config tab action to config.py.
+
+    A pending web-config.json migration runs first, as its own write: when
+    the action is then refused, config.py keeps the migrated settings (and
+    web-config.json is gone), but nothing of the action is written.
+    """
     with CONFIG_FILE_MUTEX:
         migrate_web_config(config_path)
         # One write for the whole action, so a refused part leaves config.py
-        # exactly as it was.
+        # exactly as it was after the migration.
         with _config_edit(config_path):
             return _update_managed_web_config(config_path, payload)
 
@@ -2466,20 +2496,24 @@ def _update_managed_web_config(config_path, payload):
         )
         _require_readable_source_priority(priority_node)
         # Read the entry itself, not all of MINER_CONFIG: an unrelated key the
-        # reader can't represent would make the whole dict unreadable. Only a
-        # missing or None priority gets the default order; [] stays empty.
+        # reader can't represent would make the whole dict unreadable. A
+        # missing, None or empty priority means the default order, both to
+        # the miner (it appends every source a list leaves out, in that
+        # order) and to the dashboard's reader.
+        default_priority = [
+            "STREAMERS",
+            "FOLLOWERS",
+            "CATEGORIES",
+            "BADGES",
+            "WILDCARD_CATEGORIES",
+        ]
+        stored_empty = (
+            isinstance(priority_node, (ast.List, ast.Tuple)) and not priority_node.elts
+        )
         priority = (
             [item.attr for item in priority_node.elts]
-            if isinstance(priority_node, (ast.List, ast.Tuple))
-            else list(
-                (
-                    "STREAMERS",
-                    "FOLLOWERS",
-                    "CATEGORIES",
-                    "BADGES",
-                    "WILDCARD_CATEGORIES",
-                )
-            )
+            if isinstance(priority_node, (ast.List, ast.Tuple)) and not stored_empty
+            else list(default_priority)
         )
         if order is not None:
             # A single payload carries both enablement and position: rebuild
@@ -2503,20 +2537,22 @@ def _update_managed_web_config(config_path, payload):
                 elif not enabled:
                     # Every copy: a repeated member would keep the source on.
                     priority = [item for item in priority if item != member]
-        _ensure_config_import(
-            config_path,
-            "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
-            ("MINER_CONFIG",),
-        )
-        _set_dict_items(
-            config_path,
-            "MINER_CONFIG",
-            {
-                "streamer_source_priority": "["
-                + ", ".join(f"StreamerSource.{name}" for name in priority)
-                + "]"
-            },
-        )
+        if not (stored_empty and priority == default_priority):
+            # An empty list the save leaves in the default order stays [].
+            _ensure_config_import(
+                config_path,
+                "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
+                ("MINER_CONFIG",),
+            )
+            _set_dict_items(
+                config_path,
+                "MINER_CONFIG",
+                {
+                    "streamer_source_priority": "["
+                    + ", ".join(f"StreamerSource.{name}" for name in priority)
+                    + "]"
+                },
+            )
         mine_values = {}
         if "followers" in values:
             mine_values["followers"] = repr(values["followers"])

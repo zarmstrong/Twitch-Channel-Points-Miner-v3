@@ -1,4 +1,5 @@
 import ast
+import codecs
 import errno
 import json
 import logging
@@ -16,7 +17,10 @@ import pytest
 from flask import Flask
 
 import TwitchChannelPointsMiner.config_editor as config_editor
-from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
+from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+    TwitchChannelPointsMiner,
+    _normalize_streamer_source_priority,
+)
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Matrix import Matrix
 from TwitchChannelPointsMiner.classes.AnalyticsServer import (
@@ -3781,6 +3785,141 @@ def test_streamer_edits_keep_crlf_line_breaks(tmp_path, payload):
     assert b"\r\r" not in written
 
 
+_CR_STREAMERS = (
+    "STREAMERS = [\n"
+    '    "one",  # one\n'
+    "    # about two\n"
+    '    Streamer(\n        "two"\n    ),\n'
+    "]\n"
+)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"action": "update_updates", "values": {"enabled": False}},
+        {"action": "update_login", "values": {"android": True}},
+        {"action": "add", "kind": "categories", "value": "gamma"},
+        {"action": "remove", "kind": "categories", "value": "alpha"},
+        {"action": "reorder_categories", "categories": ["beta", "alpha"]},
+        {"action": "add", "kind": "streamers", "value": "three"},
+        {"action": "remove", "kind": "streamers", "value": "one"},
+        {"action": "remove", "kind": "streamers", "value": "two"},
+        {"action": "reorder_streamers", "usernames": ["two", "one"]},
+        {
+            "action": "update_streamer",
+            "username": "one",
+            "settings": {"chat": "NEVER"},
+        },
+        {"action": "update_logging", "values": {"console_level": "WARNING"}},
+        {"action": "update_sources", "values": {"followers": True}},
+    ],
+    ids=[
+        "replace",
+        "insert",
+        "category-add",
+        "category-remove",
+        "category-reorder",
+        "streamer-add",
+        "streamer-remove-first",
+        "streamer-remove-last",
+        "streamer-reorder",
+        "streamer-update",
+        "logging-import",
+        "sources",
+    ],
+)
+def test_edits_keep_cr_only_line_breaks(tmp_path, payload):
+    # A file with only CR line breaks gets the same edit as its LF copy,
+    # with CR line breaks.
+    results = []
+    for newline in ("\n", "\r"):
+        folder = tmp_path / ("lf" if newline == "\n" else "cr")
+        folder.mkdir()
+        config = folder / "config.py"
+        write_commented_config(config, _CR_STREAMERS)
+        source = config.read_text(encoding="utf-8").replace(
+            "from TwitchChannelPointsMiner.classes.Chat import ChatPresence\n", ""
+        )
+        if payload["action"] == "update_logging":
+            source = source.replace("import logging\n", "", 1)
+        config.write_bytes(source.replace("\n", newline).encode("utf-8"))
+
+        update_managed_web_config(config, json.loads(json.dumps(payload)))
+
+        results.append(config.read_bytes())
+    lf, cr = results
+    assert b"\n" not in cr
+    assert cr == lf.replace(b"\n", b"\r")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"action": "update_updates", "values": {"enabled": False}},
+        {"action": "update_login", "values": {"android": True}},
+        {"action": "add", "kind": "categories", "value": "gamma"},
+        {"action": "remove", "kind": "categories", "value": "alpha"},
+        {"action": "add", "kind": "streamers", "value": "three"},
+        {"action": "remove", "kind": "streamers", "value": "one"},
+        {"action": "reorder_streamers", "usernames": ["two", "one"]},
+        {
+            "action": "update_streamer",
+            "username": "one",
+            "settings": {"chat": "NEVER"},
+        },
+        {"action": "update_logging", "values": {"console_level": "WARNING"}},
+    ],
+    ids=[
+        "replace",
+        "insert",
+        "category-add",
+        "category-remove",
+        "streamer-add",
+        "streamer-remove",
+        "streamer-reorder",
+        "streamer-update",
+        "logging-import",
+    ],
+)
+@pytest.mark.parametrize("first_line", ["comment", "code"])
+def test_edits_work_on_a_config_with_a_utf8_bom(tmp_path, payload, first_line):
+    # Python runs a config.py that starts with a BOM, so the editor must
+    # read it, and ast columns on line 1 don't count the BOM's bytes.
+    results = []
+    for bom in (b"", codecs.BOM_UTF8):
+        folder = tmp_path / ("bom" if bom else "plain")
+        folder.mkdir()
+        config = folder / "config.py"
+        write_commented_config(config, _CR_STREAMERS)
+        source = config.read_text(encoding="utf-8").replace(
+            "from TwitchChannelPointsMiner.classes.Chat import ChatPresence\n", ""
+        )
+        if payload["action"] == "update_logging":
+            source = source.replace("import logging\n", "", 1)
+        if first_line == "code":
+            # MINER_CONFIG's opening brace is on line 1, right after the BOM.
+            start = source.index("MINER_CONFIG = {")
+            end = source.index("\n}\n", start) + 3
+            source = source[start:end] + source[:start] + source[end:]
+        config.write_bytes(bom + source.encode("utf-8"))
+        read_managed_web_config(config)
+
+        try:
+            update_managed_web_config(config, json.loads(json.dumps(payload)))
+        except ConfigEditError as error:
+            # Moving MINER_CONFIG above its imports can make an edit refused;
+            # the BOM must not change that.
+            results.append(str(error))
+        else:
+            results.append(config.read_bytes())
+    plain, with_bom = results
+    if isinstance(plain, str):
+        assert with_bom == plain
+    else:
+        assert with_bom == codecs.BOM_UTF8 + plain
+
+
 SOURCE_IMPORT = "from TwitchChannelPointsMiner.classes.Settings import StreamerSource"
 
 
@@ -4386,6 +4525,10 @@ def test_a_wildcard_from_the_expected_module_still_allows_the_edit(tmp_path):
     assert loaded.STREAMERS[0].username == "one"
 
 
+def _executed_config(path):
+    return runpy.run_path(str(path))
+
+
 def _edited_config(path, *replacements):
     write_config(path)
     source = path.read_text(encoding="utf-8")
@@ -4624,6 +4767,58 @@ def test_notification_save_refuses_logger_settings_unpacking(tmp_path, arguments
         )
 
     assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_notification_disable_next_to_unpacking_that_leaves_it_alone(
+    tmp_path, position
+):
+    # A readable ** that doesn't name discord can't set it, so disabling
+    # discord writes discord=None and keeps what the ** sets.
+    config = tmp_path / "config.py"
+    unpacking = '        **{"less": True},\n'
+    _edited_config(
+        config,
+        (
+            _DISCORD_LINE,
+            (
+                unpacking + _DISCORD_LINE
+                if position == "before"
+                else _DISCORD_LINE + unpacking
+            ),
+        ),
+    )
+
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_notification",
+            "provider": "discord",
+            "values": {"enabled": False},
+        },
+    )
+
+    logger_settings = _executed_config(config)["MINER_CONFIG"]["logger_settings"]
+    assert logger_settings.discord is None
+    assert logger_settings.less is True
+    assert '**{"less": True}' in config.read_text(encoding="utf-8")
+
+
+def test_refused_action_keeps_the_migration_that_ran_before_it(tmp_path):
+    # The web-config.json migration is its own write; only the action that
+    # follows it is refused.
+    config = tmp_path / "config.py"
+    write_config(config)
+    overrides = tmp_path / "web-config.json"
+    overrides.write_text(json.dumps({"updates": {"enabled": False}}), encoding="utf-8")
+
+    with pytest.raises(ConfigEditError):
+        update_managed_web_config(
+            config, {"action": "update_sources", "values": {"followers": "yes"}}
+        )
+
+    assert _executed_config(config)["MINER_CONFIG"]["update_check"] is False
+    assert not overrides.exists()
 
 
 @pytest.mark.parametrize(
@@ -4868,6 +5063,25 @@ def test_new_email_notifier_refuses_ssl_with_the_starttls_default(tmp_path):
                 },
             },
         )
+
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("enabled", [False, None], ids=["disable", "no-enabled"])
+def test_email_save_without_a_notifier_skips_the_tls_check(tmp_path, enabled):
+    # Nothing is written for an email notifier config.py doesn't have, so
+    # the SSL and STARTTLS pair can't stop config.py loading.
+    config = tmp_path / "config.py"
+    before = _edited_config(config)
+    # starttls defaults to True, so use_ssl alone would turn both on.
+    values = {"use_ssl": True}
+    if enabled is not None:
+        values["enabled"] = enabled
+
+    update_managed_web_config(
+        config,
+        {"action": "update_notification", "provider": "email", "values": values},
+    )
 
     assert config.read_bytes() == before
 
@@ -5301,19 +5515,57 @@ def test_source_update_keeps_the_order_after_an_unreadable_key(tmp_path, migrate
     ) in config.read_text(encoding="utf-8")
 
 
-def test_source_update_keeps_an_empty_priority_empty(tmp_path):
+@pytest.mark.parametrize(
+    "values",
+    [{"followers": True}, {"categories": True}, {"streamers": True}],
+)
+def test_source_update_keeps_an_empty_priority_in_the_default_order(tmp_path, values):
+    # The miner and the dashboard read [] as the default order, so turning
+    # on a source it already has mustn't move that source first.
     config = tmp_path / "config.py"
     _edited_config(
         config, ("[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]", "[]")
     )
 
-    update_managed_web_config(
-        config, {"action": "update_sources", "values": {"followers": True}}
+    update_managed_web_config(config, {"action": "update_sources", "values": values})
+
+    assert '"streamer_source_priority": [],' in config.read_text(encoding="utf-8")
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert _normalize_streamer_source_priority(priority) == [
+        StreamerSource.STREAMERS,
+        StreamerSource.FOLLOWERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.BADGES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]
+
+
+@pytest.mark.parametrize("migrate", [False, True], ids=["save", "migration"])
+def test_source_disable_starts_an_empty_priority_from_the_default_order(
+    tmp_path, migrate
+):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config, ("[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]", "[]")
     )
 
-    assert '"streamer_source_priority": [StreamerSource.FOLLOWERS]' in (
-        config.read_text(encoding="utf-8")
-    )
+    if migrate:
+        (tmp_path / "web-config.json").write_text(
+            json.dumps({"sources": {"streamers": False}}), encoding="utf-8"
+        )
+        migrate_web_config(config)
+    else:
+        update_managed_web_config(
+            config, {"action": "update_sources", "values": {"streamers": False}}
+        )
+
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert priority == [
+        StreamerSource.FOLLOWERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.BADGES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]
 
 
 @pytest.mark.parametrize(
