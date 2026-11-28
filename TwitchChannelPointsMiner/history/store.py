@@ -332,6 +332,22 @@ class HistorySchemaTooNewError(RuntimeError):
         self.version = version
 
 
+class HistorySchemaUnknownError(RuntimeError):
+    """The database's schema version couldn't be read.
+
+    Not treated as corruption: the file may be a newer build's database, so
+    it is never moved aside or changed while its version is unknown.  History
+    retries until the version can be read."""
+
+    def __init__(self, path, error):
+        super(HistorySchemaUnknownError, self).__init__(
+            f"Unable to read the schema version of History database {path} "
+            f"({error}); it is left unchanged until the version can be read. "
+            "If the file is damaged, move it and its -wal and -shm files "
+            "aside, and History starts a new database"
+        )
+
+
 def _no_checkpoint_on_close(connection):
     """Close ``connection`` without copying its database's -wal file into
     the database (Python 3.12+; older ones may still checkpoint)."""
@@ -518,12 +534,23 @@ class HistoryStore(object):
                 connection.close()
         return version
 
-    def _initialize_schema(self):
-        version = self._stored_version()
+    def check_version(self):
+        """Raise ``HistorySchemaTooNewError`` when a newer build wrote the
+        database, or ``HistorySchemaUnknownError`` when its version can't be
+        read; changes nothing.  Returns the version (None: no SQLite file)."""
+
+        try:
+            version = self._stored_version()
+        except (OSError, sqlite3.Error) as error:
+            raise HistorySchemaUnknownError(self.path, error) from error
         if version is not None and version > HISTORY_SCHEMA_VERSION:
-            # Checked before a write connection opens: opening one could
-            # switch the file to WAL mode or checkpoint its -wal file.
             raise HistorySchemaTooNewError(self.path, version)
+        return version
+
+    def _initialize_schema(self):
+        # Checked before a write connection opens: opening one could switch
+        # the file to WAL mode or checkpoint its -wal file.
+        self.check_version()
         with self._write_connection(wal=False) as connection:
             # One transaction, so an interrupted creation leaves nothing
             # half-made behind (sqlite3 does not open one for DDL itself).
@@ -587,6 +614,14 @@ class HistoryStore(object):
         ):
             return False
         with self._write_lock:
+            # A newer build may have upgraded the file since it was opened:
+            # such a database, or one whose version can't be read, is never
+            # moved aside (this raises instead).
+            try:
+                self.check_version()
+            except HistorySchemaTooNewError:
+                self.ready = False
+                raise
             logger.warning(
                 "History database %s is corrupt (%s); rebuilding the derived database",
                 self.path,

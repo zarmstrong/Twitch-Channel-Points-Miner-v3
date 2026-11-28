@@ -28,6 +28,11 @@ RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
 _RETRY_SECONDS = 30
 # A failure that repeats logs its traceback at most this often.
 WARNING_INTERVAL_SECONDS = 60.0
+# Databases this process has warned are a newer build's: one warning each,
+# however many recorders (a delete without a running one builds its own)
+# meet it.
+_refusals_warned = set()
+_refusals_lock = threading.Lock()
 
 
 @contextmanager
@@ -95,6 +100,8 @@ class HistoryRecorder(threading.Thread):
             self._stop_event.wait(_RETRY_SECONDS)
         while not self._stop_event.is_set():
             self.poll_once()
+            if self.refused is not None:
+                return
             self._stop_event.wait(self.interval)
         # The miner wrote run_end before stopping History: take it in.
         self.poll_once()
@@ -124,12 +131,55 @@ class HistoryRecorder(threading.Thread):
                 self.store.initialize()
                 return True
             except HistorySchemaTooNewError as error:
-                self.refused = str(error)
-                logger.warning("%s", error)
+                self._refuse(error)
                 return False
             except Exception:
                 self._warn("Unable to open the History database")
                 return False
+
+    def _refuse(self, error):
+        """History is off for this run: a newer build wrote the database."""
+
+        self.refused = str(error)
+        self.store.ready = False
+        key = os.path.normcase(os.path.abspath(self.store.path))
+        with _refusals_lock:
+            first = key not in _refusals_warned
+            _refusals_warned.add(key)
+        if first:
+            logger.warning("%s", error)
+        else:
+            logger.debug("%s", error)
+
+    def _still_usable(self):
+        """Check the open database's version again before using it: a newer
+        build may have upgraded it since (History then turns off for the
+        run).  False when it can't be used now."""
+
+        try:
+            self.store.check_version()
+        except HistorySchemaTooNewError as error:
+            self._refuse(error)
+            return False
+        except Exception:
+            self._warn("Unable to check the History database's version; retrying")
+            return False
+        return True
+
+    def _recover(self, error):
+        """``store.recover_if_corrupt`` for an import that failed; True when
+        the caller should stop (the database was rebuilt or can't be)."""
+
+        try:
+            return self.store.recover_if_corrupt(error)
+        except HistorySchemaTooNewError as refusal:
+            self._refuse(refusal)
+            return True
+        except Exception:
+            # The thread keeps running and initializes again.
+            self.store.ready = False
+            self._warn("Unable to rebuild the History database; retrying")
+            return True
 
     @property
     def journal(self):
@@ -154,23 +204,23 @@ class HistoryRecorder(threading.Thread):
         with self._lock:
             if self.refused is not None:
                 return False
-            if not self.store.ready and not self._initialize():
+            if not self.store.ready:
+                if not self._initialize():
+                    return False
+            elif not self._still_usable():
                 return False
             self._sync_active_run()
             try:
                 self.importer.poll()
             except Exception as error:
-                try:
-                    if self.store.recover_if_corrupt(error):
-                        return False
-                except Exception:
-                    # The thread keeps running and initializes again.
-                    self.store.ready = False
-                    self._warn("Unable to rebuild the History database; retrying")
+                if self._recover(error):
                     return False
                 self._warn("Unable to import the History journal; retrying")
                 return False
             self._import_analytics()
+            if not self.store.ready:
+                # The analytics import found the database unusable.
+                return False
             self._maybe_apply_retention()
             return True
 
@@ -183,12 +233,7 @@ class HistoryRecorder(threading.Thread):
                 # now rather than after a day.
                 self._last_retention = None
         except Exception as error:
-            try:
-                if self.store.recover_if_corrupt(error):
-                    return
-            except Exception:
-                self.store.ready = False
-                self._warn("Unable to rebuild the History database; retrying")
+            if self._recover(error):
                 return
             self._warn("Unable to import the analytics data into History; retrying")
 
@@ -231,10 +276,17 @@ class HistoryRecorder(threading.Thread):
                 return {}
             if self.refused is not None:
                 raise HistoryRefusedError(self.refused)
-            if not self.store.ready and not self._initialize():
+            if not self.store.ready:
+                if not self._initialize():
+                    if self.refused is not None:
+                        raise HistoryRefusedError(self.refused)
+                    raise HistoryUnavailableError("History is still starting")
+            elif not self._still_usable():
                 if self.refused is not None:
                     raise HistoryRefusedError(self.refused)
-                raise HistoryUnavailableError("History is still starting")
+                raise HistoryUnavailableError(
+                    "History can't read its database's version"
+                )
             try:
                 self.importer.poll()
             except Exception:

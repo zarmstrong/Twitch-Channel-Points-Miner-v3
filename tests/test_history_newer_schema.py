@@ -23,6 +23,7 @@ from TwitchChannelPointsMiner.history.recorder import HistoryRecorder
 from TwitchChannelPointsMiner.history.store import (
     HISTORY_SCHEMA_VERSION,
     HistorySchemaTooNewError,
+    HistorySchemaUnknownError,
     HistoryStore,
 )
 
@@ -174,7 +175,7 @@ def test_a_failed_check_opens_nothing_for_writing(tmp_path, monkeypatch):
 
     monkeypatch.setattr(store_module.sqlite3, "connect", connect)
     store = HistoryStore(str(crashed / "history.sqlite3"))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(HistorySchemaUnknownError):
         store.initialize()
     assert writes == []
     assert store.ready is False
@@ -215,7 +216,7 @@ def test_a_file_the_check_cannot_read_opens_nothing_for_writing(
     monkeypatch.setattr(store_module.os.path, "getsize", getsize)
     monkeypatch.setattr(store_module.sqlite3, "connect", connect)
     store = HistoryStore(path)
-    with pytest.raises(PermissionError):
+    with pytest.raises(HistorySchemaUnknownError):
         store.initialize()
     assert writes == []
     assert store.ready is False
@@ -223,10 +224,12 @@ def test_a_file_the_check_cannot_read_opens_nothing_for_writing(
     assert files(crashed) == before
 
 
-def test_a_database_the_check_finds_corrupt_is_kept_as_a_backup(tmp_path, monkeypatch):
-    # No build can use a database SQLite reports as malformed: it is moved
-    # aside with every byte, as any corrupt database is, and History starts
-    # a new one.
+def test_a_database_whose_version_reads_as_corrupt_is_left_unchanged(
+    tmp_path, monkeypatch
+):
+    # SQLite reports the file as malformed while the version is read, so it
+    # may still be a newer build's database: it is not moved aside, and
+    # History retries until the version can be read.
     path = tmp_path / "history.sqlite3"
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"PRAGMA user_version={HISTORY_SCHEMA_VERSION}")
@@ -242,14 +245,36 @@ def test_a_database_the_check_finds_corrupt_is_kept_as_a_backup(tmp_path, monkey
 
     monkeypatch.setattr(store_module.sqlite3, "connect", connect)
     store = HistoryStore(str(path))
+    with pytest.raises(HistorySchemaUnknownError) as error:
+        store.initialize()
+    assert "move it" in str(error.value)
+    assert store.ready is False
+    assert files(tmp_path) == before
+    # The same while running: an import's corruption error moves nothing.
+    with pytest.raises(HistorySchemaUnknownError):
+        store.recover_if_corrupt(
+            sqlite3.DatabaseError("database disk image is malformed")
+        )
+    assert files(tmp_path) == before
+
+
+def test_a_corrupt_database_of_this_version_is_still_kept_as_a_backup(tmp_path):
+    # The version reads as this build's, and SQLite then reports the file as
+    # malformed: it is moved aside with every byte and History starts anew.
+    path = tmp_path / "history.sqlite3"
+    store = HistoryStore(str(path))
     store.initialize()
+    before = files(tmp_path)
+    assert store.recover_if_corrupt(
+        sqlite3.DatabaseError("database disk image is malformed")
+    )
     assert store.ready
     backups = [
         data
         for name, data in files(tmp_path).items()
         if name.startswith("history.sqlite3.bak-")
     ]
-    assert sorted(backups) == sorted(before.values())
+    assert before["history.sqlite3"] in backups
 
 
 def test_an_older_database_is_still_rebuilt(tmp_path):
@@ -488,3 +513,141 @@ def test_deleting_a_streamers_analytics_says_why_without_a_traceback(
     # The recorder's one warning; no traceback per attempt.
     assert len(warnings) == 1
     assert all(record.exc_info is None for record in warnings)
+
+
+def upgrade(path):
+    """What a newer build sharing the folder does to the database."""
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS future (value TEXT)")
+        connection.execute(f"PRAGMA user_version={NEWER}")
+
+
+def database_files(folder):
+    return {
+        name: data
+        for name, data in files(folder).items()
+        if name.startswith("history.sqlite3")
+    }
+
+
+@pytest.fixture
+def running(tmp_path):
+    """A recorder that opened this build's database and imported into it."""
+
+    folder = str(tmp_path / "history")
+    clock = {"wall": NOW, "mono": 0.0}
+    journal = Journal(clock=lambda: clock["wall"], monotonic=lambda: clock["mono"])
+    journal.start(folder)
+    journal.record_live(_alice())
+    earn(journal, clock, 40)
+    path = str(tmp_path / "history.sqlite3")
+    recorder = HistoryRecorder(
+        HistoryStore(path), folder, journal=journal, monotonic=lambda: clock["mono"]
+    )
+    assert recorder.poll_once()
+    yield SimpleNamespace(
+        recorder=recorder,
+        path=path,
+        folder=folder,
+        journal=journal,
+        clock=clock,
+        tmp_path=tmp_path,
+    )
+    journal.stop()
+
+
+def test_a_database_upgraded_while_running_turns_history_off(running, caplog):
+    upgrade(running.path)
+    earn(running.journal, running.clock, 25)
+    database = database_files(running.tmp_path)
+    segments = files(running.folder)
+    recorder = running.recorder
+    waits = []
+
+    def wait(timeout=None):
+        waits.append(timeout)
+        recorder._stop_event.set()
+
+    recorder._stop_event.wait = wait
+    with caplog.at_level(logging.WARNING):
+        # The thread's loop ends instead of polling again.
+        recorder.run()
+        assert waits == []
+        assert recorder.poll_once() is False
+        with pytest.raises(history.HistoryRefusedError):
+            recorder.delete_streamer("alice")
+    assert recorder.refused is not None
+    assert recorder.store.ready is False
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == [recorder.refused]
+    assert database_files(running.tmp_path) == database
+    assert files(running.folder) == segments
+
+
+@pytest.mark.parametrize("step", ["journal", "analytics"])
+def test_a_corruption_error_on_an_upgraded_database_moves_nothing(
+    running, monkeypatch, step
+):
+    # Upgraded between the recorder's check and the import, which then sees
+    # a corruption error: the newer build's file is not moved aside.
+    earn(running.journal, running.clock, 25)
+    recorder = running.recorder
+    malformed = sqlite3.DatabaseError("database disk image is malformed")
+    seen = {}
+
+    def fail():
+        upgrade(running.path)
+        seen.update(database_files(running.tmp_path))
+        raise malformed
+
+    if step == "journal":
+        monkeypatch.setattr(recorder.importer, "poll", fail)
+    else:
+        recorder.backfill = SimpleNamespace(poll=fail)
+    # Nothing else (retention) runs on it either.
+    monkeypatch.setattr(
+        recorder.store, "apply_retention", lambda **kwargs: pytest.fail("pruned")
+    )
+    recorder._last_retention = None
+    assert recorder.poll_once() is False
+    assert recorder.refused is not None
+    assert recorder.store.ready is False
+    assert database_files(running.tmp_path) == seen
+    assert not any(".bak-" in name for name in os.listdir(running.tmp_path))
+
+
+def test_an_unreadable_version_while_running_skips_the_import(running, monkeypatch):
+    earn(running.journal, running.clock, 25)
+    recorder = running.recorder
+
+    def unreadable(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(HistoryStore, "_stored_version", unreadable)
+    assert recorder.poll_once() is False
+    with pytest.raises(HistoryUnavailableError) as error:
+        recorder.delete_streamer("alice")
+    assert not isinstance(error.value, history.HistoryRefusedError)
+    assert recorder.refused is None
+    assert points_gained(running.path) == 40
+    monkeypatch.undo()
+    # Readable again: the import carries on.
+    assert recorder.poll_once()
+    assert points_gained(running.path) == 65
+
+
+def test_deletes_without_a_running_recorder_warn_once(recorded, monkeypatch, caplog):
+    monkeypatch.setattr(history, "_recorder", None)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            with pytest.raises(history.HistoryRefusedError):
+                history.delete_streamer_history("alice", database_path=recorded.path)
+    warnings = [
+        record for record in caplog.records if record.levelno >= logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "newer version" in warnings[0].getMessage()
