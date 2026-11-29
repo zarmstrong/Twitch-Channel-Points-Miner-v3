@@ -497,9 +497,20 @@ test('the latest release is the highest plain version tag, the one Docker follow
   });
   assert.equal(await latestReleaseTag(repository.github, 'o', 'r'), '3.23.0');
   assert.equal(await latestReleaseTag(fakeRepository({ tag: C1 }).github, 'o', 'r'), null);
-  const broken = fakeRepository();
-  broken.github.rest.repos.listTags = async () => { throw apiError(502); };
-  await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
+  // A published release counts even when its tag is gone; a draft doesn't.
+  const deleted = fakeRepository({
+    tagNames: ['3.22.0'],
+    others: [
+      { id: 7, tag_name: '3.24.0', draft: false, prerelease: false },
+      { id: 8, tag_name: '3.25.0', draft: true, prerelease: false },
+    ],
+  });
+  assert.equal(await latestReleaseTag(deleted.github, 'o', 'r'), '3.24.0');
+  for (const method of ['listTags', 'listReleases']) {
+    const broken = fakeRepository();
+    broken.github.rest.repos[method] = async () => { throw apiError(502); };
+    await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
+  }
 });
 
 test('every release write names the nightly tag and targets master, not a commit', async () => {

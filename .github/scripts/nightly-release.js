@@ -58,14 +58,20 @@ async function isOlderThan(github, owner, repo, sha, other) {
 // highest plain MAJOR.MINOR.PATCH tag, which is what Docker's `latest`
 // follows (docker-latest-tag.js). Not GitHub's latest release, which can be
 // set by hand: on an older release published again, or on `nightly` after
-// its prerelease box was unticked.
+// its prerelease box was unticked. Published releases count too, so a
+// release whose tag was deleted is still found, and its missing tag then
+// stops publishing instead of an older release being compared with.
 async function latestReleaseTag(github, owner, repo) {
-  const names = await github.paginate(
+  const tags = await github.paginate(
     github.rest.repos.listTags,
     { owner, repo, per_page: 100 },
     (response) => response.data.map((entry) => entry.name),
   );
-  return newestStableTag(names);
+  const releases = await github.paginate(github.rest.repos.listReleases, {
+    owner, repo, per_page: 100,
+  });
+  const published = releases.filter((release) => !release.draft).map((release) => release.tag_name);
+  return newestStableTag([...tags, ...published]);
 }
 
 // The nightly release, or null when there is none. Normally it is the
@@ -137,7 +143,8 @@ async function nightlyState(github, owner, repo) {
 // published. The tag alone isn't enough: the first step can create a
 // missing one before it records anything.
 function isComplete(state, sha) {
-  return state.tag === sha && state.published === sha && state.hasDownload && !state.publishing;
+  return Boolean(sha) && state.tag === sha && state.published === sha && state.hasDownload
+    && !state.publishing;
 }
 
 // Why run `run` must not publish `sha` now, or null when it may. A run can

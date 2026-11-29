@@ -163,6 +163,30 @@ test('master on a version tag whose release was never published is published', a
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
 });
 
+test('a release without the nightly tag or the finished notes is no finished build', async () => {
+  const github = fakeGithub({ tags: { '3.22.0': SHA }, nightlyBody: 'Notes written by hand.' });
+  const { outputs } = await plan({ github });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+});
+
+test('a published release whose tag was deleted still stops older builds', async () => {
+  // 3.23.0 is published, but its tag is gone: comparing with 3.22.0 instead
+  // would let a build older than 3.23.0 through.
+  const github = fakeGithub({
+    tags: { '3.22.0': OLD, nightly: OLD },
+    listed: [{ tag_name: '3.23.0', draft: false, prerelease: false }],
+  });
+  const { outputs, messages } = await plan({ github, force: true });
+  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+  assert.match(messages.at(-1)[1], /the tag of release 3\.23\.0 can't be found/);
+  // A draft doesn't count.
+  const draft = fakeGithub({
+    tags: { '3.22.0': OLD, nightly: OLD },
+    listed: [{ tag_name: '3.23.0', draft: true, prerelease: false }],
+  });
+  assert.equal((await plan({ github: draft })).outputs.release_tag, '3.22.0');
+});
+
 test('nothing is built when master is exactly the latest release', async () => {
   const github = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD } });
   const { outputs, messages } = await plan({ github });
@@ -334,8 +358,9 @@ test('a manual run is a dry run unless publishing is requested', async () => {
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'false']);
   assert.match(messages[0][1], /^Dry run: .*not requested/);
   // A dry run doesn't depend on the tests or on what was built before. It
-  // only lists tags, for the latest release its notes would compare with.
-  assert.deepEqual(calls, [['tags']]);
+  // only lists tags and releases, for the latest release its notes would
+  // compare with.
+  assert.deepEqual(calls, [['tags'], ['list']]);
 });
 
 test('a pull request run is always a dry run', async () => {
