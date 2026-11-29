@@ -147,6 +147,8 @@ class AttemptStrategy:
         validate: Callable[[TResult], None],
         retryable: Callable[[Exception], bool],
         exception_context: Callable[[Exception], str | None],
+        should_stop: Callable[[], bool] | None = None,
+        wait: Callable[[float], object] | None = None,
     ) -> SuccessResult[TResult] | ErrorResult:
         """
         Calls `attempt` up to `self.attempts` times until either a successful attempt is made or the maximum number of
@@ -155,6 +157,10 @@ class AttemptStrategy:
         :param validate: Function to check if the result is valid. Should throw an Exception if not.
         :param retryable: Function that returns True if a given Error can be retried.
         :param exception_context: Function that returns a context string (or None) for a given Exception.
+        :param should_stop: Checked before and after the wait for each retry: when it returns True, no further
+            attempt is made.
+        :param wait: Waits the given number of seconds before a retry, in place of `time.sleep`. Pass one that a
+            stop interrupts, so a stop is not held up by the wait.
         :return:
         """
         attempts = 0
@@ -173,6 +179,15 @@ class AttemptStrategy:
             if attempts >= self.attempts:
                 # Break early to avoid sleeping
                 break
+            if should_stop is not None and should_stop():
+                logger.debug("Stopped before retrying")
+                break
+            interval = self._interval_after(attempts)
+            if wait is not None:
+                wait(interval)
             else:
-                time.sleep(self._interval_after(attempts))
+                time.sleep(interval)
+            if should_stop is not None and should_stop():
+                logger.debug("Stopped before retrying")
+                break
         return ErrorResult(errors)
