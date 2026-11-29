@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 OAUTH_VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 ANDROID_LOGIN_ATTEMPTS = 3
+# The account lookup at login is tried this many times when Twitch can't be
+# reached, waiting this many seconds before each retry.
+USER_LOOKUP_ATTEMPTS = 3
+USER_LOOKUP_RETRY_DELAYS = (5, 15)
 # Twitch access tokens are short runs of letters and digits.
 BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9]{20,64}")
 
@@ -44,6 +48,15 @@ BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9]{20,64}")
 def _running_in_container():
     """Docker and Podman; there, nobody sees a prompt unless they attach."""
     return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+def _describe_network_error(error):
+    """Say why a request got no answer, without the URL in the message."""
+    if isinstance(error, requests.Timeout):
+        return "the request to Twitch timed out"
+    if isinstance(error, requests.ConnectionError):
+        return "couldn't connect to Twitch"
+    return f"the request to Twitch failed ({type(error).__name__})"
 
 
 def _wait_for_queued_logs(timeout=2.0):
@@ -445,8 +458,40 @@ class TwitchLogin(object):
         if self.token is None:
             return False
 
-        self.login_check_result = self.__set_user_id()
+        self.login_check_result = self.__look_up_user_id()
         return self.login_check_result
+
+    def __look_up_user_id(self):
+        """Run the account lookup, retrying when Twitch can't be reached.
+
+        A network error that outlasts the retries fails the lookup like any
+        other failed lookup. A restart requested while waiting to retry ends
+        the wait and fails the lookup, so the caller can restart."""
+        for attempt in range(USER_LOOKUP_ATTEMPTS):
+            try:
+                return self.__set_user_id()
+            except requests.RequestException as error:
+                # No answer from Twitch says nothing about the token.
+                self.user_lookup_unauthorized = False
+                reason = _describe_network_error(error)
+                if attempt + 1 >= USER_LOOKUP_ATTEMPTS:
+                    logger.error(
+                        f"Couldn't look up the Twitch account {self.username!r}: "
+                        f"{reason}. Check your connection and try again later."
+                    )
+                    return False
+                delay = USER_LOOKUP_RETRY_DELAYS[
+                    min(attempt, len(USER_LOOKUP_RETRY_DELAYS) - 1)
+                ]
+                logger.warning(
+                    f"Couldn't look up the Twitch account {self.username!r}: "
+                    f"{reason}. Retrying in {delay} seconds "
+                    f"(attempt {attempt + 2} of {USER_LOOKUP_ATTEMPTS})"
+                )
+                if self.__stop_requested(delay):
+                    logger.info("Stopping the account lookup: the miner is restarting")
+                    return False
+        return False
 
     def save_cookies(self, cookies_file):
         logger.info("Saving cookies to your computer..")

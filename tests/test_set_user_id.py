@@ -3,10 +3,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from TwitchChannelPointsMiner.classes.Exceptions import WrongCookiesException
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
-from TwitchChannelPointsMiner.classes.TwitchLogin import TwitchLogin
+from TwitchChannelPointsMiner.classes.TwitchLogin import (
+    USER_LOOKUP_ATTEMPTS,
+    TwitchLogin,
+)
 from TwitchChannelPointsMiner.constants import CLIENT_ID
 
 NO_ACCOUNT = "no account with the username 'miner'"
@@ -269,3 +273,211 @@ def test_saved_login_lookup_error_without_a_restart_propagates(tmp_path, monkeyp
 
     with pytest.raises(OSError):
         twitch.login()
+
+
+NETWORK_ERRORS = [
+    requests.ConnectionError("Connection refused"),
+    requests.Timeout("Read timed out"),
+]
+
+
+class RecordingEvent:
+    """Stands in for restart_requested; wait() returns at once and records
+    the delay. With restart_on_wait set, the restart lands during that wait."""
+
+    def __init__(self, restart_on_wait=None):
+        self.restart_on_wait = restart_on_wait
+        self.waits = []
+        self.restarted = False
+
+    def wait(self, timeout=None):
+        if timeout:
+            self.waits.append(timeout)
+            if len(self.waits) == self.restart_on_wait:
+                self.restarted = True
+        return self.restarted
+
+    def is_set(self):
+        return self.restarted
+
+    def set(self):
+        self.restarted = True
+
+    def clear(self):
+        self.restarted = False
+
+
+def failing_posts(outcomes):
+    """A session.post that raises or returns each outcome in turn."""
+    posts = []
+
+    def post(*args, **kwargs):
+        outcome = outcomes[min(len(posts), len(outcomes) - 1)]
+        posts.append(kwargs.get("json"))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return post, posts
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_lookup_retries_a_network_error(monkeypatch, caplog, error):
+    login = make_login(monkeypatch, None)
+    login.stop_event = RecordingEvent()
+    post, posts = failing_posts(
+        [error, FakeResponse(200, {"data": {"user": {"id": "12345"}}})]
+    )
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is True
+    assert login.user_id == "12345"
+    assert len(posts) == 2
+    assert login.stop_event.waits == [5]
+    assert "Retrying in 5 seconds" in caplog.text
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_lookup_fails_after_repeated_network_errors(monkeypatch, caplog, error):
+    login = make_login(monkeypatch, None)
+    login.stop_event = RecordingEvent()
+    post, posts = failing_posts([error])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is False
+    assert login.user_id is None
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert login.stop_event.waits == [5, 15]
+    assert login.user_lookup_unauthorized is False
+    assert LOOKUP_FAILED in caplog.text
+    # The message never carries the request URL.
+    assert "gql.twitch.tv" not in caplog.text
+
+
+def test_a_network_error_clears_an_earlier_rejected_token(monkeypatch):
+    login = make_login(monkeypatch, None)
+    login.stop_event = RecordingEvent()
+    post, _posts = failing_posts(
+        [FakeResponse(401, {"error": "Unauthorized"}), requests.ConnectionError()]
+    )
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is False
+    assert login.user_lookup_unauthorized is True
+    assert login.check_login() is False
+    # No answer from Twitch says nothing about the token.
+    assert login.user_lookup_unauthorized is False
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_saved_login_lookup_network_error_stops_with_a_login_error(
+    tmp_path, monkeypatch, caplog, error
+):
+    twitch, _posts = saved_login(
+        tmp_path, monkeypatch, [{"name": "auth-token", "value": "t" * 30}], None
+    )
+    twitch.restart_requested = twitch.twitch_login.stop_event = RecordingEvent()
+    post, posts = failing_posts([error])
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    with pytest.raises(WrongCookiesException, match="looking it up failed"):
+        twitch.login()
+
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert LOOKUP_FAILED in caplog.text
+    assert not twitch.restart_requested.is_set()
+    # The saved login stays: a network error says nothing about the token.
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_saved_login_lookup_retry_recovers(tmp_path, monkeypatch, error):
+    twitch, _posts = saved_login(
+        tmp_path, monkeypatch, [{"name": "auth-token", "value": "t" * 30}], None
+    )
+    twitch.restart_requested = twitch.twitch_login.stop_event = RecordingEvent()
+    post, posts = failing_posts(
+        [error, error, FakeResponse(200, {"data": {"user": {"id": "12345"}}})]
+    )
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    twitch.login()
+
+    assert len(posts) == 3
+    assert twitch.twitch_login.get_user_id() == "12345"
+    Twitch.update_client_version.assert_called_once()
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_saved_login_lookup_retry_wait_ends_on_a_restart(tmp_path, monkeypatch, error):
+    twitch, _posts = saved_login(
+        tmp_path, monkeypatch, [{"name": "auth-token", "value": "t" * 30}], None
+    )
+    event = RecordingEvent(restart_on_wait=1)
+    twitch.restart_requested = twitch.twitch_login.stop_event = event
+    post, posts = failing_posts([error])
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    twitch.login()
+
+    assert len(posts) == 1
+    assert event.waits == [5]
+    assert twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_saved_login_lookup_network_error_keeps_a_restart_requested_meanwhile(
+    tmp_path, monkeypatch, error
+):
+    twitch, _posts = saved_login(
+        tmp_path, monkeypatch, [{"name": "auth-token", "value": "t" * 30}], None
+    )
+    posts = []
+
+    def post(*args, **kwargs):
+        # The dashboard asks for a restart while the lookup is in flight.
+        posts.append(kwargs.get("json"))
+        twitch.restart_requested.set()
+        raise error
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    twitch.login()
+
+    assert len(posts) == 1
+    assert twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+def test_tv_login_lookup_network_error_fails_the_login(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    twitch = Twitch("miner", "agent", gql_factory=MagicMock())
+    twitch.restart_requested = twitch.twitch_login.stop_event = RecordingEvent()
+    monkeypatch.setattr(Twitch, "update_client_version", MagicMock())
+
+    def send_oauth_request(self, url, json_data):
+        if url.endswith("/device"):
+            return FakeResponse(
+                200,
+                {
+                    "device_code": "d" * 40,
+                    "expires_in": 1800,
+                    "interval": 5,
+                    "user_code": "ABCDEFGH",
+                },
+            )
+        return FakeResponse(200, {"access_token": "a" * 30})
+
+    monkeypatch.setattr(TwitchLogin, "send_oauth_request", send_oauth_request)
+    post, posts = failing_posts([requests.ConnectionError("Connection refused")])
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    with pytest.raises(WrongCookiesException, match="TV login failed"):
+        twitch.login()
+
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert not (tmp_path / "cookies" / "miner.pkl").exists()
