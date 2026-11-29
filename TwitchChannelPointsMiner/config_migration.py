@@ -194,6 +194,21 @@ def _dict_value(node, name):
     return None
 
 
+def _may_set_dict_key(key, value, name):
+    """Whether a dict entry other than a literal name key may set name: a
+    computed key, or a ** mapping whose keys can't all be read or that
+    names it (the same rule as the dashboard's edits)."""
+    if isinstance(key, ast.Constant):
+        return False
+    if key is not None or not isinstance(value, ast.Dict):
+        return True
+    return any(
+        not (isinstance(item, ast.Constant) and isinstance(item.value, str))
+        or item.value == name
+        for item in value.keys
+    )
+
+
 def _dict_names(node):
     return {
         key.value
@@ -968,8 +983,10 @@ def migrate_config_source(source, source_name="config.py"):
         if isinstance(key, ast.Constant) and key.value == "streamer_source_priority"
     ]
     priority_shadowed = any(
-        not isinstance(key, ast.Constant)
-        for key in config.keys[priority_entries[-1] + 1 if priority_entries else 0 :]
+        _may_set_dict_key(key, value, "streamer_source_priority")
+        for key, value in list(zip(config.keys, config.values))[
+            priority_entries[-1] + 1 if priority_entries else 0 :
+        ]
     )
     source_priority = (
         _resolve_value(tree, config.values[priority_entries[-1]])

@@ -697,6 +697,61 @@ def test_schema_migration_does_not_complete_a_list_unpacked_over(tmp_path, caplo
     )
 
 
+@pytest.mark.parametrize(
+    "unrelated",
+    ['**{"enable_analytics": False},', "**{},"],
+)
+def test_schema_migration_completes_a_list_despite_unrelated_unpacking(
+    tmp_path, caplog, unrelated
+):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            '"streamer_source_priority": [StreamerSource.STREAMERS],\n'
+            f"    {unrelated}",
+        ),
+        version=6,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        loaded = _load_config(config)
+
+    assert "way the migration can't read" not in caplog.text
+    assert loaded.MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.STREAMERS,
+        StreamerSource.FOLLOWERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.BADGES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]
+
+
+@pytest.mark.parametrize(
+    "later",
+    ["**OTHER,", '**{"streamer_source_priority": None},', "**{1: 2},"],
+)
+def test_schema_migration_warns_about_unpacking_that_may_set_the_list(
+    tmp_path, caplog, later
+):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        ("MINER_CONFIG = {", "OTHER = {}\nMINER_CONFIG = {"),
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            '"streamer_source_priority": [StreamerSource.STREAMERS],\n' f"    {later}",
+        ),
+        version=6,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _load_config(config)
+
+    assert "way the migration can't read" in caplog.text
+
+
 @pytest.mark.parametrize("priority", ["None", _PRIORITY])
 def test_schema_migration_reads_a_plain_or_missing_list_quietly(
     tmp_path, caplog, priority
