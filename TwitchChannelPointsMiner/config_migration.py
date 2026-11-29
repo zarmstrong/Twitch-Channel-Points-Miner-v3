@@ -92,18 +92,12 @@ BET_SETTINGS_DEFAULTS = (
     ("delay_mode", "None"),
 )
 CONFIG_PRIORITY_ADDITIONS = ("Priority.FAVORITE",)
-# The sources a migration adds to a streamer_source_priority list that lacks
-# them, each with the first CONFIG_VERSION that keeps the list as it is. A
-# source the list leaves out is off. Before version 7 only the user wrote the
-# list, and the miner still ran the sources it left out, so those lists get
-# all of them. From version 7 on, the dashboard's Stream sources switches turn
-# a source off by removing it. WILDCARD_CATEGORIES was added in version 8.
 CONFIG_STREAMER_SOURCE_ADDITIONS = (
-    ("StreamerSource.STREAMERS", 7),
-    ("StreamerSource.FOLLOWERS", 7),
-    ("StreamerSource.CATEGORIES", 7),
-    ("StreamerSource.BADGES", 7),
-    ("StreamerSource.WILDCARD_CATEGORIES", 8),
+    "StreamerSource.STREAMERS",
+    "StreamerSource.FOLLOWERS",
+    "StreamerSource.CATEGORIES",
+    "StreamerSource.BADGES",
+    "StreamerSource.WILDCARD_CATEGORIES",
 )
 MINER_CONFIG_DEFAULTS = (
     ("claim_drops_startup", "False"),
@@ -194,21 +188,6 @@ def _dict_value(node, name):
     return None
 
 
-def _may_set_dict_key(key, value, name):
-    """Whether a dict entry other than a literal name key may set name: a
-    computed key, or a ** mapping whose keys can't all be read or that
-    names it (the same rule as the dashboard's edits)."""
-    if isinstance(key, ast.Constant):
-        return False
-    if key is not None or not isinstance(value, ast.Dict):
-        return True
-    return any(
-        not (isinstance(item, ast.Constant) and isinstance(item.value, str))
-        or item.value == name
-        for item in value.keys
-    )
-
-
 def _dict_names(node):
     return {
         key.value
@@ -238,11 +217,6 @@ def _call_keyword(node, name):
         if keyword.arg == name:
             return keyword.value
     return None
-
-
-def resolve_value(tree, node):
-    """node, or the value a chain of top-level names assigns it."""
-    return _resolve_value(tree, node)
 
 
 def _resolve_value(tree, node):
@@ -975,47 +949,15 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, priority, missing)
             )
 
-    # The entry the miner uses: the last literal one, unless a later **
-    # mapping or computed key may replace it (then it can't be read here).
-    priority_entries = [
-        position
-        for position, key in enumerate(config.keys)
-        if isinstance(key, ast.Constant) and key.value == "streamer_source_priority"
-    ]
-    priority_shadowed = any(
-        _may_set_dict_key(key, value, "streamer_source_priority")
-        for key, value in list(zip(config.keys, config.values))[
-            priority_entries[-1] + 1 if priority_entries else 0 :
-        ]
+    source_priority = _resolve_value(
+        tree, _dict_value(config, "streamer_source_priority")
     )
-    source_priority = (
-        _resolve_value(tree, config.values[priority_entries[-1]])
-        if priority_entries and not priority_shadowed
-        else None
-    )
-    source_additions = tuple(
-        member
-        for member, kept_from in CONFIG_STREAMER_SOURCE_ADDITIONS
-        if version < kept_from
-    )
-    if (
-        version >= 7
-        and isinstance(source_priority, (ast.List, ast.Tuple))
-        and not any(
-            isinstance(item, ast.Attribute)
-            and f"StreamerSource.{item.attr}" in dict(CONFIG_STREAMER_SOURCE_ADDITIONS)
-            for item in source_priority.elts
-        )
-    ):
-        # No StreamerSource in it (such as []): the list means the default
-        # order with every source, which adding only some would change.
-        source_additions = ()
-    if isinstance(source_priority, (ast.List, ast.Tuple)) and source_additions:
+    if isinstance(source_priority, (ast.List, ast.Tuple)):
         missing = _enum_list_additions(
             source,
             tree,
             source_priority,
-            source_additions,
+            CONFIG_STREAMER_SOURCE_ADDITIONS,
             "StreamerSource",
             "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
             required_imports,
@@ -1026,26 +968,6 @@ def migrate_config_source(source, source_name="config.py"):
             edits.extend(
                 _closing_line_insertion(source, line_offsets, source_priority, missing)
             )
-    elif source_additions and (
-        # An expression, such as tuple([...]), or a ** mapping that may set
-        # it: the migration can't tell which sources it lists.
-        (
-            source_priority is not None
-            and not isinstance(source_priority, (ast.List, ast.Tuple))
-            and not (
-                isinstance(source_priority, ast.Constant)
-                and source_priority.value is None
-            )
-        )
-        or priority_shadowed
-    ):
-        logger.warning(
-            f"{source_name} sets MINER_CONFIG['streamer_source_priority'] in a "
-            "way the migration can't read, so it did not add "
-            f"{', '.join(source_additions)} to it. A source the list leaves "
-            "out is off: add the ones you want to mine there.",
-            extra={"emoji": ":warning:"},
-        )
 
     mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if isinstance(mine_config, ast.Dict):

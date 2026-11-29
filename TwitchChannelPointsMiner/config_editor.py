@@ -22,7 +22,6 @@ from TwitchChannelPointsMiner.config_migration import (
     import_binding,
     module_header_end,
     rebound_names,
-    resolve_value,
 )
 from TwitchChannelPointsMiner.history import (
     DEFAULT_RETENTION_DAYS,
@@ -79,6 +78,10 @@ SOURCE_ENUM_BY_NAME = {
     "badges": "BADGES",
     "wildcard_categories": "WILDCARD_CATEGORIES",
 }
+# Sources the miner runs whatever the priority list says: it adds a source the
+# list leaves out back to the end, and has no other switch for these two. The
+# dashboard shows them on and keeps them in the list it writes.
+ALWAYS_ON_SOURCES = ("streamers", "categories")
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
 NOTIFICATION_SCHEMAS = {
     "telegram": {
@@ -377,8 +380,6 @@ def _base_web_config(config_path):
         for node in category_nodes.elts
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
-    # Only StreamerSource members count, as they do for the miner; a list
-    # with none of them is the default order.
     miner_node = _assignment(tree, "MINER_CONFIG")
     priority_node = _dict_item(miner_node, "streamer_source_priority")
     # The checks a save makes: when they refuse, the switches may not show
@@ -393,21 +394,22 @@ def _base_web_config(config_path):
         sources_editable = True
     except ConfigEditError:
         sources_editable = False
-    # A top-level name is read the way the config migration reads it.
-    source_priority = _listed_source_members(
-        resolve_value(tree, priority_node)
-    ) or list(SOURCE_ENUM_BY_NAME.values())
+    # A missing, None or empty list is the default order. Any other list is
+    # read as the miner reads it, so one with no StreamerSource in it leaves
+    # Followers out.
+    if isinstance(priority_node, (ast.List, ast.Tuple)) and priority_node.elts:
+        source_priority = _listed_source_members(priority_node)
+    else:
+        source_priority = list(SOURCE_ENUM_BY_NAME.values())
     sources = {
-        "streamers": "STREAMERS" in source_priority,
+        # ALWAYS_ON_SOURCES: the miner runs them whatever the list says.
+        "streamers": True,
         "followers": "FOLLOWERS" in source_priority
         and bool(mine.get("followers", False)),
-        # Not tied to the category list: saving writes only the priority,
-        # so an empty list must not switch the source off.
-        "categories": "CATEGORIES" in source_priority,
-        "badges": "BADGES" in source_priority
-        and bool(mine.get("auto_mine_badge_drops", False)),
-        "wildcard_categories": "WILDCARD_CATEGORIES" in source_priority
-        and bool(mine.get("wildcard_categories", False)),
+        "categories": True,
+        # The miner runs these on their own setting, listed or not.
+        "badges": bool(mine.get("auto_mine_badge_drops", False)),
+        "wildcard_categories": bool(mine.get("wildcard_categories", False)),
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
     source_order = []
@@ -465,6 +467,7 @@ def _base_web_config(config_path):
         "sources": sources,
         "source_order": source_order,
         "sources_editable": sources_editable,
+        "always_on_sources": list(ALWAYS_ON_SOURCES),
         "category_drops_override_streamers": mine.get(
             "category_drops_override_streamers", False
         )
@@ -2617,6 +2620,24 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             or any(not isinstance(value, bool) for value in values.values())
         ):
             raise ConfigEditError("Invalid stream source controls.")
+        turned_off = [name for name in ALWAYS_ON_SOURCES if values.get(name) is False]
+        if turned_off and not migrating:
+            raise ConfigEditError(
+                "The Explicit streamers and Categories sources can't be turned "
+                "off. To stop mining them, empty STREAMERS or "
+                "MINE_CONFIG['categories'] in config.py."
+            )
+        for name in turned_off:
+            # The miner has always run them anyway, so the switch did nothing.
+            logger.warning(
+                "web-config.json turned the %s stream source off, but the miner "
+                "can't turn it off and still mines it. To stop mining it, empty "
+                "%s in config.py.",
+                name,
+                "STREAMERS" if name == "streamers" else "MINE_CONFIG['categories']",
+            )
+        # Kept in the list the save writes, where the miner would put them back.
+        values = {**values, **{name: True for name in ALWAYS_ON_SOURCES}}
         order = payload.get("order")
         if order is not None and (
             not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
@@ -2682,23 +2703,6 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 elif not enabled:
                     # Every copy: a repeated member would keep the source on.
                     priority = [item for item in priority if item != member]
-        if not priority and not migrating:
-            # An empty list means the default order to the miner and the
-            # dashboard, which turns every source back on.
-            raise ConfigEditError("Turn on at least one stream source.")
-        if not priority:
-            # Refusing would stop the miner from starting, and [] would turn
-            # every source on. Wildcard categories alone, with their own
-            # switch off, mine nothing, and the dashboard shows every source
-            # off.
-            priority = ["WILDCARD_CATEGORIES"]
-            values = {**values, "wildcard_categories": False}
-            logger.warning(
-                "web-config.json turned every stream source off, so "
-                "MINER_CONFIG['streamer_source_priority'] now lists only "
-                "StreamerSource.WILDCARD_CATEGORIES, with wildcard_categories "
-                "off: the miner mines nothing until a source is turned on."
-            )
         if not (stored_empty and priority == default_priority):
             # An empty list the save leaves in the default order stays [].
             _ensure_config_import(
