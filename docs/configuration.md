@@ -56,8 +56,9 @@ the list leaves out to the end, in the default order above. Then:
   off watch streaks for followed channels that aren't in `STREAMERS`. The
   channels are still mined, after the listed sources. Saving the
   dashboard's sources with Followed channels still on keeps it out of the
-  list, so the save refuses an order that puts a source the list doesn't
-  name before Followed channels.
+  list: the save writes the sources dragged above Followed channels and
+  lets the miner add the rest. It refuses an order with Followed channels
+  first, or with the sources below them out of the default order.
 
 Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
 tracks giving every source its own on/off setting.
