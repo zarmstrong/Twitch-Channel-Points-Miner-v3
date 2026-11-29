@@ -595,6 +595,22 @@ test('a missing tag is created only after the release explains it', async () => 
   assert.equal(isComplete(await state(repository), C2), false);
 });
 
+test('a tag GitHub creates from the release target is moved to the commit being published', async () => {
+  const repository = fakeRepository();
+  await publish(repository, C1);
+  // The tag went missing, and GitHub re-creates it from the target, which
+  // is master's head (C3), when the release is updated.
+  repository.tag = null;
+  const { updateRelease } = repository.github.rest.repos;
+  repository.github.rest.repos.updateRelease = async (input) => {
+    await updateRelease(input);
+    if (!repository.tag) repository.tag = C3;
+  };
+  assert.equal((await run(beginPublishing, repository, C2)).ok, true);
+  assert.equal(repository.tag, C2);
+  assert.equal((await run(assertPublishing, repository, C2)).ok, true);
+});
+
 test('a draft whose publishing fails keeps the note and is published by the next attempt', async () => {
   const draft = { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] };
   const repository = fakeRepository({ release: draft });

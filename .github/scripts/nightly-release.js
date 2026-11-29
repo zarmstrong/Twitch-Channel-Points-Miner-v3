@@ -212,15 +212,23 @@ async function currentOutOfDateReason(github, owner, repo, state, sha, run) {
 // workflow changed on master after it; the branch itself never differs.
 const RELEASE_TARGET = { tag_name: NIGHTLY_TAG, target_commitish: PUBLISH_BRANCH };
 
-// Creates the nightly tag at `sha`. Another run creating it first is fine:
-// the checks that follow read where it is.
-async function createTag(github, owner, repo, sha) {
+// Creates the nightly tag at `sha`. When it exists by then, another run
+// creating it first is fine (the checks that follow read where it is),
+// unless `move` is set: this run has recorded itself in the release, and
+// the tag can only have come from GitHub creating it from the release's
+// target, master, so it is moved to `sha`.
+async function createTag(github, owner, repo, sha, { move = false } = {}) {
   try {
     await github.rest.git.createRef({ owner, repo, ref: `refs/tags/${NIGHTLY_TAG}`, sha });
   } catch (error) {
     // 422 is also how the API answers a request it rejects for another
     // reason, so the tag must really be there now.
-    if (error.status !== 422 || !(await tagCommit(github, owner, repo, NIGHTLY_TAG))) throw error;
+    if (error.status !== 422) throw error;
+    const current = await tagCommit(github, owner, repo, NIGHTLY_TAG);
+    if (!current) throw error;
+    if (move && current !== sha) {
+      await github.rest.git.updateRef({ owner, repo, ref: `tags/${NIGHTLY_TAG}`, sha, force: true });
+    }
   }
 }
 
@@ -263,7 +271,8 @@ async function beginPublishing({ github, context, core, sha }) {
         prerelease: true, make_latest: 'false',
       };
       await github.rest.repos.updateRelease({ ...update, body });
-      if (!state.tag) await createTag(github, owner, repo, sha);
+      // GitHub may create a missing tag from the target with this update.
+      if (!state.tag) await createTag(github, owner, repo, sha, { move: true });
       if (state.release.draft) await github.rest.repos.updateRelease({ ...update, draft: false });
       break;
     }
