@@ -8,6 +8,7 @@ import errno
 import logging
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1191,3 +1192,74 @@ def test_the_watcher_isnt_misled_by_another_load_of_the_config(tmp_path, monkeyp
     runner._watch_config(config, miner, initial, 1)
 
     assert added == ["one", "two"]
+
+
+@pytest.mark.parametrize(
+    "body, binds_first",
+    [
+        # The class reads its own binding, made first: the module's use above
+        # still needs the import.
+        ("    logging = SimpleNamespace(INFO=47)\n    INFO = logging.INFO\n", True),
+        # The assignment reads logging before it binds it.
+        ("    logging = SimpleNamespace(INFO=logging.INFO)\n", False),
+    ],
+    ids=["binds-first", "reads-in-its-own-binding"],
+)
+def test_load_config_orders_a_class_body_reads_and_bindings(
+    tmp_path, body, binds_first
+):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "from types import SimpleNamespace\nLEVEL = logging.INFO\n"
+        f"class Levels:\n{body}import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    if binds_first:
+        assert _load_config(config).Levels.INFO == 47
+        assert config.read_text(encoding="utf-8").startswith("import logging\n")
+    else:
+        with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+            _load_config(config)
+        assert config.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameters are 3.12+")
+def test_load_config_doesnt_repair_a_bound_a_class_binds_itself(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "from types import SimpleNamespace\n"
+        "class Levels:\n    def f[T: logging.INFO]():\n        pass\n"
+        "    LEVEL = f.__type_params__[0].__bound__\n"
+        "    logging = SimpleNamespace(INFO=47)\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+
+def test_load_config_migrates_and_reads_under_the_config_lock(tmp_path, monkeypatch):
+    # Another loader's migration mustn't see a repair's write in progress.
+    config = _config(tmp_path, f"CONFIG_VERSION = {CONFIG_VERSION}\n{_TAIL}")
+    held = []
+    migrate_config = runner.migrate_config
+
+    def try_lock():
+        acquired = runner.CONFIG_FILE_MUTEX.acquire(blocking=False)
+        held.append(not acquired)
+        if acquired:
+            runner.CONFIG_FILE_MUTEX.release()
+
+    def check_lock(path):
+        other = threading.Thread(target=try_lock)
+        other.start()
+        other.join(timeout=10)
+        return migrate_config(path)
+
+    monkeypatch.setattr(runner, "migrate_config", check_lock)
+
+    _load_config(config)
+
+    assert held == [True]

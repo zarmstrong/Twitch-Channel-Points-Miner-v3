@@ -40,6 +40,14 @@ logger = logging.getLogger(__name__)
 
 
 def _load_config(path, attempts=3):
+    # The dashboard writes config.py under this lock, and so does a repair
+    # below: migrate and read it under it too, so neither a migration nor
+    # this read sees a write in progress.
+    with CONFIG_FILE_MUTEX:
+        return _load_config_locked(path, attempts)
+
+
+def _load_config_locked(path, attempts):
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:
@@ -121,7 +129,7 @@ def _load_config(path, attempts=3):
                 # Release what the discarded run holds before the newer runs.
                 del module
                 gc.collect()
-                return _load_config(path, attempts - 1)
+                return _load_config_locked(path, attempts - 1)
             raise RuntimeError(
                 f"{path} kept changing while it loaded. Start again once it is "
                 "saved."
