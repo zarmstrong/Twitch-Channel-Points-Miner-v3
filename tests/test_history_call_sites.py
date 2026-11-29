@@ -227,6 +227,190 @@ def pubsub_streamer(monkeypatch):
     return streamer
 
 
+def test_a_drop_progress_message_names_the_channel_credited(journal, pubsub_streamer):
+    # user-drop-events are the account's: the channel is in the data.
+    for channel_id, drop_id in (("1001", "drop-1"), ("9999", "drop-2")):
+        WebSocketsPool.on_message(
+            _websocket([pubsub_streamer]),
+            _pubsub(
+                "user-drop-events",
+                "42",
+                {
+                    "type": "drop-progress",
+                    "data": {
+                        "drop_id": drop_id,
+                        "channel_id": channel_id,
+                        "current_progress_min": 5,
+                        "required_progress_min": 60,
+                    },
+                },
+            ),
+        )
+    assert journal.drop_channel("drop-1") == "alice"
+    # A channel the miner doesn't have.
+    assert journal.drop_channel("drop-2") is None
+
+
+def _drop_progress(ws, channel_id, drop_id="drop-1", minutes=5):
+    WebSocketsPool.on_message(
+        ws,
+        _pubsub(
+            "user-drop-events",
+            "42",
+            {
+                "type": "drop-progress",
+                "data": {
+                    "drop_id": drop_id,
+                    "channel_id": channel_id,
+                    "current_progress_min": minutes,
+                    "required_progress_min": 60,
+                },
+            },
+        ),
+    )
+
+
+def test_drop_progress_on_a_channel_the_miner_lacks_forgets_its_own(
+    journal, pubsub_streamer
+):
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    assert journal.drop_channel("drop-1") == "alice"
+    # Twitch now counts the drop on a channel the miner doesn't have.
+    _drop_progress(ws, "9999", minutes=6)
+    assert journal.drop_channel("drop-1") is None
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
+def test_drop_progress_during_a_reload_keeps_the_miners_channel(
+    journal, pubsub_streamer
+):
+    # The reload holding the lock may be adding the channel: nothing is
+    # forgotten, and the PubSub thread doesn't wait for the reload.
+    lock = threading.RLock()
+    ws = _websocket([pubsub_streamer])
+    ws.parent_pool = SimpleNamespace(reload_lock=lock)
+    _drop_progress(ws, "1001")
+    held = threading.Event()
+    release = threading.Event()
+
+    def reload():
+        with lock:
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=reload, daemon=True)
+    thread.start()
+    assert held.wait(5)
+    try:
+        _drop_progress(ws, "9999", minutes=6)
+        assert journal.drop_channel("drop-1") == "alice"
+    finally:
+        release.set()
+        thread.join(5)
+    # Once the reload is done, the next message decides.
+    _drop_progress(ws, "9999", minutes=7)
+    assert journal.drop_channel("drop-1") is None
+
+
+def test_drop_progress_rereads_the_streamers_under_the_reload_lock(
+    journal, pubsub_streamer
+):
+    # The channel is added while the message waits for the lock: it is the
+    # miner's after all, so its note stays.
+    streamers = [pubsub_streamer]
+    ws = _websocket(streamers)
+    _drop_progress(ws, "1001")
+
+    class AddingLock(object):
+        def acquire(self, blocking=True):
+            streamers.append(SimpleNamespace(username="bob", channel_id="9999"))
+            return True
+
+        def release(self):
+            pass
+
+    ws.parent_pool = SimpleNamespace(reload_lock=AddingLock())
+    _drop_progress(ws, "9999", minutes=6)
+    assert journal.drop_channel("drop-1") == "bob"
+
+
+def test_drop_progress_on_a_channel_the_miner_lacks_keeps_a_session_login(
+    journal, pubsub_streamer
+):
+    ws = _websocket([pubsub_streamer])
+    # A drop session named a channel the miner doesn't have.
+    journal.note_drop_channel("elsewhere", "drop-1")
+    _drop_progress(ws, "9999")
+    assert journal.drop_channel("drop-1") == "elsewhere"
+
+
+def test_an_unwritten_claim_loses_a_channel_that_stopped_earning_it(
+    journal, pubsub_streamer, monkeypatch
+):
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    real_append = journal.append
+    monkeypatch.setattr(journal, "append", lambda kind, **fields: False)
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    monkeypatch.setattr(journal, "append", real_append)
+    _drop_progress(ws, "9999", minutes=6)
+    # Forgotten as the drop's channel, so not written with it either.
+    assert journal.drop_channel("drop-1") is None
+    journal.retry_unwritten_claims()
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
+def test_an_unwritten_claim_loses_a_tracked_channel_after_its_note_is_forgotten(
+    journal, pubsub_streamer, monkeypatch
+):
+    from TwitchChannelPointsMiner.history import journal as journal_module
+
+    ws = _websocket([pubsub_streamer])
+    _drop_progress(ws, "1001")
+    real_append = journal.append
+    monkeypatch.setattr(journal, "append", lambda kind, **fields: False)
+    journal.record_drop("drop-1", "instance-1|drop-1", game="Game A")
+    monkeypatch.setattr(journal, "append", real_append)
+    for index in range(journal_module.DROP_CHANNELS_KEPT):
+        journal.note_drop_channel("someone", f"other-{index}")
+    assert journal.drop_channel("drop-1") is None
+    _drop_progress(ws, "9999", minutes=6)
+    journal.retry_unwritten_claims()
+    (record,) = written(journal, "drop")
+    assert record["streamer"] is None
+
+
+def test_drop_progress_for_two_drops_at_one_time_names_both_channels(
+    journal, pubsub_streamer
+):
+    # The coarse duplicate filter drops a second message of the same type,
+    # topic and time, even for another drop.
+    ws = _websocket([pubsub_streamer])
+    for drop_id in ("drop-1", "drop-2"):
+        WebSocketsPool.on_message(
+            ws,
+            _pubsub(
+                "user-drop-events",
+                "42",
+                {
+                    "type": "drop-progress",
+                    "data": {
+                        "drop_id": drop_id,
+                        "channel_id": "1001",
+                        "current_progress_min": 5,
+                        "required_progress_min": 60,
+                    },
+                },
+            ),
+        )
+    assert journal.drop_channel("drop-1") == "alice"
+    assert journal.drop_channel("drop-2") == "alice"
+
+
 def test_points_earned_is_journalled(journal, pubsub_streamer):
     _on_message(
         pubsub_streamer, "community-points-user-v1", "points-earned", POINTS_EARNED
