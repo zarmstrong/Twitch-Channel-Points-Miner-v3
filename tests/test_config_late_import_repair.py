@@ -479,51 +479,79 @@ def test_load_config_repeats_a_dotted_import(tmp_path):
 
 def _bind_mounted(monkeypatch, fail_restore):
     # Docker rejects replacing a bind-mounted file; the in-place write then
-    # fails part way, for example when the disk fills up.
+    # fails part way, for example when the disk fills up. It overwrites the
+    # file's first bytes and leaves the rest, as a real partial write does.
     def busy(source, target):
         raise OSError(errno.EBUSY, "Device or resource busy")
 
     write_in_place = config_migration._write_in_place
     calls = []
 
-    def partial_write(path, text):
-        calls.append(text)
+    def partial_write(path, data):
+        calls.append(data)
         if len(calls) == 1 or fail_restore:
-            path.write_text(text[:20], encoding="utf-8")
+            with path.open("r+b") as handle:
+                handle.write(data[:13])
             raise OSError(errno.ENOSPC, "No space left on device")
-        write_in_place(path, text)
+        write_in_place(path, data)
 
     monkeypatch.setattr(config_migration.os, "replace", busy)
     monkeypatch.setattr(config_migration, "_write_in_place", partial_write)
 
 
+# The second one's first 13 bytes end inside a UTF-8 character once the
+# repair's import line is written over them.
+_ORIGINALS = [
+    EARLIER_LATE_IMPORT_OUTPUT,
+    "# User: café 🦊\n" + EARLIER_LATE_IMPORT_OUTPUT,
+]
+
+
+@pytest.mark.parametrize("original", _ORIGINALS)
 def test_write_config_puts_the_old_text_back_when_an_in_place_write_fails(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, original
 ):
-    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    config = _config(tmp_path, original)
     _bind_mounted(monkeypatch, fail_restore=False)
 
     with pytest.raises(OSError):
         config_migration.write_config(
-            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", _backup(tmp_path)
+            config, original, "import logging\n" + original, _backup(tmp_path)
         )
 
-    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    assert config.read_text(encoding="utf-8") == original
     assert not _backup(tmp_path).exists()
 
 
+@pytest.mark.parametrize("original", _ORIGINALS)
 def test_write_config_keeps_the_backup_when_the_old_text_cant_be_put_back(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, original
+):
+    config = _config(tmp_path, original)
+    _bind_mounted(monkeypatch, fail_restore=True)
+
+    with pytest.raises(config_migration.ConfigDamagedError, match="partly written"):
+        config_migration.write_config(
+            config, original, "import logging\n" + original, _backup(tmp_path)
+        )
+
+    assert _backup(tmp_path).read_text(encoding="utf-8") == original
+
+
+def test_load_config_starts_from_the_repair_when_its_save_damages_the_file(
+    tmp_path, monkeypatch, caplog
 ):
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
     _bind_mounted(monkeypatch, fail_restore=True)
 
-    with pytest.raises(OSError):
-        config_migration.write_config(
-            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", _backup(tmp_path)
-        )
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
 
+    assert loaded.LOGGER.console_level == logging.INFO
     assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
+    [message] = _warnings(caplog)
+    assert "failed part way" in message
+    assert _backup(tmp_path).name in message
 
 
 def test_load_config_repairs_a_class_body_whose_method_captures_the_name(tmp_path):

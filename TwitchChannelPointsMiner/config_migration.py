@@ -158,6 +158,10 @@ class ConfigMigrationError(ValueError):
     pass
 
 
+class ConfigDamagedError(ConfigMigrationError):
+    """A failed in-place write left config.py partly written."""
+
+
 class ConfigChangedError(ConfigMigrationError):
     """config.py changed on disk while it was being saved."""
 
@@ -1115,18 +1119,16 @@ def reads_text(path, text):
         return False
 
 
-def _partly_written(path, new, old):
-    """Whether path holds a failed in-place write of new over old: the start
-    of new, followed by the rest of old or by nothing."""
-    text = path.read_text(encoding="utf-8")
-    written = len(os.path.commonprefix([text, new]))
-    return written > 0 and text[written:] in ("", old[written:]) and text != old
+def _partly_written(data, new, old):
+    """Whether data, a file's bytes, is a failed in-place write of new over
+    old: the start of new, followed by the rest of old or by nothing."""
+    written = len(os.path.commonprefix([data, new]))
+    return data != old and written > 0 and data[written:] in (b"", old[written:])
 
 
-def _write_in_place(path, text):
-    with path.open("r+", encoding="utf-8") as handle:
-        handle.seek(0)
-        handle.write(text)
+def _write_in_place(path, data):
+    with path.open("r+b") as handle:
+        handle.write(data)
         handle.truncate()
         handle.flush()
         os.fsync(handle.fileno())
@@ -1141,8 +1143,9 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
     the file is replaced only while it still reads exactly that, checked
     right before the replacement; otherwise ConfigChangedError is raised.
     Raises ConfigMigrationError for a refused backup and OSError when writing
-    fails. config.py is left as it was, unless an in-place write fails and
-    putting the old text back fails too: then the backup stays.
+    fails, leaving config.py as it was. When an in-place write fails and
+    putting the old bytes back fails too, it raises ConfigDamagedError and
+    keeps the backup.
     """
     path = Path(path)
     reuse_backup = False
@@ -1202,18 +1205,30 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
                 raise
             if expected is not None and not reads_text(path, expected):
                 raise ConfigChangedError(f"{path} changed while it was being saved")
+            before = path.read_bytes()
+            # What the text-mode temporary file above holds.
+            data = new_source.replace("\n", os.linesep).encode("utf-8")
             try:
-                _write_in_place(path, new_source)
-            except Exception:
-                # Part of new_source may be on disk already. Put the old text
-                # back, unless the file holds something else by now.
+                _write_in_place(path, data)
+            except Exception as write_error:
+                # Part of data may be on disk already. Put the old bytes back,
+                # unless the file holds something else by now.
                 try:
-                    if _partly_written(path, new_source, current_source):
-                        _write_in_place(path, current_source)
-                    elif not reads_text(path, current_source):
+                    after = path.read_bytes()
+                    restored = not _partly_written(after, data, before)
+                    if not restored:
+                        _write_in_place(path, before)
+                        restored = True
+                    elif after != before:
                         keep_backup = True
                 except Exception:
+                    restored = False
+                if not restored:
                     keep_backup = True
+                    kept = f"; its earlier text is in {backup}" if backup else ""
+                    raise ConfigDamagedError(
+                        f"{path} was left partly written ({write_error}){kept}"
+                    ) from write_error
                 raise
             temporary.unlink()
             temporary = None

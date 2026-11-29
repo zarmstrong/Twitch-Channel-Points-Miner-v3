@@ -24,6 +24,7 @@ from TwitchChannelPointsMiner.config_editor import (
 from TwitchChannelPointsMiner.config_migration import (
     CONFIG_VERSION,
     ConfigChangedError,
+    ConfigDamagedError,
     ConfigMigrationError,
     convert_runner,
     late_import_repair,
@@ -176,6 +177,15 @@ def _save_late_import_repair(path, original_source, source, moved):
     except ConfigChangedError:
         logger.warning(changed, loaded)
         return False
+    except ConfigDamagedError as error:
+        logger.warning(
+            "%s This start uses the repaired copy, but saving it failed part "
+            "way (%s). Fix or restore %s before starting again.",
+            loaded,
+            error,
+            path.name,
+        )
+        return True
     except (ConfigMigrationError, OSError, ValueError) as error:
         if not reads_text(path, original_source):
             logger.warning(changed, loaded)
