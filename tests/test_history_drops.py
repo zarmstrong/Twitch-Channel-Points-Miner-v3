@@ -1570,6 +1570,31 @@ def test_an_accepted_claim_is_reported_claimed_whatever_its_records_raise(
     assert "instance-1" in twitch.accepted_drop_claims
 
 
+def test_an_accepted_quest_claim_is_recorded_when_its_rows_raise(journal, monkeypatch):
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = claiming_twitch(monkeypatch)
+    stored = {
+        "id": "drop-1",
+        "_reward_group": {"id": "drop-1"},
+        "self": {"dropInstanceID": "instance-1"},
+    }
+    twitch.watch_reward_campaigns = {"c1": {"id": "c1", "timeBasedDrops": [stored]}}
+    monkeypatch.setattr(
+        Twitch, "_Twitch__note_accepted_reward_claim", lambda self, c, d: None
+    )
+
+    def boom(self, campaign, earned):
+        raise TypeError("boom")
+
+    monkeypatch.setattr(Twitch, "_Twitch__finish_earned_reward_rows", boom)
+    assert twitch.claim_drop(claimed_drop(), category_name_override="Game A") is True
+    assert stored["self"]["dropInstanceID"] is None
+    (record,) = written(journal, "drop")
+    assert record["drop_id"] == "drop-1"
+    assert record["quest"] is True
+
+
 def test_an_accepted_claims_rewards_are_read_once(journal, monkeypatch):
     from TwitchChannelPointsMiner.classes.Twitch import Twitch
 

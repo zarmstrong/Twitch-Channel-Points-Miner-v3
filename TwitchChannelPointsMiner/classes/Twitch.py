@@ -12634,9 +12634,17 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.
+            # Outside those locks, which a row is saved under.  The claim is
+            # accepted whatever the Drops data does: its caller still
+            # records and reports it.
             for campaign in claimed_in:
-                self.__finish_earned_reward_rows(campaign, {})
+                try:
+                    self.__finish_earned_reward_rows(campaign, {})
+                except Exception:
+                    logger.debug(
+                        "Unable to update a quest's rows in the Drops data",
+                        exc_info=True,
+                    )
         self.__forget_inventory_minutes(drop)
 
     def __note_accepted_reward_claim(self, campaign, drop):
