@@ -6,6 +6,7 @@ import argparse
 import dis
 import gc
 import hashlib
+import inspect
 import logging
 import math
 import os
@@ -69,6 +70,7 @@ def _load_config(path, attempts=3):
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
     moved = []
+    class_scopes = {}
     while True:
         if moved:
             # Free the failed run's module and frames first (its functions
@@ -87,12 +89,21 @@ def _load_config(path, attempts=3):
             name = getattr(error, "name", None)
             # UnboundLocalError and an unset free variable come from a
             # function's own binding, which a module import can't supply.
-            global_name = (
-                type(error) is NameError and name and _reads_a_global(traceback, name)
+            lookup = (
+                _global_lookup(traceback, name)
+                if type(error) is NameError and name and name not in moved
+                else None
             )
+            if lookup is not None:
+                class_scopes[name] = lookup or None
             repaired = (
-                late_import_repair(original_source, [*moved, name], path.name)
-                if global_name and name not in moved
+                late_import_repair(
+                    original_source,
+                    [*moved, name],
+                    path.name,
+                    {key: value for key, value in class_scopes.items() if value},
+                )
+                if lookup is not None
                 else None
             )
             if repaired is None:
@@ -135,14 +146,31 @@ def _load_config(path, attempts=3):
 _GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
 
 
-def _reads_a_global(traceback, name):
-    """Whether the NameError at traceback came from a module-level lookup,
-    rather than an enclosing function's variable that isn't set yet."""
+def _global_lookup(traceback, name):
+    """How the NameError at traceback looked its name up in the module.
+
+    Returns None when it wasn't a module-level lookup but an enclosing
+    function's variable that isn't set yet. Otherwise returns (class name,
+    first line) when it ran in a class body, which looks in its own namespace
+    first, or False.
+    """
     code = traceback.tb_frame.f_code
+    opname = None
     for instruction in dis.get_instructions(code):
         if instruction.offset == traceback.tb_lasti:
-            return instruction.opname in _GLOBAL_LOADS
-    return name not in code.co_freevars
+            opname = instruction.opname
+            break
+    if opname is None:
+        if name in code.co_freevars:
+            return None
+    elif opname not in _GLOBAL_LOADS:
+        return None
+    class_body = (
+        opname != "LOAD_GLOBAL"
+        and not code.co_flags & inspect.CO_OPTIMIZED
+        and code.co_name != "<module>"
+    )
+    return (code.co_name, code.co_firstlineno) if class_body else False
 
 
 def _exec_config(path, source):
@@ -265,7 +293,8 @@ def _streamer_settings_snapshot(streamer):
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
-    digest = _config_digest(path)
+    # What the initial load ran: an edit saved since then is still new.
+    digest = _LOADED_DIGESTS.pop(str(path), None) or _config_digest(path)
     known_streamers = {
         _streamer_username(streamer) for streamer in initial_config.STREAMERS
     }

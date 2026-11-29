@@ -885,3 +885,77 @@ def test_the_watcher_doesnt_run_again_an_edit_it_loaded_during_a_repair(
     # Startup, the broken file's failed and repaired runs, then the edit once.
     assert runs.read_text(encoding="utf-8").count("run") == 4
     assert config.read_text(encoding="utf-8") == edited
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "def never_called():\n    class Unrelated:\n        logging = None\n",
+        "class Unrelated:\n    logging = None\n",
+        # A class whose own comprehension reads the module's name: it doesn't
+        # look in the class namespace.
+        "class Levels:\n    LEVELS = [logging.INFO for _ in (1,)]\n"
+        "    logging = None\n",
+    ],
+)
+def test_load_config_repairs_despite_a_class_that_binds_the_name_elsewhere(
+    tmp_path, unrelated
+):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n{unrelated}"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert _load_config(config).LEVEL == logging.INFO
+    assert config.read_text(encoding="utf-8") == "import logging\n" + source
+
+
+def test_load_config_checks_only_the_class_whose_lookup_failed(tmp_path):
+    # Two classes named alike: the decorated one fails, the other binds
+    # logging itself but never reads it.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "def keep(cls):\n    return cls\n"
+        "class Levels:\n    logging = None\n"
+        "@keep\nclass Levels:\n    LEVEL = logging.INFO\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert _load_config(config).Levels.LEVEL == logging.INFO
+
+
+def test_the_watcher_loads_an_edit_saved_between_startup_and_its_start(
+    tmp_path, monkeypatch
+):
+    broken = f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n"
+    broken += f"import logging\n{_TAIL}"
+    config = _config(tmp_path, broken)
+    initial = _load_config(config)
+    # The user adds a streamer after startup saved the repair, before the
+    # watcher thread takes its first look at the file.
+    config.write_text(
+        ("import logging\n" + broken).replace("STREAMERS = []", 'STREAMERS = ["two"]'),
+        encoding="utf-8",
+    )
+    added = []
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=added.extend,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: None,
+    )
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 3:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    assert added == ["two"]
