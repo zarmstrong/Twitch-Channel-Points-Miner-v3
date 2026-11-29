@@ -1102,7 +1102,7 @@ def test_requested_restart_waits_for_drop_claims_before_the_journal_ends(
 
     class FakeMiner:
         def __init__(self, **_kwargs):
-            self.queue_listener = SimpleNamespace(stop=lambda: None)
+            self.queue_listener = SimpleNamespace(stop=lambda: calls.append("listener"))
             self.twitch = SimpleNamespace(
                 restart_requested=threading.Event(),
                 join_drop_claim_workers=lambda timeout: calls.append(
@@ -1130,7 +1130,15 @@ def test_requested_restart_waits_for_drop_claims_before_the_journal_ends(
     runner.run_config(config, tmp_path / "config.py")
 
     # One still running (it never finished) doesn't hold the restart up.
-    assert calls == [("claims", 60), ("stop", 120), "journal", "restart"]
+    # The log listener stops after them: what a claim finished meanwhile
+    # notifies, and what stopping logged, is sent before the exec.
+    assert calls == [
+        ("claims", 60),
+        ("stop", 120),
+        "journal",
+        "listener",
+        "restart",
+    ]
 
 
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(

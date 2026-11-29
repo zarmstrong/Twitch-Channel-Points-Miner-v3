@@ -304,12 +304,16 @@ def run_config(config, path, on_miner_ready=None):
     )
     watcher.start()
     miner.mine(config.STREAMERS, **config.MINE_CONFIG)
+    restarting = miner.twitch.restart_requested.is_set()
+    if restarting:
+        # While the log listener still runs: a claim finished meanwhile
+        # notifies, and problems stopping are logged.
+        _stop_drop_claims_before_restart(miner)
+        _stop_history_before_restart()
     # Flush queued notifications, such as the forced alert explaining why the
     # miner stopped or is restarting, before the process exits or is replaced.
     miner.queue_listener.stop()
-    if miner.twitch.restart_requested.is_set():
-        _stop_drop_claims_before_restart(miner)
-        _stop_history_before_restart()
+    if restarting:
         restart_process()
 
 
