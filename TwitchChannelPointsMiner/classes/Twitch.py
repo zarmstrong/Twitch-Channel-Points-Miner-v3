@@ -13004,7 +13004,9 @@ class Twitch(object):
         def journal_claim(already_claimed):
             # Before the Drops data entry, which can only be written later.
             # Never raises: on the retry paths it runs before the claim
-            # request, which must still be sent.
+            # request, which must still be sent.  Returns the drop's reward
+            # variants, for the Drops data entry ([] when unreadable).
+            variants = []
             try:
                 try:
                     variants = self.__drop_variant_entries_from_drop(drop)
@@ -13023,6 +13025,7 @@ class Twitch(object):
                 )
             except Exception:
                 logger.debug("Unable to journal a drop claim", exc_info=True)
+            return variants
 
         def has_unwritten_claim():
             try:
@@ -13151,17 +13154,27 @@ class Twitch(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                journal_claim(response.status == "DROP_INSTANCE_ALREADY_CLAIMED")
-                for variant in self.__drop_variant_entries_from_drop(drop):
-                    self.__save_drop_claim_analytics(
-                        drop,
-                        campaign=campaign,
-                        streamer_username=streamer_username,
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                        item_name_override=variant.get("name"),
-                        benefit_override=variant.get("benefit"),
-                        item_art_url_override=variant.get("item_art_url"),
+                variants = journal_claim(
+                    response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
+                )
+                # Twitch accepted the claim: the Drops data entry can't make
+                # this report it as failed.
+                try:
+                    for variant in variants:
+                        self.__save_drop_claim_analytics(
+                            drop,
+                            campaign=campaign,
+                            streamer_username=streamer_username,
+                            campaign_name_override=campaign_name_override,
+                            category_name_override=category_name_override,
+                            item_name_override=variant.get("name"),
+                            benefit_override=variant.get("benefit"),
+                            item_art_url_override=variant.get("item_art_url"),
+                        )
+                except Exception:
+                    logger.debug(
+                        "Unable to save a claimed drop to the Drops data",
+                        exc_info=True,
                     )
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")

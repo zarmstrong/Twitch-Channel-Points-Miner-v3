@@ -1547,6 +1547,53 @@ def test_a_journal_failure_does_not_stop_a_claim_retry(
     assert sent == ["instance-1"]
 
 
+@pytest.mark.parametrize("broken", ["rewards", "drops_data"])
+def test_an_accepted_claim_is_reported_claimed_whatever_its_records_raise(
+    journal, monkeypatch, broken
+):
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = claiming_twitch(monkeypatch)
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append(broken)
+        raise ValueError("boom")
+
+    if broken == "rewards":
+        monkeypatch.setattr(Twitch, "_Twitch__drop_variant_entries_from_drop", boom)
+    else:
+        monkeypatch.setattr(Twitch, "_Twitch__save_drop_claim_analytics", boom)
+    assert twitch.claim_drop(claimed_drop(), category_name_override="Game A") is True
+    assert calls
+    # Accepted: not retried as a failed claim.
+    assert "instance-1" in twitch.accepted_drop_claims
+
+
+def test_an_accepted_claims_rewards_are_read_once(journal, monkeypatch):
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = claiming_twitch(monkeypatch)
+    real = Twitch._Twitch__drop_variant_entries_from_drop
+    reads = []
+
+    def counting(self, drop):
+        reads.append(drop.id)
+        return real(self, drop)
+
+    monkeypatch.setattr(Twitch, "_Twitch__drop_variant_entries_from_drop", counting)
+    saved = []
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__save_drop_claim_analytics",
+        lambda self, drop, **kwargs: saved.append(kwargs["benefit_override"]),
+    )
+    assert twitch.claim_drop(claimed_drop(), category_name_override="Game A") is True
+    assert reads == ["drop-1"]
+    assert saved == ["Badge"]
+    assert written(journal, "drop")[0]["benefits"] == ["Badge"]
+
+
 def test_a_refused_or_unlinked_claim_is_not_journalled(journal, monkeypatch):
     from TwitchChannelPointsMiner.classes.Twitch import Twitch
 
