@@ -39,6 +39,16 @@ streamer_source_priority=[
 ```
 
 Move `StreamerSource.BADGES` to the front to prioritize earning badge Drops.
+
+A source left out of the list is off: the miner doesn't load `STREAMERS`
+when `StreamerSource.STREAMERS` is missing, skips the configured
+`categories` when `StreamerSource.CATEGORIES` is missing, and so on. A
+source that also has its own `MINE_CONFIG` switch (`followers`,
+`auto_mine_badge_drops`, `wildcard_categories`) runs only when that switch
+is on as well. A missing, `None` or empty list means the default order
+above, with every source on. The miner logs each source it skips at
+startup. The setting is read at startup, so restart the miner after
+changing it.
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
 category campaign before `Priority.ORDER` fills remaining slots with configured
@@ -57,7 +67,9 @@ are eligible at once.
 The web config dashboard's "Stream sources" list mirrors this setting: each
 row is a source with an on/off checkbox, and rows can be dragged into the
 order you want `streamer_source_priority` to end up in. Saving writes both
-the enabled sources and their order back to `config.py` in one step.
+the enabled sources and their order back to `config.py` in one step. At
+least one source must stay on, because an empty list means the default
+order.
 
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet
 objects. Keep credentials and integration tokens only in your private

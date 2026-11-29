@@ -635,7 +635,9 @@ def migrate_web_config(config_path):
                     }
                     raise ConfigEditError(messages[name])
                 _update_managed_web_config(
-                    config_path, {"action": action, "values": overrides[name]}
+                    config_path,
+                    {"action": action, "values": overrides[name]},
+                    migrating=True,
                 )
         notifications = overrides.get("notifications", {})
         if not isinstance(notifications, dict):
@@ -2444,7 +2446,7 @@ def update_managed_web_config(config_path, payload):
             return _update_managed_web_config(config_path, payload)
 
 
-def _update_managed_web_config(config_path, payload):
+def _update_managed_web_config(config_path, payload, migrating=False):
     if not isinstance(payload, dict):
         raise ConfigEditError("The configuration update must be a JSON object.")
     action = payload.get("action")
@@ -2640,6 +2642,11 @@ def _update_managed_web_config(config_path, payload):
                 elif not enabled:
                     # Every copy: a repeated member would keep the source on.
                     priority = [item for item in priority if item != member]
+        if not priority and not migrating:
+            # An empty list means the default order to the miner and the
+            # dashboard, which turns every source back on. A migration keeps
+            # writing it: refusing would stop the miner from starting.
+            raise ConfigEditError("Turn on at least one stream source.")
         if not (stored_empty and priority == default_priority):
             # An empty list the save leaves in the default order stays [].
             _ensure_config_import(

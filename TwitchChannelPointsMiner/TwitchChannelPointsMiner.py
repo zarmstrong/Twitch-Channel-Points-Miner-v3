@@ -111,6 +111,31 @@ def _normalize_streams_watched(streams_watched):
     return 2
 
 
+def _count(number, singular, plural=None):
+    return f"{number} {singular if number == 1 else plural or singular + 's'}"
+
+
+def _source_listed(configured_priority, source):
+    """Whether the configured streamer_source_priority leaves `source` on.
+
+    A source the configured list leaves out is off, the way the Config tab's
+    Stream sources switches save it. No list, or one with no StreamerSource
+    in it (such as []), means the default order, which has every source. The
+    normalized streamer_source_priority always contains every source, so it
+    cannot be used to detect a removal.
+    """
+    listed = [
+        item
+        for item in (
+            configured_priority
+            if isinstance(configured_priority, (list, tuple))
+            else ()
+        )
+        if isinstance(item, StreamerSource)
+    ]
+    return not listed or source in listed
+
+
 def _normalize_streamer_source_priority(source_priority):
     defaults = [
         StreamerSource.STREAMERS,
@@ -992,6 +1017,19 @@ class TwitchChannelPointsMiner:
                 # from the dashboard's Restart now): nothing has started yet,
                 # so return and let the runner replace the process.
                 return
+            (
+                streamers,
+                followers,
+                categories,
+                auto_mine_badge_drops,
+                wildcard_categories,
+            ) = self._apply_source_switches(
+                streamers,
+                followers,
+                categories,
+                auto_mine_badge_drops,
+                wildcard_categories,
+            )
             # Before the streamers load: checking them online already writes
             # History records.
             self.__start_history_journal()
@@ -3104,6 +3142,12 @@ class TwitchChannelPointsMiner:
         """Add explicitly configured streamers to a running miner."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
+        if not _source_listed(
+            getattr(self, "configured_source_priority", None),
+            StreamerSource.STREAMERS,
+        ):
+            # The source is off: STREAMERS changes have nothing to apply to.
+            return
         with self.config_reload_lock:
             self._add_streamers(streamers)
 
@@ -3111,6 +3155,13 @@ class TwitchChannelPointsMiner:
         """Remove explicit streamers from a running miner safely."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
+        if not _source_listed(
+            getattr(self, "configured_source_priority", None),
+            StreamerSource.STREAMERS,
+        ):
+            # Nothing was loaded from STREAMERS, so nothing leaves with it; a
+            # followed or discovered channel of the same name stays.
+            return
         requested = {str(username).lower().strip() for username in usernames}
         with self.config_reload_lock:
             retained = []
@@ -3151,16 +3202,59 @@ class TwitchChannelPointsMiner:
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
 
+    def _source_enabled(self, source):
+        return _source_listed(getattr(self, "configured_source_priority", None), source)
+
     def _followers_source_enabled(self):
-        # The Followed channels source is enabled when the option is not
-        # configured at all (the default order includes FOLLOWERS) or when the
-        # user's configured streamer_source_priority still lists it - matching
-        # the config editor's followers toggle. The normalized
-        # streamer_source_priority always contains every source, so it cannot
-        # be used to detect a removal.
-        if not self.configured_source_priority:
-            return True
-        return StreamerSource.FOLLOWERS in self.configured_source_priority
+        return self._source_enabled(StreamerSource.FOLLOWERS)
+
+    def _log_source_off(self, source, skipped):
+        logger.info(
+            f"Stream source {source.name} is off: it is not in "
+            f"streamer_source_priority, so {skipped} won't be mined",
+            extra={"emoji": ":no_entry_sign:"},
+        )
+
+    def _apply_source_switches(
+        self, streamers, followers, categories, auto_mine_badge_drops, wildcard
+    ):
+        """The startup inputs with each source that is switched off emptied.
+
+        Every source also needs its own MINE_CONFIG flag (followers,
+        auto_mine_badge_drops, wildcard_categories) where it has one; this
+        only turns off the sources streamer_source_priority leaves out.
+        """
+        if not self._source_enabled(StreamerSource.STREAMERS):
+            if streamers:
+                self._log_source_off(
+                    StreamerSource.STREAMERS,
+                    _count(len(streamers), "channel") + " in STREAMERS",
+                )
+            streamers = []
+        if not self._source_enabled(StreamerSource.FOLLOWERS):
+            if followers is True:
+                self._log_source_off(StreamerSource.FOLLOWERS, "followed channels")
+            followers = False
+        if not self._source_enabled(StreamerSource.CATEGORIES):
+            if categories:
+                self._log_source_off(
+                    StreamerSource.CATEGORIES,
+                    _count(
+                        len(categories), "configured category", "configured categories"
+                    ),
+                )
+            categories = []
+        if not self._source_enabled(StreamerSource.BADGES):
+            if auto_mine_badge_drops is True:
+                self._log_source_off(StreamerSource.BADGES, "badge campaigns")
+            auto_mine_badge_drops = False
+        if not self._source_enabled(StreamerSource.WILDCARD_CATEGORIES):
+            if wildcard is True:
+                self._log_source_off(
+                    StreamerSource.WILDCARD_CATEGORIES, "wildcard categories"
+                )
+            wildcard = False
+        return streamers, followers, categories, auto_mine_badge_drops, wildcard
 
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
@@ -3244,6 +3338,20 @@ class TwitchChannelPointsMiner:
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""
+        # Sources switched off at startup stay off: streamer_source_priority
+        # is a constructor setting, so a reload doesn't change it.
+        _, _, categories, _, wildcard_categories = self._apply_source_switches(
+            [],
+            False,
+            mine_config.get("categories", []),
+            False,
+            mine_config.get("wildcard_categories", False),
+        )
+        mine_config = {
+            **mine_config,
+            "categories": categories,
+            "wildcard_categories": wildcard_categories,
+        }
         with self.config_reload_lock:
             self.twitch.category_drops_override_streamers = (
                 mine_config.get("category_drops_override_streamers", False) is True
