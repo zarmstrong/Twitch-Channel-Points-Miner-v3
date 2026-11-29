@@ -13202,10 +13202,11 @@ class Twitch(object):
                 variants = journal_claim(
                     response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
                 )
-                # Twitch accepted the claim: the Drops data entry can't make
-                # this report it as failed.
-                try:
-                    for variant in variants:
+                # Twitch accepted the claim: the Drops data entries can't make
+                # this report it as failed, and one reward that fails to save
+                # doesn't stop the others.
+                for variant in variants:
+                    try:
                         self.__save_drop_claim_analytics(
                             drop,
                             campaign=campaign,
@@ -13216,11 +13217,11 @@ class Twitch(object):
                             benefit_override=variant.get("benefit"),
                             item_art_url_override=variant.get("item_art_url"),
                         )
-                except Exception:
-                    logger.debug(
-                        "Unable to save a claimed drop to the Drops data",
-                        exc_info=True,
-                    )
+                    except Exception:
+                        logger.debug(
+                            "Unable to save a claimed drop to the Drops data",
+                            exc_info=True,
+                        )
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
             return False
