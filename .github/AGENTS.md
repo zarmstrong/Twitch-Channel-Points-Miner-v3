@@ -33,11 +33,13 @@ Read the root [AGENTS.md](../AGENTS.md) first. Its release sections explain how 
 
 ## Release scripts
 
-- `scripts/release-linked-issues.js` closes issues a release ships. A release cycle runs from one full release to the next: a GitHub prerelease, such as a nightly build, doesn't end one and closes no issues.
+- `scripts/release-linked-issues.js` closes issues a release ships. A release cycle runs from one full release to the next. A full release is one that isn't a GitHub prerelease and has a plain `MAJOR.MINOR.PATCH` tag. Anything else, such as the nightly build, doesn't end a cycle and closes no issues, even if someone unticks its prerelease box.
 - `scripts/release-pull-links.js` relinks PR references in release notes.
 - `scripts/docker-latest-tag.js` decides whether a Docker publish moves `latest` and the Docker Hub description. Only the newest plain `MAJOR.MINOR.PATCH` tag does, so a prerelease or an older release published again leaves them alone. `deploy-docker.yml` checks it out from the workflow's commit, because an older release tag doesn't contain it.
 - `scripts/nightly-plan.js` decides whether a nightly run builds and whether it publishes.
 - `scripts/nightly-release.js` runs the publishing steps. The nightly release records, in a block at the top of its notes, which run has started publishing which commit; the last step removes it. Publishing jobs check that block, not only the plan, because "Re-run failed jobs" on an old run re-runs neither the plan nor the first step. Keep every step that publishes behind `assertPublishing`.
+  - A run never publishes a commit older than one already published or being published, or a commit that the latest full release contains but isn't the release commit, so `nightly` never ends up behind `latest`. The latest full release is GitHub's latest release when its tag is a plain `MAJOR.MINOR.PATCH`, and otherwise the newest published release with such a tag.
+  - A draft `nightly` release (left over, or turned back into a draft by hand) is published by the first step instead of being created again, which GitHub would refuse with `422 already_exists`. `getReleaseByTag` never returns drafts, so they are looked up in the release list. Drafts are only listed for a token that can write contents, so the plan job, which can only read, doesn't see them.
 - `scripts/nightly_version.py` computes the nightly version (`3.22.0+nightly.20261119.795629a`) and stamps it into the build's checkout. It is Python because the Windows and Docker builds both run it; its tests are in `tests/test_nightly_version.py`.
 
 Each JavaScript one has a `*.test.js` file using Node's built-in test runner:

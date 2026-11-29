@@ -8,6 +8,7 @@ const {
   beginPublishing,
   finishPublishing,
   isComplete,
+  latestReleaseTag,
   nightlyState,
   publishingCommit,
   releaseNotes,
@@ -26,15 +27,28 @@ function apiError(status) {
 
 // A repository whose tags and nightly release the functions really change,
 // so a test can run publishing steps one after another, as jobs would.
-function fakeRepository({ tag = null, release = null } = {}) {
-  const repository = { tag, release, calls: [] };
+// `latest` is the latest full release, as [tag, commit], or null; `others`
+// are the other releases listReleases reports, drafts included.
+function fakeRepository({ tag = null, release = null, latest = null, others = [] } = {}) {
+  const repository = { tag, release, latest, others, calls: [] };
   repository.github = {
+    paginate: async (method, params) => (await method(params)).data,
     rest: {
       repos: {
         getCommit: async ({ ref }) => {
+          if (repository.latest && ref === `tags/${repository.latest[0]}`) {
+            return { data: { sha: repository.latest[1] } };
+          }
           if (ref !== 'tags/nightly' || !repository.tag) throw apiError(422);
           return { data: { sha: repository.tag } };
         },
+        getLatestRelease: async () => {
+          if (!repository.latest) throw apiError(404);
+          return { data: { tag_name: repository.latest[0] } };
+        },
+        listReleases: async () => ({
+          data: structuredClone([repository.release, ...repository.others].filter(Boolean)),
+        }),
         compareCommitsWithBasehead: async ({ basehead }) => {
           const [base, head] = basehead.split('...');
           const from = HISTORY.indexOf(base);
@@ -43,12 +57,17 @@ function fakeRepository({ tag = null, release = null } = {}) {
           if (from < 0 || to < 0) return { data: { status: 'diverged' } };
           return { data: { status: from <= to ? 'ahead' : 'behind' } };
         },
+        // GitHub never returns a draft here.
         getReleaseByTag: async ({ tag: name }) => {
-          if (name !== 'nightly' || !repository.release) throw apiError(404);
+          if (name !== 'nightly' || !repository.release || repository.release.draft) {
+            throw apiError(404);
+          }
           return { data: structuredClone(repository.release) };
         },
         createRelease: async (input) => {
           repository.calls.push(['create', input]);
+          // Even a draft holds the tag name.
+          if (repository.release) throw apiError(422);
           repository.release = { id: 7, assets: [], ...input };
           // GitHub creates the tag with the release when it doesn't exist.
           if (!repository.tag) repository.tag = input.target_commitish;
@@ -57,6 +76,8 @@ function fakeRepository({ tag = null, release = null } = {}) {
           repository.calls.push(['update', input]);
           assert.equal(id, repository.release.id);
           Object.assign(repository.release, input);
+          // Publishing a draft creates its tag when it is missing.
+          if (input.draft === false && !repository.tag) repository.tag = input.target_commitish;
         },
       },
       git: {
@@ -333,9 +354,125 @@ test('API failures are not mistaken for a missing tag or release', async () => {
   const repository = fakeRepository();
   repository.github.rest.repos.getReleaseByTag = async () => { throw apiError(500); };
   await assert.rejects(state(repository), /HTTP 500/);
+  const unlisted = fakeRepository();
+  unlisted.github.rest.repos.listReleases = async () => { throw apiError(500); };
+  await assert.rejects(state(unlisted), /HTTP 500/);
   const other = fakeRepository();
   other.github.rest.repos.getCommit = async () => { throw apiError(503); };
   await assert.rejects(state(other), /HTTP 503/);
+});
+
+test('a draft nightly release left behind is published instead of created again', async () => {
+  // A draft is invisible to getReleaseByTag, yet creating another release
+  // with its tag fails with 422 already_exists.
+  const draft = { id: 9, tag_name: 'nightly', draft: true, prerelease: false, body: '', assets: [ZIP] };
+  const repository = fakeRepository({ release: draft });
+  const before = await state(repository);
+  assert.equal(before.release.id, 9);
+  // A draft offers no download, so nothing it holds is complete.
+  assert.equal(before.hasDownload, false);
+
+  await publish(repository, C2);
+  assert.deepEqual(repository.calls.filter(([kind]) => kind === 'create'), []);
+  const begin = repository.calls.find(([kind]) => kind === 'update')[1];
+  assert.deepEqual(
+    [begin.draft, begin.tag_name, begin.target_commitish, begin.prerelease, begin.make_latest],
+    [false, 'nightly', C2, true, 'false'],
+  );
+  assert.deepEqual([repository.release.id, repository.release.draft], [9, false]);
+  assert.equal(repository.tag, C2);
+  assert.equal(isComplete(await state(repository), C2), true);
+});
+
+test('the newest of several draft nightly releases is the one used', async () => {
+  const draft = (id) => ({ id, tag_name: 'nightly', draft: true, body: '', assets: [] });
+  const repository = fakeRepository({
+    release: draft(12),
+    others: [draft(4), { id: 20, tag_name: '3.22.0', draft: false, prerelease: false, assets: [] }],
+  });
+  assert.equal((await state(repository)).release.id, 12);
+});
+
+test('a release that exists although none was found is read again and updated', async () => {
+  // A retried create whose first attempt succeeded, or a draft this token
+  // can't list: GitHub answers 422 already_exists.
+  const repository = fakeRepository();
+  const hidden = { id: 7, tag_name: 'nightly', draft: true, body: '', assets: [] };
+  const { listReleases } = repository.github.rest.repos;
+  let listed = 0;
+  repository.github.rest.repos.listReleases = async (params) => {
+    listed += 1;
+    // Missing from the first listing only.
+    if (listed === 1) return { data: [] };
+    return listReleases(params);
+  };
+  repository.release = hidden;
+  const begin = await run(beginPublishing, repository, C2);
+  assert.deepEqual(begin, { ok: true, failures: [] });
+  assert.deepEqual(repository.calls.map(([kind]) => kind), ['create', 'update']);
+  assert.equal(publishingCommit(repository.release), C2);
+  assert.equal(repository.release.draft, false);
+});
+
+test('a create that keeps failing with 422 is not retried forever', async () => {
+  const repository = fakeRepository();
+  repository.github.rest.repos.createRelease = async (input) => {
+    repository.calls.push(['create', input]);
+    throw apiError(422);
+  };
+  await assert.rejects(run(beginPublishing, repository, C2), /HTTP 422/);
+  assert.equal(repository.calls.length, 2);
+});
+
+test('finishing publishes a release turned back into a draft meanwhile', async () => {
+  const repository = fakeRepository();
+  await run(beginPublishing, repository, C2);
+  upload(repository);
+  repository.release.draft = true;
+  assert.equal((await run(finishPublishing, repository, C2, DETAILS)).ok, true);
+  assert.equal(repository.release.draft, false);
+  assert.equal(isComplete(await state(repository), C2), true);
+});
+
+test('a run from before a release cannot publish a commit the release contains', async () => {
+  // Run 100 recorded C1 and its Docker job failed. Release 3.23.0 was then
+  // cut from C2, and the run was re-run.
+  const repository = fakeRepository();
+  await run(beginPublishing, repository, C1);
+  repository.latest = ['3.23.0', C2];
+  for (const step of [assertPublishing, beginPublishing]) {
+    const rerun = await run(step, repository, C1);
+    assert.equal(rerun.ok, false);
+    assert.match(rerun.failures[0], /release 3\.23\.0 \(2{40}\) already contains 1{40}/);
+  }
+  upload(repository);
+  assert.equal((await run(finishPublishing, repository, C1, DETAILS)).ok, false);
+  assert.equal(publishingCommit(repository.release), C1);
+
+  // The release commit itself, and anything newer, may still be published.
+  await publish(repository, C2, 200);
+  await publish(repository, C3, 300);
+  assert.equal(isComplete(await state(repository), C3), true);
+});
+
+test('the latest release is the newest plain version, not a release marked by hand', async () => {
+  // Someone unticked "prerelease" on the nightly release and it became latest.
+  const repository = fakeRepository({
+    latest: ['nightly', C3],
+    others: [
+      { id: 1, tag_name: '3.22.0', draft: false, prerelease: false, published_at: '2026-11-01T00:00:00Z' },
+      { id: 2, tag_name: '3.23.0', draft: false, prerelease: false, published_at: '2026-11-10T00:00:00Z' },
+      { id: 3, tag_name: '3.24.0-rc.1', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z' },
+      { id: 4, tag_name: '3.24.0', draft: true, prerelease: false, published_at: null },
+      { id: 5, tag_name: '9.0.0', draft: false, prerelease: true, published_at: '2026-11-21T00:00:00Z' },
+    ],
+  });
+  assert.equal(await latestReleaseTag(repository.github, 'o', 'r'), '3.23.0');
+  assert.equal(await latestReleaseTag(fakeRepository({ latest: ['3.25.0', C1] }).github, 'o', 'r'), '3.25.0');
+  assert.equal(await latestReleaseTag(fakeRepository().github, 'o', 'r'), null);
+  const broken = fakeRepository();
+  broken.github.rest.repos.getLatestRelease = async () => { throw apiError(502); };
+  await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
 });
 
 test('release notes link the commit, the changes and the downloads', () => {

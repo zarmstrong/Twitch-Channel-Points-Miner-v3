@@ -28,6 +28,8 @@ on:
       - .github/scripts/nightly-plan.js
       - .github/scripts/nightly-release.js
       - .github/scripts/nightly_version.py
+      # Required by nightly-release.js.
+      - .github/scripts/docker-latest-tag.js
 
 permissions:
   contents: read

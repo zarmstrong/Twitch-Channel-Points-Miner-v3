@@ -25,11 +25,13 @@ function publishingNote(sha) {
 // being built; by default it is on master.
 // `nightlyAssets` is what the published nightly release holds, or null when
 // there is no published nightly release; `nightlyBody` is its notes.
+// `listed` is what listReleases reports.
 function fakeGithub({
   tags = { '3.22.0': OLD }, latest = '3.22.0', runs = [{ status: 'completed', conclusion: 'success' }],
-  calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody = 'Notes.',
+  calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody = 'Notes.', listed = [],
 } = {}) {
   return {
+    paginate: async (method, params) => (await method(params)).data,
     rest: {
       repos: {
         getReleaseByTag: async ({ tag }) => {
@@ -51,6 +53,10 @@ function fakeGithub({
         getLatestRelease: async () => {
           if (!latest) throw notFound();
           return { data: { tag_name: latest } };
+        },
+        listReleases: async () => {
+          calls.push(['list']);
+          return { data: listed };
         },
       },
       actions: {
@@ -185,6 +191,53 @@ test('a build whose publishing did not finish is published again', async () => {
 test('an unfinished build is finished even when master is exactly the latest release', async () => {
   const github = fakeGithub({
     tags: { '3.22.0': SHA, nightly: OLD }, nightlyBody: publishingNote(OLD),
+  });
+  const { outputs } = await plan({ github });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+});
+
+test('a re-run from before a release never publishes a commit the release contains', async () => {
+  // The commit being built is older than 3.23.0, whose tag contains it.
+  const RELEASED = 'c'.repeat(40);
+  for (const force of [false, true]) {
+    const github = fakeGithub({
+      tags: { '3.23.0': RELEASED, nightly: OLD }, latest: '3.23.0', ahead: ['master', RELEASED],
+    });
+    const { outputs, messages } = await plan({ github, force });
+    assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+    assert.match(messages.at(-1)[1], /release 3\.23\.0 \(c{40}\) already contains a{40}/);
+  }
+  // Even when a build it began has not finished.
+  const unfinished = fakeGithub({
+    tags: { '3.23.0': RELEASED, nightly: OLD }, latest: '3.23.0', ahead: ['master', RELEASED],
+    nightlyBody: publishingNote(SHA),
+  });
+  const { outputs } = await plan({ github: unfinished });
+  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+});
+
+test('a commit newer than the latest release is published', async () => {
+  // 3.22.0's tag is on OLD, which this commit contains, not the other way round.
+  const { outputs } = await plan({ github: fakeGithub({ ahead: ['master'] }) });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+});
+
+test('a nightly release ticked as a full release is not taken for the latest release', async () => {
+  // Someone unticked "prerelease" on it, and GitHub reports it as latest.
+  const github = fakeGithub({
+    latest: 'nightly',
+    tags: { '3.22.0': OLD, nightly: OLD },
+    listed: [{ tag_name: '3.22.0', draft: false, prerelease: false, published_at: '2026-11-01T00:00:00Z' }],
+  });
+  const { outputs } = await plan({ github });
+  assert.deepEqual(outputs, { build: 'true', publish: 'true', release_tag: '3.22.0' });
+});
+
+test('a draft nightly release is never a complete build', async () => {
+  const github = fakeGithub({
+    tags: { '3.22.0': OLD, nightly: SHA },
+    nightlyAssets: null,
+    listed: [{ id: 3, tag_name: 'nightly', draft: true, body: 'Notes.', assets: [ZIP] }],
   });
   const { outputs } = await plan({ github });
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);

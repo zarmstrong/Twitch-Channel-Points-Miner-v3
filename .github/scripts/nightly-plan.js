@@ -4,22 +4,12 @@
 // the build is published (Docker's `nightly` tag and the rolling `nightly`
 // prerelease) or is only a dry run.
 
-const { isComplete, nightlyState, outOfDateReason, tagCommit } = require('./nightly-release');
+const {
+  isComplete, latestReleaseTag, nightlyState, outOfDateReason, tagCommit,
+} = require('./nightly-release');
 
 const PUBLISH_REF = 'refs/heads/master';
 const TESTS_WORKFLOW = 'tests.yml';
-
-// The tag of the latest full release, or null before the first one. GitHub
-// never reports a prerelease here, so the nightly release itself can't be it.
-async function latestReleaseTag(github, owner, repo) {
-  try {
-    const { data } = await github.rest.repos.getLatestRelease({ owner, repo });
-    return data.tag_name || null;
-  } catch (error) {
-    if (error.status === 404) return null;
-    throw error;
-  }
-}
 
 // How the push that put `sha` on master did in the Tests workflow: 'success',
 // another conclusion, the status of a run still going, or 'missing'.
@@ -59,8 +49,9 @@ async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) 
   if (!force && isComplete(state, sha)) {
     return { reason: `the last nightly build was already made from ${sha}` };
   }
-  // A re-run of an earlier night's run must not move nightly backwards.
-  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run);
+  // A re-run of an earlier night's run must not move nightly backwards, or
+  // behind the latest release.
+  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run, releaseTag);
   if (outOfDate) return { reason: outOfDate };
   // A run that started publishing and failed is finished first, whatever
   // the commit: its note would otherwise stay on the release.

@@ -10,6 +10,11 @@ function stableVersion(tag) {
   return match ? match.slice(1).map(BigInt) : null;
 }
 
+// True for a plain MAJOR.MINOR.PATCH tag, the only kind a stable release has.
+function isStableTag(tag) {
+  return stableVersion(tag) !== null;
+}
+
 function compareVersions(a, b) {
   for (let i = 0; i < 3; i += 1) {
     if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
@@ -61,5 +66,6 @@ async function decideLatestTag({ github, context, core, tag }) {
 module.exports = {
   decideLatestTag,
   isNewestStableTag,
+  isStableTag,
   newestStableTag,
 };
