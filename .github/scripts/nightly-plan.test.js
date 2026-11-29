@@ -29,8 +29,10 @@ function publishingNote(sha) {
 // releases listReleases reports.
 function fakeGithub({
   tags = { '3.22.0': OLD }, latest = '3.22.0', runs = [{ status: 'completed', conclusion: 'success' }],
-  calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody = 'Notes.', listed = [],
+  calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody, listed = [],
 } = {}) {
+  // By default, the finished notes of the build the tag is on.
+  const body = nightlyBody ?? `Notes.\n<!-- nightly-published: ${tags.nightly || OLD} 100 -->\n`;
   return {
     paginate: async (method, params) => (await method(params)).data,
     rest: {
@@ -38,7 +40,7 @@ function fakeGithub({
         getReleaseByTag: async ({ tag }) => {
           calls.push(['release', tag]);
           if (tag !== 'nightly' || !nightlyAssets) throw notFound();
-          return { data: { id: 1, tag_name: tag, body: nightlyBody, assets: nightlyAssets } };
+          return { data: { id: 1, tag_name: tag, body, assets: nightlyAssets } };
         },
         compareCommitsWithBasehead: async ({ basehead }) => {
           calls.push(['compare', basehead]);
@@ -117,6 +119,22 @@ test('an unchanged commit is built again when its nightly release is incomplete'
     const { outputs } = await plan({ github });
     assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
   }
+});
+
+test('a tag on the commit is not a finished build unless the notes name it', async () => {
+  // The first step created the missing tag, then failed before it recorded
+  // anything: the notes and the download are the previous build's.
+  const body = `Notes.\n<!-- nightly-published: ${OLD} 100 -->\n`;
+  const github = fakeGithub({ tags: { '3.22.0': OLD, nightly: SHA }, nightlyBody: body });
+  const { outputs } = await plan({ github });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+});
+
+test('nothing is published when the latest release has no tag to compare with', async () => {
+  const github = fakeGithub({ tags: { nightly: OLD } });
+  const { outputs, messages } = await plan({ github, force: true });
+  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+  assert.match(messages.at(-1)[1], /the tag of release 3\.22\.0 can't be found/);
 });
 
 test('nothing is built when master is exactly the latest release', async () => {

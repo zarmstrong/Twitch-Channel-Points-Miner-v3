@@ -126,6 +126,7 @@ async function nightlyState(github, owner, repo) {
     release,
     tag: await tagCommit(github, owner, repo, NIGHTLY_TAG),
     publishing: publishingCommit(release),
+    published: publishedBuild(release)?.sha || null,
     builds: [publishedBuild(release), publishingBuild(release)].filter(Boolean),
     hasDownload: Boolean(release) && !release.draft && (release.assets || []).some(
       (asset) => asset.name === NIGHTLY_ASSET && asset.state === 'uploaded',
@@ -133,9 +134,12 @@ async function nightlyState(github, owner, repo) {
   };
 }
 
-// True when the nightly build of `sha` was published completely.
+// True when the nightly build of `sha` was published completely: the tag
+// is on it, the notes the last step writes name it, and nothing is being
+// published. The tag alone isn't enough: the first step can create a
+// missing one before it records anything.
 function isComplete(state, sha) {
-  return state.tag === sha && state.hasDownload && !state.publishing;
+  return state.tag === sha && state.published === sha && state.hasDownload && !state.publishing;
 }
 
 // Why run `run` must not publish `sha` now, or null when it may. A run can
@@ -168,6 +172,8 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
   // after the release, as when a release follows a nightly build.
   if (releaseTag) {
     const released = await tagCommit(github, owner, repo, releaseTag);
+    // Without the commit there is nothing to tell an older build by.
+    if (!released) return `the tag of release ${releaseTag} can't be found`;
     if (await isOlderThan(github, owner, repo, sha, released)) {
       return `release ${releaseTag} (${released}) already contains ${sha}`;
     }

@@ -37,6 +37,8 @@ function fakeRepository({ tag = null, release = null, latest = null, others = []
       repos: {
         getCommit: async ({ ref }) => {
           if (repository.latest && ref === `tags/${repository.latest[0]}`) {
+            // A release whose tag was deleted.
+            if (!repository.latest[1]) throw apiError(422);
             return { data: { sha: repository.latest[1] } };
           }
           if (ref !== 'tags/nightly' || !repository.tag) throw apiError(422);
@@ -525,6 +527,24 @@ test('the first step creates a missing tag at the commit it publishes, before th
   await run(beginPublishing, later, C2);
   assert.deepEqual(later.calls.map(([kind]) => kind), ['update']);
   assert.equal(later.tag, C1);
+});
+
+test('a tag created before a failed first step is not taken for a finished build', async () => {
+  const repository = fakeRepository();
+  await publish(repository, C1);
+  // The tag went missing; the next run creates it, then fails to record.
+  repository.tag = null;
+  repository.github.rest.repos.updateRelease = async () => { throw apiError(502); };
+  await assert.rejects(run(beginPublishing, repository, C2), /HTTP 502/);
+  assert.equal(repository.tag, C2);
+  assert.equal(isComplete(await state(repository), C2), false);
+});
+
+test('a release whose tag is gone stops publishing', async () => {
+  const repository = fakeRepository({ latest: ['3.23.0', null] });
+  const begin = await run(beginPublishing, repository, C2);
+  assert.equal(begin.ok, false);
+  assert.match(begin.failures[0], /the tag of release 3\.23\.0 can't be found/);
 });
 
 test('a tag created by someone else in the meantime is not an error', async () => {
