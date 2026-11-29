@@ -156,7 +156,10 @@ top of the file, keeps the original as `config.py.late-imports.bak`, logs a
 warning and loads the config again. Each retry runs the config's top-level code once more. A
 config that loads is never changed this way. If the repaired file can't be
 saved, for example on a read-only mount, this start uses the repaired copy and
-the warning says which import to move yourself. A read-only config that the
+the warning says which import to move yourself. That's also the case when
+`config.py` is bind-mounted into Docker on its own, rather than with its
+folder: the file can't be replaced there, and the repair isn't written into it
+in place. A read-only config that the
 migration also has to change, such as for a schema upgrade or to drop a UTF-8
 byte order mark, still stops, because that change is saved first.
 

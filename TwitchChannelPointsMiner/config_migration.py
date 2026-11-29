@@ -1135,7 +1135,9 @@ def _write_in_place(path, data):
         os.fsync(handle.fileno())
 
 
-def write_config(path, current_source, new_source, backup=None, expected=None):
+def write_config(
+    path, current_source, new_source, backup=None, expected=None, in_place=True
+):
     """Replace config.py at path, whose text is current_source, with new_source.
 
     With a backup path, current_source (without the miner password) is kept
@@ -1143,7 +1145,8 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
     text; any other one is refused rather than overwritten. With expected,
     the file is replaced only while it still reads exactly that, checked
     right before the replacement; otherwise ConfigChangedError is raised.
-    Raises ConfigMigrationError for a refused backup and OSError when writing
+    Without in_place, a file that can't be replaced (EBUSY) isn't written to
+    in place either: the OSError is raised. Raises ConfigMigrationError for a refused backup and OSError when writing
     fails, leaving config.py as it was. When an in-place write fails and
     putting the old bytes back fails too, it raises ConfigDamagedError and
     keeps the backup. Returns the bytes written.
@@ -1204,7 +1207,7 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             # with EBUSY. The file itself can still be writable, so fall back
             # to updating that mount in place. Directory mounts continue to
             # use the atomic replacement above.
-            if error.errno != errno.EBUSY:
+            if error.errno != errno.EBUSY or not in_place:
                 raise
             if expected is not None and not reads_text(path, expected):
                 raise ConfigChangedError(f"{path} changed while it was being saved")

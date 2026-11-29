@@ -24,7 +24,6 @@ from TwitchChannelPointsMiner.config_editor import (
 )
 from TwitchChannelPointsMiner.config_migration import (
     ConfigChangedError,
-    ConfigDamagedError,
     ConfigMigrationError,
     convert_runner,
     late_import_repair,
@@ -181,8 +180,7 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
     """Save the imports _load_config moved to the top of config.py.
 
     Returns the digest of what config.py holds for the loaded module: the
-    saved repair, whatever a failed save left there, or loaded_digest when it
-    wasn't saved. Returns None when
+    saved repair, or loaded_digest when it wasn't saved. Returns None when
     config.py no longer holds original_source, and leaves it as it is.
     """
     imports = "imports" if len(moved) > 1 else "import"
@@ -206,26 +204,20 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
             if not reads_text(path, original_source):
                 logger.warning(changed, loaded)
                 return None
+            # Not in place when the file can't be replaced, as on a Docker
+            # bind mount of the file itself: a write that fails part way
+            # there could leave it damaged, while the repair runs anyway.
             written = write_config(
-                path, original_source, source, backup, expected=original_source
+                path,
+                original_source,
+                source,
+                backup,
+                expected=original_source,
+                in_place=False,
             )
     except ConfigChangedError:
         logger.warning(changed, loaded)
         return None
-    except ConfigDamagedError as error:
-        logger.warning(
-            "%s This start uses the repaired copy, but saving it failed part "
-            "way (%s). Restore %s from that backup.",
-            loaded,
-            error,
-            path.name,
-        )
-        # The damaged bytes aren't an edit: reloading them would only find
-        # them broken, and could bring back an older versioned backup.
-        try:
-            return _config_digest(path)
-        except OSError:
-            return loaded_digest
     except (ConfigMigrationError, OSError, ValueError) as error:
         if not reads_text(path, original_source):
             logger.warning(changed, loaded)

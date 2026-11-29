@@ -544,20 +544,25 @@ def test_write_config_keeps_the_backup_when_the_old_text_cant_be_put_back(
     assert _backup(tmp_path).read_text(encoding="utf-8") == original
 
 
-def test_load_config_starts_from_the_repair_when_its_save_damages_the_file(
-    tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("fail_restore", [False, True])
+def test_load_config_doesnt_write_a_bind_mounted_file_in_place(
+    tmp_path, monkeypatch, caplog, fail_restore
 ):
+    # A write there that fails part way could leave config.py damaged, with
+    # only an older versioned backup for the next load to recover from.
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
-    _bind_mounted(monkeypatch, fail_restore=True)
+    _bind_mounted(monkeypatch, fail_restore)
 
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
         loaded = _load_config(config)
 
     assert loaded.LOGGER.console_level == logging.INFO
-    assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    assert not _backup(tmp_path).exists()
+    assert list(tmp_path.glob(".config.py.*")) == []
     [message] = _warnings(caplog)
-    assert "failed part way" in message
-    assert _backup(tmp_path).name in message
+    assert "couldn't be saved" in message
+    assert "Device or resource busy" in message
 
 
 def test_load_config_repairs_a_class_body_whose_method_captures_the_name(tmp_path):
@@ -1039,14 +1044,13 @@ def test_load_config_refuses_when_the_class_a_header_runs_in_binds_it(tmp_path):
         _load_config(config)
 
 
-def _watch_after_damage(tmp_path, monkeypatch, edit=None):
+def test_the_watcher_loads_an_edit_to_a_bind_mounted_file_it_couldnt_repair(
+    tmp_path, monkeypatch
+):
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
     _bind_mounted(monkeypatch, fail_restore=True)
     initial = _load_config(config)
     monkeypatch.undo()
-    if edit is not None:
-        # The user fixes the file once the failed save is over.
-        config.write_text(edit, encoding="utf-8")
     loads = []
     miner = SimpleNamespace(running=True, ws_pool=object())
 
@@ -1059,26 +1063,19 @@ def _watch_after_damage(tmp_path, monkeypatch, edit=None):
 
     def poll(_interval):
         polls.append(None)
-        if len(polls) == 3:
+        if len(polls) == 1:
+            # The user moves the import as the warning says.
+            config.write_text(
+                "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8"
+            )
+        elif len(polls) == 3:
             miner.running = False
 
     monkeypatch.setattr(runner.time, "sleep", poll)
 
     runner._watch_config(config, miner, initial, 1)
-    return loads
 
-
-def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
-    tmp_path, monkeypatch
-):
-    edit = "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT
-
-    assert _watch_after_damage(tmp_path, monkeypatch, edit) == [tmp_path / "config.py"]
-
-
-def test_the_watcher_doesnt_load_what_a_failed_repair_save_left(tmp_path, monkeypatch):
-    # Loading the damaged bytes could bring back an older versioned backup.
-    assert _watch_after_damage(tmp_path, monkeypatch) == []
+    assert loads == [config]
 
 
 @pytest.mark.parametrize(
