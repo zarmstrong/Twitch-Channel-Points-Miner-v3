@@ -156,8 +156,9 @@ top of the file, keeps the original as `config.py.v<N>.bak`, logs a warning and
 loads the config again. Each retry runs the config's top-level code once more. A
 config that loads is never changed this way. If the repaired file can't be
 saved, for example on a read-only mount, this start uses the repaired copy and
-the warning says which import to move yourself. A read-only config that also
-needs a schema upgrade still stops, because the upgrade is saved first.
+the warning says which import to move yourself. A read-only config that the
+migration also has to change, such as for a schema upgrade or to drop a UTF-8
+byte order mark, still stops, because that change is saved first.
 
 ### Configuration reload limitations
 

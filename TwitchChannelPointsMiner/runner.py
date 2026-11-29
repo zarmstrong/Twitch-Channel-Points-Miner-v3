@@ -4,6 +4,7 @@
 
 import argparse
 import dis
+import gc
 import hashlib
 import logging
 import math
@@ -66,6 +67,11 @@ def _load_config(path, attempts=3):
     # before it runs, so there is at most one per name the migration imports.
     moved = []
     while True:
+        if moved:
+            # Free the failed run's module and frames first (its functions
+            # and globals reference each other), so what it holds, such as an
+            # open file or a lock, is released before the config runs again.
+            gc.collect()
         try:
             module = _exec_config(path, source)
             break
@@ -93,6 +99,7 @@ def _load_config(path, attempts=3):
                 ) from error
             moved.append(name)
             source = repaired
+            traceback = None
     required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
     missing = [name for name in required if not hasattr(module, name)]
     if missing:
