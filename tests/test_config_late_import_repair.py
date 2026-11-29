@@ -6,7 +6,9 @@ names the migration imports, so a config that starts is never rewritten.
 
 import errno
 import logging
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1100,3 +1102,60 @@ def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
     runner._watch_config(config, miner, initial, 1)
 
     assert loads == [config]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "    @(staticmethod if logging.INFO else None)\n"
+        "    def handler():\n        pass\n",
+        "    @(logging.INFO and (lambda c: c))\n    class Handler:\n        pass\n",
+    ],
+)
+def test_load_config_repairs_a_decorator_on_a_class_first_statement(tmp_path, first):
+    # The decorator runs in the class's own body.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nclass Levels:\n{first}"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == "import logging\n" + source
+
+
+@pytest.mark.parametrize(
+    "body, repaired",
+    [
+        ("    INFO = logging.INFO\n", True),
+        ("    INFO = logging.INFO\n    logging = None\n", False),
+    ],
+)
+def test_load_config_repairs_without_column_positions(tmp_path, body, repaired):
+    # python -X no_debug_ranges keeps line numbers only.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nclass Levels:\n{body}"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+    script = (
+        "import sys\nfrom pathlib import Path\n"
+        "from TwitchChannelPointsMiner.runner import _load_config\n"
+        "try:\n    _load_config(Path(sys.argv[1]))\n"
+        "except RuntimeError as error:\n    print(error)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-X", "no_debug_ranges", "-c", script, str(config)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert config.read_text(encoding="utf-8").startswith("import logging\n") is (
+        repaired
+    )
+    assert ("is used but not defined" in result.stdout) is not repaired

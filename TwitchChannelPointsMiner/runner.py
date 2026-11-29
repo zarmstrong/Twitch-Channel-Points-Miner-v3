@@ -160,12 +160,13 @@ def _failing_instruction(traceback):
 
 
 def _failing_position(traceback):
-    """(line, UTF-8 column) of the instruction that raised, or None."""
+    """(line, UTF-8 column) of the instruction that raised, or None. The
+    column is None too when Python keeps no columns (-X no_debug_ranges)."""
     instruction = _failing_instruction(traceback)
     positions = instruction and instruction.positions
     if positions is None or positions.lineno is None:
         return None
-    return positions.lineno, positions.col_offset or 0
+    return positions.lineno, positions.col_offset
 
 
 def _global_lookup(traceback, name):

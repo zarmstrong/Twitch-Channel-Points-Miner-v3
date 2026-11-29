@@ -1582,24 +1582,32 @@ def rebound_names(tree, expected=None, module_scope=False):
     return names
 
 
-def _class_at(tree, line, col_offset):
-    """The innermost class whose body holds the position (ast line and UTF-8
-    column), or None. A class's decorators, bases and keywords aren't in its
-    body: they run in the scope around it."""
-    position = (line, col_offset)
-    classes = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef)
-        and (node.body[0].lineno, node.body[0].col_offset)
-        <= position
-        <= (node.end_lineno, node.end_col_offset)
-    ]
-    return max(
-        classes,
-        key=lambda node: (node.body[0].lineno, node.body[0].col_offset),
-        default=None,
-    )
+def _classes_at(tree, line, col_offset):
+    """The classes whose namespace a lookup at (ast line, UTF-8 column) may
+    read first: the innermost class whose body holds it. A class's own
+    decorators, bases and keywords run in the scope around it, so its body
+    starts at its first statement (that statement's decorators included).
+    Without a column (python -X no_debug_ranges) a line can't tell a header
+    from a body, so every class whose body spans the line counts."""
+    classes = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        first = node.body[0]
+        first = (getattr(first, "decorator_list", None) or [first])[0]
+        if col_offset is None:
+            inside = first.lineno <= line <= node.end_lineno
+        else:
+            inside = (
+                (first.lineno, first.col_offset)
+                <= (line, col_offset)
+                <= (node.end_lineno, node.end_col_offset)
+            )
+        if inside:
+            classes.append((first.lineno, first.col_offset, node))
+    if col_offset is None or not classes:
+        return [node for _, _, node in classes]
+    return [max(classes, key=lambda item: item[:2])[2]]
 
 
 def late_import_repair(source, names, source_name="config.py", class_positions=None):
@@ -1616,7 +1624,7 @@ def late_import_repair(source, names, source_name="config.py", class_positions=N
     top-level import of exactly that binding, or it binds the name in the
     module some other way. class_positions maps a name whose lookup looked in
     a class namespace first to where in source it failed, as (line, UTF-8
-    column): the innermost class body there mustn't bind the name itself. The imports further down stay: they bind the
+    column or None): the class body there mustn't bind the name itself. The imports further down stay: they bind the
     same objects again.
     """
     tree = ast.parse(source, filename=source_name)
@@ -1649,9 +1657,13 @@ def late_import_repair(source, names, source_name="config.py", class_positions=N
         if position is not None:
             # A class looks the name up in its own namespace first, so a class
             # that binds it itself, below the use, means that binding.
-            node = _class_at(tree, *position)
-            if node is None or name in rebound_names(
-                ast.Module(body=node.body, type_ignores=[]), module_scope=True
+            classes = _classes_at(tree, *position)
+            if not classes or any(
+                name
+                in rebound_names(
+                    ast.Module(body=node.body, type_ignores=[]), module_scope=True
+                )
+                for node in classes
             ):
                 return None
         statements.extend(imports[binding])
