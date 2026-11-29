@@ -5,7 +5,7 @@
 // prerelease) or is only a dry run.
 
 const {
-  isComplete, latestReleaseTag, nightlyState, outOfDateReason, tagCommit,
+  isComplete, nightlyState, outOfDateReason, releaseTags, tagCommit,
 } = require('./nightly-release');
 
 const PUBLISH_REF = 'refs/heads/master';
@@ -52,7 +52,8 @@ function publishDecision({ eventName, ref, publishRequested, hasDockerCredential
 }
 
 // Why a run that would publish `sha` must not, or null when it should.
-async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) {
+async function skipReason({ github, owner, repo, sha, run, force, tags }) {
+  const releaseTag = tags[0] || null;
   const tests = await testsOutcome(github, owner, repo, sha);
   if (tests !== 'success') {
     return { failedTests: true, reason: `the Tests run for ${sha} is ${tests}, not success` };
@@ -63,7 +64,7 @@ async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) 
   }
   // A re-run of an earlier night's run must not move nightly backwards, or
   // behind the latest release.
-  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run, releaseTag);
+  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run, tags);
   if (outOfDate) return { reason: outOfDate };
   // Only a finished nightly build, whatever its commit, lets the release
   // commit go unpublished. A run that started publishing and failed is
@@ -84,7 +85,8 @@ async function planNightly({
   github, context, core, sha, publishRequested = false, force = false, hasDockerCredentials = false,
 }) {
   const { owner, repo } = context.repo;
-  const releaseTag = await latestReleaseTag(github, owner, repo);
+  const tags = await releaseTags(github, owner, repo);
+  const releaseTag = tags[0] || null;
   const { publish, reason: dryRunReason } = publishDecision({
     eventName: context.eventName, ref: context.ref, publishRequested, hasDockerCredentials,
   });
@@ -101,7 +103,7 @@ async function planNightly({
       : `Nothing to do: ${dryRunReason}.`;
   } else {
     const skip = await skipReason({
-      github, owner, repo, sha, run: context.runId, force, releaseTag,
+      github, owner, repo, sha, run: context.runId, force, tags,
     });
     build = !skip;
     reason = skip ? `Skipped: ${skip.reason}.` : `Building and publishing ${sha}.`;

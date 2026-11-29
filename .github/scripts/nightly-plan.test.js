@@ -187,6 +187,21 @@ test('a published release whose tag was deleted still stops older builds', async
   assert.equal((await plan({ github: draft })).outputs.release_tag, '3.22.0');
 });
 
+test('a hand-made version tag on an old commit does not hide the latest full release', async () => {
+  // 3.23.0 is published and contains this commit; someone tagged an older
+  // commit 99.0.0 without making a release.
+  const RELEASED = 'c'.repeat(40);
+  const github = fakeGithub({
+    tags: { '3.23.0': RELEASED, '99.0.0': OLD, nightly: OLD },
+    ahead: ['master', RELEASED],
+    releases: ['3.23.0'],
+    listed: [{ tag_name: '3.23.0', draft: false, prerelease: false }],
+  });
+  const { outputs, messages } = await plan({ github, force: true });
+  assert.deepEqual([outputs.build, outputs.publish, outputs.release_tag], ['false', 'false', '99.0.0']);
+  assert.match(messages.at(-1)[1], /release 3\.23\.0 \(c{40}\) already contains a{40}/);
+});
+
 test('nothing is built when master is exactly the latest release', async () => {
   const github = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD } });
   const { outputs, messages } = await plan({ github });

@@ -54,14 +54,17 @@ async function isOlderThan(github, owner, repo, sha, other) {
   return Boolean(other) && other !== sha && (await contains(github, owner, repo, other, sha));
 }
 
-// The tag of the latest full release, or null before the first one: the
-// highest plain MAJOR.MINOR.PATCH tag, which is what Docker's `latest`
-// follows (docker-latest-tag.js). Not GitHub's latest release, which can be
+// The release tags a nightly build must not be older than, latest first,
+// or none before the first release. The first is the latest release: the
+// highest plain MAJOR.MINOR.PATCH among the tags, which is what Docker's
+// `latest` follows (docker-latest-tag.js), and the published full
+// releases, so a release whose tag was deleted is still found and its
+// missing tag then stops publishing. The second, when it differs, is the
+// highest published full release, which a plain tag made by hand with no
+// release could otherwise hide. Not GitHub's latest release, which can be
 // set by hand: on an older release published again, or on `nightly` after
-// its prerelease box was unticked. Published full releases count too, so
-// a release whose tag was deleted is still found, and its missing tag then
-// stops publishing instead of an older release being compared with.
-async function latestReleaseTag(github, owner, repo) {
+// its prerelease box was unticked.
+async function releaseTags(github, owner, repo) {
   const tags = await github.paginate(
     github.rest.repos.listTags,
     { owner, repo, per_page: 100 },
@@ -73,7 +76,13 @@ async function latestReleaseTag(github, owner, repo) {
   const published = releases
     .filter((release) => !release.draft && !release.prerelease)
     .map((release) => release.tag_name);
-  return newestStableTag([...tags, ...published]);
+  const candidates = [newestStableTag([...tags, ...published]), newestStableTag(published)];
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+// The tag of the latest release (see releaseTags), or null before the first.
+async function latestReleaseTag(github, owner, repo) {
+  return (await releaseTags(github, owner, repo))[0] || null;
 }
 
 // The nightly release, or null when there is none. Normally it is the
@@ -151,9 +160,9 @@ function isComplete(state, sha) {
 
 // Why run `run` must not publish `sha` now, or null when it may. A run can
 // be re-run long after it was started, in whole or only its failed jobs,
-// and it keeps the commit and the build it was started with. `releaseTag`
-// is the latest full release's tag, or null before the first one.
-async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag) {
+// and it keeps the commit and the build it was started with.
+// `releaseTags` are the tags from releaseTags.
+async function outOfDateReason(github, owner, repo, state, sha, run, releaseTags = []) {
   // After history was rewritten, "newer" can't be told from the commits.
   if (!(await contains(github, owner, repo, PUBLISH_BRANCH, sha))) {
     return `${sha} is not on ${PUBLISH_BRANCH} any more`;
@@ -178,7 +187,7 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
   // so one published after the Docker job checked this isn't caught: the
   // run finishes, and nightly stays on that build until something is merged
   // after the release, as when a release follows a nightly build.
-  if (releaseTag) {
+  for (const releaseTag of releaseTags) {
     const released = await tagCommit(github, owner, repo, releaseTag);
     // Without the commit there is nothing to tell an older build by.
     if (!released) return `the tag of release ${releaseTag} can't be found`;
@@ -191,8 +200,8 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
 
 // outOfDateReason, checked against the latest release as it is now.
 async function currentOutOfDateReason(github, owner, repo, state, sha, run) {
-  const releaseTag = await latestReleaseTag(github, owner, repo);
-  return outOfDateReason(github, owner, repo, state, sha, run, releaseTag);
+  const tags = await releaseTags(github, owner, repo);
+  return outOfDateReason(github, owner, repo, state, sha, run, tags);
 }
 
 // Every release write names the tag and sets the release's target to the
@@ -300,7 +309,7 @@ async function assertPublishing({ github, context, core, sha, dockerPushed = fal
   // The commit can have gone out of date since this run recorded it, or a
   // release can have shipped it since.
   const outOfDate = dockerPushed
-    ? await outOfDateReason(github, owner, repo, state, sha, context.runId, null)
+    ? await outOfDateReason(github, owner, repo, state, sha, context.runId, [])
     : await currentOutOfDateReason(github, owner, repo, state, sha, context.runId);
   if (outOfDate) {
     core.setFailed(`This run is out of date and publishes nothing: ${outOfDate}.`);
@@ -385,6 +394,7 @@ module.exports = {
   isComplete,
   latestReleaseTag,
   outOfDateReason,
+  releaseTags,
   nightlyState,
   publishingCommit,
   releaseNotes,

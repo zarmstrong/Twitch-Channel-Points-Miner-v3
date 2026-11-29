@@ -10,6 +10,7 @@ const {
   isComplete,
   latestReleaseTag,
   nightlyState,
+  releaseTags,
   publishingCommit,
   releaseNotes,
 } = require('./nightly-release');
@@ -521,6 +522,14 @@ test('the latest release is the highest plain version tag, the one Docker follow
     ],
   });
   assert.equal(await latestReleaseTag(deleted.github, 'o', 'r'), '3.24.0');
+  // A plain tag made by hand, with no release, is the latest for Docker,
+  // but the highest full release is checked too.
+  const handMade = fakeRepository({
+    tagNames: ['3.22.0', '99.0.0'],
+    others: [{ id: 7, tag_name: '3.22.0', draft: false, prerelease: false }],
+  });
+  assert.deepEqual(await releaseTags(handMade.github, 'o', 'r'), ['99.0.0', '3.22.0']);
+  assert.deepEqual(await releaseTags(deleted.github, 'o', 'r'), ['3.24.0']);
   for (const method of ['listTags', 'listReleases']) {
     const broken = fakeRepository();
     broken.github.rest.repos[method] = async () => { throw apiError(502); };
