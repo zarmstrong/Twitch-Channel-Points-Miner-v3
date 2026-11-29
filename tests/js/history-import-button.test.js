@@ -31,6 +31,15 @@ test('an import not done shows the button', () => {
   assert.match(importControlState(status({ streamers_waiting: 1 })).text, /1 streamer has/);
 });
 
+test('only the Drops data left shows the button without a streamer count', () => {
+  const view = importControlState(status({ streamers_waiting: 0 }));
+  assert.equal(view.showButton, true);
+  assert.doesNotMatch(view.text, /0 streamer/);
+  assert.match(view.text, /has not been imported/);
+  const running = importControlState(status({ streamers_waiting: 0, requested: true }));
+  assert.doesNotMatch(running.text, /0 streamer/);
+});
+
 test('streamers not listed yet still show the button', () => {
   const view = importControlState(status({ streamers_waiting: null }));
   assert.equal(view.showButton, true);
