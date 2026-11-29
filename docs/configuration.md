@@ -48,7 +48,9 @@ source that also has its own `MINE_CONFIG` switch (`followers`,
 is on as well. A missing, `None` or empty list means the default order
 above, with every source on. The miner logs each source it skips at
 startup. The setting is read at startup, so restart the miner after
-changing it.
+changing it. A `config.py` older than `CONFIG_VERSION = 7` predates the
+dashboard's switches, and the miner then still ran every source its list
+left out, so migrating it adds those sources to the end of the list.
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
 category campaign before `Priority.ORDER` fills remaining slots with configured

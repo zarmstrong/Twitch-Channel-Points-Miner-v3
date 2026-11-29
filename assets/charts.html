@@ -378,6 +378,7 @@
                         <h3 class="title is-5">Stream sources</h3>
                         <p class="config-help">Choose which discovery sources are active after restart. Drag to reorder; order sets which source wins a watch slot first.</p>
                         <form id="source-settings-form" class="config-toggle-grid">
+                            <p id="source-settings-note" class="config-help" hidden>streamer_source_priority in config.py isn't a plain list of StreamerSource values, so these switches can't change it and may not show what the miner mines. Edit it in config.py.</p>
                             <div id="source-settings-list" class="config-items"></div>
                             <label class="checkbox config-checkbox" title="Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched.">
                                 <input id="category-drops-override-streamers" type="checkbox"> Category Drops override explicit/followed streamer Drops for games not in my category list

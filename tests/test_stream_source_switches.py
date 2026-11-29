@@ -13,12 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 from test_wildcard_categories import FakeTwitch, _bare_miner
-from test_web_config import _edited_config, _executed_config
+from test_web_config import _edited_config
 
 from TwitchChannelPointsMiner.classes.Settings import StreamerSource
+from TwitchChannelPointsMiner.config_migration import CONFIG_VERSION
+from TwitchChannelPointsMiner.runner import _load_config
 from TwitchChannelPointsMiner.config_editor import (
     ConfigEditError,
-    migrate_web_config,
     read_managed_web_config,
     update_managed_web_config,
 )
@@ -278,29 +279,131 @@ def test_streamers_reload_still_adds_while_the_source_is_on():
 _PRIORITY = "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]"
 
 
+_FLAGS = {
+    StreamerSource.FOLLOWERS: "followers",
+    StreamerSource.BADGES: "auto_mine_badge_drops",
+    StreamerSource.WILDCARD_CATEGORIES: "wildcard_categories",
+}
+_SWITCHES = {
+    StreamerSource.STREAMERS: "streamers",
+    StreamerSource.FOLLOWERS: "followers",
+    StreamerSource.CATEGORIES: "categories",
+    StreamerSource.BADGES: "badges",
+    StreamerSource.WILDCARD_CATEGORIES: "wildcard_categories",
+}
+
+
+def _versioned_config(path, *replacements, version=CONFIG_VERSION):
+    """The example config with a CONFIG_VERSION, so loading it migrates
+    only what that version lacks."""
+    _edited_config(path, *replacements)
+    path.write_text(
+        f"CONFIG_VERSION = {version}\n" + path.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+
+def _mined_sources(loaded):
+    """The sources the miner runs for a loaded config module."""
+    configured = loaded.MINER_CONFIG.get("streamer_source_priority")
+    return {
+        source
+        for source in StreamerSource
+        if _source_listed(configured, source)
+        and (source not in _FLAGS or loaded.MINE_CONFIG.get(_FLAGS[source]) is True)
+    }
+
+
 @pytest.mark.parametrize(
     "priority",
     [
         "[StreamerSource.FOLLOWERS]",
         "[StreamerSource.CATEGORIES, StreamerSource.BADGES]",
         "[StreamerSource.STREAMERS]",
+        "[StreamerSource.STREAMERS, StreamerSource.FOLLOWERS, "
+        "StreamerSource.WILDCARD_CATEGORIES]",
         "[]",
         "None",
+        # Entries that aren't StreamerSource members count for neither.
+        '[StreamerSource.STREAMERS, "CATEGORIES"]',
+        '["STREAMERS"]',
     ],
 )
 def test_dashboard_switches_match_what_the_miner_mines(tmp_path, priority):
     config = tmp_path / "config.py"
-    _edited_config(config, (_PRIORITY, priority))
-
-    sources = read_managed_web_config(config)["sources"]
-    configured = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
-
-    # The example config has STREAMERS and categories, so each switch is on
-    # exactly when the miner mines that source.
-    assert sources["streamers"] is _source_listed(configured, StreamerSource.STREAMERS)
-    assert sources["categories"] is _source_listed(
-        configured, StreamerSource.CATEGORIES
+    _versioned_config(
+        config,
+        (_PRIORITY, priority),
+        ('"followers": False,', '"followers": True,'),
+        ('"auto_mine_badge_drops": False,', '"auto_mine_badge_drops": True,'),
     )
+
+    # The real loader, with its migrations, as the miner starts.
+    loaded = _load_config(config)
+    sources = read_sources(config)
+
+    # The example config has STREAMERS and categories, and the flags are on,
+    # so each switch is on exactly when the miner mines that source.
+    assert {
+        source for source, name in _SWITCHES.items() if sources[name] is True
+    } == _mined_sources(loaded)
+
+
+@pytest.mark.parametrize("version", [7, 8, 12, CONFIG_VERSION])
+def test_schema_migration_keeps_a_source_switched_off(tmp_path, version):
+    # From version 7 on, the dashboard may have written the list.
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config, (_PRIORITY, "[StreamerSource.FOLLOWERS]"), version=version
+    )
+
+    loaded = _load_config(config)
+
+    expected = [StreamerSource.FOLLOWERS]
+    if version < 8:
+        # Wildcard categories didn't exist yet; their flag defaults to off.
+        expected.append(StreamerSource.WILDCARD_CATEGORIES)
+    assert loaded.MINER_CONFIG["streamer_source_priority"] == expected
+    assert loaded.MINE_CONFIG.get("wildcard_categories", False) is False
+    assert not _source_listed(expected, StreamerSource.STREAMERS)
+    assert read_sources(config)["streamers"] is False
+
+
+@pytest.mark.parametrize("version", [None, 1, 6])
+def test_schema_migration_completes_a_list_only_the_user_wrote(tmp_path, version):
+    # Before version 7 the miner ran every source a list left out, so the
+    # migration keeps them running.
+    config = tmp_path / "config.py"
+    if version is None:
+        _edited_config(config, (_PRIORITY, "[StreamerSource.FOLLOWERS]"))
+    else:
+        _versioned_config(
+            config, (_PRIORITY, "[StreamerSource.FOLLOWERS]"), version=version
+        )
+
+    loaded = _load_config(config)
+
+    assert loaded.MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.FOLLOWERS,
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.BADGES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]
+
+
+def test_a_legacy_dashboard_switch_survives_loading(tmp_path):
+    config = tmp_path / "config.py"
+    _versioned_config(config, version=6)
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"sources": {"streamers": False}}), encoding="utf-8"
+    )
+
+    loaded = _load_config(config)
+
+    assert StreamerSource.STREAMERS not in _mined_sources(loaded)
+    assert StreamerSource.CATEGORIES in _mined_sources(loaded)
+    assert read_sources(config)["streamers"] is False
 
 
 def test_turning_off_every_source_is_refused(tmp_path):
@@ -332,19 +435,136 @@ def test_turning_off_the_last_source_is_refused(tmp_path):
     assert config.read_bytes() == before
 
 
-def test_a_migration_with_every_source_off_still_starts(tmp_path):
-    # Refusing it would stop the miner from starting; it keeps writing the
-    # empty list it wrote before.
+def test_a_migration_with_every_source_off_still_starts(tmp_path, caplog):
+    # Refusing it would stop the miner from starting, and [] would turn
+    # every source on: the list written mines nothing.
     config = tmp_path / "config.py"
-    _edited_config(config)
+    _versioned_config(
+        config,
+        (
+            '"auto_mine_badge_drops": False,',
+            '"auto_mine_badge_drops": False,\n    "wildcard_categories": True,',
+        ),
+    )
     names = list(read_sources(config))
     (tmp_path / "web-config.json").write_text(
         json.dumps({"sources": {name: False for name in names}}), encoding="utf-8"
     )
 
-    migrate_web_config(config)
+    loaded = _load_config(config)
 
-    assert _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"] == []
+    assert loaded.MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.WILDCARD_CATEGORIES
+    ]
+    assert _mined_sources(loaded) == set()
+    assert not any(read_sources(config).values())
+    assert any(
+        "turned every stream source off" in record.getMessage()
+        and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+
+
+def test_a_migration_turning_off_the_listed_sources_mines_nothing(tmp_path):
+    # Only the listed sources are turned off, while followers is on but
+    # not listed: the written list must not turn followers on.
+    config = tmp_path / "config.py"
+    _versioned_config(config, ('"followers": False,', '"followers": True,'))
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"sources": {"streamers": False, "categories": False}}),
+        encoding="utf-8",
+    )
+
+    loaded = _load_config(config)
+
+    assert _mined_sources(loaded) == set()
+    assert not any(read_sources(config).values())
+
+
+@pytest.mark.parametrize("version", [7, 12])
+@pytest.mark.parametrize("priority", ["[]", '["STREAMERS"]'])
+def test_schema_migration_keeps_a_list_without_sources_meaning_all(
+    tmp_path, version, priority
+):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (_PRIORITY, priority),
+        ('"followers": False,', '"followers": True,'),
+        version=version,
+    )
+
+    loaded = _load_config(config)
+
+    assert {
+        StreamerSource.STREAMERS,
+        StreamerSource.FOLLOWERS,
+        StreamerSource.CATEGORIES,
+    } <= _mined_sources(loaded)
+
+
+_VARIABLE_PRIORITY = """\
+SOURCES = [StreamerSource.FOLLOWERS]
+MINER_CONFIG = {"""
+
+
+def test_dashboard_reads_a_priority_kept_in_a_variable(tmp_path):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        ("MINER_CONFIG = {", _VARIABLE_PRIORITY),
+        (_PRIORITY, "SOURCES"),
+        ('"followers": False,', '"followers": True,'),
+    )
+
+    loaded = _load_config(config)
+    result = read_managed_web_config(config)
+
+    assert (
+        {source for source, name in _SWITCHES.items() if result["sources"][name]}
+        == _mined_sources(loaded)
+        == {StreamerSource.FOLLOWERS}
+    )
+    # The save would change the variable's use, not its list: refused, and
+    # the dashboard says so.
+    assert result["sources_editable"] is False
+    with pytest.raises(ConfigEditError):
+        update_managed_web_config(
+            config, {"action": "update_sources", "values": {"streamers": True}}
+        )
+
+
+def test_a_plain_priority_list_is_editable(tmp_path):
+    config = tmp_path / "config.py"
+    _versioned_config(config)
+
+    assert read_managed_web_config(config)["sources_editable"] is True
+
+
+def test_a_repeated_source_is_one_row_and_saves(tmp_path):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (_PRIORITY, "[StreamerSource.FOLLOWERS, StreamerSource.FOLLOWERS]"),
+        ('"followers": False,', '"followers": True,'),
+    )
+    order = read_managed_web_config(config)["source_order"]
+    assert sorted(order) == sorted(_SWITCHES.values())
+
+    # What the dashboard's save sends: every row, in the order shown.
+    result = update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {name: name == "followers" for name in order},
+            "order": order,
+        },
+    )
+
+    assert result["source_order"] == order
+    assert _load_config(config).MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.FOLLOWERS
+    ]
 
 
 def read_sources(config):

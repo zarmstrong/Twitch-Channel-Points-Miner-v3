@@ -1342,7 +1342,7 @@ function renderWebConfig(config) {
     $('#category-sort').val(config.category.sort);
     $('#category-refresh').val(config.category.refresh_interval_hours);
     $('#category-drops-enabled').prop('checked', config.category.drops_enabled);
-    renderSourceSettings(config.sources || {}, config.source_order || []);
+    renderSourceSettings(config.sources || {}, config.source_order || [], config.sources_editable !== false);
     $('#category-drops-override-streamers').prop('checked', config.category_drops_override_streamers === true);
     $('#console-log-level').val(config.logging.console_level);
     $('#file-log-level').val(config.logging.file_level);
@@ -1505,8 +1505,9 @@ var SOURCE_LABELS = {
     wildcard_categories: 'Wildcard categories'
 };
 
-function renderSourceSettings(sources, sourceOrder) {
+function renderSourceSettings(sources, sourceOrder, editable) {
     var container = $('#source-settings-list').empty();
+    $('#source-settings-note').prop('hidden', editable);
     if (!sourceSettingsSortable) {
         sourceSettingsSortable = makeSortable(container[0]);
     }
@@ -1515,7 +1516,7 @@ function renderSourceSettings(sources, sourceOrder) {
         var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
         row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
         var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
-        label.prepend($('<input>').attr({ type: 'checkbox', 'data-source': source }).prop('checked', sources[source] === true));
+        label.prepend($('<input>').attr({ type: 'checkbox', 'data-source': source }).prop('checked', sources[source] === true).prop('disabled', !editable));
         row.append(label);
         container.append(row);
     });

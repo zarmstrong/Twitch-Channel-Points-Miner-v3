@@ -9,6 +9,7 @@ import contextlib
 import errno
 import functools
 import json
+import logging
 import os
 import re
 import stat
@@ -21,12 +22,15 @@ from TwitchChannelPointsMiner.config_migration import (
     import_binding,
     module_header_end,
     rebound_names,
+    resolve_value,
 )
 from TwitchChannelPointsMiner.history import (
     DEFAULT_RETENTION_DAYS,
     RETENTION_ENV_VAR,
     parse_retention_days,
 )
+
+logger = logging.getLogger(__name__)
 
 # Held by every public writer of config.py for its whole read-modify-write,
 # so one can't write over another's change with an older copy. Reentrant:
@@ -256,6 +260,22 @@ def _streamer_value(node):
     return None
 
 
+def _listed_source_members(node):
+    """The StreamerSource member names in a literal priority list, in order.
+
+    The miner skips anything in the list that isn't a StreamerSource, such as
+    the string "CATEGORIES", so the dashboard does too.
+    """
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return []
+    members = set(SOURCE_ENUM_BY_NAME.values())
+    return [
+        item.attr
+        for item in node.elts
+        if isinstance(item, ast.Attribute) and item.attr in members
+    ]
+
+
 def _simple_value(node):
     if isinstance(node, ast.Constant):
         return node.value
@@ -357,9 +377,20 @@ def _base_web_config(config_path):
         for node in category_nodes.elts
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
-    source_priority = miner.get("streamer_source_priority") or list(
-        ("STREAMERS", "FOLLOWERS", "CATEGORIES", "BADGES", "WILDCARD_CATEGORIES")
+    # Only StreamerSource members count, as they do for the miner; a list
+    # with none of them is the default order.
+    priority_node = _dict_item(
+        _assignment(tree, "MINER_CONFIG"), "streamer_source_priority"
     )
+    try:
+        _require_readable_source_priority(priority_node)
+        sources_editable = True
+    except ConfigEditError:
+        sources_editable = False
+    # A top-level name is read the way the config migration reads it.
+    source_priority = _listed_source_members(
+        resolve_value(tree, priority_node)
+    ) or list(SOURCE_ENUM_BY_NAME.values())
     sources = {
         "streamers": "STREAMERS" in source_priority,
         "followers": "FOLLOWERS" in source_priority
@@ -371,11 +402,11 @@ def _base_web_config(config_path):
         and bool(mine.get("wildcard_categories", False)),
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
-    source_order = [
-        ui_name_by_enum[member]
-        for member in source_priority
-        if member in ui_name_by_enum
-    ]
+    source_order = []
+    for member in source_priority:
+        # Once each: a repeated member would make two rows of one source.
+        if member in ui_name_by_enum and ui_name_by_enum[member] not in source_order:
+            source_order.append(ui_name_by_enum[member])
     source_order += [name for name in DEFAULT_SOURCE_ORDER if name not in source_order]
     notifications = {}
     for provider, schema in NOTIFICATION_SCHEMAS.items():
@@ -425,6 +456,7 @@ def _base_web_config(config_path):
         },
         "sources": sources,
         "source_order": source_order,
+        "sources_editable": sources_editable,
         "category_drops_override_streamers": mine.get(
             "category_drops_override_streamers", False
         )
@@ -2644,9 +2676,21 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                     priority = [item for item in priority if item != member]
         if not priority and not migrating:
             # An empty list means the default order to the miner and the
-            # dashboard, which turns every source back on. A migration keeps
-            # writing it: refusing would stop the miner from starting.
+            # dashboard, which turns every source back on.
             raise ConfigEditError("Turn on at least one stream source.")
+        if not priority:
+            # Refusing would stop the miner from starting, and [] would turn
+            # every source on. Wildcard categories alone, with their own
+            # switch off, mine nothing, and the dashboard shows every source
+            # off.
+            priority = ["WILDCARD_CATEGORIES"]
+            values = {**values, "wildcard_categories": False}
+            logger.warning(
+                "web-config.json turned every stream source off, so "
+                "MINER_CONFIG['streamer_source_priority'] now lists only "
+                "StreamerSource.WILDCARD_CATEGORIES, with wildcard_categories "
+                "off: the miner mines nothing until a source is turned on."
+            )
         if not (stored_empty and priority == default_priority):
             # An empty list the save leaves in the default order stays [].
             _ensure_config_import(

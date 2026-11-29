@@ -92,12 +92,18 @@ BET_SETTINGS_DEFAULTS = (
     ("delay_mode", "None"),
 )
 CONFIG_PRIORITY_ADDITIONS = ("Priority.FAVORITE",)
+# The sources a migration adds to a streamer_source_priority list that lacks
+# them, each with the first CONFIG_VERSION that keeps the list as it is. A
+# source the list leaves out is off. Before version 7 only the user wrote the
+# list, and the miner still ran the sources it left out, so those lists get
+# all of them. From version 7 on, the dashboard's Stream sources switches turn
+# a source off by removing it. WILDCARD_CATEGORIES was added in version 8.
 CONFIG_STREAMER_SOURCE_ADDITIONS = (
-    "StreamerSource.STREAMERS",
-    "StreamerSource.FOLLOWERS",
-    "StreamerSource.CATEGORIES",
-    "StreamerSource.BADGES",
-    "StreamerSource.WILDCARD_CATEGORIES",
+    ("StreamerSource.STREAMERS", 7),
+    ("StreamerSource.FOLLOWERS", 7),
+    ("StreamerSource.CATEGORIES", 7),
+    ("StreamerSource.BADGES", 7),
+    ("StreamerSource.WILDCARD_CATEGORIES", 8),
 )
 MINER_CONFIG_DEFAULTS = (
     ("claim_drops_startup", "False"),
@@ -217,6 +223,11 @@ def _call_keyword(node, name):
         if keyword.arg == name:
             return keyword.value
     return None
+
+
+def resolve_value(tree, node):
+    """node, or the value a chain of top-level names assigns it."""
+    return _resolve_value(tree, node)
 
 
 def _resolve_value(tree, node):
@@ -952,12 +963,29 @@ def migrate_config_source(source, source_name="config.py"):
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
     )
-    if isinstance(source_priority, (ast.List, ast.Tuple)):
+    source_additions = tuple(
+        member
+        for member, kept_from in CONFIG_STREAMER_SOURCE_ADDITIONS
+        if version < kept_from
+    )
+    if (
+        version >= 7
+        and isinstance(source_priority, (ast.List, ast.Tuple))
+        and not any(
+            isinstance(item, ast.Attribute)
+            and f"StreamerSource.{item.attr}" in dict(CONFIG_STREAMER_SOURCE_ADDITIONS)
+            for item in source_priority.elts
+        )
+    ):
+        # No StreamerSource in it (such as []): the list means the default
+        # order with every source, which adding only some would change.
+        source_additions = ()
+    if isinstance(source_priority, (ast.List, ast.Tuple)) and source_additions:
         missing = _enum_list_additions(
             source,
             tree,
             source_priority,
-            CONFIG_STREAMER_SOURCE_ADDITIONS,
+            source_additions,
             "StreamerSource",
             "from TwitchChannelPointsMiner.classes.Settings import StreamerSource",
             required_imports,

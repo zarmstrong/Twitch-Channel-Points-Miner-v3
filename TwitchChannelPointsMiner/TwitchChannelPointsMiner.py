@@ -3211,7 +3211,8 @@ class TwitchChannelPointsMiner:
     def _log_source_off(self, source, skipped):
         logger.info(
             f"Stream source {source.name} is off: it is not in "
-            f"streamer_source_priority, so {skipped} won't be mined",
+            f"streamer_source_priority, so {skipped} won't be loaded from it "
+            "(a channel another source finds is still mined)",
             extra={"emoji": ":no_entry_sign:"},
         )
 
