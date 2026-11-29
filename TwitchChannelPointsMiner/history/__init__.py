@@ -36,6 +36,11 @@ class HistoryUnavailableError(RuntimeError):
     """History is starting and cannot delete anything yet."""
 
 
+class HistoryRefusedError(HistoryUnavailableError):
+    """History is off for this run: its database was written by a newer
+    version of the miner."""
+
+
 # Reentrant: a signal handler that ends the miner can call stop_history while
 # the same thread is already inside it.
 _lock = threading.RLock()
@@ -160,7 +165,11 @@ def start_history(retention_days=None, import_analytics=True):
     global _recorder, _atexit_registered
 
     with _lock:
-        if _recorder is not None and _recorder.is_alive():
+        if _recorder is not None and (
+            _recorder.is_alive() or getattr(_recorder, "refused", None)
+        ):
+            # A recorder that refused a database written by a newer version
+            # of the miner keeps History off for the rest of this process.
             return _recorder
         try:
             from TwitchChannelPointsMiner.history.recorder import build_recorder
@@ -317,6 +326,14 @@ def import_status():
     return backfill.status()
 
 
+def unavailable_reason():
+    """Why History is off for this run (its database was written by a newer
+    version of the miner), or None."""
+
+    recorder = _recorder
+    return getattr(recorder, "refused", None) if recorder is not None else None
+
+
 def can_import():
     """True while History runs and can take an import request."""
 
@@ -334,6 +351,9 @@ def request_import():
     with ``history_import_analytics`` off; returns the import's status."""
 
     recorder = _recorder
+    refused = getattr(recorder, "refused", None) if recorder is not None else None
+    if refused is not None:
+        raise HistoryRefusedError(refused)
     if recorder is None or not recorder.store.ready:
         raise HistoryUnavailableError("History is still starting")
     return recorder.request_import()
@@ -350,6 +370,7 @@ def get_store():
 
 __all__ = [
     "DEFAULT_RETENTION_DAYS",
+    "HistoryRefusedError",
     "HistoryUnavailableError",
     "RETENTION_ENV_VAR",
     "can_import",
@@ -365,4 +386,5 @@ __all__ = [
     "start_journal",
     "stop_history",
     "stop_journal",
+    "unavailable_reason",
 ]

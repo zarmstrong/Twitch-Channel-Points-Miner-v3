@@ -576,6 +576,20 @@ def test_an_unreadable_file_is_retried(analytics, tracked, monkeypatch, caplog):
     assert len(points(recorder.store)) == 2
 
 
+def test_a_listed_streamer_without_an_analytics_file_completes_the_import(
+    analytics, tracked
+):
+    analytics.record("run_start")
+    recorder = recorder_for(analytics, tracked)
+    recorder.poll_once()
+
+    status = recorder.backfill.status()
+    assert status["streamers_done"] == 1
+    assert status["streamers_waiting"] == 0
+    assert status["complete"] is True
+    assert points(recorder.store) == []
+
+
 def test_a_file_that_is_not_json_is_skipped(analytics, tracked, caplog):
     with open(os.path.join(analytics.root, "alice.json"), "w") as handle:
         handle.write('{"series": [')

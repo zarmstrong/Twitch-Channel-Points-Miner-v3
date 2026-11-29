@@ -732,10 +732,17 @@ class Twitch(object):
                 },
             )
             self.running = False
+            # As Stop does: a drop claim waiting to claim or to retry ends now.
+            self.stop_drop_claim_workers()
             return
 
         self.restart_requested.set()
         self.running = False
+        # A restart skips the worker shutdown, so the claim threads are told
+        # here: one waiting to claim or to retry ends now instead of waiting
+        # out its interval. Only told: this can run on a claim thread (a
+        # rejected claim), so nothing is waited for.
+        self.stop_drop_claim_workers()
 
     def __log_drop_check(self, message, level=logging.INFO):
         if getattr(self, "log_drop_checks", False) is True:
@@ -13195,10 +13202,11 @@ class Twitch(object):
                 variants = journal_claim(
                     response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
                 )
-                # Twitch accepted the claim: the Drops data entry can't make
-                # this report it as failed.
-                try:
-                    for variant in variants:
+                # Twitch accepted the claim: the Drops data entries can't make
+                # this report it as failed, and one reward that fails to save
+                # doesn't stop the others.
+                for variant in variants:
+                    try:
                         self.__save_drop_claim_analytics(
                             drop,
                             campaign=campaign,
@@ -13209,11 +13217,11 @@ class Twitch(object):
                             benefit_override=variant.get("benefit"),
                             item_art_url_override=variant.get("item_art_url"),
                         )
-                except Exception:
-                    logger.debug(
-                        "Unable to save a claimed drop to the Drops data",
-                        exc_info=True,
-                    )
+                    except Exception:
+                        logger.debug(
+                            "Unable to save a claimed drop to the Drops data",
+                            exc_info=True,
+                        )
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
             return False

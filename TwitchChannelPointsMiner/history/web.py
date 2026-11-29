@@ -13,6 +13,7 @@ import sqlite3
 from flask import Blueprint, jsonify, request
 
 from TwitchChannelPointsMiner.history import (
+    HistoryRefusedError,
     HistoryUnavailableError,
     can_import,
     delete_streamer_history,
@@ -20,6 +21,7 @@ from TwitchChannelPointsMiner.history import (
     import_status,
     is_recording,
     request_import,
+    unavailable_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,13 @@ logger = logging.getLogger(__name__)
 bp = Blueprint("history", __name__, url_prefix="/history")
 
 MAX_DAYS = 3650
+
+# Not the dashboard's "not available" wording, which it retries every few
+# seconds (assets/history.js).
+_REFUSED_MESSAGE = (
+    "History is off: its database was written by a newer version of the "
+    "miner. It is kept unchanged; update the miner to see it again."
+)
 
 
 class HistoryApiError(Exception):
@@ -39,6 +48,12 @@ class HistoryApiError(Exception):
 @bp.errorhandler(HistoryApiError)
 def _handle_api_error(error):
     return jsonify({"error": error.message}), error.status
+
+
+@bp.errorhandler(HistoryRefusedError)
+def _handle_refused(error):
+    # Off for the run, which History has already warned about once.
+    return jsonify({"error": _REFUSED_MESSAGE}), 503
 
 
 @bp.errorhandler(HistoryUnavailableError)
@@ -74,6 +89,10 @@ def _streamer_arg():
 
 def _store():
     store = get_store()
+    reason = unavailable_reason() if store is None else None
+    if reason:
+        # Off for this run: the dashboard shows why instead of retrying.
+        raise HistoryApiError(_REFUSED_MESSAGE, status=503)
     if store is None or not store.exists():
         raise HistoryApiError(
             "History is not available yet. It may still be starting.",
