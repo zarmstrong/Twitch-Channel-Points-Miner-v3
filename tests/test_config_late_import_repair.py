@@ -811,3 +811,77 @@ def test_the_watcher_loads_an_edit_saved_right_after_its_repair(tmp_path, monkey
     runner._watch_config(config, miner, initial, 1)
 
     assert added == ["two"]
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "logging = SimpleNamespace(INFO=47)",
+        "import mylogging as logging",
+        "def logging():\n        pass",
+    ],
+)
+def test_load_config_doesnt_repair_a_name_a_class_binds_itself(tmp_path, binding):
+    # The class means its own logging, bound below the use: a module import
+    # would make the class read a different object than it binds.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "from types import SimpleNamespace\n"
+        f"class Levels:\n    LEVEL = logging.INFO\n    {binding}\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
+def test_the_watcher_doesnt_run_again_an_edit_it_loaded_during_a_repair(
+    tmp_path, monkeypatch
+):
+    # An edit saved while a broken config loads is loaded instead; it needs
+    # no repair, and the next poll mustn't take it for another edit.
+    runs = tmp_path / "runs.txt"
+    count = f"open({str(runs)!r}, 'a').write('run\\n')\n"
+    working = f"CONFIG_VERSION = {CONFIG_VERSION}\n{count}{_TAIL}"
+    broken = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n{count}LEVEL = logging.INFO\n"
+        f"import logging\n{_TAIL}"
+    )
+    edited = working.replace("alice", "bob")
+    config = _config(tmp_path, working)
+    initial = _load_config(config)
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: None,
+    )
+    exec_config = runner._exec_config
+
+    def edit_while_loading(path, source):
+        if "LEVEL" in config.read_text(encoding="utf-8"):
+            config.write_text(edited, encoding="utf-8")
+        return exec_config(path, source)
+
+    monkeypatch.setattr(runner, "_exec_config", edit_while_loading)
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 1:
+            config.write_text(broken, encoding="utf-8")
+        elif len(polls) == 5:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    # Startup, the broken file's failed and repaired runs, then the edit once.
+    assert runs.read_text(encoding="utf-8").count("run") == 4
+    assert config.read_text(encoding="utf-8") == edited

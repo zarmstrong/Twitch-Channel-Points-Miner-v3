@@ -61,7 +61,11 @@ def _load_config(path, attempts=3):
         ) from error
     if migrated_dashboard:
         logger.info("Migrated dashboard configuration into %s", path)
-    original_source = source = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    # Decoded as read_text() would, with universal newlines.
+    original_source = source = (
+        raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    )
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
     moved = []
@@ -103,6 +107,7 @@ def _load_config(path, attempts=3):
     missing = [name for name in required if not hasattr(module, name)]
     if missing:
         raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
+    _LOADED_DIGESTS[str(path)] = hashlib.sha256(raw).digest()
     if moved and not _save_late_import_repair(path, original_source, source, moved):
         # The file changed while it loaded: load the newer one instead, so
         # the miner doesn't start with settings the file no longer has.
@@ -155,9 +160,10 @@ def _exec_config(path, source):
     return module
 
 
-# The digest of config.py right after _load_config saved a repair into it, so
-# the watcher doesn't take its own save for an edit and run the config again.
-_SAVED_REPAIRS = {}
+# The digest of the config.py bytes the last _load_config ran: those it read,
+# or the repair it saved. The watcher takes neither for a new edit, and still
+# sees one saved while it loaded.
+_LOADED_DIGESTS = {}
 
 
 def _save_late_import_repair(path, original_source, source, moved):
@@ -217,7 +223,7 @@ def _save_late_import_repair(path, original_source, source, moved):
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
     # What was saved, not what the file holds by now: an edit saved since
     # hasn't been loaded.
-    _SAVED_REPAIRS[str(path)] = hashlib.sha256(written).digest()
+    _LOADED_DIGESTS[str(path)] = hashlib.sha256(written).digest()
     return True
 
 
@@ -304,7 +310,7 @@ def _watch_config(path, miner, initial_config, interval):
             current_digest = _config_digest(path)
             if current_digest == digest:
                 continue
-            _SAVED_REPAIRS.pop(str(path), None)
+            _LOADED_DIGESTS.pop(str(path), None)
             updated = _load_config(path)
             updated_streamers = {
                 _streamer_username(streamer): streamer for streamer in updated.STREAMERS
@@ -370,7 +376,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = _SAVED_REPAIRS.pop(str(path), current_digest)
+            digest = _LOADED_DIGESTS.pop(str(path), current_digest)
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )

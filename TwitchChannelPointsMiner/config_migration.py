@@ -1609,6 +1609,13 @@ def late_import_repair(source, names, source_name="config.py"):
                 if statement not in statements:
                     statements.append(statement)
     rebound = rebound_names(tree, module_scope=True)
+    # A class body looks a name up in its own namespace first, so a class
+    # that binds the name itself, below the use, means its own binding.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            rebound |= rebound_names(
+                ast.Module(body=node.body, type_ignores=[]), module_scope=True
+            )
     statements = []
     for name in names:
         binding = _MIGRATION_IMPORTS.get(name)
