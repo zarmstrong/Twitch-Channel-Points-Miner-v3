@@ -1039,25 +1039,14 @@ def test_load_config_refuses_when_the_class_a_header_runs_in_binds_it(tmp_path):
         _load_config(config)
 
 
-def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
-    tmp_path, monkeypatch
-):
+def _watch_after_damage(tmp_path, monkeypatch, edit=None):
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
     _bind_mounted(monkeypatch, fail_restore=True)
-    write_config = runner.write_config
-
-    def fail_then_edit(*args, **kwargs):
-        try:
-            return write_config(*args, **kwargs)
-        except config_migration.ConfigDamagedError:
-            # The user fixes the file once the failed save is over.
-            config.write_text(
-                "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8"
-            )
-            raise
-
-    monkeypatch.setattr(runner, "write_config", fail_then_edit)
     initial = _load_config(config)
+    monkeypatch.undo()
+    if edit is not None:
+        # The user fixes the file once the failed save is over.
+        config.write_text(edit, encoding="utf-8")
     loads = []
     miner = SimpleNamespace(running=True, ws_pool=object())
 
@@ -1076,8 +1065,20 @@ def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
     monkeypatch.setattr(runner.time, "sleep", poll)
 
     runner._watch_config(config, miner, initial, 1)
+    return loads
 
-    assert loads == [config]
+
+def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
+    tmp_path, monkeypatch
+):
+    edit = "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT
+
+    assert _watch_after_damage(tmp_path, monkeypatch, edit) == [tmp_path / "config.py"]
+
+
+def test_the_watcher_doesnt_load_what_a_failed_repair_save_left(tmp_path, monkeypatch):
+    # Loading the damaged bytes could bring back an older versioned backup.
+    assert _watch_after_damage(tmp_path, monkeypatch) == []
 
 
 @pytest.mark.parametrize(
@@ -1202,8 +1203,55 @@ def test_the_watcher_isnt_misled_by_another_load_of_the_config(tmp_path, monkeyp
         ("    logging = SimpleNamespace(INFO=47)\n    INFO = logging.INFO\n", True),
         # The assignment reads logging before it binds it.
         ("    logging = SimpleNamespace(INFO=logging.INFO)\n", False),
+        # A loop, with or except target is bound before the body runs.
+        (
+            "    for logging in [SimpleNamespace(INFO=47)]:\n"
+            "        INFO = logging.INFO\n",
+            True,
+        ),
+        ("    for logging in [logging]:\n        pass\n", False),
+        (
+            "    with __import__('contextlib').nullcontext(\n"
+            "        SimpleNamespace(INFO=47)\n    ) as logging:\n"
+            "        INFO = logging.INFO\n",
+            True,
+        ),
+        (
+            "    try:\n        raise KeyError(47)\n"
+            "    except KeyError as logging:\n        INFO = logging.args[0]\n",
+            True,
+        ),
+        ("    INFO = (logging := SimpleNamespace(INFO=47)).INFO\n", True),
+        # Deleting the class's binding sends later reads to the module.
+        (
+            "    logging = SimpleNamespace(INFO=47)\n    del logging\n"
+            "    INFO = logging.INFO\n",
+            False,
+        ),
+        (
+            "    try:\n        raise KeyError(47)\n"
+            "    except KeyError as logging:\n        pass\n"
+            "    INFO = logging.INFO\n",
+            False,
+        ),
+        (
+            "    logging = SimpleNamespace(INFO=47)\n    for _ in range(2):\n"
+            "        INFO = logging.INFO\n        logging = None\n        del logging\n",
+            False,
+        ),
     ],
-    ids=["binds-first", "reads-in-its-own-binding"],
+    ids=[
+        "binds-first",
+        "reads-in-its-own-binding",
+        "loop-target",
+        "reads-in-the-loop-iterable",
+        "with-target",
+        "except-target",
+        "walrus",
+        "reads-after-del",
+        "reads-after-except",
+        "deletes-in-a-loop",
+    ],
 )
 def test_load_config_orders_a_class_body_reads_and_bindings(
     tmp_path, body, binds_first

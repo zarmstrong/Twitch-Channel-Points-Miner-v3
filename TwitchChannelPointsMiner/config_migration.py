@@ -1581,56 +1581,82 @@ def _end_position(node):
     return (node.end_lineno, node.end_col_offset)
 
 
-def _class_names_bound_at(nodes):
-    """(name, position) for each binding among a class body's nodes. A binding
-    takes effect when its statement ends: `x = f(x)` reads x first."""
-    statements = [node for node in nodes if isinstance(node, ast.stmt)]
+def _class_binding_events(nodes, parents):
+    """(position, name, bound, node) for each binding (bound is True) and
+    deletion (False) among a class body's nodes, at the point it takes effect:
+    when its statement ends (`x = f(x)` reads x first), but a loop or `with`
+    target before the body, a walrus as it's evaluated, and an `except` name
+    only for its handler. The position is None when it can't be placed."""
 
-    def statement_end(node):
-        around = [
-            statement
-            for statement in statements
-            if _position(statement) <= _position(node) <= _end_position(statement)
-        ]
-        return _end_position(max(around, key=_position)) if around else None
+    def takes_effect(node):
+        child, parent = node, parents.get(node)
+        while parent is not None:
+            if isinstance(parent, (ast.For, ast.AsyncFor)) and child is parent.target:
+                return _end_position(parent.iter)
+            if isinstance(parent, ast.withitem):
+                return _end_position(child)
+            if isinstance(parent, ast.NamedExpr) and child is parent.target:
+                return _end_position(parent)
+            if isinstance(parent, ast.stmt):
+                return _end_position(parent)
+            child, parent = parent, parents.get(parent)
+        return None
 
     for node in nodes:
         if not hasattr(node, "lineno"):
             # A name a method declares global: a module binding.
             continue
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-            yield node.id, statement_end(node)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            yield takes_effect(node), node.id, True, node
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+            yield takes_effect(node), node.id, False, node
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 if alias.name != "*":
-                    yield import_binding(node, alias)[3], _end_position(node)
-        elif isinstance(
-            node,
-            (
-                ast.FunctionDef,
-                ast.AsyncFunctionDef,
-                ast.ClassDef,
-                ast.ExceptHandler,
-                ast.MatchAs,
-                ast.MatchStar,
-            ),
-        ) and getattr(node, "name", None):
-            yield node.name, statement_end(node)
+                    name = import_binding(node, alias)[3]
+                    yield _end_position(node), name, True, node
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield _end_position(node.type), node.name, True, node
+            yield _end_position(node), node.name, False, node
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield _end_position(node), node.name, True, node
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield _end_position(node), node.name, True, node
         elif isinstance(node, ast.MatchMapping) and node.rest:
-            yield node.rest, statement_end(node)
+            yield _end_position(node), node.rest, True, node
+
+
+def _loops_around(node, parents):
+    """The loops whose every iteration runs node: all of a while loop, a for
+    loop but its iterable."""
+    loops = set()
+    child, parent = node, parents.get(node)
+    while parent is not None:
+        if isinstance(parent, ast.While) or (
+            isinstance(parent, (ast.For, ast.AsyncFor)) and child is not parent.iter
+        ):
+            loops.add(parent)
+        child, parent = parent, parents.get(parent)
+    return loops
 
 
 def _class_rebinds_after_reading(tree):
-    """Names a class body reads in its own namespace before it binds them
-    there itself (other than with the import the migration adds). That read
-    means the class's own binding, which a module import above would only
-    supply wrongly. Source order stands in for the order they run in."""
+    """Names a class body may read in its own namespace while it doesn't hold
+    them, though it binds them there itself (other than with the import the
+    migration adds): before its first binding, after a `del`, or in a loop
+    that deletes them. That read means the class's own binding, which a module
+    import above would only supply wrongly. Source order stands in for the
+    order they run in."""
     names = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
             continue
         body = ast.Module(body=node.body, type_ignores=[])
         nodes = list(_module_scope_nodes(body))
+        parents = {}
+        for parent in nodes:
+            for child in ast.iter_child_nodes(parent):
+                parents.setdefault(child, parent)
         # Type alias values and type parameter bounds get their own scope,
         # but it reads the class namespace first too.
         reading = list(nodes)
@@ -1642,16 +1668,34 @@ def _class_rebinds_after_reading(tree):
         reads = {}
         for child in reading:
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-                position = _position(child)
-                reads[child.id] = min(reads.get(child.id, position), position)
-        bound = {}
-        for name, position in _class_names_bound_at(nodes):
+                reads.setdefault(child.id, []).append(child)
+        changes = {}
+        for position, name, bound, child in _class_binding_events(nodes, parents):
             if name in reads:
-                bound.setdefault(name, []).append(position)
+                changes.setdefault(name, []).append((position, bound, child))
         for name in reads.keys() & rebound_names(body, module_scope=True):
-            positions = bound.get(name, [])
-            if None in positions or not positions or reads[name] < min(positions):
+            events = changes.get(name, [])
+            if any(position is None for position, _, _ in events):
                 names.add(name)
+                continue
+            # A deletion in a loop leaves the name unbound for any read in
+            # that loop's next iteration.
+            deleting = set()
+            for _, bound, child in events:
+                if not bound:
+                    deleting |= _loops_around(child, parents)
+            timeline = sorted(
+                [(_position(read), 0, read) for read in reads[name]]
+                + [(position, 1, bound) for position, bound, _ in events],
+                key=lambda event: event[:2],
+            )
+            held = False
+            for _, is_change, value in timeline:
+                if is_change:
+                    held = value
+                elif not held or deleting & _loops_around(value, parents):
+                    names.add(name)
+                    break
     return names
 
 

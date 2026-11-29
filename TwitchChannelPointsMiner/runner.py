@@ -181,7 +181,8 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
     """Save the imports _load_config moved to the top of config.py.
 
     Returns the digest of what config.py holds for the loaded module: the
-    saved repair, or loaded_digest when it wasn't saved. Returns None when
+    saved repair, whatever a failed save left there, or loaded_digest when it
+    wasn't saved. Returns None when
     config.py no longer holds original_source, and leaves it as it is.
     """
     imports = "imports" if len(moved) > 1 else "import"
@@ -219,7 +220,12 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
             error,
             path.name,
         )
-        return loaded_digest
+        # The damaged bytes aren't an edit: reloading them would only find
+        # them broken, and could bring back an older versioned backup.
+        try:
+            return _config_digest(path)
+        except OSError:
+            return loaded_digest
     except (ConfigMigrationError, OSError, ValueError) as error:
         if not reads_text(path, original_source):
             logger.warning(changed, loaded)
