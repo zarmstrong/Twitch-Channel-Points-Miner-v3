@@ -582,3 +582,81 @@ def test_wildcard_is_locked_off_without_drops_only_channels(tmp_path):
             {"action": "update_sources", "values": {"wildcard_categories": True}},
         )
     assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        'MINE_CONFIG["followers"] = False',
+        'MINE_CONFIG.update({"wildcard_categories": True})',
+        'MINER_CONFIG["streamer_source_priority"].append(StreamerSource.BADGES)',
+        "ALIAS = MINE_CONFIG\nALIAS['followers'] = False",
+        "def turn_off():\n    MINE_CONFIG['followers'] = False\n\n\nturn_off()",
+    ],
+    ids=["item", "update", "priority-append", "alias", "function"],
+)
+def test_switches_are_read_only_when_config_changes_a_dict_later(tmp_path, later):
+    config = tmp_path / "config.py"
+    _edited_config(config, ('"followers": False,', '"followers": True,'))
+    before = config.read_bytes() + (later + "\n").encode("utf-8")
+    config.write_bytes(before)
+
+    assert read_managed_web_config(config)["sources_editable"] is False
+    with pytest.raises(ConfigEditError, match="after setting it"):
+        update_managed_web_config(
+            config,
+            {
+                "action": "update_sources",
+                "values": {"followers": True},
+                "order": _ORDER,
+            },
+        )
+    assert config.read_bytes() == before
+
+
+def test_switches_are_read_only_for_a_chained_assignment(tmp_path):
+    config = tmp_path / "config.py"
+    _edited_config(config, ("MINE_CONFIG = {", "ALIAS = MINE_CONFIG = {"))
+
+    assert read_managed_web_config(config)["sources_editable"] is False
+
+
+def test_saving_keeps_left_out_followers_without_watch_streaks(tmp_path):
+    # The miner mines them but gives them no watch streaks; an unchanged
+    # save must keep it that way.
+    config = tmp_path / "config.py"
+    _edited_config(config, ('"followers": False,', '"followers": True,'))
+    result = read_managed_web_config(config)
+    assert result["sources"]["followers"] is True
+    assert result["followers_without_watch_streaks"] is True
+
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {
+                name: result["sources"][name]
+                for name in ("followers", "badges", "wildcard_categories")
+            },
+            "order": result["source_order"],
+            "category_drops_override_streamers": True,
+        },
+    )
+
+    executed = _executed_config(config)
+    priority = executed["MINER_CONFIG"]["streamer_source_priority"]
+    assert StreamerSource.FOLLOWERS not in priority
+    assert executed["MINE_CONFIG"]["followers"] is True
+    assert executed["MINE_CONFIG"]["category_drops_override_streamers"] is True
+
+
+@pytest.mark.parametrize(
+    "priority", [_priority("STREAMERS", "FOLLOWERS", "CATEGORIES"), "[]", "None"]
+)
+def test_listed_followers_have_watch_streaks(tmp_path, priority):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config, (_PRIORITY, priority), ('"followers": False,', '"followers": True,')
+    )
+
+    assert read_managed_web_config(config)["followers_without_watch_streaks"] is False

@@ -54,7 +54,8 @@ the list leaves out to the end, in the default order above. Then:
   `category_drops_enabled`. Both are on by default.
 - A list that has entries but leaves out `StreamerSource.FOLLOWERS` turns
   off watch streaks for followed channels that aren't in `STREAMERS`. The
-  channels are still mined.
+  channels are still mined. Saving the dashboard's sources with Followed
+  channels still on keeps it out of the list.
 
 Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
 tracks giving every source its own on/off setting.
@@ -83,8 +84,9 @@ an empty `STREAMERS` or `categories` list stops them; their rows set only
 their order. Turning Followed channels on there also adds
 `StreamerSource.FOLLOWERS` to the list. When `streamer_source_priority`
 isn't a plain list of `StreamerSource` values, or a source's `MINE_CONFIG`
-setting isn't a plain `True` or `False`, the checkboxes and the Save button
-are disabled: edit them in `config.py`. With `drop_badge_catalog` off, the
+setting isn't a plain `True` or `False`, or `config.py` changes
+`MINER_CONFIG` or `MINE_CONFIG` after building it, the checkboxes and the
+Save button are disabled: edit them in `config.py`. With `drop_badge_catalog` off, the
 Badge campaigns checkbox stays off and can't be ticked, and so does the
 Wildcard categories checkbox with `category_drops_enabled` off.
 

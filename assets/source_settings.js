@@ -4,8 +4,10 @@
 //
 // GET /config's "sources" are the sources as the miner runs them.
 // "always_on_sources" can't be turned off, "locked_sources" can't be turned
-// on until config.py changes, and "sources_editable" is false when a save
-// would write over settings the switches can't show.
+// on until config.py changes, "sources_editable" is false when a save
+// would write over settings the switches can't show, and
+// "followers_without_watch_streaks" is true when the list leaves an
+// enabled Followers source out.
 
 var LOCKED_SOURCE_TITLES = {
     badges: "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] = True in config.py.",
@@ -34,7 +36,14 @@ function sourceSwitchState(source, config) {
             title: LOCKED_SOURCE_TITLES[source] || ''
         };
     }
-    return { checked: sources[source] === true, disabled: !editable, title: '' };
+    var title = '';
+    if (source === 'followers' && config.followers_without_watch_streaks === true) {
+        // A save keeps FOLLOWERS out of the list while this stays on.
+        title = 'streamer_source_priority leaves StreamerSource.FOLLOWERS out, so followed '
+            + 'channels not in STREAMERS get no watch streaks and come after the listed '
+            + 'sources. Saving keeps that; add it to the list in config.py to change it.';
+    }
+    return { checked: sources[source] === true, disabled: !editable, title: title };
 }
 
 // The values a save sends, from [{ source, checked, disabled }]. A disabled

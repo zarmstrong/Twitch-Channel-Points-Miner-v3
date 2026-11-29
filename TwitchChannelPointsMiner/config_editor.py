@@ -312,6 +312,54 @@ def _source_flag_true(mine_node, key, default=False):
     return isinstance(value, ast.Constant) and value.value is True
 
 
+def _require_config_dicts_unchanged(tree, names=("MINER_CONFIG", "MINE_CONFIG")):
+    """Refuse when config.py may change a settings dict after building it.
+
+    The dashboard reads and edits the dict's literal entries, but the miner
+    gets the dict as the whole file leaves it: a later MINE_CONFIG["x"] = ...,
+    MINE_CONFIG.update(...), an alias or a function that changes it can
+    replace them. Any mention of the name besides the one assignment counts.
+    """
+    for name in names:
+        mentions = sum(
+            isinstance(node, ast.Name) and node.id == name for node in ast.walk(tree)
+        ) + sum(
+            name in node.names
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Global, ast.Nonlocal))
+        )
+        # A = MINE_CONFIG = {...} binds A to the same dict.
+        aliased = any(
+            isinstance(node, ast.Assign)
+            and len(node.targets) > 1
+            and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets
+            )
+            for node in ast.walk(tree)
+        )
+        if mentions > 1 or aliased:
+            raise ConfigEditError(
+                f"config.py uses {name} after setting it, so the dashboard "
+                "can't tell which stream source settings the miner gets. Edit "
+                "them in config.py instead."
+            )
+
+
+def _followers_unlisted(priority_node, mine_node):
+    """Whether Followers runs while a non-empty list leaves it out.
+
+    The miner then still mines followed channels but gives those not in
+    STREAMERS no watch streaks, so a save must not add it to the list.
+    """
+    return (
+        isinstance(priority_node, (ast.List, ast.Tuple))
+        and bool(priority_node.elts)
+        and "FOLLOWERS" not in _listed_source_members(priority_node)
+        and _source_flag_true(mine_node, "followers")
+    )
+
+
 def _locked_sources(mine_node):
     """The sources whose prerequisite setting is off, in SOURCE_PREREQUISITES."""
     return [
@@ -448,6 +496,7 @@ def _base_web_config(config_path):
         for node, name in ((miner_node, "MINER_CONFIG"), (mine_node, "MINE_CONFIG")):
             if not isinstance(node, ast.Dict):
                 raise ConfigEditError(f"{name} must be a literal dictionary.")
+        _require_config_dicts_unchanged(tree)
         _require_dict_edit_allowed(
             miner_node, "MINER_CONFIG", "streamer_source_priority"
         )
@@ -539,6 +588,9 @@ def _base_web_config(config_path):
         "always_on_sources": list(ALWAYS_ON_SOURCES),
         # Switches that can't be turned on until config.py changes.
         "locked_sources": locked_sources,
+        "followers_without_watch_streaks": _followers_unlisted(
+            priority_node, mine_node
+        ),
         "category_drops_override_streamers": _source_flag_true(
             mine_node, "category_drops_override_streamers"
         ),
@@ -2729,6 +2781,10 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         if not isinstance(miner_node, ast.Dict):
             raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
         mine_node = _assignment(tree, "MINE_CONFIG")
+        if not migrating:
+            # The switches show read-only; a save couldn't change what the
+            # miner gets.
+            _require_config_dicts_unchanged(tree)
         flag_keys = {
             "followers": "followers",
             "badges": "auto_mine_badge_drops",
@@ -2794,6 +2850,12 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 for name in order
                 if values.get(name, currently_enabled[name]) is True
             ]
+            if (
+                _followers_unlisted(priority_node, mine_node)
+                and values.get("followers", True) is True
+            ):
+                # Kept out, so followed channels keep their watch streaks off.
+                priority = [item for item in priority if item != "FOLLOWERS"]
         else:
             for name, enabled in values.items():
                 member = source_names[name]

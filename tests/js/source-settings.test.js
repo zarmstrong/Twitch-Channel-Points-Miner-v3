@@ -72,6 +72,15 @@ test('a locked wildcard source names its prerequisite', () => {
   assert.equal('wildcard_categories' in saved(cfg), false);
 });
 
+test('followers left out of the list say what that does', () => {
+  const cfg = config({ followers_without_watch_streaks: true });
+  const state = sourceSwitchState('followers', cfg);
+  assert.equal(state.checked, true);
+  assert.equal(state.disabled, false);
+  assert.match(state.title, /watch streaks/);
+  assert.equal(sourceSwitchState('followers', config()).title, '');
+});
+
 test('read-only switches send nothing', () => {
   const cfg = config({ sources_editable: false });
   for (const source of Object.keys(cfg.sources)) {
