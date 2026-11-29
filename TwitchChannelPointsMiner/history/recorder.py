@@ -289,7 +289,20 @@ class HistoryRecorder(threading.Thread):
             # request saved here is seen by that poll at the latest.
             if not self.accepts_imports():
                 raise HistoryUnavailableError("History is not running")
+            # Like a delete: a newer version's database (found now or
+            # earlier) says why instead of "starting", and nothing is saved
+            # in it.
+            if self.refused is not None:
+                raise HistoryRefusedError(self.refused)
+            if self.store.ready and not self._still_usable():
+                if self.refused is not None:
+                    raise HistoryRefusedError(self.refused)
+                raise HistoryUnavailableError(
+                    "History can't read its database's version"
+                )
             if not self.store.ready and not self._initialize():
+                if self.refused is not None:
+                    raise HistoryRefusedError(self.refused)
                 raise HistoryUnavailableError("History is still starting")
             self.backfill.request()
         self._wake.set()

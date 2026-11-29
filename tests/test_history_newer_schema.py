@@ -420,6 +420,53 @@ def test_a_refusal_is_decided_once_under_the_recorders_lock(recorded):
         recorder.delete_streamer("alice")
 
 
+def _stub_backfill(recorder):
+    """Records the import requests that reach the analytics import."""
+
+    requests = []
+    recorder.backfill = SimpleNamespace(
+        request=lambda: requests.append(True), status=lambda: {}
+    )
+    return requests
+
+
+def test_an_import_request_says_why_history_is_off(recorded):
+    recorder = HistoryRecorder(
+        HistoryStore(recorded.path), recorded.folder, journal=recorded.journal
+    )
+    requests = _stub_backfill(recorder)
+    database = database_files(recorded.tmp_path)
+
+    # The request is the first open: it decides the refusal.
+    with pytest.raises(history.HistoryRefusedError) as error:
+        recorder.request_import()
+    assert "newer version" in str(error.value)
+    assert recorder.refused is not None
+    # Refused already, also if the store is ready by then: nothing is saved
+    # in the newer database.
+    recorder.store.ready = True
+    with pytest.raises(history.HistoryRefusedError):
+        recorder.request_import()
+    assert requests == []
+    assert database_files(recorded.tmp_path) == database
+
+
+def test_the_import_button_says_why_history_is_off(monkeypatch):
+    monkeypatch.setattr(
+        history,
+        "_recorder",
+        SimpleNamespace(refused="newer", store=SimpleNamespace(ready=False)),
+    )
+    with pytest.raises(history.HistoryRefusedError):
+        history.request_import()
+
+    app = Flask(__name__)
+    history_web.register_history(app)
+    response = app.test_client().post("/history/import")
+    assert response.status_code == 503
+    assert "newer version" in response.get_json()["error"]
+
+
 def test_starting_history_again_keeps_it_off(recorded, monkeypatch, caplog):
     built = []
 
@@ -586,6 +633,21 @@ def test_a_database_upgraded_while_running_turns_history_off(running, caplog):
     ] == [recorder.refused]
     assert database_files(running.tmp_path) == database
     assert files(running.folder) == segments
+
+
+def test_an_import_request_on_a_database_upgraded_while_running_saves_nothing(
+    running,
+):
+    recorder = running.recorder
+    requests = _stub_backfill(recorder)
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+
+    with pytest.raises(history.HistoryRefusedError):
+        recorder.request_import()
+    assert recorder.refused is not None
+    assert requests == []
+    assert database_files(running.tmp_path) == database
 
 
 @pytest.mark.parametrize("step", ["journal", "analytics"])

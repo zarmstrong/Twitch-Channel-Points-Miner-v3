@@ -351,6 +351,9 @@ def request_import():
     with ``history_import_analytics`` off; returns the import's status."""
 
     recorder = _recorder
+    refused = getattr(recorder, "refused", None) if recorder is not None else None
+    if refused is not None:
+        raise HistoryRefusedError(refused)
     if recorder is None or not recorder.store.ready:
         raise HistoryUnavailableError("History is still starting")
     return recorder.request_import()
