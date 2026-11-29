@@ -927,7 +927,8 @@ def _write_connections(monkeypatch, path):
     connect = store_module.sqlite3.connect
 
     def counted(target, *args, **kwargs):
-        if not kwargs.get("uri"):
+        # Anything but a read-only connection could write.
+        if not (kwargs.get("uri") and str(target).endswith("?mode=ro")):
             opened.append(target)
         return connect(target, *args, **kwargs)
 
@@ -961,6 +962,50 @@ def test_a_write_to_a_deleted_database_creates_no_file(running, monkeypatch):
         with store.transaction():
             pytest.fail("wrote to a new, empty database")
     assert opened == []
+    assert database_files(running.tmp_path) == {}
+
+
+def test_a_write_through_a_symlink_to_a_moved_database_creates_no_file(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "data" / "history.sqlite3"
+    target.parent.mkdir()
+    link = tmp_path / "history.sqlite3"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+    store = HistoryStore(str(link))
+    store.initialize()
+    for name in os.listdir(target.parent):
+        os.remove(target.parent / name)
+    opened = _write_connections(monkeypatch, str(link))
+
+    with pytest.raises(FileNotFoundError):
+        with store.transaction():
+            pytest.fail("wrote to a new, empty database")
+    assert opened == []
+    assert os.listdir(target.parent) == []
+
+
+def test_a_database_removed_just_before_a_write_opens_creates_no_file(
+    running, monkeypatch
+):
+    # Gone after the version was read, before the write connection opens.
+    store = running.recorder.store
+    check_version = HistoryStore.check_version
+
+    def removed_after_the_check(self):
+        version = check_version(self)
+        for name in os.listdir(running.tmp_path):
+            if name.startswith("history.sqlite3"):
+                os.remove(running.tmp_path / name)
+        return version
+
+    monkeypatch.setattr(HistoryStore, "check_version", removed_after_the_check)
+    with pytest.raises(FileNotFoundError):
+        with store.transaction():
+            pytest.fail("wrote to a new, empty database")
     assert database_files(running.tmp_path) == {}
 
 

@@ -484,11 +484,24 @@ class HistoryStore(object):
 
     # -- connections -------------------------------------------------------
     @contextmanager
-    def _write_connection(self, wal=True):
+    def _write_connection(self, wal=True, create=True):
         # ``wal=False``: the schema check, which must change nothing before
         # it has read the version (switching to WAL rewrites the header).
+        # ``create=False``: a missing file raises ``FileNotFoundError``
+        # instead of being created empty (``transaction``).
         with self._write_lock:
-            connection = sqlite3.connect(self.path, timeout=5.0)
+            if create:
+                connection = sqlite3.connect(self.path, timeout=5.0)
+            else:
+                uri = Path(os.path.abspath(self.path)).as_uri() + "?mode=rw"
+                try:
+                    connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+                except sqlite3.OperationalError as error:
+                    if os.path.exists(self.path):
+                        raise
+                    raise FileNotFoundError(
+                        errno.ENOENT, os.strerror(errno.ENOENT), self.path
+                    ) from error
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("PRAGMA busy_timeout=5000")
@@ -531,11 +544,12 @@ class HistoryStore(object):
         aside or deleted is not created again here, empty."""
 
         with self._write_lock:
-            if self.check_version() is None and not os.path.lexists(self.path):
+            # A symlink whose target is gone counts as missing.
+            if self.check_version() is None and not os.path.exists(self.path):
                 raise FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), self.path
                 )
-            with self._write_connection() as connection:
+            with self._write_connection(create=False) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 yield connection
 
