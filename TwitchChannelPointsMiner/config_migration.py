@@ -160,7 +160,12 @@ class ConfigMigrationError(ValueError):
 
 
 class ConfigDamagedError(ConfigMigrationError):
-    """A failed in-place write left config.py partly written."""
+    """A failed in-place write left config.py partly written.
+
+    on_disk holds the file's bytes right after, when they could be read.
+    """
+
+    on_disk = None
 
 
 class ConfigChangedError(ConfigMigrationError):
@@ -1227,9 +1232,13 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
                 if not restored:
                     keep_backup = True
                     kept = f"; its earlier text is in {backup}" if backup else ""
-                    raise ConfigDamagedError(
+                    damaged = ConfigDamagedError(
                         f"{path} was left partly written ({write_error}){kept}"
-                    ) from write_error
+                    )
+                    # What the failed write left, read before anyone else saves.
+                    with contextlib.suppress(OSError):
+                        damaged.on_disk = path.read_bytes()
+                    raise damaged from write_error
                 raise
             temporary.unlink()
             temporary = None
@@ -1573,17 +1582,27 @@ def rebound_names(tree, expected=None, module_scope=False):
     return names
 
 
-def _class_at(tree, line):
-    """The innermost class statement whose body holds line, or None."""
+def _class_at(tree, line, col_offset):
+    """The innermost class whose body holds the position (ast line and UTF-8
+    column), or None. A class's decorators, bases and keywords aren't in its
+    body: they run in the scope around it."""
+    position = (line, col_offset)
     classes = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and node.lineno <= line <= node.end_lineno
+        if isinstance(node, ast.ClassDef)
+        and (node.body[0].lineno, node.body[0].col_offset)
+        <= position
+        <= (node.end_lineno, node.end_col_offset)
     ]
-    return max(classes, key=lambda node: node.lineno, default=None)
+    return max(
+        classes,
+        key=lambda node: (node.body[0].lineno, node.body[0].col_offset),
+        default=None,
+    )
 
 
-def late_import_repair(source, names, source_name="config.py", class_lines=None):
+def late_import_repair(source, names, source_name="config.py", class_positions=None):
     """Repair a config an earlier migration left with imports below their use.
 
     Before #327 the migration could add an import below the statement it had
@@ -1595,9 +1614,9 @@ def late_import_repair(source, names, source_name="config.py", class_lines=None)
     header, in the order given, where no other code runs before them. Returns
     None when a name isn't one the migration imports, the config has no
     top-level import of exactly that binding, or it binds the name in the
-    module some other way. class_lines maps a name whose lookup looked in a
-    class namespace first to the line it failed on: the innermost class
-    around that line mustn't bind the name itself either. The imports further down stay: they bind the
+    module some other way. class_positions maps a name whose lookup looked in
+    a class namespace first to where in source it failed, as (line, UTF-8
+    column): the innermost class body there mustn't bind the name itself. The imports further down stay: they bind the
     same objects again.
     """
     tree = ast.parse(source, filename=source_name)
@@ -1626,11 +1645,11 @@ def late_import_repair(source, names, source_name="config.py", class_lines=None)
         binding = _MIGRATION_IMPORTS.get(name)
         if binding is None or binding not in imports or name in rebound:
             return None
-        line = (class_lines or {}).get(name)
-        if line is not None:
+        position = (class_positions or {}).get(name)
+        if position is not None:
             # A class looks the name up in its own namespace first, so a class
             # that binds it itself, below the use, means that binding.
-            node = _class_at(tree, line)
+            node = _class_at(tree, *position)
             if node is None or name in rebound_names(
                 ast.Module(body=node.body, type_ignores=[]), module_scope=True
             ):

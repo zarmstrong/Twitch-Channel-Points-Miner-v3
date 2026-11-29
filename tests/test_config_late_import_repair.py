@@ -1035,3 +1035,68 @@ def test_the_watcher_leaves_a_file_the_repair_damaged(tmp_path, monkeypatch):
     runner._watch_config(config, miner, initial, 1)
 
     assert loads == []
+
+
+def test_load_config_checks_the_class_a_nested_class_header_runs_in(tmp_path):
+    # Inner's bases run in Outer's body, so Inner's own logging doesn't count.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "class Outer:\n    class Inner(logging.Filter):\n        logging = None\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert issubclass(_load_config(config).Outer.Inner, logging.Filter)
+
+
+def test_load_config_refuses_when_the_class_a_header_runs_in_binds_it(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "class Outer:\n    class Inner(logging.Filter):\n        pass\n"
+        f"    logging = None\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+
+def test_the_watcher_loads_an_edit_saved_after_the_repair_damaged_the_file(
+    tmp_path, monkeypatch
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _bind_mounted(monkeypatch, fail_restore=True)
+    write_config = runner.write_config
+
+    def fail_then_edit(*args, **kwargs):
+        try:
+            return write_config(*args, **kwargs)
+        except config_migration.ConfigDamagedError:
+            # The user fixes the file once the failed save is over.
+            config.write_text(
+                "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8"
+            )
+            raise
+
+    monkeypatch.setattr(runner, "write_config", fail_then_edit)
+    initial = _load_config(config)
+    loads = []
+    miner = SimpleNamespace(running=True, ws_pool=object())
+
+    def load(path):
+        loads.append(path)
+        miner.running = False
+
+    monkeypatch.setattr(runner, "_load_config", load)
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 3:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    assert loads == [config]

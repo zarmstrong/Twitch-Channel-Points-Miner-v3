@@ -70,7 +70,7 @@ def _load_config(path, attempts=3):
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
     moved = []
-    class_lines = {}
+    class_positions = {}
     while True:
         if moved:
             # Free the failed run's module and frames first (its functions
@@ -95,17 +95,18 @@ def _load_config(path, attempts=3):
                 else None
             )
             if lookup == "class":
-                if traceback.tb_lineno is None:
+                position = _failing_position(traceback)
+                if position is None:
                     lookup = None
                 else:
-                    # The line in original_source: the repair only inserted
+                    # Where in original_source: the repair only inserted whole
                     # lines above every class.
-                    class_lines[name] = traceback.tb_lineno - (
-                        source.count("\n") - original_source.count("\n")
-                    )
+                    line, col_offset = position
+                    shift = source.count("\n") - original_source.count("\n")
+                    class_positions[name] = (line - shift, col_offset)
             repaired = (
                 late_import_repair(
-                    original_source, [*moved, name], path.name, class_lines
+                    original_source, [*moved, name], path.name, class_positions
                 )
                 if lookup is not None
                 else None
@@ -150,6 +151,23 @@ def _load_config(path, attempts=3):
 _GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
 
 
+def _failing_instruction(traceback):
+    code = traceback.tb_frame.f_code
+    for instruction in dis.get_instructions(code):
+        if instruction.offset == traceback.tb_lasti:
+            return instruction
+    return None
+
+
+def _failing_position(traceback):
+    """(line, UTF-8 column) of the instruction that raised, or None."""
+    instruction = _failing_instruction(traceback)
+    positions = instruction and instruction.positions
+    if positions is None or positions.lineno is None:
+        return None
+    return positions.lineno, positions.col_offset or 0
+
+
 def _global_lookup(traceback, name):
     """How the NameError at traceback looked its name up in the module.
 
@@ -159,11 +177,8 @@ def _global_lookup(traceback, name):
     and "module" otherwise.
     """
     code = traceback.tb_frame.f_code
-    opname = None
-    for instruction in dis.get_instructions(code):
-        if instruction.offset == traceback.tb_lasti:
-            opname = instruction.opname
-            break
+    instruction = _failing_instruction(traceback)
+    opname = instruction and instruction.opname
     if opname is None:
         if name in code.co_freevars:
             return None
@@ -232,10 +247,8 @@ def _save_late_import_repair(path, original_source, source, moved):
     except ConfigDamagedError as error:
         # The watcher mustn't load the damaged file, or let the migration
         # rebuild it from an older backup, until someone changes it.
-        try:
-            _LOADED_DIGESTS[str(path)] = _config_digest(path)
-        except OSError:
-            pass
+        if error.on_disk is not None:
+            _LOADED_DIGESTS[str(path)] = hashlib.sha256(error.on_disk).digest()
         logger.warning(
             "%s This start uses the repaired copy, but saving it failed part "
             "way (%s). Fix or restore %s before starting again.",
