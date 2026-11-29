@@ -4,6 +4,9 @@
 // single 5xx (such as a GraphQL 504) doesn't fail a release, nightly or
 // issue-labelling run. Calls that can't be repeated safely opt out in the
 // scripts with `request: { retries: 0 }`.
+//
+// The exception is a step that runs a script from a release tag: an older
+// tag's script has no opt-outs, so retrying would repeat its writes.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,6 +15,8 @@ const test = require('node:test');
 
 const WORKFLOWS = path.join(__dirname, '..', 'workflows');
 const RETRIES = 3;
+// Steps that run a release tag's script, by file and step name.
+const NO_RETRIES = new Set(['release-please.yml/Close issues included in the release']);
 
 function githubScriptSteps(text) {
   const lines = text.split('\n');
@@ -33,7 +38,8 @@ function githubScriptSteps(text) {
       }
       end += 1;
     }
-    steps.push({ line: index + 1, indent, body: lines.slice(start, end) });
+    const name = lines[start].match(/^\s*- name:\s*(.+?)\s*$/);
+    steps.push({ line: index + 1, indent, name: name && name[1], body: lines.slice(start, end) });
   });
   return steps;
 }
@@ -62,14 +68,27 @@ test('the workflows have github-script steps to check', () => {
   assert.ok(total >= 10, `found only ${total} github-script steps`);
 });
 
+const exempted = new Set();
 for (const name of files) {
   const steps = githubScriptSteps(fs.readFileSync(path.join(WORKFLOWS, name), 'utf8'));
   for (const step of steps) {
-    test(`${name}:${step.line} retries failed API calls`, () => {
-      assert.equal(retriesOf(step), RETRIES);
-    });
+    const key = `${name}/${step.name}`;
+    if (NO_RETRIES.has(key)) {
+      exempted.add(key);
+      test(`${name}:${step.line} runs a release tag's script and doesn't retry`, () => {
+        assert.equal(retriesOf(step), null);
+      });
+    } else {
+      test(`${name}:${step.line} retries failed API calls`, () => {
+        assert.equal(retriesOf(step), RETRIES);
+      });
+    }
   }
 }
+
+test('every step that runs a release tag\'s script is still there', () => {
+  assert.deepEqual([...exempted].sort(), [...NO_RETRIES].sort());
+});
 
 test('a step without retries is caught', () => {
   const [step] = githubScriptSteps([

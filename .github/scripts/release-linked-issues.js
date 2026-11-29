@@ -7,10 +7,11 @@ const AUTOMATION_LOGIN = 'github-actions[bot]';
 const RELEASE_LABELS = new Set(['autorelease: pending', 'autorelease: tagged']);
 // Marker comments name the PR whose merge marked the issue.
 const MARKER_PULL = /^The fix in #(\d+) was merged/m;
-// The workflows retry failed API calls (github-script's `retries`). A
-// comment that was posted but answered with a 5xx would be posted twice, so
-// comments are never retried: a re-run of the job finds the comment and
-// skips it instead.
+// The workflows retry failed API calls (github-script's `retries`), but a
+// retry resends the same request without the checks before it. A write that
+// succeeded but was answered with a 5xx would be repeated: a second comment,
+// or a label or close a maintainer undid in the meantime. So this script's
+// writes are never retried; a re-run of the job checks again instead.
 const NO_RETRY = { retries: 0 };
 
 function isReleasePleasePullRequest(labels) {
@@ -173,7 +174,7 @@ async function markPullIssues(github, owner, repo, pull, cycle) {
     if (current.state !== 'open') continue;
     if (!issue.labels.nodes.some((label) => label.name === AWAITING_LABEL)) {
       await github.rest.issues.addLabels({
-        owner, repo, issue_number: issue.number, labels: [AWAITING_LABEL],
+        owner, repo, issue_number: issue.number, labels: [AWAITING_LABEL], request: NO_RETRY,
       });
     }
     await github.rest.issues.createComment({
@@ -380,11 +381,12 @@ async function closeReleasedIssues({ github, context, core, tag }) {
       }
       await github.rest.issues.update({
         owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'completed',
+        request: NO_RETRY,
       });
     }
     try {
       await github.rest.issues.removeLabel({
-        owner, repo, issue_number: issue.number, name: AWAITING_LABEL,
+        owner, repo, issue_number: issue.number, name: AWAITING_LABEL, request: NO_RETRY,
       });
     } catch (error) {
       if (error.status !== 404) throw error;

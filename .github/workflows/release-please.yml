@@ -149,12 +149,14 @@ jobs:
         with:
           ref: ${{ needs.resolve_release.outputs.tag_name }}
 
+      # Never retried: this runs the released tag's script, and a tag made
+      # before its writes opted out of retries would repeat them unchecked
+      # (see .github/AGENTS.md). A re-run of the job is safe instead.
       - name: Close issues included in the release
         uses: actions/github-script@v9
         env:
           RELEASE_TAG: ${{ needs.resolve_release.outputs.tag_name }}
         with:
-          retries: 3
           script: |
             const automation = require('./.github/scripts/release-linked-issues.js');
             await automation.closeReleasedIssues({

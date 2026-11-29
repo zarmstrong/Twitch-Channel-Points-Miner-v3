@@ -33,9 +33,11 @@ Read the root [AGENTS.md](../AGENTS.md) first. Its release sections explain how 
 
 ## GitHub API retries
 
-- Every `actions/github-script` step sets `retries: 3`, so one GitHub API error (a 5xx such as a GraphQL `504`, or a network error) doesn't fail the run. 400, 401, 403, 404 and 422 aren't retried. `github-script-retries.test.js` fails on a step without it, so set it on any new step.
-- The retry repeats the request whatever its method. A call that must not be sent twice, because a 5xx can come back after it succeeded, opts out with `request: { retries: 0 }`, and the job must be safe to re-run instead. `issues.createComment` in `release-linked-issues.js` does this: both jobs find their own comment on a re-run and skip it.
-- Calls that are safe to repeat need nothing: reads, `updateRelease` and `updateRef` with the same values, `addLabels`, `issues.update`, a `removeLabel` that treats 404 as done, and creates whose repeat gets a 422 (`createRelease`, `createRef`), which isn't retried.
+- Every `actions/github-script` step sets `retries: 3`, so one GitHub API error (a 5xx such as a GraphQL `504`, or a network error) doesn't fail the run. A 5xx is retried after about 1 s, 4 s and 9 s. `github-script-retries.test.js` fails on a step without it, so set it on any new step.
+- `retry-exempt-status-codes` doesn't stop retries here: with `retries` set, `@octokit/plugin-retry` also retries 400, 401, 403, 404 and 422, immediately. Code that expects a 4xx (a 404 read as "missing", a 422 answering a duplicate create) still gets it, after three extra requests.
+- A retry resends the same request without the checks the script ran before it, whatever its method. So a write that must not be repeated opts out with `request: { retries: 0 }`, and its job must be safe to re-run instead. `release-linked-issues.js` does this for all its writes (labels, comments, closing): a comment that was posted but answered with a 5xx would be posted twice, and a label or close a maintainer undid in the meantime would be redone.
+- A step that runs a script from a release tag doesn't set `retries`, because an older tag's script has none of these opt-outs. That's `Close issues included in the release` in `release-please.yml`. The test lists it; add any new such step there.
+- The other writes repeat safely: `updateRelease` and `updateRef` resend the same values inside the workflows' concurrency groups, and `createRelease` and `createRef` answer a repeat with 422, which fails the step as it would have without the retry.
 
 ## Release scripts
 
