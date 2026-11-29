@@ -26,10 +26,11 @@ function publishingNote(sha) {
 // `nightlyAssets` is what the published nightly release holds, or null when
 // there is no published nightly release; `nightlyBody` is its notes.
 // `tags` is also the repository's tag list; `listed` is what listReleases
-// reports.
+// reports; `releases` are the tags with a published full release.
 function fakeGithub({
   tags = { '3.22.0': OLD }, runs = [{ status: 'completed', conclusion: 'success' }],
   calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody, listed = [],
+  releases = Object.keys(tags).filter((name) => name !== 'nightly'),
 } = {}) {
   // By default, the finished notes of the build the tag is on.
   const body = nightlyBody ?? `Notes.\n<!-- nightly-published: ${tags.nightly || OLD} 100 -->\n`;
@@ -42,6 +43,7 @@ function fakeGithub({
       repos: {
         getReleaseByTag: async ({ tag }) => {
           calls.push(['release', tag]);
+          if (releases.includes(tag)) return { data: { tag_name: tag, draft: false, prerelease: false } };
           if (tag !== 'nightly' || !nightlyAssets) throw notFound();
           return { data: { id: 1, tag_name: tag, body, assets: nightlyAssets } };
         },
@@ -141,6 +143,24 @@ test('nothing is published when the latest release has no tag to compare with', 
   const { outputs, messages } = await plan({ github, force: true });
   assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
   assert.match(messages.at(-1)[1], /the tag of release 3\.22\.0 can't be found/);
+});
+
+test('master on a version tag whose release was never published is published', async () => {
+  // Release Please pushed the tag, then failed before publishing the release.
+  for (const releases of [[], ['3.22.0-draft']]) {
+    const github = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD }, releases });
+    const { outputs } = await plan({ github });
+    assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+  }
+  const draft = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD } });
+  const { getReleaseByTag } = draft.rest.repos;
+  draft.rest.repos.getReleaseByTag = async (input) => (
+    input.tag === '3.22.0'
+      ? { data: { tag_name: '3.22.0', draft: false, prerelease: true } }
+      : getReleaseByTag(input)
+  );
+  const { outputs } = await plan({ github: draft });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
 });
 
 test('nothing is built when master is exactly the latest release', async () => {

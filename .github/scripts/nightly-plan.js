@@ -22,6 +22,18 @@ async function testsOutcome(github, owner, repo, sha) {
   return run.status === 'completed' ? run.conclusion || 'unknown' : run.status;
 }
 
+// True when `tag` is a published full release, not only a tag: Release
+// Please can push a release's tag and fail before the release is published.
+async function isPublishedRelease(github, owner, repo, tag) {
+  try {
+    const { data } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+    return !data.draft && !data.prerelease;
+  } catch (error) {
+    if (error.status === 404) return false;
+    throw error;
+  }
+}
+
 // Whether this run publishes, and why not when it doesn't.
 function publishDecision({ eventName, ref, publishRequested, hasDockerCredentials }) {
   if (eventName !== 'schedule' && eventName !== 'workflow_dispatch') {
@@ -60,7 +72,8 @@ async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) 
   // without its download, or one whose tag and notes disagree.
   if (
     !force && isComplete(state, state.tag) && releaseTag &&
-    (await tagCommit(github, owner, repo, releaseTag)) === sha
+    (await tagCommit(github, owner, repo, releaseTag)) === sha &&
+    (await isPublishedRelease(github, owner, repo, releaseTag))
   ) {
     return { reason: `${sha} is release ${releaseTag}, with nothing merged since` };
   }
