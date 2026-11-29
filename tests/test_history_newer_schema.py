@@ -1119,3 +1119,51 @@ def test_an_import_request_whose_write_finds_a_change_says_why(
         assert recorder.refused is None
     assert recorder.store.ready is False
     assert database_files(running.tmp_path) == seen
+
+
+def _unreadable_from_now_on(monkeypatch):
+    monkeypatch.setattr(
+        HistoryStore,
+        "_stored_version",
+        lambda self: (_ for _ in ()).throw(
+            sqlite3.OperationalError("database is locked")
+        ),
+    )
+
+
+@pytest.mark.parametrize("step", ["journal", "analytics"])
+def test_a_write_that_found_an_upgrade_turns_history_off_without_reading_again(
+    running, monkeypatch, step
+):
+    # The write saw the newer version; reading it again then fails.
+    recorder = running.recorder
+    _checked_now(recorder)
+
+    def write_found_an_upgrade():
+        _unreadable_from_now_on(monkeypatch)
+        raise HistorySchemaTooNewError(running.path, NEWER)
+
+    if step == "journal":
+        monkeypatch.setattr(recorder.importer, "poll", write_found_an_upgrade)
+    else:
+        monkeypatch.setattr(recorder.importer, "poll", lambda: 0)
+        recorder.backfill = SimpleNamespace(
+            drop_obsolete_request=lambda: None, poll=write_found_an_upgrade
+        )
+    assert recorder.poll_once() is False
+    assert recorder.refused is not None
+    assert recorder.store.ready is False
+
+
+def test_a_delete_whose_import_found_an_upgrade_says_why(running, monkeypatch):
+    recorder = running.recorder
+
+    def write_found_an_upgrade():
+        _unreadable_from_now_on(monkeypatch)
+        raise HistorySchemaTooNewError(running.path, NEWER)
+
+    monkeypatch.setattr(recorder.importer, "poll", write_found_an_upgrade)
+    with pytest.raises(history.HistoryRefusedError):
+        recorder.delete_streamer("alice")
+    assert recorder.refused is not None
+    assert recorder.importer._load_finishable_deletes() == {}

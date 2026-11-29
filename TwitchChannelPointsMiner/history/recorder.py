@@ -219,6 +219,10 @@ class HistoryRecorder(threading.Thread):
         error may come from an upgrade made since the last check), or it
         was rebuilt after corruption, or couldn't be."""
 
+        # A write that found the version newer is decided on that: reading
+        # it again could fail, or find the file moved aside since.
+        if self._version_error(error):
+            return True
         if not self._still_usable() or not self.store.ready:
             return True
         try:
@@ -437,6 +441,9 @@ class HistoryRecorder(threading.Thread):
                 raise HistoryUnavailableError("History is still starting")
             try:
                 self.importer.poll()
+            except (HistorySchemaTooNewError, HistorySchemaUnknownError) as error:
+                self._version_error(error)
+                self._raise_unusable(error)
             except Exception:
                 logger.debug("Import before a History delete failed", exc_info=True)
             writing_here = self._sync_active_run()
