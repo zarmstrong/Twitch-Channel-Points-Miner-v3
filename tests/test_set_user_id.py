@@ -1,0 +1,271 @@
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from TwitchChannelPointsMiner.classes.Exceptions import WrongCookiesException
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.TwitchLogin import TwitchLogin
+from TwitchChannelPointsMiner.constants import CLIENT_ID
+
+NO_ACCOUNT = "no account with the username 'miner'"
+LOOKUP_FAILED = "Couldn't look up the Twitch account 'miner'"
+
+
+class FakeResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self.payload = payload
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+def make_login(monkeypatch, response):
+    login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
+    login.set_token("t" * 30)
+    monkeypatch.setattr(login.session, "post", lambda *args, **kwargs: response)
+    return login
+
+
+def test_check_login_sets_the_user_id(monkeypatch):
+    login = make_login(
+        monkeypatch, FakeResponse(200, {"data": {"user": {"id": "12345"}}})
+    )
+
+    assert login.check_login() is True
+    assert login.user_id == "12345"
+
+
+def test_unknown_username_fails_the_login_instead_of_crashing(monkeypatch, caplog):
+    # Issue #401: Twitch returns a null user for a login name it doesn't know.
+    login = make_login(monkeypatch, FakeResponse(200, {"data": {"user": None}}))
+
+    assert login.check_login() is False
+    assert login.user_id is None
+    assert NO_ACCOUNT in caplog.text
+
+
+def test_a_failed_lookup_is_not_reported_as_a_missing_account(monkeypatch, caplog):
+    payload = {
+        "data": {"user": None},
+        "errors": [{"message": "service unavailable", "path": ["user"]}],
+    }
+    login = make_login(monkeypatch, FakeResponse(200, payload))
+
+    assert login.check_login() is False
+    assert login.user_id is None
+    assert NO_ACCOUNT not in caplog.text
+    assert LOOKUP_FAILED in caplog.text
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        FakeResponse(200, {"data": None}),
+        FakeResponse(200, {}),
+        FakeResponse(200, {"data": {}}),
+        FakeResponse(200, {"data": {"user": {"id": None}}}),
+        FakeResponse(200, {"data": {"user": "x"}}),
+        FakeResponse(200, {"data": []}),
+        FakeResponse(200, []),
+        FakeResponse(200, None),
+        FakeResponse(200, ValueError("not JSON")),
+        FakeResponse(500, {"data": {"user": {"id": "12345"}}}),
+        FakeResponse(401, {"error": "Unauthorized"}),
+        FakeResponse(200, {"status": 401, "message": "Unauthorized"}),
+    ],
+)
+def test_incomplete_responses_fail_the_login(monkeypatch, caplog, response):
+    login = make_login(monkeypatch, response)
+
+    assert login.check_login() is False
+    assert login.user_id is None
+    assert NO_ACCOUNT not in caplog.text
+    assert LOOKUP_FAILED in caplog.text
+
+
+def test_failed_tv_login_stops_instead_of_mining_without_an_account(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    twitch = Twitch("miner", "agent", gql_factory=MagicMock())
+    monkeypatch.setattr(TwitchLogin, "login_flow", lambda self: False)
+    update_client_version = MagicMock()
+    monkeypatch.setattr(Twitch, "update_client_version", update_client_version)
+
+    with pytest.raises(WrongCookiesException):
+        twitch.login()
+
+    update_client_version.assert_not_called()
+    assert not (tmp_path / "cookies" / "miner.pkl").exists()
+
+
+def saved_login(tmp_path, monkeypatch, cookies, response):
+    monkeypatch.chdir(tmp_path)
+    twitch = Twitch("miner", "agent", gql_factory=MagicMock())
+    (tmp_path / "cookies").mkdir(exist_ok=True)
+    (tmp_path / "cookies" / "miner.pkl").write_text(json.dumps(cookies))
+    posts = []
+
+    def post(*args, **kwargs):
+        posts.append(kwargs.get("json"))
+        return response
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+    monkeypatch.setattr(Twitch, "update_client_version", MagicMock())
+    return twitch, posts
+
+
+def test_saved_login_with_an_account_id_skips_the_lookup(tmp_path, monkeypatch):
+    twitch, posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [
+            {"name": "auth-token", "value": "t" * 30},
+            {"name": "persistent", "value": "12345"},
+        ],
+        FakeResponse(200, {"data": {"user": None}}),
+    )
+
+    twitch.login()
+
+    assert posts == []
+    assert twitch.twitch_login.get_user_id() == 12345
+
+
+def test_saved_login_without_an_account_id_looks_it_up(tmp_path, monkeypatch):
+    twitch, posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(200, {"data": {"user": {"id": "12345"}}}),
+    )
+
+    twitch.login()
+
+    assert len(posts) == 1
+    assert twitch.twitch_login.get_user_id() == "12345"
+    Twitch.update_client_version.assert_called_once()
+
+
+def test_saved_login_for_an_unknown_username_stops(tmp_path, monkeypatch, caplog):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(200, {"data": {"user": None}}),
+    )
+
+    with pytest.raises(WrongCookiesException):
+        twitch.login()
+
+    assert NO_ACCOUNT in caplog.text
+    Twitch.update_client_version.assert_not_called()
+    assert not twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+
+
+def test_saved_login_with_a_rejected_token_clears_it_and_restarts(
+    tmp_path, monkeypatch
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(401, {"error": "Unauthorized", "status": 401}),
+    )
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert not (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+def test_saved_login_with_a_rejected_token_stops_when_it_cannot_be_cleared(
+    tmp_path, monkeypatch
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(401, {"error": "Unauthorized", "status": 401}),
+    )
+
+    def refuse(self, missing_ok=False):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+    with pytest.raises(WrongCookiesException):
+        twitch.login()
+
+    assert not twitch.restart_requested.is_set()
+
+
+def test_saved_login_with_a_token_rejected_in_the_body_clears_it_and_restarts(
+    tmp_path, monkeypatch, caplog
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(200, {"status": 401, "message": "Unauthorized"}),
+    )
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert not (tmp_path / "cookies" / "miner.pkl").exists()
+    assert "rejected the login token" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [FakeResponse(500, {}), FakeResponse(200, {"data": {"user": None}}), OSError],
+)
+def test_saved_login_lookup_failing_keeps_a_restart_requested_meanwhile(
+    tmp_path, monkeypatch, outcome
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        None,
+    )
+
+    def post(*args, **kwargs):
+        # The dashboard asks for a restart while the lookup is in flight.
+        twitch.restart_requested.set()
+        if outcome is OSError:
+            raise OSError("timed out")
+        return outcome
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+def test_saved_login_lookup_error_without_a_restart_propagates(tmp_path, monkeypatch):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        None,
+    )
+
+    def post(*args, **kwargs):
+        raise OSError("timed out")
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    with pytest.raises(OSError):
+        twitch.login()

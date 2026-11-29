@@ -34,6 +34,7 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
     StreamerDoesNotExistException,
+    WrongCookiesException,
 )
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
@@ -892,10 +893,22 @@ class TwitchChannelPointsMiner:
             # Mark the miner stopped first so a signal arriving mid-shutdown
             # makes end() a no-op instead of exiting 0 over this failure.
             self.running = self.twitch.running = False
+            login_failed = isinstance(error, WrongCookiesException)
+            if login_failed:
+                # A login failure already logged its cause; a traceback and
+                # "unexpected" would only hide it.
+                message = (
+                    f"The miner stopped because it couldn't log in: {error}. "
+                    "Fix the problem and start it again."
+                )
+            else:
+                message = (
+                    f"The miner stopped because of an unexpected error: {error!r}. "
+                    "Shutting down so it can be restarted."
+                )
             logger.error(
-                f"The miner stopped because of an unexpected error: {error!r}. "
-                "Shutting down so it can be restarted.",
-                exc_info=True,
+                message,
+                exc_info=not login_failed,
                 extra={
                     "emoji": ":warning:",
                     "event": Events.CONFIGURATION,
