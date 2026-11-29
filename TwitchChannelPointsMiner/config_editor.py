@@ -90,6 +90,8 @@ SOURCE_FLAG_KEYS = (
     "wildcard_categories",
     "category_drops_override_streamers",
 )
+# Badge campaigns are found only by the badge catalog's worker.
+BADGE_CATALOG_KEY = "drop_badge_catalog"
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
 NOTIFICATION_SCHEMAS = {
     "telegram": {
@@ -271,6 +273,28 @@ def _streamer_value(node):
     return None
 
 
+def _source_flag_unreadable(mine_node, key):
+    """Whether a MINE_CONFIG setting is set to something other than True/False.
+
+    The miner turns these on only when the value is True itself, which an
+    expression such as 1 or bool(x) can't be read for.
+    """
+    value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+    return value is not None and not (
+        isinstance(value, ast.Constant) and isinstance(value.value, bool)
+    )
+
+
+def _badge_catalog_on(mine_node):
+    value = (
+        _dict_item(mine_node, BADGE_CATALOG_KEY)
+        if isinstance(mine_node, ast.Dict)
+        else None
+    )
+    # Missing means the default, True.
+    return value is None or (isinstance(value, ast.Constant) and value.value is True)
+
+
 def _listed_source_members(node):
     """The StreamerSource member names in a literal priority list, in order.
 
@@ -402,18 +426,14 @@ def _base_web_config(config_path):
             miner_node, "MINER_CONFIG", "streamer_source_priority"
         )
         _require_readable_source_priority(priority_node)
-        for key in SOURCE_FLAG_KEYS:
+        for key in (*SOURCE_FLAG_KEYS, BADGE_CATALOG_KEY):
             _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(f"MINE_CONFIG[{key!r}] isn't True or False.")
         sources_editable = True
     except ConfigEditError:
         sources_editable = False
-    for key in SOURCE_FLAG_KEYS[:3]:
-        value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
-        if value is not None and not (
-            isinstance(value, ast.Constant) and isinstance(value.value, bool)
-        ):
-            # Such as 1 or bool(x): the miner's "is True" can't be read here.
-            sources_editable = False
+    badge_catalog_on = _badge_catalog_on(mine_node)
     # A missing, None or empty list is the default order. Any other list is
     # read as the miner reads it, so one with no StreamerSource in it leaves
     # Followers out.
@@ -428,7 +448,7 @@ def _base_web_config(config_path):
         # The miner runs these on their own setting, listed or not, and only
         # when it is True itself.
         "followers": mine.get("followers") is True,
-        "badges": mine.get("auto_mine_badge_drops") is True,
+        "badges": mine.get("auto_mine_badge_drops") is True and badge_catalog_on,
         "wildcard_categories": mine.get("wildcard_categories") is True,
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
@@ -488,6 +508,8 @@ def _base_web_config(config_path):
         "source_order": source_order,
         "sources_editable": sources_editable,
         "always_on_sources": list(ALWAYS_ON_SOURCES),
+        # Switches that can't be turned on until config.py changes.
+        "locked_sources": [] if badge_catalog_on else ["badges"],
         "category_drops_override_streamers": mine.get(
             "category_drops_override_streamers", False
         )
@@ -2674,9 +2696,34 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             raise ConfigEditError("Category Drops override must be true or false.")
         source_names = SOURCE_ENUM_BY_NAME
         source = _read_config_source(config_path)
-        miner_node = _assignment(ast.parse(source), "MINER_CONFIG")
+        tree = ast.parse(source)
+        miner_node = _assignment(tree, "MINER_CONFIG")
         if not isinstance(miner_node, ast.Dict):
             raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        mine_node = _assignment(tree, "MINE_CONFIG")
+        flag_keys = {
+            "followers": "followers",
+            "badges": "auto_mine_badge_drops",
+            "wildcard_categories": "wildcard_categories",
+        }
+        written = [flag_keys[name] for name in values if name in flag_keys]
+        if override_streamer_drops is not None:
+            written.append("category_drops_override_streamers")
+        for key in written if not migrating else ():
+            # The dashboard shows these switches read-only; a save must not
+            # replace a value it couldn't show.
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(
+                    f"MINE_CONFIG[{key!r}] in config.py isn't True or False, so "
+                    "the dashboard can't tell whether it is on. Edit it in "
+                    "config.py instead."
+                )
+        if values.get("badges") is True and not migrating:
+            if not _badge_catalog_on(mine_node):
+                raise ConfigEditError(
+                    "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] "
+                    "set to True. Turn it on in config.py first."
+                )
         # Before anything is read from the entry: a later ** mapping or
         # computed key may set the priority the miner uses, even when the
         # save would leave the literal entry as it is.

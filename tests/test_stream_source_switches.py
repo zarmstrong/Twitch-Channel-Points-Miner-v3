@@ -430,3 +430,83 @@ def test_a_repeated_member_is_one_row(tmp_path):
         "categories",
         "wildcard_categories",
     ]
+
+
+@pytest.mark.parametrize("value", ["1", "bool(True)"])
+@pytest.mark.parametrize(
+    "key, payload",
+    [
+        ("followers", {"values": {"followers": False}}),
+        ("auto_mine_badge_drops", {"values": {"badges": False}}),
+        ("category_drops_override_streamers", {"values": {}}),
+    ],
+)
+def test_save_refuses_to_replace_a_setting_it_cannot_show(
+    tmp_path, key, payload, value
+):
+    config = tmp_path / "config.py"
+    before = _edited_config(
+        config,
+        (
+            '"followers": False,',
+            '"followers": False,\n    "category_drops_override_streamers": False,',
+        ),
+        (f'"{key}": False,', f'"{key}": {value},'),
+    )
+    payload = {
+        "action": "update_sources",
+        "category_drops_override_streamers": True,
+        **payload,
+    }
+
+    with pytest.raises(ConfigEditError, match="isn't True or False"):
+        update_managed_web_config(config, payload)
+
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("catalog", ["False", "bool(True)"])
+def test_badges_are_locked_off_without_the_badge_catalog(tmp_path, catalog):
+    # Only the catalog's worker finds badge campaigns.
+    config = tmp_path / "config.py"
+    before = _edited_config(
+        config,
+        (
+            '"auto_mine_badge_drops": False,',
+            f'"auto_mine_badge_drops": True,\n    "drop_badge_catalog": {catalog},',
+        ),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources"]["badges"] is False
+    assert result["locked_sources"] == ["badges"]
+    with pytest.raises(ConfigEditError, match="drop_badge_catalog"):
+        update_managed_web_config(
+            config, {"action": "update_sources", "values": {"badges": True}}
+        )
+    assert config.read_bytes() == before
+    # A save that leaves Badges alone, as the dashboard's does, keeps it.
+    update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {"followers": True}, "order": _ORDER},
+    )
+    assert _executed_config(config)["MINE_CONFIG"]["auto_mine_badge_drops"] is True
+
+
+@pytest.mark.parametrize("catalog", [None, "True"])
+def test_badges_show_their_setting_with_the_badge_catalog(tmp_path, catalog):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (
+            '"auto_mine_badge_drops": False,',
+            '"auto_mine_badge_drops": True,'
+            + (f'\n    "drop_badge_catalog": {catalog},' if catalog else ""),
+        ),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources"]["badges"] is True
+    assert result["locked_sources"] == []

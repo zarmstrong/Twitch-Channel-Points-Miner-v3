@@ -1342,7 +1342,7 @@ function renderWebConfig(config) {
     $('#category-sort').val(config.category.sort);
     $('#category-refresh').val(config.category.refresh_interval_hours);
     $('#category-drops-enabled').prop('checked', config.category.drops_enabled);
-    renderSourceSettings(config.sources || {}, config.source_order || [], config.sources_editable !== false, config.always_on_sources || []);
+    renderSourceSettings(config, config.source_order || []);
     $('#category-drops-override-streamers').prop('checked', config.category_drops_override_streamers === true);
     $('#console-log-level').val(config.logging.console_level);
     $('#file-log-level').val(config.logging.file_level);
@@ -1505,9 +1505,13 @@ var SOURCE_LABELS = {
     wildcard_categories: 'Wildcard categories'
 };
 
-function renderSourceSettings(sources, sourceOrder, editable, alwaysOn) {
+function renderSourceSettings(config, sourceOrder) {
+    var editable = config.sources_editable !== false;
     var container = $('#source-settings-list').empty();
     $('#source-settings-note').prop('hidden', editable);
+    // A save would write the switches' values over settings they can't show.
+    $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
+    $('#category-drops-override-streamers').prop('disabled', !editable);
     if (!sourceSettingsSortable) {
         sourceSettingsSortable = makeSortable(container[0]);
     }
@@ -1516,15 +1520,10 @@ function renderSourceSettings(sources, sourceOrder, editable, alwaysOn) {
         var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
         row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
         var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
-        var fixed = (alwaysOn || []).indexOf(source) !== -1;
-        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source });
-        if (fixed) {
-            // The miner always runs this source; the row only sets its order.
-            input.prop('checked', true).prop('disabled', true);
-            label.attr('title', 'Always on: the miner mines these while config.py lists any. Drag the row to change its order.');
-        } else {
-            input.prop('checked', sources[source] === true).prop('disabled', !editable);
-        }
+        var state = sourceSwitchState(source, config);
+        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source })
+            .prop('checked', state.checked).prop('disabled', state.disabled);
+        if (state.title) label.attr('title', state.title);
         label.prepend(input);
         row.append(label);
         container.append(row);
@@ -1765,8 +1764,11 @@ function restartMiner() {
 
 function saveSourceSettings(event) {
     event.preventDefault();
-    var values = {};
-    $('[data-source]').each(function () { values[$(this).data('source')] = $(this).prop('checked'); });
+    // Read-only switches: a save would write over settings they can't show.
+    if (!$('#source-settings-note').prop('hidden')) return;
+    var values = sourceSaveValues($('[data-source]').map(function () {
+        return { source: $(this).data('source'), checked: $(this).prop('checked'), disabled: $(this).prop('disabled') };
+    }).get());
     var order = $('#source-settings-list .config-source').map(function () {
         return $(this).data('source-row');
     }).get();
