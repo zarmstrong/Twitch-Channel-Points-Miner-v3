@@ -379,10 +379,16 @@ def _base_web_config(config_path):
     ]
     # Only StreamerSource members count, as they do for the miner; a list
     # with none of them is the default order.
-    priority_node = _dict_item(
-        _assignment(tree, "MINER_CONFIG"), "streamer_source_priority"
-    )
+    miner_node = _assignment(tree, "MINER_CONFIG")
+    priority_node = _dict_item(miner_node, "streamer_source_priority")
+    # The checks a save makes: when they refuse, the switches may not show
+    # what the miner uses either (a ** mapping can set the priority).
     try:
+        if not isinstance(miner_node, ast.Dict):
+            raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        _require_dict_edit_allowed(
+            miner_node, "MINER_CONFIG", "streamer_source_priority"
+        )
         _require_readable_source_priority(priority_node)
         sources_editable = True
     except ConfigEditError:
@@ -395,7 +401,9 @@ def _base_web_config(config_path):
         "streamers": "STREAMERS" in source_priority,
         "followers": "FOLLOWERS" in source_priority
         and bool(mine.get("followers", False)),
-        "categories": "CATEGORIES" in source_priority and bool(categories),
+        # Not tied to the category list: saving writes only the priority,
+        # so an empty list must not switch the source off.
+        "categories": "CATEGORIES" in source_priority,
         "badges": "BADGES" in source_priority
         and bool(mine.get("auto_mine_badge_drops", False)),
         "wildcard_categories": "WILDCARD_CATEGORIES" in source_priority

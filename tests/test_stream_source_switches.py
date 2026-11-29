@@ -141,8 +141,10 @@ def test_startup_skips_streamers_and_categories_left_out(monkeypatch, caplog):
     assert miner.twitch.configured_category_slugs == set()
     messages = [record.getMessage() for record in caplog.records]
     assert any(
-        "STREAMERS is off" in message and "2 channels in STREAMERS" in message
-        for message in messages
+        "STREAMERS is off" in record.getMessage()
+        and "2 channels in STREAMERS" in record.getMessage()
+        and record.levelno == logging.WARNING
+        for record in caplog.records
     )
     assert any(
         "CATEGORIES is off" in message and "1 configured category" in message
@@ -565,6 +567,45 @@ def test_a_repeated_source_is_one_row_and_saves(tmp_path):
     assert _load_config(config).MINER_CONFIG["streamer_source_priority"] == [
         StreamerSource.FOLLOWERS
     ]
+
+
+def test_categories_switch_stays_on_with_no_categories(tmp_path):
+    # Saving writes only the priority, so the unchanged form must keep the
+    # source for when categories are added.
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (_PRIORITY, "[StreamerSource.CATEGORIES]"),
+        ('"categories": ["alpha", "beta"],', '"categories": [],'),
+    )
+    result = read_managed_web_config(config)
+    assert result["sources"]["categories"] is True
+
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": result["sources"],
+            "order": result["source_order"],
+        },
+    )
+
+    assert _load_config(config).MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.CATEGORIES
+    ]
+
+
+def test_a_priority_set_through_unpacking_is_not_editable(tmp_path):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            '**{"streamer_source_priority": [StreamerSource.FOLLOWERS]},',
+        ),
+    )
+
+    assert read_managed_web_config(config)["sources_editable"] is False
 
 
 def read_sources(config):

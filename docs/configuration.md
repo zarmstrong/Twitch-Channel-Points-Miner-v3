@@ -46,8 +46,8 @@ when `StreamerSource.STREAMERS` is missing, skips the configured
 source that also has its own `MINE_CONFIG` switch (`followers`,
 `auto_mine_badge_drops`, `wildcard_categories`) runs only when that switch
 is on as well. A missing, `None` or empty list means the default order
-above, with every source on. The miner logs each source it skips at
-startup. The setting is read at startup, so restart the miner after
+above, with every source on. The miner logs a warning for each source it
+skips at startup. The setting is read at startup, so restart the miner after
 changing it. A `config.py` older than `CONFIG_VERSION = 7` predates the
 dashboard's switches, and the miner then still ran every source its list
 left out, so migrating it adds those sources to the end of the list.

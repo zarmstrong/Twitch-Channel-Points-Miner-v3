@@ -3209,7 +3209,7 @@ class TwitchChannelPointsMiner:
         return self._source_enabled(StreamerSource.FOLLOWERS)
 
     def _log_source_off(self, source, skipped):
-        logger.info(
+        logger.warning(
             f"Stream source {source.name} is off: it is not in "
             f"streamer_source_priority, so {skipped} won't be loaded from it "
             "(a channel another source finds is still mined)",
