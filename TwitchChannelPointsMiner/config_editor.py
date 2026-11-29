@@ -2855,7 +2855,28 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 and values.get("followers", True) is True
             ):
                 # Kept out, so followed channels keep their watch streaks off.
-                priority = [item for item in priority if item != "FOLLOWERS"]
+                # The miner then adds it after the listed sources, followed by
+                # the rest in the default order, so only the sources before it
+                # are written, and an order that can't come out is refused.
+                # In the posted order, with Followers where it was dragged.
+                wanted = [
+                    source_names[name]
+                    for name in order
+                    if name == "followers" or source_names[name] in priority
+                ]
+                priority = wanted[: wanted.index("FOLLOWERS")]
+                runs = priority + [
+                    item for item in default_priority if item not in priority
+                ]
+                if not priority or [item for item in runs if item in wanted] != wanted:
+                    raise ConfigEditError(
+                        "streamer_source_priority in config.py leaves "
+                        "StreamerSource.FOLLOWERS out, so followed channels "
+                        "come after the listed sources and the rest follow in "
+                        "the default order. Keep that order, or add "
+                        "StreamerSource.FOLLOWERS to the list in config.py "
+                        "(which also gives followed channels watch streaks)."
+                    )
         else:
             for name, enabled in values.items():
                 member = source_names[name]

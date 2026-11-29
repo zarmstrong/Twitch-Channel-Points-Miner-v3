@@ -660,3 +660,83 @@ def test_listed_followers_have_watch_streaks(tmp_path, priority):
     )
 
     assert read_managed_web_config(config)["followers_without_watch_streaks"] is False
+
+
+def _followers_left_out_config(tmp_path):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (_PRIORITY, _priority("BADGES")),
+        ('"followers": False,', '"followers": True,'),
+        (
+            '"auto_mine_badge_drops": False,',
+            '"auto_mine_badge_drops": True,\n    "wildcard_categories": True,',
+        ),
+    )
+    return config
+
+
+def _save_shown(config, order=None, values=None):
+    result = read_managed_web_config(config)
+    shown = {
+        name: result["sources"][name]
+        for name in ("followers", "badges", "wildcard_categories")
+    }
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": shown if values is None else values,
+            "order": order or result["source_order"],
+        },
+    )
+
+
+@pytest.mark.parametrize("send_followers", [True, False])
+def test_unchanged_save_keeps_the_order_with_followers_left_out(
+    tmp_path, send_followers
+):
+    config = _followers_left_out_config(tmp_path)
+    before = _running_order(config)
+    values = None if send_followers else {"badges": True, "wildcard_categories": True}
+
+    _save_shown(config, values=values)
+
+    assert _running_order(config) == before
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert StreamerSource.FOLLOWERS not in priority
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ["followers", "badges", "streamers", "categories", "wildcard_categories"],
+        ["badges", "streamers", "followers", "wildcard_categories", "categories"],
+    ],
+    ids=["followers-first", "after-followers-reordered"],
+)
+def test_save_refuses_an_order_followers_left_out_cannot_give(tmp_path, order):
+    config = _followers_left_out_config(tmp_path)
+    before = config.read_bytes()
+
+    with pytest.raises(ConfigEditError, match="leaves StreamerSource.FOLLOWERS out"):
+        _save_shown(config, order=order)
+
+    assert config.read_bytes() == before
+
+
+def test_save_moves_sources_before_left_out_followers(tmp_path):
+    config = _followers_left_out_config(tmp_path)
+
+    _save_shown(
+        config,
+        order=["streamers", "badges", "followers", "categories", "wildcard_categories"],
+    )
+
+    assert _running_order(config) == [
+        StreamerSource.STREAMERS,
+        StreamerSource.BADGES,
+        StreamerSource.FOLLOWERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]

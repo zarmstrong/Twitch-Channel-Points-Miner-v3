@@ -54,8 +54,10 @@ the list leaves out to the end, in the default order above. Then:
   `category_drops_enabled`. Both are on by default.
 - A list that has entries but leaves out `StreamerSource.FOLLOWERS` turns
   off watch streaks for followed channels that aren't in `STREAMERS`. The
-  channels are still mined. Saving the dashboard's sources with Followed
-  channels still on keeps it out of the list.
+  channels are still mined, after the listed sources. Saving the
+  dashboard's sources with Followed channels still on keeps it out of the
+  list, so the save refuses an order that puts a source the list doesn't
+  name before Followed channels.
 
 Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
 tracks giving every source its own on/off setting.
