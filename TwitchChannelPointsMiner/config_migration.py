@@ -960,8 +960,21 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, priority, missing)
             )
 
-    source_priority = _resolve_value(
-        tree, _dict_value(config, "streamer_source_priority")
+    # The entry the miner uses: the last literal one, unless a later **
+    # mapping or computed key may replace it (then it can't be read here).
+    priority_entries = [
+        position
+        for position, key in enumerate(config.keys)
+        if isinstance(key, ast.Constant) and key.value == "streamer_source_priority"
+    ]
+    priority_shadowed = any(
+        not isinstance(key, ast.Constant)
+        for key in config.keys[priority_entries[-1] + 1 if priority_entries else 0 :]
+    )
+    source_priority = (
+        _resolve_value(tree, config.values[priority_entries[-1]])
+        if priority_entries and not priority_shadowed
+        else None
     )
     source_additions = tuple(
         member
@@ -1007,7 +1020,7 @@ def migrate_config_source(source, source_name="config.py"):
                 and source_priority.value is None
             )
         )
-        or (source_priority is None and any(key is None for key in config.keys))
+        or priority_shadowed
     ):
         logger.warning(
             f"{source_name} sets MINER_CONFIG['streamer_source_priority'] in a "

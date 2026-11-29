@@ -1017,6 +1017,10 @@ class TwitchChannelPointsMiner:
                 # from the dashboard's Restart now): nothing has started yet,
                 # so return and let the runner replace the process.
                 return
+            # The category list still names the games
+            # category_drops_override_streamers prefers when category
+            # discovery is off.
+            configured_categories = categories
             (
                 streamers,
                 followers,
@@ -1054,9 +1058,9 @@ class TwitchChannelPointsMiner:
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
             )
-            self.twitch.resolve_category_game_slugs(categories)
+            self.twitch.resolve_category_game_slugs(configured_categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
-                categories
+                configured_categories
             )
             self.auto_mine_badge_drops = auto_mine_badge_drops is True
             self.badge_drop_streamer_limit = _normalize_badge_drop_streamer_limit(
@@ -3339,6 +3343,8 @@ class TwitchChannelPointsMiner:
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""
+        # The override's preferred games, even with category discovery off.
+        configured_categories = mine_config.get("categories", [])
         # Sources switched off at startup stay off: streamer_source_priority
         # is a constructor setting, so a reload doesn't change it.
         _, _, categories, _, wildcard_categories = self._apply_source_switches(
@@ -3357,9 +3363,9 @@ class TwitchChannelPointsMiner:
             self.twitch.category_drops_override_streamers = (
                 mine_config.get("category_drops_override_streamers", False) is True
             )
-            self.twitch.resolve_category_game_slugs(mine_config.get("categories", []))
+            self.twitch.resolve_category_game_slugs(configured_categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
-                mine_config.get("categories", [])
+                configured_categories
             )
             self.wildcard_categories = (
                 mine_config.get("wildcard_categories", False) is True

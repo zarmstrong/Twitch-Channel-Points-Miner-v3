@@ -138,7 +138,8 @@ def test_startup_skips_streamers_and_categories_left_out(monkeypatch, caplog):
 
     assert loaded == ["followed"]
     assert [call["categories"] for call in miner.twitch.filter_calls] in ([], [[]])
-    assert miner.twitch.configured_category_slugs == set()
+    # Still the games category_drops_override_streamers prefers.
+    assert miner.twitch.configured_category_slugs == {"gamex"}
     messages = [record.getMessage() for record in caplog.records]
     assert any(
         "STREAMERS is off" in record.getMessage()
@@ -223,7 +224,8 @@ def test_category_reload_skips_categories_left_out():
 
     assert [call["categories"] for call in miner.twitch.filter_calls] in ([], [[]])
     assert miner.twitch.wildcard_calls == []
-    assert miner.twitch.configured_category_slugs == set()
+    # Still the games category_drops_override_streamers prefers.
+    assert miner.twitch.configured_category_slugs == {"gamex"}
     assert miner.wildcard_categories is False
     assert miner.streamers == []
 
@@ -648,6 +650,51 @@ def test_schema_migration_warns_about_a_priority_unpacked_into_the_config(
         _load_config(config)
 
     assert "way the migration can't read" in caplog.text
+
+
+def test_schema_migration_completes_the_entry_the_miner_uses(tmp_path):
+    # Python keeps the last of repeated keys.
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            f'"streamer_source_priority": {_PRIORITY},\n'
+            '    "streamer_source_priority": [StreamerSource.FOLLOWERS],',
+        ),
+        version=6,
+    )
+
+    loaded = _load_config(config)
+
+    assert loaded.MINER_CONFIG["streamer_source_priority"] == [
+        StreamerSource.FOLLOWERS,
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+        StreamerSource.BADGES,
+        StreamerSource.WILDCARD_CATEGORIES,
+    ]
+
+
+def test_schema_migration_does_not_complete_a_list_unpacked_over(tmp_path, caplog):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            f'"streamer_source_priority": {_PRIORITY},\n'
+            '    **{"streamer_source_priority": [StreamerSource.FOLLOWERS]},',
+        ),
+        version=6,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _load_config(config)
+
+    assert "way the migration can't read" in caplog.text
+    assert f'"streamer_source_priority": {_PRIORITY},' in config.read_text(
+        encoding="utf-8"
+    )
 
 
 @pytest.mark.parametrize("priority", ["None", _PRIORITY])

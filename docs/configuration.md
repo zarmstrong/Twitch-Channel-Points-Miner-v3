@@ -45,7 +45,9 @@ when `StreamerSource.STREAMERS` is missing, skips the configured
 `categories` when `StreamerSource.CATEGORIES` is missing, and so on. A
 source that also has its own `MINE_CONFIG` switch (`followers`,
 `auto_mine_badge_drops`, `wildcard_categories`) runs only when that switch
-is on as well. A missing, `None` or empty list means the default order
+is on as well. With `StreamerSource.CATEGORIES` left out, the `categories`
+list is still the list of games that `category_drops_override_streamers`
+compares against. A missing, `None` or empty list means the default order
 above, with every source on. The miner logs a warning for each source it
 skips at startup. The setting is read at startup, so restart the miner after
 changing it. A `config.py` older than `CONFIG_VERSION = 7` predates the
