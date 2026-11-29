@@ -264,12 +264,21 @@ the database as described above.
 A database written by a newer version of the miner (a higher schema version),
 for example after going back to an older Docker tag, is never moved aside or
 changed. History stays off in the older version: it logs one warning and the
-History tab says why, while mining carries on. History checks the version again
-before each import, so this also holds when a newer version upgrades the
-database while an older one is still running on it. The journal keeps what History
-couldn't import, up to its size limit, so the newer version imports it when you
-go back to it. Releases up to 3.24.0 rebuild such a database instead, which
-loses older History.
+History tab says why, while mining carries on. History reads the version again
+before every write to the database, before a delete, before it moves a database
+aside, and at least once a minute while it has nothing to write. So this also
+holds when a newer version upgrades the database while an older one is still
+running on it (two miners sharing one folder isn't supported, so this is best
+effort: there is no lock between them). The journal keeps what History couldn't
+import, up to its size limit, so the newer version imports it when you go back
+to it. Releases up to 3.24.0 rebuild such a database instead, which loses older
+History.
+
+On Python 3.11, one more case can touch a newer version's files. If a newer
+version upgrades the database just as an older one starts History (after the
+older one's first check), the older one still turns History off, but closing
+its connection may copy the newer version's `-wal` file into `history.sqlite3`.
+That changes no data. Python 3.12 and later leave the `-wal` alone.
 
 ## Deleting a streamer
 
