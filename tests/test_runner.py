@@ -1085,6 +1085,106 @@ def test_failed_load_warns_when_the_dashboard_settings_cannot_be_restored(
     assert ".web-config.json.migrated.bak" in error
 
 
+def test_requested_restart_waits_for_drop_claims_before_the_journal_ends(
+    monkeypatch, tmp_path
+):
+    # A restart skips the worker shutdown: the drop claim threads are still
+    # stopped and waited for (a claim Twitch is answering is recorded)
+    # before History's journal stops and the process is replaced.
+    import TwitchChannelPointsMiner as package
+    import TwitchChannelPointsMiner.history as history
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(
+        Settings, "config_path", getattr(Settings, "config_path", None), raising=False
+    )
+    calls = []
+
+    class FakeMiner:
+        def __init__(self, **_kwargs):
+            self.queue_listener = SimpleNamespace(stop=lambda: calls.append("listener"))
+            self.twitch = SimpleNamespace(
+                restart_requested=threading.Event(),
+                join_drop_claim_workers=lambda timeout: calls.append(
+                    ("claims", timeout)
+                )
+                or ["Drop claim"],
+            )
+
+        def mine(self, *_args, **_kwargs):
+            self.twitch.restart_requested.set()
+
+    monkeypatch.setattr(package, "TwitchChannelPointsMiner", FakeMiner)
+    monkeypatch.setattr(runner, "_watch_config", lambda *_args: None)
+    monkeypatch.setattr(runner, "restart_process", lambda: calls.append("restart"))
+    monkeypatch.setattr(history, "stop_journal", lambda: calls.append("journal"))
+    monkeypatch.setattr(
+        history,
+        "stop_history",
+        lambda timeout=10: calls.append(("stop", timeout)) or True,
+    )
+    config = SimpleNamespace(
+        MINER_CONFIG={}, MINE_CONFIG={}, STREAMERS=[], ANALYTICS_CONFIG=None
+    )
+
+    runner.run_config(config, tmp_path / "config.py")
+
+    # One still running (it never finished) doesn't hold the restart up.
+    # The log listener stops after them: what a claim finished meanwhile
+    # notifies, and what stopping logged, is sent before the exec.
+    assert calls == [
+        ("claims", 60),
+        ("stop", 120),
+        "journal",
+        "listener",
+        "restart",
+    ]
+
+
+def test_requested_restart_goes_on_when_stopping_drop_claims_fails(
+    monkeypatch, tmp_path
+):
+    import TwitchChannelPointsMiner as package
+    import TwitchChannelPointsMiner.history as history
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(
+        Settings, "config_path", getattr(Settings, "config_path", None), raising=False
+    )
+    calls = []
+
+    def join_drop_claim_workers(timeout):
+        raise RuntimeError("broken")
+
+    class FakeMiner:
+        def __init__(self, **_kwargs):
+            self.queue_listener = SimpleNamespace(stop=lambda: None)
+            self.twitch = SimpleNamespace(
+                restart_requested=threading.Event(),
+                join_drop_claim_workers=join_drop_claim_workers,
+            )
+
+        def mine(self, *_args, **_kwargs):
+            self.twitch.restart_requested.set()
+
+    monkeypatch.setattr(package, "TwitchChannelPointsMiner", FakeMiner)
+    monkeypatch.setattr(runner, "_watch_config", lambda *_args: None)
+    monkeypatch.setattr(runner, "restart_process", lambda: calls.append("restart"))
+    monkeypatch.setattr(history, "stop_journal", lambda: calls.append("journal"))
+    monkeypatch.setattr(
+        history,
+        "stop_history",
+        lambda timeout=10: calls.append(("stop", timeout)) or True,
+    )
+    config = SimpleNamespace(
+        MINER_CONFIG={}, MINE_CONFIG={}, STREAMERS=[], ANALYTICS_CONFIG=None
+    )
+
+    runner.run_config(config, tmp_path / "config.py")
+
+    assert calls == [("stop", 120), "journal", "restart"]
+
+
 def test_requested_restart_imports_then_ends_the_journal_before_exec(
     monkeypatch, tmp_path
 ):
