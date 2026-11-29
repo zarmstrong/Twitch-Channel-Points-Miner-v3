@@ -1,0 +1,347 @@
+"""#363: repair configs an earlier migration left with an import below its use.
+
+The repair runs only after loading config.py raised NameError for one of the
+names the migration imports, so a config that starts is never rewritten.
+"""
+
+import logging
+import sys
+
+import pytest
+
+from TwitchChannelPointsMiner import runner
+from TwitchChannelPointsMiner.config_migration import (
+    CONFIG_VERSION,
+    late_import_repair,
+)
+from TwitchChannelPointsMiner.runner import _load_config
+
+# What the migration before #327 wrote: the current CONFIG_VERSION, with the
+# imports below the LoggerSettings(...) call that uses them.
+EARLIER_LATE_IMPORT_OUTPUT = f"""\
+CONFIG_VERSION = {CONFIG_VERSION}
+from TwitchChannelPointsMiner.logger import LoggerSettings
+LOGGER = LoggerSettings(save=False, console_level=logging.INFO, color_palette=ColorPalette())
+import os
+from TwitchChannelPointsMiner.classes.Settings import Priority
+import logging
+from TwitchChannelPointsMiner.logger import ColorPalette
+
+MINER_CONFIG = {{"username": "alice", "logger_settings": LOGGER, "priority": [Priority.STREAK]}}
+STREAMERS = []
+MINE_CONFIG = {{}}
+ANALYTICS_CONFIG = None
+"""
+
+_TAIL = """\
+MINER_CONFIG = {"username": "alice"}
+STREAMERS = []
+MINE_CONFIG = {}
+ANALYTICS_CONFIG = None
+"""
+
+
+def _config(tmp_path, source):
+    config = tmp_path / "config.py"
+    config.write_text(source, encoding="utf-8")
+    return config
+
+
+def _backup(tmp_path):
+    return tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+
+
+def _warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == runner.logger.name and record.levelno == logging.WARNING
+    ]
+
+
+def test_load_config_repairs_imports_an_earlier_migration_placed_too_late(
+    tmp_path, caplog
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    assert loaded.LOGGER.console_level == logging.INFO
+    repaired = config.read_text(encoding="utf-8")
+    # In the order loading needed them, above everything else.
+    assert repaired == (
+        "import logging\n"
+        "from TwitchChannelPointsMiner.logger import ColorPalette\n"
+        + EARLIER_LATE_IMPORT_OUTPUT
+    )
+    assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
+    [message] = _warnings(caplog)
+    assert "logging, ColorPalette" in message
+    assert "ran 3 times" in message
+    assert _backup(tmp_path).name in message
+
+    # Fixed for good: the next start loads it as it is.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        assert _load_config(config).LOGGER.console_level == logging.INFO
+    assert config.read_text(encoding="utf-8") == repaired
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        # A function the config calls while it loads.
+        "def make_level():\n    return logging.INFO\nLEVEL = make_level()\n",
+        "def outer():\n    return inner()\ndef inner():\n    return logging.INFO\n"
+        "LEVEL = outer()\n",
+        # A default and a decorator run at the def.
+        "def helper(level=logging.INFO):\n    return level\nLEVEL = helper()\n",
+        "def deco(function):\n    function.level = logging.INFO\n    return function\n"
+        "@deco\ndef f():\n    pass\nLEVEL = f.level\n",
+        # A handler that re-raises, and the else and finally blocks of a try.
+        "try:\n    LEVEL = logging.INFO\nexcept NameError:\n    raise\n",
+        "try:\n    pass\nexcept NameError:\n    pass\nelse:\n    LEVEL = logging.INFO\n",
+        "try:\n    pass\nexcept NameError:\n    pass\nfinally:\n    LEVEL = logging.INFO\n",
+        # A lambda called on the spot, a generator consumed immediately.
+        "LEVEL = (lambda: logging.INFO)()\n",
+        "LEVEL = next(level for level in [logging.INFO])\n",
+        "LEVEL = list(logging.INFO for _ in (1,))[0]\n",
+        # A class body reads the module's name before its own import.
+        "class Levels:\n    LEVEL = logging.INFO\n    import logging\n"
+        "LEVEL = Levels.LEVEL\n",
+    ],
+)
+def test_load_config_repairs_a_late_import_read_while_loading(tmp_path, use):
+    source = f"CONFIG_VERSION = {CONFIG_VERSION}\n{use}import logging\n{_TAIL}"
+    config = _config(tmp_path, source)
+
+    loaded = _load_config(config)
+
+    assert loaded.LEVEL == logging.INFO
+    assert config.read_text(encoding="utf-8") == "import logging\n" + source
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="annotations are lazy")
+def test_load_config_repairs_a_late_import_in_an_eager_annotation(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "def helper(value: logging.INFO = 0):\n    return value\n"
+        "LEVEL = helper.__annotations__['value']\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert _load_config(config).LEVEL == logging.INFO
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        # Only read when called later, or caught by the config's own fallback.
+        "def make_level():\n    return logging.INFO\nHANDLER = make_level\n",
+        "try:\n    LEVEL = logging.INFO\nexcept NameError:\n    LEVEL = 30\n",
+        "def gen():\n    yield logging.INFO\nLEVELS = gen()\n",
+        "class Levels:\n    import logging\n    INFO = logging.INFO\n",
+    ],
+)
+def test_load_config_leaves_a_config_that_starts_unchanged(tmp_path, use):
+    source = f"CONFIG_VERSION = {CONFIG_VERSION}\n{use}import logging\n{_TAIL}"
+    config = _config(tmp_path, source)
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # No import of the name at all: the user's own mistake.
+        f"LEVEL = logging.INFO\n{_TAIL}",
+        # Not a name the migration imports.
+        "from TwitchChannelPointsMiner.classes.Settings import Priority\n"
+        f"LEVEL = CategorySort.VIEWERS_DESC\n"
+        "from TwitchChannelPointsMiner.classes.Settings import CategorySort\n"
+        f"{_TAIL}",
+        # Imported another way: an alias, from elsewhere, or only in a function.
+        f"LEVEL = logging.INFO\nimport logging as logging_module\n{_TAIL}",
+        f"LEVEL = ColorPalette()\nfrom mypackage import ColorPalette\n{_TAIL}",
+        f"LEVEL = logging.INFO\ndef load():\n    import logging\n{_TAIL}",
+        # Bound again in the module, so the import may not be what it reads.
+        f"LEVEL = logging.INFO\nimport logging\nlogging = None\n{_TAIL}",
+        f"LEVEL = logging.INFO\nimport logging\ndel logging\n{_TAIL}",
+        "def set_logging():\n    global logging\n    logging = None\n"
+        f"LEVEL = logging.INFO\nimport logging\n{_TAIL}",
+    ],
+)
+def test_load_config_reports_a_name_it_cant_repair(tmp_path, source):
+    source = f"CONFIG_VERSION = {CONFIG_VERSION}\n{source}"
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"is used but not defined") as raised:
+        _load_config(config)
+
+    assert isinstance(raised.value.__cause__, NameError)
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        # UnboundLocalError: the function binds logging itself.
+        "def make_level():\n    level = logging.INFO\n    import logging\n"
+        "    return level\nLEVEL = make_level()\n",
+        # An enclosing function's binding that isn't set yet.
+        "def outer():\n    def inner():\n        return logging.INFO\n"
+        "    level = inner()\n    import logging\n    return level\n"
+        "LEVEL = outer()\n",
+    ],
+)
+def test_load_config_doesnt_repair_a_functions_own_binding(tmp_path, use):
+    source = f"CONFIG_VERSION = {CONFIG_VERSION}\n{use}import logging\n{_TAIL}"
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
+def test_load_config_reports_a_later_error_without_saving_the_repair(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n"
+        f"SORT = CategorySort.VIEWERS_DESC\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"CategorySort is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
+def test_load_config_doesnt_save_a_repair_of_a_config_missing_settings(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\nimport logging\n"
+        'MINER_CONFIG = {"username": "alice"}\n'
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"Configuration is missing"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+
+
+def test_load_config_starts_from_the_repair_when_it_cant_be_saved(
+    tmp_path, monkeypatch, caplog
+):
+    # A read-only config mount.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+
+    def read_only(*args):
+        raise PermissionError(13, "Read-only file system")
+
+    monkeypatch.setattr(runner, "write_config", read_only)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    assert loaded.LOGGER.console_level == logging.INFO
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    [message] = _warnings(caplog)
+    assert "couldn't be saved" in message
+    assert "Read-only file system" in message
+
+
+def test_load_config_keeps_a_different_existing_backup(tmp_path, caplog):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _backup(tmp_path).write_text("# an older backup\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    assert loaded.LOGGER.console_level == logging.INFO
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    assert _backup(tmp_path).read_text(encoding="utf-8") == "# an older backup\n"
+    [message] = _warnings(caplog)
+    assert "Refusing to overwrite" in message
+
+
+def test_load_config_doesnt_save_over_an_edit_made_while_it_loaded(
+    tmp_path, monkeypatch, caplog
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+    exec_config = runner._exec_config
+
+    def edit_while_loading(path, source):
+        # The dashboard saves an edit between two loads.
+        if "alice" in config.read_text(encoding="utf-8"):
+            config.write_text(edited, encoding="utf-8")
+        return exec_config(path, source)
+
+    monkeypatch.setattr(runner, "_exec_config", edit_while_loading)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == edited
+    assert not _backup(tmp_path).exists()
+    [message] = _warnings(caplog)
+    assert "changed while it loaded" in message
+
+
+def test_load_config_keeps_the_module_header_first(tmp_path):
+    source = (
+        "#!/usr/bin/env python\n# -*- coding: utf-8 -*-\n"
+        '"""My config."""\nfrom __future__ import annotations\n'
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    loaded = _load_config(config)
+
+    assert loaded.LEVEL == logging.INFO
+    assert loaded.__doc__ == "My config."
+    assert config.read_text(encoding="utf-8").splitlines()[:5] == [
+        "#!/usr/bin/env python",
+        "# -*- coding: utf-8 -*-",
+        '"""My config."""',
+        "from __future__ import annotations",
+        "import logging",
+    ]
+
+
+def test_load_config_still_raises_a_name_error_from_another_module(
+    tmp_path, monkeypatch
+):
+    helper = tmp_path / "config_helper.py"
+    helper.write_text("def level():\n    return logging.INFO\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "config_helper", raising=False)
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nimport config_helper\n"
+        f"LEVEL = config_helper.level()\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(NameError):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+
+
+def test_late_import_repair_needs_every_name_repairable():
+    source = f"LEVEL = logging.INFO\nimport logging\n{_TAIL}"
+
+    assert late_import_repair(source, ["logging"]).startswith("import logging\n")
+    assert late_import_repair(source, ["logging", "ColorPalette"]) is None
+    assert late_import_repair(source, ["CategorySort"]) is None

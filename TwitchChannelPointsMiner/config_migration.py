@@ -1094,9 +1094,27 @@ def migrate_config(config_path):
     # so neither create a backup nor check an existing one from an earlier run.
     bom_only = recovery_backup is None and migrated == current_source
 
-    backup = path.with_name(f"{path.name}.v{old_version}.bak")
+    backup = (
+        None
+        if recovery_backup is not None or bom_only
+        else path.with_name(f"{path.name}.v{old_version}.bak")
+    )
+    write_config(path, current_source, migrated, backup)
+    return True
+
+
+def write_config(path, current_source, new_source, backup=None):
+    """Replace config.py at path, whose text is current_source, with new_source.
+
+    With a backup path, current_source (without the miner password) is kept
+    there first. An existing backup is reused when it already holds that
+    text; any other one is refused rather than overwritten. Raises
+    ConfigMigrationError for a refused backup and OSError when writing fails,
+    leaving config.py as it was.
+    """
+    path = Path(path)
     reuse_backup = False
-    if recovery_backup is None and not bom_only:
+    if backup is not None:
         if backup.is_symlink():
             raise ConfigMigrationError(f"Refusing to use symlinked backup {backup}")
         if backup.exists():
@@ -1114,7 +1132,7 @@ def migrate_config(config_path):
             reuse_backup = True
 
     backup_created = False
-    if recovery_backup is None and not reuse_backup and not bom_only:
+    if backup is not None and not reuse_backup:
         sanitized_source = _without_miner_password(current_source, path.name)
         backup.write_text(sanitized_source, encoding="utf-8")
         shutil.copystat(path, backup)
@@ -1129,7 +1147,7 @@ def migrate_config(config_path):
         temporary = Path(temporary_name)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             descriptor = None
-            handle.write(migrated)
+            handle.write(new_source)
         os.chmod(temporary, mode)
         try:
             os.replace(temporary, path)
@@ -1142,7 +1160,7 @@ def migrate_config(config_path):
                 raise
             with path.open("r+", encoding="utf-8") as handle:
                 handle.seek(0)
-                handle.write(migrated)
+                handle.write(new_source)
                 handle.truncate()
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1156,7 +1174,6 @@ def migrate_config(config_path):
         if backup_created:
             backup.unlink(missing_ok=True)
         raise
-    return True
 
 
 def _call_name(node):
@@ -1482,6 +1499,48 @@ def rebound_names(tree, expected=None, module_scope=False):
             if getattr(node, "name", None):
                 names.add(node.name)
     return names
+
+
+def late_import_repair(source, names, source_name="config.py"):
+    """Repair a config an earlier migration left with imports below their use.
+
+    Before #327 the migration could add an import below the statement it had
+    just written a reference into, so loading such a config raises NameError
+    for that name. Pass only names loading source actually raised NameError
+    for: whether code runs while a module loads can't be told from its source.
+
+    Returns source with the import of each name added below the module
+    header, in the order given, where no other code runs before them. Returns
+    None when a name isn't one the migration imports, the config has no
+    top-level import of exactly that binding, or it binds the name in the
+    module some other way. The imports further down stay: they bind the same
+    objects again.
+    """
+    tree = ast.parse(source, filename=source_name)
+    imported = {
+        import_binding(node, alias)
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+        if alias.name != "*"
+    }
+    rebound = rebound_names(tree, module_scope=True)
+    statements = []
+    for name in names:
+        binding = _MIGRATION_IMPORTS.get(name)
+        if binding is None or binding not in imported or name in rebound:
+            return None
+        level, module, imported_name, _ = binding
+        statements.append(
+            f"import {imported_name}"
+            if module is None
+            else f"from {'.' * level}{module} import {imported_name}"
+        )
+    edit = _import_edit(source, _line_start_offsets(source), tree, 0, statements)
+    try:
+        return _checked_output(_apply_edits(source, [edit]), source_name)
+    except GeneratedConfigError:
+        return None
 
 
 def _uses_any(value, names):

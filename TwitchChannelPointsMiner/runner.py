@@ -15,14 +15,18 @@ import types
 from pathlib import Path
 
 from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
     WEB_CONFIG_FILENAME,
     ConfigEditError,
     migrate_web_config,
 )
 from TwitchChannelPointsMiner.config_migration import (
+    CONFIG_VERSION,
     ConfigMigrationError,
     convert_runner,
+    late_import_repair,
     migrate_config,
+    write_config,
 )
 
 DEFAULT_CONFIG_DIR = Path("/usr/src/app/config")
@@ -53,7 +57,53 @@ def _load_config(path):
         ) from error
     if migrated_dashboard:
         logger.info("Migrated dashboard configuration into %s", path)
-    source = path.read_text(encoding="utf-8")
+    original_source = source = path.read_text(encoding="utf-8")
+    # Each repair moves one import the config's own load showed is read
+    # before it runs, so there is at most one per name the migration imports.
+    moved = []
+    while True:
+        try:
+            module = _exec_config(path, source)
+            break
+        except NameError as error:
+            traceback = error.__traceback__
+            while traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if traceback.tb_frame.f_code.co_filename != str(path):
+                raise
+            name = getattr(error, "name", None)
+            # UnboundLocalError and an unset free variable come from a
+            # function's own binding, which a module import can't supply.
+            repaired = (
+                late_import_repair(original_source, [*moved, name], path.name)
+                if type(error) is NameError and name and name not in moved
+                else None
+            )
+            if repaired is None:
+                raise RuntimeError(
+                    f"Configuration error in {path}: {name or 'A name'} is used "
+                    "but not defined. Add or correct the required import."
+                ) from error
+            moved.append(name)
+            source = repaired
+    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
+    if moved:
+        _save_late_import_repair(path, original_source, source, moved)
+    # Schema migration removes conventional password entries from disk. Keep
+    # the runtime guard for dynamically assembled dictionaries that cannot be
+    # rewritten safely without executing user configuration first.
+    if module.MINER_CONFIG.pop("password", None) is not None:
+        logger.warning(
+            "Removed obsolete Twitch password from MINER_CONFIG; "
+            "authentication uses the TV activation flow."
+        )
+    return module
+
+
+def _exec_config(path, source):
     module = types.ModuleType("twitch_miner_user_config")
     module.__file__ = str(path)
     # Configs generated before StreamerSource was added to the migration output
@@ -64,32 +114,43 @@ def _load_config(path):
         from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 
         module.StreamerSource = StreamerSource
-    try:
-        exec(compile(source, str(path), "exec"), module.__dict__)
-    except NameError as error:
-        traceback = error.__traceback__
-        while traceback.tb_next is not None:
-            traceback = traceback.tb_next
-        if traceback.tb_frame.f_code.co_filename != str(path):
-            raise
-        name = getattr(error, "name", None) or "A name"
-        raise RuntimeError(
-            f"Configuration error in {path}: {name} is used but not defined. "
-            "Add or correct the required import."
-        ) from error
-    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
-    missing = [name for name in required if not hasattr(module, name)]
-    if missing:
-        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
-    # Schema migration removes conventional password entries from disk. Keep
-    # the runtime guard for dynamically assembled dictionaries that cannot be
-    # rewritten safely without executing user configuration first.
-    if module.MINER_CONFIG.pop("password", None) is not None:
-        logger.warning(
-            "Removed obsolete Twitch password from MINER_CONFIG; "
-            "authentication uses the TV activation flow."
-        )
+    exec(compile(source, str(path), "exec"), module.__dict__)
     return module
+
+
+def _save_late_import_repair(path, original_source, source, moved):
+    """Save the imports _load_config moved to the top of config.py."""
+    imports = "imports" if len(moved) > 1 else "import"
+    loaded = (
+        f"{path} used {', '.join(moved)} above the {imports} an earlier "
+        f"migration placed below that use, so loading it added the {imports} "
+        "at the top of the file. Its top-level code ran "
+        f"{len(moved) + 1} times while loading."
+    )
+    backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
+    try:
+        # The dashboard writes config.py under this lock. Hold it and save
+        # only over the text that was loaded, so a newer edit isn't lost.
+        with CONFIG_FILE_MUTEX:
+            if path.read_text(encoding="utf-8") != original_source:
+                logger.warning(
+                    "%s The file changed while it loaded, so it was left as it "
+                    "is: if it still fails, add the import near the top "
+                    "yourself.",
+                    loaded,
+                )
+                return
+            write_config(path, original_source, source, backup)
+    except (ConfigMigrationError, OSError) as error:
+        logger.warning(
+            "%s This start uses the repaired copy, but it couldn't be saved "
+            "(%s): add the import near the top of %s yourself.",
+            loaded,
+            error,
+            path.name,
+        )
+        return
+    logger.warning("%s The original is kept as %s.", loaded, backup.name)
 
 
 def _streamer_username(streamer):

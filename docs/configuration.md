@@ -148,6 +148,16 @@ Generated Python is parsed before replacement. If an earlier migration left an
 invalid file and a versioned backup exists, startup rebuilds the config from that
 backup without overwriting it.
 
+Migrations before 3.25.0 could add an import, such as `import logging`, below the
+line that uses it, so loading the config stopped with "logging is used but not
+defined". When loading stops like that for a name the migration imports, and
+the config imports that name further down, the runner adds the import at the
+top of the file, keeps the original as `config.py.v<N>.bak`, logs a warning and
+loads the config again. Each retry runs the config's top-level code once more. A
+config that loads is never changed this way. If the file can't be written, for
+example on a read-only mount, this start uses the repaired copy and the warning
+says which import to move yourself.
+
 ### Configuration reload limitations
 
 - New entries in `STREAMERS` are applied without a restart. Removing an
