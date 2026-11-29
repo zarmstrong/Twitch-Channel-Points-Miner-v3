@@ -33,13 +33,27 @@ class Message(object):
             # tells them apart for WebSocketsPool's duplicate check. A message
             # without a drop id falls back to its drop instance id. The two
             # prefixes differ from the first character, so a drop id can't
-            # match an instance id's identifier.
-            drop_id = self.data.get("drop_id")
-            drop_instance_id = self.data.get("drop_instance_id")
-            if isinstance(drop_id, str) and drop_id.strip():
-                self.identifier += f".drop:{drop_id.strip()}"
-            elif isinstance(drop_instance_id, str) and drop_instance_id.strip():
-                self.identifier += f".instance:{drop_instance_id.strip()}"
+            # match an instance id's identifier. An instance id is
+            # "<user>#<campaign>#<drop>", one per drop on this per-user
+            # topic, so a message with a drop id needs no instance id too.
+            drop_id = self.__id_text(self.data.get("drop_id"))
+            drop_instance_id = self.__id_text(self.data.get("drop_instance_id"))
+            if drop_id:
+                self.identifier += f".drop:{drop_id}"
+            elif drop_instance_id:
+                self.identifier += f".instance:{drop_instance_id}"
+
+    @staticmethod
+    def __id_text(value):
+        # A string or an integer (not a bool) id, as text; anything else, or
+        # an empty string, is no id.
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str):
+            return value.strip() or None
+        return None
 
     def __repr__(self):
         return f"{self.message}"
