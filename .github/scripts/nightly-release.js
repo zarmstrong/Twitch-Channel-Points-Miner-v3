@@ -158,8 +158,9 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
   if (!(await contains(github, owner, repo, PUBLISH_BRANCH, sha))) {
     return `${sha} is not on ${PUBLISH_BRANCH} any more`;
   }
-  // The finished nightly build, or one another run has started publishing.
-  for (const other of [state.tag, state.publishing]) {
+  // The finished nightly build (where the tag is, and what the notes name:
+  // the tag can be missing), or one another run has started publishing.
+  for (const other of new Set([state.tag, state.published, state.publishing].filter(Boolean))) {
     if (await isOlderThan(github, owner, repo, sha, other)) {
       return `a newer nightly build (${other}) is published or being published`;
     }

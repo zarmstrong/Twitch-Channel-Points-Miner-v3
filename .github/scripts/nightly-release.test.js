@@ -395,6 +395,19 @@ test('a draft nightly release left behind is published instead of created again'
   assert.equal(isComplete(await state(repository), C2), true);
 });
 
+test('an older run cannot publish over a newer finished build whose tag is gone', async () => {
+  // Run 200 published C3; the release was then turned into a draft and the
+  // tag deleted. A re-run of run 100 for C2 must not take it over.
+  const repository = fakeRepository();
+  await publish(repository, C3, 200);
+  repository.release.draft = true;
+  repository.tag = null;
+  const rerun = await run(beginPublishing, repository, C2, { runId: 100 });
+  assert.equal(rerun.ok, false);
+  assert.match(rerun.failures[0], /newer nightly build \(3{40}\)/);
+  assert.equal(repository.tag, null);
+});
+
 test('the newest of several draft nightly releases is the one used', async () => {
   const draft = (id) => ({ id, tag_name: 'nightly', draft: true, body: '', assets: [] });
   const repository = fakeRepository({
