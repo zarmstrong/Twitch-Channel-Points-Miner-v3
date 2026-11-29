@@ -19,6 +19,7 @@ from TwitchChannelPointsMiner.history import HistoryUnavailableError
 from TwitchChannelPointsMiner.history import store as store_module
 from TwitchChannelPointsMiner.history import web as history_web
 from TwitchChannelPointsMiner.history.journal import Journal, list_segments
+from TwitchChannelPointsMiner.history import recorder as recorder_module
 from TwitchChannelPointsMiner.history.recorder import HistoryRecorder
 from TwitchChannelPointsMiner.history.store import (
     HISTORY_SCHEMA_VERSION,
@@ -854,3 +855,222 @@ def test_a_database_upgraded_before_its_backup_is_left_unchanged(
         store.initialize()
     assert store.ready is False
     assert files(tmp_path) == seen
+
+
+# -- how often the version is read (VERSION_CHECK_SECONDS) ---------------------
+def assert_left_unchanged(before, after):
+    """The database and its -wal are byte-identical.  A read-only connection
+    (the import's cursor read, or the dashboard's) may have added SQLite's
+    -shm index and an empty -wal, which change no data."""
+
+    assert {name: after.get(name) for name in before} == before
+    added = set(after) - set(before)
+    assert added <= {"history.sqlite3-shm", "history.sqlite3-wal"}
+    assert after.get("history.sqlite3-wal", b"") == before.get(
+        "history.sqlite3-wal", b""
+    )
+
+
+def _checked_now(recorder):
+    """As if the recorder had just read the version: the next poll is inside
+    the interval."""
+
+    recorder._last_version_check = recorder.monotonic()
+
+
+def test_an_idle_poll_reads_the_version_at_most_once_an_interval(running, monkeypatch):
+    recorder = running.recorder
+    checks = []
+    check_version = HistoryStore.check_version
+
+    def counted(self):
+        checks.append(running.clock["mono"])
+        return check_version(self)
+
+    monkeypatch.setattr(HistoryStore, "check_version", counted)
+    _checked_now(recorder)
+    start = running.clock["mono"]
+    # Nothing new to import: no poll writes.
+    for _ in range(5):
+        running.clock["mono"] += recorder_module.POLL_SECONDS
+        assert recorder.poll_once()
+    assert checks == []
+    running.clock["mono"] = start + recorder_module.VERSION_CHECK_SECONDS
+    assert recorder.poll_once()
+    assert checks == [start + recorder_module.VERSION_CHECK_SECONDS]
+
+
+def test_an_upgrade_inside_the_interval_is_refused_by_the_next_write(running, caplog):
+    recorder = running.recorder
+    earn(running.journal, running.clock, 25)
+    _checked_now(recorder)
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+    segments = files(running.folder)
+
+    with caplog.at_level(logging.WARNING):
+        assert recorder.poll_once() is False
+    assert recorder.refused is not None
+    assert recorder.store.ready is False
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == [recorder.refused]
+    assert_left_unchanged(database, database_files(running.tmp_path))
+    assert files(running.folder) == segments
+    assert not any(".bak-" in name for name in os.listdir(running.tmp_path))
+
+
+def _write_connections(monkeypatch, path):
+    opened = []
+    connect = store_module.sqlite3.connect
+
+    def counted(target, *args, **kwargs):
+        if not kwargs.get("uri"):
+            opened.append(target)
+        return connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", counted)
+    return opened
+
+
+def test_a_write_to_an_upgraded_database_opens_no_write_connection(
+    running, monkeypatch
+):
+    store = running.recorder.store
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+    opened = _write_connections(monkeypatch, running.path)
+
+    with pytest.raises(HistorySchemaTooNewError):
+        with store.transaction():
+            pytest.fail("wrote to a newer database")
+    assert opened == []
+    assert database_files(running.tmp_path) == database
+
+
+def test_a_write_to_a_deleted_database_creates_no_file(running, monkeypatch):
+    store = running.recorder.store
+    for name in os.listdir(running.tmp_path):
+        if name.startswith("history.sqlite3"):
+            os.remove(running.tmp_path / name)
+    opened = _write_connections(monkeypatch, running.path)
+
+    with pytest.raises(FileNotFoundError):
+        with store.transaction():
+            pytest.fail("wrote to a new, empty database")
+    assert opened == []
+    assert database_files(running.tmp_path) == {}
+
+
+def test_a_database_deleted_inside_the_interval_is_started_anew(running):
+    recorder = running.recorder
+    earn(running.journal, running.clock, 25)
+    _checked_now(recorder)
+    for name in os.listdir(running.tmp_path):
+        if name.startswith("history.sqlite3"):
+            os.remove(running.tmp_path / name)
+    # Started anew by the next poll at the latest: the import finds the file
+    # gone, so no write recreates it empty.
+    assert recorder.poll_once() or recorder.poll_once()
+    assert recorder.store.ready
+    assert points_gained(running.path) == 65
+
+
+def test_retention_on_an_upgraded_database_turns_history_off(running, caplog):
+    recorder = running.recorder
+    recorder._last_retention = None
+    _checked_now(recorder)
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+
+    with caplog.at_level(logging.WARNING):
+        assert recorder.poll_once() is False
+    assert recorder.refused is not None
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == [recorder.refused]
+    assert_left_unchanged(database, database_files(running.tmp_path))
+
+
+def test_clearing_a_request_on_an_upgraded_database_turns_history_off(
+    running, monkeypatch, caplog
+):
+    recorder = running.recorder
+    _checked_now(recorder)
+    upgrade(running.path)
+    database = database_files(running.tmp_path)
+
+    def drop_obsolete_request():
+        with recorder.store.transaction():
+            pytest.fail("wrote to a newer database")
+
+    recorder.backfill = SimpleNamespace(drop_obsolete_request=drop_obsolete_request)
+    monkeypatch.setattr(
+        recorder.importer, "poll", lambda: pytest.fail("imported after a refusal")
+    )
+    with caplog.at_level(logging.WARNING):
+        assert recorder.poll_once() is False
+    assert recorder.refused is not None
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == [recorder.refused]
+    assert database_files(running.tmp_path) == database
+
+
+def test_a_delete_whose_write_finds_an_upgrade_says_why(running, monkeypatch):
+    # Upgraded after the delete's own check, while it imports first.
+    recorder = running.recorder
+    seen = {}
+
+    def upgraded_meanwhile():
+        upgrade(running.path)
+        seen.update(database_files(running.tmp_path))
+
+    monkeypatch.setattr(recorder.importer, "poll", upgraded_meanwhile)
+    with pytest.raises(history.HistoryRefusedError):
+        recorder.delete_streamer("alice")
+    assert recorder.refused is not None
+    assert database_files(running.tmp_path) == seen
+    # Nothing was decided: the journal still records the streamer.
+    assert recorder.importer._load_finishable_deletes() == {}
+
+
+@pytest.mark.parametrize("change", ["upgraded", "unreadable"])
+def test_an_import_request_whose_write_finds_a_change_says_why(
+    running, monkeypatch, change
+):
+    recorder = running.recorder
+    seen = {}
+
+    def request():
+        if change == "upgraded":
+            upgrade(running.path)
+        else:
+            monkeypatch.setattr(
+                HistoryStore,
+                "_stored_version",
+                lambda self: (_ for _ in ()).throw(
+                    sqlite3.OperationalError("database is locked")
+                ),
+            )
+        seen.update(database_files(running.tmp_path))
+        with recorder.store.transaction():
+            pytest.fail("saved the request")
+
+    recorder.backfill = SimpleNamespace(request=request, status=lambda: {})
+    with pytest.raises(HistoryUnavailableError) as error:
+        recorder.request_import()
+    if change == "upgraded":
+        assert isinstance(error.value, history.HistoryRefusedError)
+        assert recorder.refused is not None
+    else:
+        assert not isinstance(error.value, history.HistoryRefusedError)
+        assert recorder.refused is None
+    assert recorder.store.ready is False
+    assert database_files(running.tmp_path) == seen

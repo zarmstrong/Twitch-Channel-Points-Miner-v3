@@ -15,6 +15,7 @@ aside and rebuilt (it is derived data).  Version 4 is upgraded in place to 5
 (drops and game totals): the journal it was imported from is gone.
 """
 
+import errno
 import json
 import logging
 import os
@@ -522,11 +523,21 @@ class HistoryStore(object):
 
     @contextmanager
     def transaction(self):
-        """One write transaction: everything in it commits or nothing does."""
+        """One write transaction: everything in it commits or nothing does.
 
-        with self._write_connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            yield connection
+        The version is read first, before a write connection opens: nothing
+        is written to a database a newer build has upgraded since it was
+        opened (``check_version`` raises), and a database file that was moved
+        aside or deleted is not created again here, empty."""
+
+        with self._write_lock:
+            if self.check_version() is None and not os.path.lexists(self.path):
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), self.path
+                )
+            with self._write_connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                yield connection
 
     @contextmanager
     def _read_connection(self):

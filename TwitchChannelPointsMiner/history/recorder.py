@@ -17,6 +17,7 @@ from TwitchChannelPointsMiner.history.backfill import AnalyticsBackfill
 from TwitchChannelPointsMiner.history.importer import JournalImporter
 from TwitchChannelPointsMiner.history.store import (
     HistorySchemaTooNewError,
+    HistorySchemaUnknownError,
     HistoryStore,
     clean_streamer,
 )
@@ -28,6 +29,10 @@ RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
 _RETRY_SECONDS = 30
 # A failure that repeats logs its traceback at most this often.
 WARNING_INTERVAL_SECONDS = 60.0
+# How often an idle poll reads the database's version again.  Every write
+# reads it first anyway (``HistoryStore.transaction``); this only turns
+# History off, and says why, when nothing is being written.
+VERSION_CHECK_SECONDS = 60.0
 # Databases this process has warned are a newer build's: one warning each,
 # however many recorders (a delete without a running one builds its own)
 # meet it.
@@ -89,6 +94,8 @@ class HistoryRecorder(threading.Thread):
         # Why History is off for this run (the database was written by a
         # newer build), or None.
         self.refused = None
+        # When the version was last read (``monotonic``), or None.
+        self._last_version_check = None
 
     # -- thread ----------------------------------------------------------------
     def run(self):
@@ -133,6 +140,7 @@ class HistoryRecorder(threading.Thread):
                 return False
             try:
                 self.store.initialize()
+                self._last_version_check = self.monotonic()
                 return True
             except HistorySchemaTooNewError as error:
                 self._refuse(error)
@@ -163,6 +171,7 @@ class HistoryRecorder(threading.Thread):
         is no longer ready, so it is opened again (and checked) before the
         next use."""
 
+        self._last_version_check = self.monotonic()
         try:
             version = self.store.check_version()
         except HistorySchemaTooNewError as error:
@@ -175,6 +184,34 @@ class HistoryRecorder(threading.Thread):
         if version is None:
             self.store.ready = False
         return True
+
+    def _version_check_due(self):
+        last = self._last_version_check
+        return last is None or self.monotonic() - last >= VERSION_CHECK_SECONDS
+
+    def _version_error(self, error):
+        """True when ``error`` is a write finding the database's version
+        newer (History turns off) or unreadable (opened again later); see
+        ``HistoryStore.transaction``."""
+
+        if isinstance(error, HistorySchemaTooNewError):
+            self._refuse(error)
+            return True
+        if isinstance(error, HistorySchemaUnknownError):
+            self.store.ready = False
+            self._warn("Unable to check the History database's version; retrying")
+            return True
+        return False
+
+    def _raise_unusable(self, error):
+        """For a delete or an import request whose write found the version
+        newer or unreadable: raise what the dashboard shows."""
+
+        if self.refused is not None:
+            raise HistoryRefusedError(self.refused) from error
+        raise HistoryUnavailableError(
+            "History can't read its database's version"
+        ) from error
 
     def _recover(self, error):
         """After an import failed: True when the caller should stop, because
@@ -194,6 +231,17 @@ class HistoryRecorder(threading.Thread):
             self.store.ready = False
             self._warn("Unable to rebuild the History database; retrying")
             return True
+
+    @contextmanager
+    def _version_errors_raised(self):
+        """A delete's write that found the version newer or unreadable
+        raises what the dashboard shows."""
+
+        try:
+            yield
+        except (HistorySchemaTooNewError, HistorySchemaUnknownError) as error:
+            self._version_error(error)
+            self._raise_unusable(error)
 
     @property
     def journal(self):
@@ -223,12 +271,17 @@ class HistoryRecorder(threading.Thread):
         with self._lock:
             if self.refused is not None:
                 return False
-            if self.store.ready and not self._still_usable():
+            if (
+                self.store.ready
+                and self._version_check_due()
+                and not self._still_usable()
+            ):
                 return False
             if not self.store.ready and not self._initialize():
                 return False
             self._sync_active_run()
-            self._drop_obsolete_request()
+            if not self._drop_obsolete_request():
+                return False
             try:
                 self.importer.poll()
             except Exception as error:
@@ -243,16 +296,22 @@ class HistoryRecorder(threading.Thread):
             ):
                 return False
             self._maybe_apply_retention()
-            return True
+            # False when retention found the version newer or unreadable.
+            return self.refused is None and self.store.ready
 
     def _drop_obsolete_request(self):
+        """False when the poll should stop here (the version check failed)."""
+
         if self.backfill is None:
-            return
+            return True
         try:
             self.backfill.drop_obsolete_request()
-        except Exception:
+        except Exception as error:
+            if self._version_error(error):
+                return False
             # The analytics import's own poll clears it too.
             self._warn("Unable to clear the analytics import request; retrying")
+        return True
 
     def _set_import_failing(self, failing):
         if self.backfill is not None:
@@ -309,7 +368,12 @@ class HistoryRecorder(threading.Thread):
                 if self.refused is not None:
                     raise HistoryRefusedError(self.refused)
                 raise HistoryUnavailableError("History is still starting")
-            self.backfill.request()
+            try:
+                self.backfill.request()
+            except Exception as error:
+                if self._version_error(error):
+                    self._raise_unusable(error)
+                raise
         self._wake.set()
         return self.backfill.status()
 
@@ -338,8 +402,9 @@ class HistoryRecorder(threading.Thread):
                 now=self.clock(), retention_days=self.retention_days
             )
             self._last_retention = now
-        except Exception:
-            self._warn("Unable to prune old History rows")
+        except Exception as error:
+            if not self._version_error(error):
+                self._warn("Unable to prune old History rows")
 
     # -- deleting ----------------------------------------------------------------
     def delete_streamer(self, streamer, remove_source=None):
@@ -392,7 +457,10 @@ class HistoryRecorder(threading.Thread):
             # cutoff before it imports anything else
             # (``JournalImporter.apply_saved_deletes``).
             try:
-                with self.store.transaction() as connection:
+                with (
+                    self._version_errors_raised(),
+                    self.store.transaction() as connection,
+                ):
 
                     def save(position):
                         # Saved with the cutoff: a rebuilt database must not
