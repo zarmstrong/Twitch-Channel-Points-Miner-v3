@@ -1,7 +1,8 @@
 """Flask blueprint for the optional History dashboard tab.
 
-All endpoints are read-only JSON behind the analytics server's existing
-authentication (``DELETE /history/streamer/<name>`` is the one write).  They
+All endpoints are JSON behind the analytics server's existing
+authentication.  They only read, except ``DELETE /history/streamer/<name>``
+and ``POST /history/import``.  They
 return ``503`` until History has initialized its database, which also keeps
 the endpoints safe in tests or when History failed to start.
 """
@@ -12,11 +13,15 @@ import sqlite3
 from flask import Blueprint, jsonify, request
 
 from TwitchChannelPointsMiner.history import (
+    HistoryRefusedError,
     HistoryUnavailableError,
+    can_import,
     delete_streamer_history,
     get_store,
     import_status,
     is_recording,
+    request_import,
+    unavailable_reason,
 )
 
 logger = logging.getLogger(__name__)
@@ -24,6 +29,13 @@ logger = logging.getLogger(__name__)
 bp = Blueprint("history", __name__, url_prefix="/history")
 
 MAX_DAYS = 3650
+
+# Not the dashboard's "not available" wording, which it retries every few
+# seconds (assets/history.js).
+_REFUSED_MESSAGE = (
+    "History is off: its database was written by a newer version of the "
+    "miner. It is kept unchanged; update the miner to see it again."
+)
 
 
 class HistoryApiError(Exception):
@@ -36,6 +48,12 @@ class HistoryApiError(Exception):
 @bp.errorhandler(HistoryApiError)
 def _handle_api_error(error):
     return jsonify({"error": error.message}), error.status
+
+
+@bp.errorhandler(HistoryRefusedError)
+def _handle_refused(error):
+    # Off for the run, which History has already warned about once.
+    return jsonify({"error": _REFUSED_MESSAGE}), 503
 
 
 @bp.errorhandler(HistoryUnavailableError)
@@ -71,6 +89,10 @@ def _streamer_arg():
 
 def _store():
     store = get_store()
+    reason = unavailable_reason() if store is None else None
+    if reason:
+        # Off for this run: the dashboard shows why instead of retrying.
+        raise HistoryApiError(_REFUSED_MESSAGE, status=503)
     if store is None or not store.exists():
         raise HistoryApiError(
             "History is not available yet. It may still be starting.",
@@ -149,6 +171,32 @@ def events():
     )
 
 
+@bp.route("/games", methods=["GET"])
+def games():
+    return jsonify(
+        _store().games(
+            days=_int_arg("days", 30, 1, MAX_DAYS),
+            streamer=_streamer_arg(),
+        )
+    )
+
+
+@bp.route("/drops", methods=["GET"])
+def drops():
+    game = (request.args.get("game") or "").strip()
+    if len(game) > 200:
+        raise HistoryApiError("'game' is too long")
+    return jsonify(
+        _store().drops(
+            days=_int_arg("days", 30, 1, MAX_DAYS),
+            streamer=_streamer_arg(),
+            game=game or None,
+            limit=_int_arg("limit", 100, 1, 500),
+            offset=_int_arg("offset", 0, 0, 1000000),
+        )
+    )
+
+
 @bp.route("/activity", methods=["GET"])
 def activity():
     return jsonify(
@@ -171,6 +219,34 @@ def health():
             "analytics_import": import_status(),
         }
     )
+
+
+def _import_available():
+    _store()
+    if not can_import():
+        # Stopped (the dashboard can outlive the miner): nothing would
+        # import a request.
+        raise HistoryApiError(
+            "History is not running, so it cannot import analytics data.",
+            status=503,
+        )
+
+
+@bp.route("/import", methods=["GET"])
+def analytics_import():
+    """Whether the analytics data has been imported (the Import button)."""
+
+    _import_available()
+    status = import_status()
+    if status is None:
+        raise HistoryApiError("History cannot import analytics data.", status=503)
+    return jsonify(status)
+
+
+@bp.route("/import", methods=["POST"])
+def start_analytics_import():
+    _import_available()
+    return jsonify(request_import())
 
 
 def register_history(app):
