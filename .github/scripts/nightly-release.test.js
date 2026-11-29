@@ -28,11 +28,17 @@ function apiError(status) {
 // A repository whose tags and nightly release the functions really change,
 // so a test can run publishing steps one after another, as jobs would.
 // `latest` is the latest full release, as [tag, commit], or null; `others`
-// are the other releases listReleases reports, drafts included.
-function fakeRepository({ tag = null, release = null, latest = null, others = [] } = {}) {
-  const repository = { tag, release, latest, others, calls: [] };
+// are the other releases listReleases reports, drafts included, and
+// `tagNames` other tags.
+function fakeRepository({
+  tag = null, release = null, latest = null, others = [], tagNames = [],
+} = {}) {
+  const repository = { tag, release, latest, others, tagNames, calls: [] };
   repository.github = {
-    paginate: async (method, params) => (await method(params)).data,
+    paginate: async (method, params, map) => {
+      const response = await method(params);
+      return map ? map(response) : response.data;
+    },
     rest: {
       repos: {
         getCommit: async ({ ref }) => {
@@ -44,15 +50,14 @@ function fakeRepository({ tag = null, release = null, latest = null, others = []
           if (ref !== 'tags/nightly' || !repository.tag) throw apiError(422);
           return { data: { sha: repository.tag } };
         },
-        listReleases: async () => {
-          const latest = repository.latest && {
-            id: 1, tag_name: repository.latest[0], draft: false, prerelease: false,
-            published_at: '2026-11-01T00:00:00Z',
-          };
-          return {
-            data: structuredClone([repository.release, latest, ...repository.others].filter(Boolean)),
-          };
-        },
+        listTags: async () => ({
+          data: [repository.tag && 'nightly', repository.latest?.[0], ...repository.tagNames]
+            .filter(Boolean)
+            .map((name) => ({ name })),
+        }),
+        listReleases: async () => ({
+          data: structuredClone([repository.release, ...repository.others].filter(Boolean)),
+        }),
         compareCommitsWithBasehead: async ({ basehead }) => {
           const [base, head] = basehead.split('...');
           const from = HISTORY.indexOf(base);
@@ -482,23 +487,18 @@ test('a release published after the Docker push does not stop the run finishing'
   assert.match(stale.failures[0], /Run 200 is publishing 3{40}/);
 });
 
-test('the latest release is the highest plain version, not the newest or one marked by hand', async () => {
+test('the latest release is the highest plain version tag, the one Docker follows', async () => {
+  // Releases don't matter: GitHub's latest can be set by hand, and the
+  // prerelease box unticked on nightly.
   const repository = fakeRepository({
-    others: [
-      // Someone unticked "prerelease" on the nightly release.
-      { id: 6, tag_name: 'nightly', draft: false, prerelease: false, published_at: '2026-11-25T00:00:00Z' },
-      { id: 2, tag_name: '3.23.0', draft: false, prerelease: false, published_at: '2026-11-10T00:00:00Z' },
-      // An older release published again after 3.23.0.
-      { id: 1, tag_name: '3.22.0', draft: false, prerelease: false, published_at: '2026-11-15T00:00:00Z' },
-      { id: 3, tag_name: '3.24.0-rc.1', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z' },
-      { id: 4, tag_name: '3.24.0', draft: true, prerelease: false, published_at: null },
-      { id: 5, tag_name: '9.0.0', draft: false, prerelease: true, published_at: '2026-11-21T00:00:00Z' },
-    ],
+    tag: C1,
+    tagNames: ['3.22.0', '3.23.0', '3.9.0', '3.24.0-rc.1', 'v9.0.0', 'Twitch-Channel-Points-Miner-v2-3.0.0'],
+    others: [{ id: 6, tag_name: 'nightly', draft: false, prerelease: false, published_at: '2026-11-25T00:00:00Z' }],
   });
   assert.equal(await latestReleaseTag(repository.github, 'o', 'r'), '3.23.0');
-  assert.equal(await latestReleaseTag(fakeRepository().github, 'o', 'r'), null);
+  assert.equal(await latestReleaseTag(fakeRepository({ tag: C1 }).github, 'o', 'r'), null);
   const broken = fakeRepository();
-  broken.github.rest.repos.listReleases = async () => { throw apiError(502); };
+  broken.github.rest.repos.listTags = async () => { throw apiError(502); };
   await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
 });
 
@@ -541,6 +541,7 @@ test('a tag created before a failed first step is not taken for a finished build
 });
 
 test('a release whose tag is gone stops publishing', async () => {
+  // Listed, then deleted before its commit was read.
   const repository = fakeRepository({ latest: ['3.23.0', null] });
   const begin = await run(beginPublishing, repository, C2);
   assert.equal(begin.ok, false);

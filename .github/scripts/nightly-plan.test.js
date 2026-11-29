@@ -25,16 +25,19 @@ function publishingNote(sha) {
 // being built; by default it is on master.
 // `nightlyAssets` is what the published nightly release holds, or null when
 // there is no published nightly release; `nightlyBody` is its notes.
-// `latest` is the only full release, or null; `listed` are the other
-// releases listReleases reports.
+// `tags` is also the repository's tag list; `listed` is what listReleases
+// reports.
 function fakeGithub({
-  tags = { '3.22.0': OLD }, latest = '3.22.0', runs = [{ status: 'completed', conclusion: 'success' }],
+  tags = { '3.22.0': OLD }, runs = [{ status: 'completed', conclusion: 'success' }],
   calls = [], ahead = ['master'], nightlyAssets = [ZIP], nightlyBody, listed = [],
 } = {}) {
   // By default, the finished notes of the build the tag is on.
   const body = nightlyBody ?? `Notes.\n<!-- nightly-published: ${tags.nightly || OLD} 100 -->\n`;
   return {
-    paginate: async (method, params) => (await method(params)).data,
+    paginate: async (method, params, map) => {
+      const response = await method(params);
+      return map ? map(response) : response.data;
+    },
     rest: {
       repos: {
         getReleaseByTag: async ({ tag }) => {
@@ -53,12 +56,13 @@ function fakeGithub({
           if (!ref.startsWith('tags/') || !tags[tag]) throw notFound(422);
           return { data: { sha: tags[tag] } };
         },
+        listTags: async () => {
+          calls.push(['tags']);
+          return { data: Object.keys(tags).map((name) => ({ name })) };
+        },
         listReleases: async () => {
           calls.push(['list']);
-          const full = latest
-            ? [{ tag_name: latest, draft: false, prerelease: false, published_at: '2026-11-01T00:00:00Z' }]
-            : [];
-          return { data: [...full, ...listed] };
+          return { data: listed };
         },
       },
       actions: {
@@ -131,7 +135,9 @@ test('a tag on the commit is not a finished build unless the notes name it', asy
 });
 
 test('nothing is published when the latest release has no tag to compare with', async () => {
+  // Listed, then deleted before its commit was read.
   const github = fakeGithub({ tags: { nightly: OLD } });
+  github.rest.repos.listTags = async () => ({ data: [{ name: '3.22.0' }, { name: 'nightly' }] });
   const { outputs, messages } = await plan({ github, force: true });
   assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
   assert.match(messages.at(-1)[1], /the tag of release 3\.22\.0 can't be found/);
@@ -219,7 +225,7 @@ test('a re-run from before a release never publishes a commit the release contai
   const RELEASED = 'c'.repeat(40);
   for (const force of [false, true]) {
     const github = fakeGithub({
-      tags: { '3.23.0': RELEASED, nightly: OLD }, latest: '3.23.0', ahead: ['master', RELEASED],
+      tags: { '3.23.0': RELEASED, nightly: OLD }, ahead: ['master', RELEASED],
     });
     const { outputs, messages } = await plan({ github, force });
     assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
@@ -227,7 +233,7 @@ test('a re-run from before a release never publishes a commit the release contai
   }
   // Even when a build it began has not finished.
   const unfinished = fakeGithub({
-    tags: { '3.23.0': RELEASED, nightly: OLD }, latest: '3.23.0', ahead: ['master', RELEASED],
+    tags: { '3.23.0': RELEASED, nightly: OLD }, ahead: ['master', RELEASED],
     nightlyBody: publishingNote(SHA),
   });
   const { outputs } = await plan({ github: unfinished });
@@ -250,14 +256,25 @@ test('master at the latest release is published when no published nightly with i
   }
 });
 
-test('a nightly release ticked as a full release is not taken for the latest release', async () => {
-  // Someone unticked "prerelease" on it.
+test('the latest release is the highest plain version tag, as for Docker', async () => {
   const github = fakeGithub({
-    tags: { '3.22.0': OLD, nightly: OLD },
-    listed: [{ tag_name: 'nightly', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z' }],
+    tags: {
+      '3.22.0': OLD, '3.9.0': OLD, nightly: OLD, 'v9.0.0': OLD, '3.23.0-rc.1': OLD, '03.30.0': OLD,
+    },
   });
   const { outputs } = await plan({ github });
   assert.deepEqual(outputs, { build: 'true', publish: 'true', release_tag: '3.22.0' });
+});
+
+test('master at the latest release is published when the tag and the notes disagree', async () => {
+  // The first step re-created a missing tag at the release commit, then
+  // failed before it recorded anything. The old download is still there.
+  const github = fakeGithub({
+    tags: { '3.22.0': SHA, nightly: SHA },
+    nightlyBody: `Notes.\n<!-- nightly-published: ${OLD} 100 -->\n`,
+  });
+  const { outputs } = await plan({ github });
+  assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
 });
 
 test('a draft nightly release is never a complete build', async () => {
@@ -285,7 +302,7 @@ test('a commit whose tests did not pass is never published, even when forced', a
 });
 
 test('the first nightly and the first release need no existing tags', async () => {
-  const { outputs } = await plan({ github: fakeGithub({ tags: {}, latest: null }) });
+  const { outputs } = await plan({ github: fakeGithub({ tags: {} }) });
   assert.deepEqual(outputs, { build: 'true', publish: 'true', release_tag: '' });
 });
 
@@ -297,8 +314,8 @@ test('a manual run is a dry run unless publishing is requested', async () => {
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'false']);
   assert.match(messages[0][1], /^Dry run: .*not requested/);
   // A dry run doesn't depend on the tests or on what was built before. It
-  // only lists releases, for the latest release its notes would compare with.
-  assert.deepEqual(calls, [['list']]);
+  // only lists tags, for the latest release its notes would compare with.
+  assert.deepEqual(calls, [['tags']]);
 });
 
 test('a pull request run is always a dry run', async () => {
@@ -331,7 +348,7 @@ test('an API failure is not mistaken for a missing tag or release', async () => 
   github.rest.repos.getCommit = async () => { throw notFound(500); };
   await assert.rejects(plan({ github }), /Not Found/);
   const broken = fakeGithub();
-  broken.rest.repos.listReleases = async () => { throw notFound(503); };
+  broken.rest.repos.listTags = async () => { throw notFound(503); };
   await assert.rejects(plan({ github: broken }), /Not Found/);
 });
 
