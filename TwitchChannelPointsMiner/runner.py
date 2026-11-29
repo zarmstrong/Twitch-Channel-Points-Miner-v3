@@ -6,7 +6,6 @@ import argparse
 import dis
 import gc
 import hashlib
-import inspect
 import logging
 import math
 import os
@@ -70,7 +69,6 @@ def _load_config(path, attempts=3):
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
     moved = []
-    class_positions = {}
     while True:
         if moved:
             # Free the failed run's module and frames first (its functions
@@ -89,26 +87,12 @@ def _load_config(path, attempts=3):
             name = getattr(error, "name", None)
             # UnboundLocalError and an unset free variable come from a
             # function's own binding, which a module import can't supply.
-            lookup = (
-                _global_lookup(traceback, name)
-                if type(error) is NameError and name and name not in moved
-                else None
-            )
-            if lookup == "class":
-                position = _failing_position(traceback)
-                if position is None:
-                    lookup = None
-                else:
-                    # Where in original_source: the repair only inserted whole
-                    # lines above every class.
-                    line, col_offset = position
-                    shift = source.count("\n") - original_source.count("\n")
-                    class_positions[name] = (line - shift, col_offset)
             repaired = (
-                late_import_repair(
-                    original_source, [*moved, name], path.name, class_positions
-                )
-                if lookup is not None
+                late_import_repair(original_source, [*moved, name], path.name)
+                if type(error) is NameError
+                and name
+                and name not in moved
+                and _reads_a_global(traceback, name)
                 else None
             )
             if repaired is None:
@@ -123,18 +107,26 @@ def _load_config(path, attempts=3):
     missing = [name for name in required if not hasattr(module, name)]
     if missing:
         raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
-    _LOADED_DIGESTS[str(path)] = hashlib.sha256(raw).digest()
-    if moved and not _save_late_import_repair(path, original_source, source, moved):
-        # The file changed while it loaded: load the newer one instead, so
-        # the miner doesn't start with settings the file no longer has.
-        if attempts > 1:
-            # Release what the discarded run holds before the newer one runs.
-            del module
-            gc.collect()
-            return _load_config(path, attempts - 1)
-        raise RuntimeError(
-            f"{path} kept changing while it loaded. Start again once it is saved."
+    # The bytes this module ran, so the watcher takes neither them nor the
+    # repair saved below for an edit, and still sees one saved meanwhile.
+    loaded_digest = hashlib.sha256(raw).digest()
+    if moved:
+        loaded_digest = _save_late_import_repair(
+            path, original_source, source, moved, loaded_digest
         )
+        if loaded_digest is None:
+            # The file changed while it loaded: load the newer one instead,
+            # so the miner doesn't start with settings the file no longer has.
+            if attempts > 1:
+                # Release what the discarded run holds before the newer runs.
+                del module
+                gc.collect()
+                return _load_config(path, attempts - 1)
+            raise RuntimeError(
+                f"{path} kept changing while it loaded. Start again once it is "
+                "saved."
+            )
+    module.__loaded_digest__ = loaded_digest
     # Schema migration removes conventional password entries from disk. Keep
     # the runtime guard for dynamically assembled dictionaries that cannot be
     # rewritten safely without executing user configuration first.
@@ -151,44 +143,15 @@ def _load_config(path, attempts=3):
 _GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
 
 
-def _failing_instruction(traceback):
+def _reads_a_global(traceback, name):
+    """Whether the NameError at traceback came from a module-level lookup
+    (in a function, a class body or the module), rather than an enclosing
+    function's variable that isn't set yet."""
     code = traceback.tb_frame.f_code
     for instruction in dis.get_instructions(code):
         if instruction.offset == traceback.tb_lasti:
-            return instruction
-    return None
-
-
-def _failing_position(traceback):
-    """(line, UTF-8 column) of the instruction that raised, or None. The
-    column is None too when Python keeps no columns (-X no_debug_ranges)."""
-    instruction = _failing_instruction(traceback)
-    positions = instruction and instruction.positions
-    if positions is None or positions.lineno is None:
-        return None
-    return positions.lineno, positions.col_offset
-
-
-def _global_lookup(traceback, name):
-    """How the NameError at traceback looked its name up in the module.
-
-    Returns None when it wasn't a module-level lookup but an enclosing
-    function's variable that isn't set yet, "class" when it looked in a class
-    namespace first (a class body, or an annotation scope inside a class),
-    and "module" otherwise.
-    """
-    code = traceback.tb_frame.f_code
-    instruction = _failing_instruction(traceback)
-    opname = instruction and instruction.opname
-    if opname is None:
-        if name in code.co_freevars:
-            return None
-        in_class = not code.co_flags & inspect.CO_OPTIMIZED
-    elif opname not in _GLOBAL_LOADS:
-        return None
-    else:
-        in_class = opname == "LOAD_FROM_DICT_OR_GLOBALS" or opname == "LOAD_NAME"
-    return "class" if in_class and code.co_name != "<module>" else "module"
+            return instruction.opname in _GLOBAL_LOADS
+    return name not in code.co_freevars
 
 
 def _exec_config(path, source):
@@ -206,17 +169,12 @@ def _exec_config(path, source):
     return module
 
 
-# The digest of the config.py bytes the last _load_config ran: those it read,
-# or the repair it saved. The watcher takes neither for a new edit, and still
-# sees one saved while it loaded.
-_LOADED_DIGESTS = {}
-
-
-def _save_late_import_repair(path, original_source, source, moved):
+def _save_late_import_repair(path, original_source, source, moved, loaded_digest):
     """Save the imports _load_config moved to the top of config.py.
 
-    Returns False when config.py no longer holds original_source, and leaves
-    it as it is.
+    Returns the digest of what config.py holds for the loaded module: the
+    saved repair, or loaded_digest when it wasn't saved. Returns None when
+    config.py no longer holds original_source, and leaves it as it is.
     """
     imports = "imports" if len(moved) > 1 else "import"
     loaded = (
@@ -238,30 +196,26 @@ def _save_late_import_repair(path, original_source, source, moved):
         with CONFIG_FILE_MUTEX:
             if not reads_text(path, original_source):
                 logger.warning(changed, loaded)
-                return False
+                return None
             written = write_config(
                 path, original_source, source, backup, expected=original_source
             )
     except ConfigChangedError:
         logger.warning(changed, loaded)
-        return False
+        return None
     except ConfigDamagedError as error:
-        # The watcher mustn't load the damaged file, or let the migration
-        # rebuild it from an older backup, until someone changes it.
-        if error.on_disk is not None:
-            _LOADED_DIGESTS[str(path)] = hashlib.sha256(error.on_disk).digest()
         logger.warning(
             "%s This start uses the repaired copy, but saving it failed part "
-            "way (%s). Fix or restore %s before starting again.",
+            "way (%s). Restore %s from that backup.",
             loaded,
             error,
             path.name,
         )
-        return True
+        return loaded_digest
     except (ConfigMigrationError, OSError, ValueError) as error:
         if not reads_text(path, original_source):
             logger.warning(changed, loaded)
-            return False
+            return None
         logger.warning(
             "%s This start uses the repaired copy, but it couldn't be saved "
             "(%s): add the import near the top of %s yourself.",
@@ -269,12 +223,11 @@ def _save_late_import_repair(path, original_source, source, moved):
             error,
             path.name,
         )
-        return True
+        return loaded_digest
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
     # What was saved, not what the file holds by now: an edit saved since
     # hasn't been loaded.
-    _LOADED_DIGESTS[str(path)] = hashlib.sha256(written).digest()
-    return True
+    return hashlib.sha256(written).digest()
 
 
 def _streamer_username(streamer):
@@ -316,7 +269,7 @@ def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
     # What the initial load ran: an edit saved since then is still new.
-    digest = _LOADED_DIGESTS.pop(str(path), None) or _config_digest(path)
+    digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
     known_streamers = {
         _streamer_username(streamer) for streamer in initial_config.STREAMERS
     }
@@ -361,7 +314,6 @@ def _watch_config(path, miner, initial_config, interval):
             current_digest = _config_digest(path)
             if current_digest == digest:
                 continue
-            _LOADED_DIGESTS.pop(str(path), None)
             updated = _load_config(path)
             updated_streamers = {
                 _streamer_username(streamer): streamer for streamer in updated.STREAMERS
@@ -427,7 +379,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = _LOADED_DIGESTS.pop(str(path), current_digest)
+            digest = getattr(updated, "__loaded_digest__", None) or current_digest
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )

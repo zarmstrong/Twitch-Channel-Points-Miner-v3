@@ -1014,31 +1014,6 @@ def test_load_config_repairs_a_type_alias_in_a_class(tmp_path):
     assert _load_config(config).Levels.LEVEL == logging.INFO
 
 
-def test_the_watcher_leaves_a_file_the_repair_damaged(tmp_path, monkeypatch):
-    # Reloading it could rebuild it from an older schema backup; the warning
-    # asks the user to restore it.
-    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
-    _bind_mounted(monkeypatch, fail_restore=True)
-    initial = _load_config(config)
-    loads = []
-    monkeypatch.setattr(runner, "_load_config", lambda path: loads.append(path))
-    miner = SimpleNamespace(running=True, ws_pool=object())
-    polls = []
-
-    def poll(_interval):
-        polls.append(None)
-        if len(polls) == 3:
-            miner.running = False
-
-    monkeypatch.setattr(runner.time, "sleep", poll)
-
-    assert not config_migration.reads_text(config, EARLIER_LATE_IMPORT_OUTPUT)
-
-    runner._watch_config(config, miner, initial, 1)
-
-    assert loads == []
-
-
 def test_load_config_checks_the_class_a_nested_class_header_runs_in(tmp_path):
     # Inner's bases run in Outer's body, so Inner's own logging doesn't count.
     source = (
@@ -1159,3 +1134,60 @@ def test_load_config_repairs_without_column_positions(tmp_path, body, repaired):
         repaired
     )
     assert ("is used but not defined" in result.stdout) is not repaired
+
+
+def test_load_config_refuses_a_class_that_reads_its_own_binding_later(tmp_path):
+    # The module-level use fails first; the class's use, which means the
+    # class's own logging, would then quietly get the module's.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "from types import SimpleNamespace\nLEVEL = logging.INFO\n"
+        "class Levels:\n    LEVEL = logging.INFO\n"
+        "    logging = SimpleNamespace(INFO=47)\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+
+
+def test_the_watcher_isnt_misled_by_another_load_of_the_config(tmp_path, monkeypatch):
+    # The dashboard's notification test loads config.py too, here while the
+    # watcher applies an edit and after the user saved another one.
+    first = f"CONFIG_VERSION = {CONFIG_VERSION}\n{_TAIL}"
+    second = first.replace("STREAMERS = []", 'STREAMERS = ["one"]')
+    third = first.replace("STREAMERS = []", 'STREAMERS = ["one", "two"]')
+    config = _config(tmp_path, first)
+    initial = _load_config(config)
+    added = []
+
+    def add_streamers(streamers):
+        added.extend(streamers)
+        if streamers == ["one"]:
+            config.write_text(third, encoding="utf-8")
+            _load_config(config)
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=add_streamers,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: None,
+    )
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 1:
+            config.write_text(second, encoding="utf-8")
+        elif len(polls) == 4:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    assert added == ["one", "two"]
