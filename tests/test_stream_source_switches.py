@@ -592,8 +592,34 @@ def test_wildcard_is_locked_off_without_drops_only_channels(tmp_path):
         'MINER_CONFIG["streamer_source_priority"].append(StreamerSource.BADGES)',
         "ALIAS = MINE_CONFIG\nALIAS['followers'] = False",
         "def turn_off():\n    MINE_CONFIG['followers'] = False\n\n\nturn_off()",
+        "from json import loads as MINE_CONFIG",
+        "import json as MINER_CONFIG",
+        "from os.path import *",
+        "def MINE_CONFIG():\n    pass",
+        "class MINER_CONFIG:\n    pass",
+        "try:\n    pass\nexcept Exception as MINE_CONFIG:\n    pass",
+        "match 1:\n    case MINE_CONFIG:\n        pass",
+        "globals()['MINE_CONFIG'] = {}",
+        "exec('MINE_CONFIG = {}')",
+        "import sys\nsys.modules[__name__].__dict__['MINE_CONFIG'] = {}",
     ],
-    ids=["item", "update", "priority-append", "alias", "function"],
+    ids=[
+        "item",
+        "update",
+        "priority-append",
+        "alias",
+        "function",
+        "import",
+        "import-module",
+        "wildcard-import",
+        "def",
+        "class",
+        "except",
+        "match",
+        "globals",
+        "exec",
+        "module-dict",
+    ],
 )
 def test_switches_are_read_only_when_config_changes_a_dict_later(tmp_path, later):
     config = tmp_path / "config.py"
@@ -740,3 +766,13 @@ def test_save_moves_sources_before_left_out_followers(tmp_path):
         StreamerSource.CATEGORIES,
         StreamerSource.WILDCARD_CATEGORIES,
     ]
+
+
+def test_a_wildcard_import_before_the_dicts_is_fine(tmp_path):
+    # The assignments below it replace anything it binds.
+    config = tmp_path / "config.py"
+    _edited_config(
+        config, ("import logging\n", "import logging\nfrom os.path import *\n")
+    )
+
+    assert read_managed_web_config(config)["sources_editable"] is True

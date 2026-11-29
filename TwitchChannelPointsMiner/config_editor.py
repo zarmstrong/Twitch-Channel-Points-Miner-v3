@@ -312,37 +312,73 @@ def _source_flag_true(mine_node, key, default=False):
     return isinstance(value, ast.Constant) and value.value is True
 
 
+# Calls that can set a module name from a string, which no binding check sees.
+_NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
+
+
+def _bound_names(node):
+    """The names a statement or expression node binds without an ast.Name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias) and node.name != "*":
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    return []
+
+
 def _require_config_dicts_unchanged(tree, names=("MINER_CONFIG", "MINE_CONFIG")):
     """Refuse when config.py may change a settings dict after building it.
 
     The dashboard reads and edits the dict's literal entries, but the miner
     gets the dict as the whole file leaves it: a later MINE_CONFIG["x"] = ...,
-    MINE_CONFIG.update(...), an alias or a function that changes it can
-    replace them. Any mention of the name besides the one assignment counts.
+    MINE_CONFIG.update(...), an alias, an import or a function that changes
+    or replaces it wins. Any mention or binding of the name besides the one
+    assignment counts, as do a wildcard import after it and calls such as
+    exec() or globals() that can set it from a string.
     """
+    nodes = list(ast.walk(tree))
+    dynamic = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _NAMESPACE_CALLS
+        for node in nodes
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
+    )
     for name in names:
+        assigned = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets
+                )
+            ),
+            None,
+        )
         mentions = sum(
-            isinstance(node, ast.Name) and node.id == name for node in ast.walk(tree)
-        ) + sum(
-            name in node.names
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.Global, ast.Nonlocal))
-        )
+            isinstance(node, ast.Name) and node.id == name for node in nodes
+        ) + sum(_bound_names(node).count(name) for node in nodes)
         # A = MINE_CONFIG = {...} binds A to the same dict.
-        aliased = any(
-            isinstance(node, ast.Assign)
-            and len(node.targets) > 1
-            and any(
-                isinstance(target, ast.Name) and target.id == name
-                for target in node.targets
-            )
-            for node in ast.walk(tree)
+        aliased = assigned is not None and len(assigned.targets) > 1
+        wildcard = assigned is not None and any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "*" for alias in node.names)
+            and node.lineno > assigned.lineno
+            for node in nodes
         )
-        if mentions > 1 or aliased:
+        if mentions > 1 or aliased or wildcard or dynamic:
             raise ConfigEditError(
-                f"config.py uses {name} after setting it, so the dashboard "
-                "can't tell which stream source settings the miner gets. Edit "
-                "them in config.py instead."
+                f"config.py uses or replaces {name} after setting it, so the "
+                "dashboard can't tell which stream source settings the miner "
+                "gets. Edit them in config.py instead."
             )
 
 
