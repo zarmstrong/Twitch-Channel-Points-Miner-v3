@@ -22,6 +22,19 @@ the database:
   saved in ``meta``: a restart finishes it, and it is cleared once they are
   all done.  A streamer listed only later (added, or not loaded at a start)
   waits for the next request, which resumes from its saved progress.
+
+The claimed drops in the dashboard's Drops data (``drops_by_category.json``)
+are imported once too.  That file keeps one entry per drop and category, and
+moves its time on whenever the miner sees the drop again, so a time boundary
+can't tell an old claim from one the journal recorded.  A drop is claimed at
+most once (see store.py), so an entry is skipped when History holds a claim
+of the same drop (or recorded one as deleted), and the importer removes an
+imported entry when the journal's claim of it arrives later.  An entry is "captured"
+once the drop's minutes are complete, before its claim is accepted: one whose
+claim never went through (an unlinked game account, say) is counted too, as
+it is in the Drops tab.  It runs when the streamers' import does (on its own,
+or on a request), and a request isn't cleared, nor the import complete, until
+it is done.
 """
 
 import json
@@ -29,6 +42,7 @@ import logging
 import math
 import os
 import time
+from contextlib import nullcontext
 
 from TwitchChannelPointsMiner.history.importer import (
     JournalImporter,
@@ -55,6 +69,9 @@ META_BOUNDARY = "backfill_boundary"
 META_IMPORTED = "backfill_imported"
 META_REQUESTED = "backfill_requested"
 META_STATE_PREFIX = "backfill:"
+# The Drops data's import: {"done": bool, "skipped": reason, "added": n}.
+META_DROPS = "backfill_drops"
+DROPS_FILE = "drops_by_category.json"
 
 # Annotation colours (Streamer.persistent_annotations) -> event type.
 # WATCH_STREAK (#45c1ff) is left out: its series entry counts the streak.
@@ -75,6 +92,16 @@ def reason_code(label):
     if text is None:
         return None
     return "_".join(text.upper().split())
+
+
+def drops_file_lock():
+    """The lock the miner replaces the Drops data under (Settings)."""
+
+    try:
+        from TwitchChannelPointsMiner.classes.Settings import DROPS_FILE_MUTEX
+    except Exception:
+        return nullcontext()
+    return DROPS_FILE_MUTEX
 
 
 class _Retry(Exception):
@@ -298,6 +325,7 @@ class AnalyticsBackfill(object):
             boundary_known = self._boundary_known(connection)
             states = self._states(connection)
             imported = self._meta(connection, META_IMPORTED) == "1"
+            drops = self._drops_state(connection)
             requested = not self.automatic and (
                 self._meta(connection, META_REQUESTED) == "1" or self._active_request
             )
@@ -325,6 +353,7 @@ class AnalyticsBackfill(object):
                     )
             waiting = sum(1 for name in pending if name not in deleted)
         return {
+            "drops": drops,
             "boundary": boundary,
             "imported": imported,
             "streamers_done": sum(1 for state in states.values() if state["done"]),
@@ -337,8 +366,10 @@ class AnalyticsBackfill(object):
             "waiting_for_journal": not boundary_known,
             "failing": self.failing is True,
             # Every streamer History records has been imported (or had
-            # nothing to import); False while that is unknown.
-            "complete": waiting == 0,
+            # nothing to import), and so has the Drops data; False while
+            # that is unknown.
+            "complete": waiting == 0
+            and (drops["done"] or not self._drops_file_exists()),
         }
 
     # -- importing -------------------------------------------------------------
@@ -352,6 +383,8 @@ class AnalyticsBackfill(object):
         requested = self._requested()
         if not (self.automatic or requested):
             return False
+        # Drops are the account's: no streamer list or boundary needed.
+        self._import_drops()
         names = self._eligible()
         if names is None:
             return False
@@ -425,6 +458,10 @@ class AnalyticsBackfill(object):
             not states.get(name, {}).get("done") for name in names
         ):
             return
+        with self.store._read_connection() as connection:
+            if not self._drops_state(connection)["done"]:
+                # Not read yet (the file couldn't be): the next poll does.
+                return
         self._clear_request()
 
     def _files(self):
@@ -661,5 +698,160 @@ class AnalyticsBackfill(object):
                 VALUES (?, ?, ?, ?, NULL, ?)
                 """,
                 (name, x / 1000.0, event_type, text, f"a:{name}:a:{index}"),
+            ).rowcount,
+        )
+
+    # -- drops -----------------------------------------------------------------
+    def _drops_state(self, connection):
+        try:
+            state = json.loads(self._meta(connection, META_DROPS) or "null")
+        except ValueError:
+            state = None
+        if not isinstance(state, dict):
+            state = {}
+        return {
+            "done": state.get("done") is True,
+            "skipped": _text(state.get("skipped")),
+            "added": max(0, _int(state.get("added")) or 0),
+        }
+
+    def _drops_file_exists(self):
+        """Whether there may be Drops data to import: True unless the file is
+        known to be missing."""
+
+        try:
+            return os.path.lexists(os.path.join(self.analytics_path, DROPS_FILE))
+        except (OSError, TypeError, ValueError):
+            return True
+
+    def _save_drops_state(self, connection, done, skipped=None, added=0):
+        self._set_meta(
+            connection,
+            META_DROPS,
+            json.dumps(
+                {"done": done, "skipped": skipped, "added": int(added)},
+                separators=(",", ":"),
+            ),
+        )
+
+    def _import_drops(self):
+        """Import the claimed drops of the Drops data, once.  Returns the
+        number of claims added."""
+
+        with self.store._read_connection() as connection:
+            if self._drops_state(connection)["done"]:
+                return 0
+        path = os.path.join(self.analytics_path, DROPS_FILE)
+        try:
+            # Read under the lock the miner replaces the file under: on
+            # Windows the replace fails while the file is open here.
+            with drops_file_lock():
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            payload = json.loads(data.decode("utf-8"))
+        except FileNotFoundError:
+            payload = None
+        except ValueError as error:
+            if DROPS_FILE not in self._logged:
+                self._logged.add(DROPS_FILE)
+                logger.warning(
+                    "Not importing %s into History: it is not valid JSON (%s)",
+                    DROPS_FILE,
+                    error,
+                )
+            payload = False
+        except OSError as error:
+            self.read_failed = True
+            if DROPS_FILE not in self._logged:
+                self._logged.add(DROPS_FILE)
+                logger.warning(
+                    "Unable to read %s for History; retrying: %s", DROPS_FILE, error
+                )
+            return 0
+        # Raise when the deletes cannot be read: importing without them
+        # could bring a deleted streamer's drops back.  A rebuilt database
+        # gets the deleted claims back first.
+        file_deletes = self.importer._load_deletes()
+        self.importer.restore_deleted_drops()
+        entries = payload.get("drops") if isinstance(payload, dict) else None
+        added = 0
+        with self.store.transaction() as connection:
+            if self._drops_state(connection)["done"]:
+                return 0
+            if not isinstance(entries, list):
+                reason = "no file" if payload is None else "invalid"
+                self._save_drops_state(connection, True, reason)
+                return 0
+            deleted = {
+                row["streamer"]
+                for row in connection.execute("SELECT streamer FROM deleted_streamers")
+            } | set(file_deletes)
+            for entry in entries:
+                added += self._apply_drop_entry(connection, entry, deleted)
+            self._save_drops_state(connection, True, added=added)
+        return added
+
+    @staticmethod
+    def _apply_drop_entry(connection, entry, deleted):
+        if not isinstance(entry, dict) or entry.get("status") != "captured":
+            return 0
+        drop_id = _text(entry.get("drop_id"))
+        game = _text(entry.get("category"))
+        x = _number(entry.get("x"))
+        if drop_id is None or game is None or game.lower() == "unknown":
+            return 0
+        if x is None or x <= 0:
+            return 0
+        ts = x / 1000.0
+        streamer = clean_streamer(entry.get("streamer")) or None
+        if streamer is not None and streamer in deleted:
+            return 0
+        key = f"a:{drop_id}|{game}"
+        # The claim is recorded already (by the journal, see the module
+        # docstring, or by another entry of the drop): it gets what only
+        # this entry knows (its game, its channel).
+        connection.execute(
+            """
+            UPDATE drops SET game = COALESCE(game, ?),
+                streamer = COALESCE(streamer, ?)
+            WHERE drop_id = ? AND (game IS NULL OR streamer IS NULL)
+            """,
+            (game, streamer, drop_id),
+        )
+        for table in ("drops", "deleted_drop_keys"):
+            # The journal recorded this claim, or a streamer delete removed
+            # it.
+            if connection.execute(
+                f"""
+                SELECT 1 FROM {table}
+                WHERE drop_id = ? OR dedupe_key = ?
+                LIMIT 1
+                """,
+                (drop_id, key),
+            ).fetchone():
+                return 0
+        benefit = _text(entry.get("benefit"))
+        minutes = _int(entry.get("minutes_required"))
+        return max(
+            0,
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO drops (ts, streamer, drop_id, name,
+                    benefits, campaign, campaign_id, game, quest,
+                    minutes_required, image, source, dedupe_key)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, 'analytics', ?)
+                """,
+                (
+                    ts,
+                    streamer,
+                    drop_id,
+                    _text(entry.get("item_name")),
+                    json.dumps([benefit] if benefit else [], ensure_ascii=False),
+                    _text(entry.get("campaign")),
+                    game,
+                    minutes if minutes is not None and minutes >= 0 else None,
+                    _text(entry.get("item_art_url")),
+                    key,
+                ),
             ).rowcount,
         )

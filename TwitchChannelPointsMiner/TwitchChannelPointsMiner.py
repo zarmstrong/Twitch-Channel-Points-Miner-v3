@@ -1437,6 +1437,7 @@ class TwitchChannelPointsMiner:
                 twitch=self.twitch,
                 streamers=self.streamers,
                 events_predictions=self.events_predictions,
+                reload_lock=getattr(self, "config_reload_lock", None),
             )
 
             # Subscribe to community-points-user. Get update for points spent or gains
