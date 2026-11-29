@@ -732,10 +732,17 @@ class Twitch(object):
                 },
             )
             self.running = False
+            # As Stop does: a drop claim waiting to claim or to retry ends now.
+            self.stop_drop_claim_workers()
             return
 
         self.restart_requested.set()
         self.running = False
+        # A restart skips the worker shutdown, so the claim threads are told
+        # here: one waiting to claim or to retry ends now instead of waiting
+        # out its interval. Only told: this can run on a claim thread (a
+        # rejected claim), so nothing is waited for.
+        self.stop_drop_claim_workers()
 
     def __log_drop_check(self, message, level=logging.INFO):
         if getattr(self, "log_drop_checks", False) is True:
