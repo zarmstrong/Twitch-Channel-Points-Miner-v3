@@ -1,8 +1,8 @@
 """The Config tab's stream source switches show what the miner runs (#419)."""
 
+import importlib
 import json
 import logging
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,6 +18,12 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from tests.test_web_config import _edited_config, _executed_config
+from tests.test_wildcard_categories import FakeTwitch, _bare_miner
+
+# The package exports the class under the module's name.
+miner_module = importlib.import_module(
+    "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+)
 
 _PRIORITY = "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]"
 _ORDER = ["badges", "streamers", "followers", "categories", "wildcard_categories"]
@@ -28,30 +34,135 @@ def _priority(*members):
 
 
 def _running_order(config):
-    """The sources the miner runs, in the order it gives them watch slots."""
+    """The sources the miner runs, in the order it gives them watch slots.
+
+    test_switches_match_what_startup_loads checks the on/off part against
+    the real startup.
+    """
     executed = _executed_config(config)
-    miner_config = executed["MINER_CONFIG"]
     mine = executed["MINE_CONFIG"]
-    configured = miner_config.get("streamer_source_priority")
-    followers_listed = TwitchChannelPointsMiner._followers_source_enabled(
-        SimpleNamespace(
-            configured_source_priority=(
-                list(configured) if isinstance(configured, (list, tuple)) else None
-            )
-        )
-    )
     running = {
         StreamerSource.STREAMERS: True,
-        StreamerSource.FOLLOWERS: followers_listed and mine.get("followers", False),
+        StreamerSource.FOLLOWERS: mine.get("followers") is True,
         StreamerSource.CATEGORIES: True,
-        StreamerSource.BADGES: mine.get("auto_mine_badge_drops", False),
-        StreamerSource.WILDCARD_CATEGORIES: mine.get("wildcard_categories", False),
+        StreamerSource.BADGES: mine.get("auto_mine_badge_drops") is True,
+        StreamerSource.WILDCARD_CATEGORIES: mine.get("wildcard_categories") is True,
     }
+    configured = executed["MINER_CONFIG"].get("streamer_source_priority")
     return [
         source
         for source in _normalize_streamer_source_priority(configured)
         if running[source]
     ]
+
+
+class _Loaded(Exception):
+    """Raised once startup has built its streamers."""
+
+
+def _started(monkeypatch, config):
+    """Run the miner's startup on config.py up to the streamer load.
+
+    Returns the miner, the usernames it loaded, and whether it asked Twitch
+    for the followed channels.
+    """
+    executed = _executed_config(config)
+    mine = executed["MINE_CONFIG"]
+    monkeypatch.setattr(miner_module.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "_TwitchChannelPointsMiner__start_history_journal",
+        staticmethod(lambda: None),
+    )
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "_TwitchChannelPointsMiner__list_history_streamers",
+        lambda self: None,
+    )
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
+    followers_calls = []
+
+    def get_followers(order=None):
+        followers_calls.append(order)
+        return ["followed"]
+
+    loaded = []
+
+    def initialize(streamers):
+        loaded.extend(streamer.username for streamer in streamers)
+        raise _Loaded()
+
+    twitch.get_followers = get_followers
+    twitch.login = lambda: None
+    twitch.initialize_streamers_context = initialize
+    miner = _bare_miner(twitch)
+    miner.running = False
+    miner.session_id = "test-session"
+    miner.claim_drops_startup = False
+    miner.watch_streak_cache = None
+    priority = executed["MINER_CONFIG"].get("streamer_source_priority")
+    miner.configured_source_priority = (
+        list(priority) if isinstance(priority, (list, tuple)) else None
+    )
+    with pytest.raises(_Loaded):
+        miner.run(
+            streamers=executed["STREAMERS"],
+            categories=mine["categories"],
+            drop_badge_catalog=False,
+            **{
+                key: mine[key]
+                for key in (
+                    "followers",
+                    "auto_mine_badge_drops",
+                    "wildcard_categories",
+                )
+                if key in mine
+            },
+        )
+    return miner, sorted(loaded), bool(followers_calls)
+
+
+@pytest.mark.parametrize(
+    "priority, flags",
+    [
+        (_PRIORITY, {"followers": "True"}),
+        ('["FOLLOWERS"]', {"followers": "True"}),
+        (_priority("BADGES"), {"auto_mine_badge_drops": "1"}),
+        (_PRIORITY, {"auto_mine_badge_drops": "True", "wildcard_categories": "True"}),
+        ("None", {"followers": "False"}),
+        ("[]", {"followers": "True", "auto_mine_badge_drops": "True"}),
+        (_priority("FOLLOWERS", "STREAMERS"), {"wildcard_categories": "False"}),
+    ],
+)
+def test_switches_match_what_startup_loads(tmp_path, monkeypatch, priority, flags):
+    config = tmp_path / "config.py"
+    flags = {"followers": "False", "auto_mine_badge_drops": "False", **flags}
+    _edited_config(
+        config,
+        (_PRIORITY, priority),
+        (
+            '    "followers": False,\n',
+            "".join(
+                f'    "{key}": {value},\n'
+                for key, value in flags.items()
+                if key != "auto_mine_badge_drops"
+            ),
+        ),
+        (
+            '"auto_mine_badge_drops": False,',
+            f'"auto_mine_badge_drops": {flags["auto_mine_badge_drops"]},',
+        ),
+    )
+    sources = read_managed_web_config(config)["sources"]
+
+    miner, loaded, asked_for_followers = _started(monkeypatch, config)
+
+    assert sources["streamers"] is True
+    assert {"one", "two"} <= set(loaded)
+    assert sources["followers"] is asked_for_followers
+    assert ("followed" in loaded) is sources["followers"]
+    assert sources["badges"] is miner.auto_mine_badge_drops
+    assert sources["wildcard_categories"] is miner.wildcard_categories
 
 
 @pytest.mark.parametrize(
@@ -91,31 +202,6 @@ def test_badges_and_wildcard_follow_their_own_setting(tmp_path, listed):
 
     assert sources["badges"] is True
     assert sources["wildcard_categories"] is True
-
-
-@pytest.mark.parametrize(
-    "priority, shown",
-    [
-        (_priority("STREAMERS", "FOLLOWERS"), True),
-        (_priority("STREAMERS"), False),
-        ("[]", True),
-        ("None", True),
-        ('["FOLLOWERS"]', False),
-    ],
-    ids=["listed", "left-out", "empty", "none", "no-members"],
-)
-def test_followers_shows_what_the_miner_runs(tmp_path, priority, shown):
-    config = tmp_path / "config.py"
-    _edited_config(
-        config,
-        (_PRIORITY, priority),
-        ('"followers": False,', '"followers": True,'),
-    )
-
-    sources = read_managed_web_config(config)["sources"]
-
-    assert sources["followers"] is shown
-    assert (StreamerSource.FOLLOWERS in _running_order(config)) is shown
 
 
 @pytest.mark.parametrize("name", ["streamers", "categories"])
@@ -174,9 +260,8 @@ def test_ordered_save_writes_always_on_sources_where_they_were_dragged(tmp_path)
     [{"followers": True}, {"badges": True}, {"wildcard_categories": False}],
 )
 def test_toggle_keeps_the_order_the_miner_runs_sources_in(tmp_path, priority, values):
-    # The save adds a left-out Streamers or Categories to the list. The
-    # miner runs the same sources in the same order as it does after the
-    # toggle without that addition.
+    # A toggle without an order runs the sources in the order master's save
+    # gave them: Streamers and Categories stay where the list puts them.
     flags = (
         ('"followers": False,', '"followers": True,'),
         (
@@ -210,34 +295,90 @@ def test_toggle_keeps_the_order_the_miner_runs_sources_in(tmp_path, priority, va
     update_managed_web_config(config, {"action": "update_sources", "values": values})
 
     assert _running_order(config) == _running_order(reference)
-    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
-    assert StreamerSource.STREAMERS in priority
-    assert StreamerSource.CATEGORIES in priority
 
 
 @pytest.mark.parametrize("name", ["streamers", "categories"])
 def test_legacy_web_config_turning_an_always_on_source_off_keeps_it(
     tmp_path, caplog, name
 ):
+    # Taken out of the list as before, so the miner still mines it after the
+    # listed sources, and the warning says so.
     config = tmp_path / "config.py"
-    _edited_config(config)
+    _edited_config(config, (_PRIORITY, _priority("CATEGORIES", "STREAMERS")))
     (tmp_path / "web-config.json").write_text(
-        json.dumps({"sources": {name: False, "followers": True}}), encoding="utf-8"
+        json.dumps({"sources": {name: False}}), encoding="utf-8"
     )
 
     with caplog.at_level(logging.WARNING):
         migrate_web_config(config)
 
     priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
-    assert StreamerSource.STREAMERS in priority
-    assert StreamerSource.CATEGORIES in priority
-    assert StreamerSource.FOLLOWERS in priority
+    kept = "STREAMERS" if name == "categories" else "CATEGORIES"
+    assert priority == [getattr(StreamerSource, kept)]
     assert read_managed_web_config(config)["sources"][name] is True
     assert any(
         record.levelno == logging.WARNING
         and f"the {name} stream source" in record.message
+        and "still mines it" in record.message
         for record in caplog.records
     )
+
+
+def test_ordered_save_keeps_left_out_always_on_sources_where_dragged(tmp_path):
+    # The payload can leave the always-on sources out of its values.
+    config = tmp_path / "config.py"
+    _edited_config(config, (_PRIORITY, _priority("BADGES")))
+
+    update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {"badges": True}, "order": _ORDER},
+    )
+
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert priority == [
+        StreamerSource.BADGES,
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+    ]
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        (
+            '    "followers": False,\n',
+            '    "followers": False,\n    **{"wildcard_categories": True},\n',
+        ),
+        (
+            '    "followers": False,\n',
+            '    "followers": False,\n    str("auto_mine_badge_drops"): True,\n',
+        ),
+        (
+            '"category_drops_enabled": True,',
+            '"category_drops_enabled": True,\n'
+            '    **{"category_drops_override_streamers": True},',
+        ),
+    ],
+    ids=["unpacked-flag", "computed-key", "unpacked-override"],
+)
+def test_switches_are_read_only_when_mine_config_hides_a_setting(tmp_path, replacement):
+    config = tmp_path / "config.py"
+    _edited_config(config, replacement)
+
+    assert read_managed_web_config(config)["sources_editable"] is False
+
+
+@pytest.mark.parametrize("value", ["1", "bool(False)", "None"])
+@pytest.mark.parametrize("key", ["followers", "auto_mine_badge_drops"])
+def test_a_flag_that_is_not_true_or_false_is_read_only(tmp_path, key, value):
+    config = tmp_path / "config.py"
+    _edited_config(config, (f'"{key}": False,', f'"{key}": {value},'))
+
+    result = read_managed_web_config(config)
+
+    assert result["sources_editable"] is False
+    name = "badges" if key == "auto_mine_badge_drops" else key
+    assert result["sources"][name] is False
 
 
 @pytest.mark.parametrize(

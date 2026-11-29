@@ -46,15 +46,17 @@ the list leaves out to the end, in the default order above. Then:
 - Configured streamers run whenever `STREAMERS` has entries, and categories
   whenever `MINE_CONFIG["categories"]` has entries. To stop either, empty
   that list.
-- Followed channels run only when `MINE_CONFIG["followers"]` is `True` and
-  the list includes `StreamerSource.FOLLOWERS`. A missing, `None` or empty
-  list counts as including it.
-- Badge campaigns and wildcard categories follow their own `MINE_CONFIG`
-  settings, `auto_mine_badge_drops` and `wildcard_categories`, whether the
-  list includes them or not.
+- Followed channels, badge campaigns and wildcard categories follow their
+  own `MINE_CONFIG` settings, `followers`, `auto_mine_badge_drops` and
+  `wildcard_categories`, whether the list includes them or not. Each runs
+  only when its setting is `True`.
+- A list that has entries but leaves out `StreamerSource.FOLLOWERS` turns
+  off watch streaks for followed channels that aren't in `STREAMERS`. The
+  channels are still mined.
 
 Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
 tracks giving every source its own on/off setting.
+
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
 category campaign before `Priority.ORDER` fills remaining slots with configured
@@ -76,9 +78,11 @@ order you want `streamer_source_priority` to end up in. Saving writes both
 the enabled sources and their order back to `config.py` in one step. The
 Explicit streamers and Categories rows are always on, because nothing but
 an empty `STREAMERS` or `categories` list stops them; their rows set only
-their order. When `streamer_source_priority` isn't a plain list of
-`StreamerSource` values, the checkboxes are disabled: edit it in
-`config.py`.
+their order. Turning Followed channels on there also adds
+`StreamerSource.FOLLOWERS` to the list. When `streamer_source_priority`
+isn't a plain list of `StreamerSource` values, or a source's `MINE_CONFIG`
+setting isn't a plain `True` or `False`, the checkboxes are disabled: edit
+them in `config.py`.
 
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet
 objects. Keep credentials and integration tokens only in your private

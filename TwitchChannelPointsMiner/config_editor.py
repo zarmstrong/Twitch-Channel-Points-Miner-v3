@@ -82,6 +82,14 @@ SOURCE_ENUM_BY_NAME = {
 # list leaves out back to the end, and has no other switch for these two. The
 # dashboard shows them on and keeps them in the list it writes.
 ALWAYS_ON_SOURCES = ("streamers", "categories")
+# The MINE_CONFIG keys a stream source save writes: the Followers, Badges and
+# Wildcard switches, then the Category Drops override.
+SOURCE_FLAG_KEYS = (
+    "followers",
+    "auto_mine_badge_drops",
+    "wildcard_categories",
+    "category_drops_override_streamers",
+)
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
 NOTIFICATION_SCHEMAS = {
     "telegram": {
@@ -382,18 +390,30 @@ def _base_web_config(config_path):
     ]
     miner_node = _assignment(tree, "MINER_CONFIG")
     priority_node = _dict_item(miner_node, "streamer_source_priority")
-    # The checks a save makes: when they refuse, the switches may not show
-    # what the miner uses either (a ** mapping can set the priority).
+    mine_node = _assignment(tree, "MINE_CONFIG")
+    # The checks the dashboard's save makes, which writes the priority and
+    # every key in SOURCE_FLAG_KEYS: when they refuse, the switches may not
+    # show what the miner uses either (a ** mapping can set any of them).
     try:
-        if not isinstance(miner_node, ast.Dict):
-            raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        for node, name in ((miner_node, "MINER_CONFIG"), (mine_node, "MINE_CONFIG")):
+            if not isinstance(node, ast.Dict):
+                raise ConfigEditError(f"{name} must be a literal dictionary.")
         _require_dict_edit_allowed(
             miner_node, "MINER_CONFIG", "streamer_source_priority"
         )
         _require_readable_source_priority(priority_node)
+        for key in SOURCE_FLAG_KEYS:
+            _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
         sources_editable = True
     except ConfigEditError:
         sources_editable = False
+    for key in SOURCE_FLAG_KEYS[:3]:
+        value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+        if value is not None and not (
+            isinstance(value, ast.Constant) and isinstance(value.value, bool)
+        ):
+            # Such as 1 or bool(x): the miner's "is True" can't be read here.
+            sources_editable = False
     # A missing, None or empty list is the default order. Any other list is
     # read as the miner reads it, so one with no StreamerSource in it leaves
     # Followers out.
@@ -404,12 +424,12 @@ def _base_web_config(config_path):
     sources = {
         # ALWAYS_ON_SOURCES: the miner runs them whatever the list says.
         "streamers": True,
-        "followers": "FOLLOWERS" in source_priority
-        and bool(mine.get("followers", False)),
         "categories": True,
-        # The miner runs these on their own setting, listed or not.
-        "badges": bool(mine.get("auto_mine_badge_drops", False)),
-        "wildcard_categories": bool(mine.get("wildcard_categories", False)),
+        # The miner runs these on their own setting, listed or not, and only
+        # when it is True itself.
+        "followers": mine.get("followers") is True,
+        "badges": mine.get("auto_mine_badge_drops") is True,
+        "wildcard_categories": mine.get("wildcard_categories") is True,
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
     source_order = []
@@ -2628,21 +2648,25 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 "MINE_CONFIG['categories'] in config.py."
             )
         for name in turned_off:
-            # The miner has always run them anyway, so the switch did nothing.
+            # It is still taken out of the list, as it always was, which moves
+            # it after the sources the list names.
             logger.warning(
                 "web-config.json turned the %s stream source off, but the miner "
-                "can't turn it off and still mines it. To stop mining it, empty "
-                "%s in config.py.",
+                "can't turn it off: it still mines it, after the sources "
+                "streamer_source_priority lists. To stop mining it, empty %s in "
+                "config.py.",
                 name,
                 "STREAMERS" if name == "streamers" else "MINE_CONFIG['categories']",
             )
-        # Kept in the list the save writes, where the miner would put them back.
-        values = {**values, **{name: True for name in ALWAYS_ON_SOURCES}}
         order = payload.get("order")
         if order is not None and (
             not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
         ):
             raise ConfigEditError("Invalid stream source order.")
+        if order is not None:
+            # Written where they were dragged: left out, the miner would move
+            # them after the others.
+            values = {**values, **{name: True for name in ALWAYS_ON_SOURCES}}
         override_streamer_drops = payload.get("category_drops_override_streamers")
         if override_streamer_drops is not None and not isinstance(
             override_streamer_drops, bool
