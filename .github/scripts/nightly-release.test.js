@@ -497,12 +497,14 @@ test('the latest release is the highest plain version tag, the one Docker follow
   });
   assert.equal(await latestReleaseTag(repository.github, 'o', 'r'), '3.23.0');
   assert.equal(await latestReleaseTag(fakeRepository({ tag: C1 }).github, 'o', 'r'), null);
-  // A published release counts even when its tag is gone; a draft doesn't.
+  // A published full release counts even when its tag is gone; a draft or
+  // a prerelease doesn't.
   const deleted = fakeRepository({
     tagNames: ['3.22.0'],
     others: [
       { id: 7, tag_name: '3.24.0', draft: false, prerelease: false },
       { id: 8, tag_name: '3.25.0', draft: true, prerelease: false },
+      { id: 9, tag_name: '3.26.0', draft: false, prerelease: true },
     ],
   });
   assert.equal(await latestReleaseTag(deleted.github, 'o', 'r'), '3.24.0');

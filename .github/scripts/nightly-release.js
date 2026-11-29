@@ -58,8 +58,8 @@ async function isOlderThan(github, owner, repo, sha, other) {
 // highest plain MAJOR.MINOR.PATCH tag, which is what Docker's `latest`
 // follows (docker-latest-tag.js). Not GitHub's latest release, which can be
 // set by hand: on an older release published again, or on `nightly` after
-// its prerelease box was unticked. Published releases count too, so a
-// release whose tag was deleted is still found, and its missing tag then
+// its prerelease box was unticked. Published full releases count too, so
+// a release whose tag was deleted is still found, and its missing tag then
 // stops publishing instead of an older release being compared with.
 async function latestReleaseTag(github, owner, repo) {
   const tags = await github.paginate(
@@ -70,7 +70,9 @@ async function latestReleaseTag(github, owner, repo) {
   const releases = await github.paginate(github.rest.repos.listReleases, {
     owner, repo, per_page: 100,
   });
-  const published = releases.filter((release) => !release.draft).map((release) => release.tag_name);
+  const published = releases
+    .filter((release) => !release.draft && !release.prerelease)
+    .map((release) => release.tag_name);
   return newestStableTag([...tags, ...published]);
 }
 
