@@ -252,9 +252,10 @@ class WebSocketsPool:
         "topic_lock",
         "prediction_timers",
         "ended",
+        "reload_lock",
     ]
 
-    def __init__(self, twitch, streamers, events_predictions):
+    def __init__(self, twitch, streamers, events_predictions, reload_lock=None):
         # Read without topic_lock by the main loop's checks; see CopyOnWriteList.
         self.ws = CopyOnWriteList()
         self.twitch = twitch
@@ -265,6 +266,9 @@ class WebSocketsPool:
         # topic_lock.
         self.prediction_timers = set()
         self.ended = False
+        # The miner's config_reload_lock, or None: held while a reload or
+        # retirement changes ``streamers``.
+        self.reload_lock = reload_lock
 
     """
     API Limits
@@ -712,6 +716,33 @@ class WebSocketsPool:
                 self.__submit(ws.index, topic, replay=True, target=replacement)
 
     @staticmethod
+    def _forget_drop_channel(ws, channel_id, drop_id):
+        """Forget the miner's channel noted for a drop that progressed on
+        ``channel_id``, a channel the miner doesn't have, unless a reload is
+        changing the streamers: the channel may be on its way in, and the
+        next progress message decides.  Never waits for the reload, which
+        can take a while (it asks Twitch about new streamers)."""
+
+        pool = getattr(ws, "parent_pool", None)
+        lock = getattr(pool, "reload_lock", None)
+        if lock is not None and not lock.acquire(blocking=False):
+            return
+        try:
+            streamers = list(ws.streamers)
+            added = get_streamer(streamers, channel_id)
+            if added is not None:
+                # Added while the message waited for the lock.
+                history_journal.JOURNAL.note_drop_channel(added, drop_id)
+                return
+            history_journal.JOURNAL.forget_drop_channel(
+                drop_id,
+                [getattr(streamer, "username", None) for streamer in streamers],
+            )
+        finally:
+            if lock is not None:
+                lock.release()
+
+    @staticmethod
     def _record_history(ws, message):
         """Journal a points message or redemption for History (which applies
         its own eligibility rule and duplicate check), and note the channel
@@ -734,12 +765,8 @@ class WebSocketsPool:
                         # a channel of the miner's noted earlier no longer
                         # earns the drop.  A channel a drop session named (it
                         # gives the login) is kept.
-                        history_journal.JOURNAL.forget_drop_channel(
-                            data.get("drop_id"),
-                            [
-                                getattr(streamer, "username", None)
-                                for streamer in list(ws.streamers)
-                            ],
+                        WebSocketsPool._forget_drop_channel(
+                            ws, channel_id, data.get("drop_id")
                         )
             except Exception:
                 logger.debug("Unable to note a drop's channel", exc_info=True)

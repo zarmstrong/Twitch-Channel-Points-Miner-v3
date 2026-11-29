@@ -284,6 +284,59 @@ def test_drop_progress_on_a_channel_the_miner_lacks_forgets_its_own(
     assert record["streamer"] is None
 
 
+def test_drop_progress_during_a_reload_keeps_the_miners_channel(
+    journal, pubsub_streamer
+):
+    # The reload holding the lock may be adding the channel: nothing is
+    # forgotten, and the PubSub thread doesn't wait for the reload.
+    lock = threading.RLock()
+    ws = _websocket([pubsub_streamer])
+    ws.parent_pool = SimpleNamespace(reload_lock=lock)
+    _drop_progress(ws, "1001")
+    held = threading.Event()
+    release = threading.Event()
+
+    def reload():
+        with lock:
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=reload, daemon=True)
+    thread.start()
+    assert held.wait(5)
+    try:
+        _drop_progress(ws, "9999", minutes=6)
+        assert journal.drop_channel("drop-1") == "alice"
+    finally:
+        release.set()
+        thread.join(5)
+    # Once the reload is done, the next message decides.
+    _drop_progress(ws, "9999", minutes=7)
+    assert journal.drop_channel("drop-1") is None
+
+
+def test_drop_progress_rereads_the_streamers_under_the_reload_lock(
+    journal, pubsub_streamer
+):
+    # The channel is added while the message waits for the lock: it is the
+    # miner's after all, so its note stays.
+    streamers = [pubsub_streamer]
+    ws = _websocket(streamers)
+    _drop_progress(ws, "1001")
+
+    class AddingLock(object):
+        def acquire(self, blocking=True):
+            streamers.append(SimpleNamespace(username="bob", channel_id="9999"))
+            return True
+
+        def release(self):
+            pass
+
+    ws.parent_pool = SimpleNamespace(reload_lock=AddingLock())
+    _drop_progress(ws, "9999", minutes=6)
+    assert journal.drop_channel("drop-1") == "bob"
+
+
 def test_drop_progress_on_a_channel_the_miner_lacks_keeps_a_session_login(
     journal, pubsub_streamer
 ):
