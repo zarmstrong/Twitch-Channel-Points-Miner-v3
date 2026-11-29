@@ -543,6 +543,14 @@ class TwitchLogin(object):
             json_response = response.json()
         except ValueError:
             json_response = None
+        if isinstance(json_response, dict) and json_response.get("status") == 401:
+            # Twitch also rejects a token with a 200 that carries the status.
+            self.user_lookup_unauthorized = True
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch rejected the login token"
+            )
+            return False
         if not isinstance(json_response, dict):
             logger.error(
                 f"Couldn't look up the Twitch account {self.username!r}: "

@@ -1892,29 +1892,42 @@ class Twitch(object):
                     "doesn't exist",
                     extra={"emoji": ":iphone:", "default_color": ANDROID_LOGIN_COLOR},
                 )
-            if (
-                self.twitch_login.get_cookie_value("persistent") is None
-                and not self.twitch_login.check_login()
-            ):
-                # A saved login without an account id (an old or hand-made
-                # cookies file) needs the lookup; without it the miner would
-                # mine and send watch events with no user id.
-                if getattr(self.twitch_login, "user_lookup_unauthorized", False):
-                    # The saved token is no longer valid: clear it and
-                    # restart into a new login, as a rejected token does
-                    # anywhere else.
-                    self.__request_authentication_restart()
-                    if self.__restart_pending():
-                        return
-                raise WrongCookiesException(
-                    "The saved login has no account id and looking it up "
-                    "failed; see the messages above"
-                )
+            # A saved login without an account id (an old or hand-made
+            # cookies file) needs the lookup; without it the miner would mine
+            # and send watch events with no user id.
+            if self.twitch_login.get_cookie_value("persistent") is None:
+                try:
+                    found = self.twitch_login.check_login()
+                except Exception:
+                    # A restart requested while the lookup was in flight must
+                    # not be lost to the lookup failing.
+                    if not self.__restart_pending():
+                        raise
+                    logger.exception("Could not look up the account before restarting")
+                    return
+                if not found:
+                    self.__saved_login_lookup_failed()
+                    return
         # Keep the shared typed-GQL session in sync with Twitch's current web
         # client version. The legacy transport refreshed this before every
         # request; once per authenticated startup avoids stale headers without
         # adding a network request to every operation.
         self.update_client_version()
+
+    def __saved_login_lookup_failed(self):
+        if self.__restart_pending():
+            # Requested while the lookup ran; run() returns next.
+            return
+        if getattr(self.twitch_login, "user_lookup_unauthorized", False):
+            # The saved token is no longer valid: clear it and restart into
+            # a new login, as a rejected token does anywhere else.
+            self.__request_authentication_restart()
+            if self.__restart_pending():
+                return
+        raise WrongCookiesException(
+            "The saved login has no account id and looking it up failed; "
+            "see the messages above"
+        )
 
     # === STREAMER / STREAM / INFO === #
     @staticmethod

@@ -75,6 +75,8 @@ def test_a_failed_lookup_is_not_reported_as_a_missing_account(monkeypatch, caplo
         FakeResponse(200, None),
         FakeResponse(200, ValueError("not JSON")),
         FakeResponse(500, {"data": {"user": {"id": "12345"}}}),
+        FakeResponse(401, {"error": "Unauthorized"}),
+        FakeResponse(200, {"status": 401, "message": "Unauthorized"}),
     ],
 )
 def test_incomplete_responses_fail_the_login(monkeypatch, caplog, response):
@@ -203,3 +205,67 @@ def test_saved_login_with_a_rejected_token_stops_when_it_cannot_be_cleared(
         twitch.login()
 
     assert not twitch.restart_requested.is_set()
+
+
+def test_saved_login_with_a_token_rejected_in_the_body_clears_it_and_restarts(
+    tmp_path, monkeypatch, caplog
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(200, {"status": 401, "message": "Unauthorized"}),
+    )
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert not (tmp_path / "cookies" / "miner.pkl").exists()
+    assert "rejected the login token" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [FakeResponse(500, {}), FakeResponse(200, {"data": {"user": None}}), OSError],
+)
+def test_saved_login_lookup_failing_keeps_a_restart_requested_meanwhile(
+    tmp_path, monkeypatch, outcome
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        None,
+    )
+
+    def post(*args, **kwargs):
+        # The dashboard asks for a restart while the lookup is in flight.
+        twitch.restart_requested.set()
+        if outcome is OSError:
+            raise OSError("timed out")
+        return outcome
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists()
+    Twitch.update_client_version.assert_not_called()
+
+
+def test_saved_login_lookup_error_without_a_restart_propagates(tmp_path, monkeypatch):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        None,
+    )
+
+    def post(*args, **kwargs):
+        raise OSError("timed out")
+
+    monkeypatch.setattr(twitch.twitch_login.session, "post", post)
+
+    with pytest.raises(OSError):
+        twitch.login()
