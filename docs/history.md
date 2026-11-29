@@ -232,12 +232,16 @@ minute.
 ## Recovery
 
 The schema version is stored in `PRAGMA user_version`. If the file was written
-by a different schema than the running build uses (including databases from
+by an older schema than the running build uses (including databases from
 development builds of this feature), or SQLite reports that it is corrupt, the
 file and its `-wal`/`-shm` companions are moved to a
 `history.sqlite3.bak-<timestamp>` backup and a fresh database is created from
 the journal files on disk. Locked or unwritable databases are left alone;
-History logs a warning and retries without affecting the miner.
+History logs a warning and retries without affecting the miner. So is a
+database whose schema version can't be read: History doesn't know which
+version wrote it, so it is not moved aside. If the warning says the file is
+damaged, move `history.sqlite3` and its `-wal`/`-shm` files aside yourself and
+History starts a new database.
 
 A database from the build before drops and game totals (schema 4) is upgraded
 in place instead: the journal files it was imported from are gone, so a
@@ -256,6 +260,16 @@ the database as described above.
   whole miner runs the size limit deleted while History was not running. It is
   a lower bound: History counts one file for each missing run. A run whose
   journal could not be opened at all also counts as one.
+
+A database written by a newer version of the miner (a higher schema version),
+for example after going back to an older Docker tag, is never moved aside or
+changed. History stays off in the older version: it logs one warning and the
+History tab says why, while mining carries on. History checks the version again
+before each import, so this also holds when a newer version upgrades the
+database while an older one is still running on it. The journal keeps what History
+couldn't import, up to its size limit, so the newer version imports it when you
+go back to it. Releases up to 3.24.0 rebuild such a database instead, which
+loses older History.
 
 ## Deleting a streamer
 
