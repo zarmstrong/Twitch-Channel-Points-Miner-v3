@@ -27,6 +27,7 @@ from TwitchChannelPointsMiner.config_migration import (
     convert_runner,
     late_import_repair,
     migrate_config,
+    reads_text,
     write_config,
 )
 
@@ -36,7 +37,7 @@ DEFAULT_CONFIG_TEMPLATE = Path("/usr/src/app/config.example.py")
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path):
+def _load_config(path, attempts=3):
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:
@@ -96,8 +97,14 @@ def _load_config(path):
     missing = [name for name in required if not hasattr(module, name)]
     if missing:
         raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
-    if moved:
-        _save_late_import_repair(path, original_source, source, moved)
+    if moved and not _save_late_import_repair(path, original_source, source, moved):
+        # The file changed while it loaded: load the newer one instead, so
+        # the miner doesn't start with settings the file no longer has.
+        if attempts > 1:
+            return _load_config(path, attempts - 1)
+        raise RuntimeError(
+            f"{path} kept changing while it loaded. Start again once it is saved."
+        )
     # Schema migration removes conventional password entries from disk. Keep
     # the runtime guard for dynamically assembled dictionaries that cannot be
     # rewritten safely without executing user configuration first.
@@ -125,7 +132,11 @@ def _exec_config(path, source):
 
 
 def _save_late_import_repair(path, original_source, source, moved):
-    """Save the imports _load_config moved to the top of config.py."""
+    """Save the imports _load_config moved to the top of config.py.
+
+    Returns False when config.py no longer holds original_source, and leaves
+    it as it is.
+    """
     imports = "imports" if len(moved) > 1 else "import"
     loaded = (
         f"{path} used {', '.join(moved)} above the {imports} an earlier "
@@ -135,26 +146,22 @@ def _save_late_import_repair(path, original_source, source, moved):
     )
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
     changed = (
-        "%s The file changed while it loaded, so it was left as it is: if it "
-        "still fails, add the import near the top yourself."
+        "%s The file changed while it loaded, so the repair wasn't saved and "
+        "the newer file is loaded instead."
     )
     try:
         # The dashboard writes config.py under this lock. Hold it and save
         # only over the text that was loaded, so a newer edit isn't lost.
         with CONFIG_FILE_MUTEX:
-            try:
-                unchanged = path.read_text(encoding="utf-8") == original_source
-            except UnicodeDecodeError:
-                unchanged = False
-            if not unchanged:
+            if not reads_text(path, original_source):
                 logger.warning(changed, loaded)
-                return
+                return False
             write_config(
                 path, original_source, source, backup, expected=original_source
             )
     except ConfigChangedError:
         logger.warning(changed, loaded)
-        return
+        return False
     except (ConfigMigrationError, OSError, ValueError) as error:
         logger.warning(
             "%s This start uses the repaired copy, but it couldn't be saved "
@@ -163,8 +170,9 @@ def _save_late_import_repair(path, original_source, source, moved):
             error,
             path.name,
         )
-        return
+        return True
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    return True
 
 
 def _streamer_username(streamer):

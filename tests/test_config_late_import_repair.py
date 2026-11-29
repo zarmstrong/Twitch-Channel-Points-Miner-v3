@@ -275,9 +275,25 @@ def test_load_config_keeps_a_different_existing_backup(tmp_path, caplog):
     assert "Refusing to overwrite" in message
 
 
-def test_load_config_doesnt_save_over_an_edit_made_while_it_loaded(
-    tmp_path, monkeypatch, caplog
-):
+_REPAIRED_HEADER = (
+    "import logging\nfrom TwitchChannelPointsMiner.logger import ColorPalette\n"
+)
+
+
+def _assert_loaded_the_edit(tmp_path, config, loaded, edited, caplog):
+    # The edit isn't overwritten, and the miner starts with its settings
+    # (the watcher takes the file as loaded), not the ones it replaced.
+    assert loaded.MINER_CONFIG["username"] == "bob"
+    assert config.read_text(encoding="utf-8") == _REPAIRED_HEADER + edited
+    assert _backup(tmp_path).read_text(encoding="utf-8") == edited
+    assert list(tmp_path.glob(".config.py.*")) == []
+    changed, saved = _warnings(caplog)
+    assert "changed while it loaded" in changed
+    assert "newer file is loaded" in changed
+    assert "kept as" in saved
+
+
+def test_load_config_loads_an_edit_made_while_it_loaded(tmp_path, monkeypatch, caplog):
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
     edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
     exec_config = runner._exec_config
@@ -291,12 +307,29 @@ def test_load_config_doesnt_save_over_an_edit_made_while_it_loaded(
     monkeypatch.setattr(runner, "_exec_config", edit_while_loading)
 
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    _assert_loaded_the_edit(tmp_path, config, loaded, edited, caplog)
+
+
+def test_load_config_stops_when_the_file_keeps_changing(tmp_path, monkeypatch):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    exec_config = runner._exec_config
+    edits = []
+
+    def edit_while_loading(path, source):
+        edits.append(None)
+        config.write_text(
+            EARLIER_LATE_IMPORT_OUTPUT + f"# edit {len(edits)}\n", encoding="utf-8"
+        )
+        return exec_config(path, source)
+
+    monkeypatch.setattr(runner, "_exec_config", edit_while_loading)
+
+    with pytest.raises(RuntimeError, match=r"kept changing while it loaded"):
         _load_config(config)
 
-    assert config.read_text(encoding="utf-8") == edited
     assert not _backup(tmp_path).exists()
-    [message] = _warnings(caplog)
-    assert "changed while it loaded" in message
 
 
 def test_load_config_keeps_the_module_header_first(tmp_path):
@@ -380,9 +413,7 @@ def test_load_config_starts_when_the_existing_backup_isnt_utf8(tmp_path, caplog)
     assert "isn't UTF-8" in message
 
 
-def test_load_config_doesnt_save_over_an_edit_made_while_it_saves(
-    tmp_path, monkeypatch, caplog
-):
+def test_load_config_loads_an_edit_made_while_it_saves(tmp_path, monkeypatch, caplog):
     # An editor that doesn't take the dashboard's lock saves after the first
     # check, while the repaired copy is being written out.
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
@@ -391,20 +422,59 @@ def test_load_config_doesnt_save_over_an_edit_made_while_it_saves(
 
     def edit_then_chmod(target, mode, **kwargs):
         # The repaired copy's temporary file is ready to replace config.py.
-        if str(target).endswith(".migrating"):
+        if str(target).endswith(".migrating") and "alice" in config.read_text(
+            encoding="utf-8"
+        ):
             config.write_text(edited, encoding="utf-8")
         chmod(target, mode, **kwargs)
 
     monkeypatch.setattr(config_migration.os, "chmod", edit_then_chmod)
 
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
-        _load_config(config)
+        loaded = _load_config(config)
+
+    _assert_loaded_the_edit(tmp_path, config, loaded, edited, caplog)
+
+
+def test_write_config_checks_again_before_writing_a_bind_mount_in_place(
+    tmp_path, monkeypatch
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+
+    def edit_then_busy(source, target):
+        config.write_text(edited, encoding="utf-8")
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(config_migration.os, "replace", edit_then_busy)
+
+    with pytest.raises(config_migration.ConfigChangedError):
+        config_migration.write_config(
+            config,
+            EARLIER_LATE_IMPORT_OUTPUT,
+            "import logging\n",
+            _backup(tmp_path),
+            expected=EARLIER_LATE_IMPORT_OUTPUT,
+        )
 
     assert config.read_text(encoding="utf-8") == edited
     assert not _backup(tmp_path).exists()
     assert list(tmp_path.glob(".config.py.*")) == []
-    [message] = _warnings(caplog)
-    assert "changed while it loaded" in message
+
+
+def test_load_config_repeats_a_dotted_import(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLISTEN = logging.config.listen\n"
+        f"LEVEL = logging.INFO\nimport logging, logging.config\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    loaded = _load_config(config)
+
+    assert loaded.LEVEL == logging.INFO
+    assert config.read_text(encoding="utf-8") == (
+        "import logging\nimport logging.config\n" + source
+    )
 
 
 def _bind_mounted(monkeypatch, fail_restore):

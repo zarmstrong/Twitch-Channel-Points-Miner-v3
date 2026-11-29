@@ -1107,6 +1107,14 @@ def migrate_config(config_path):
     return True
 
 
+def reads_text(path, text):
+    """Whether the file at path holds exactly text."""
+    try:
+        return path.read_text(encoding="utf-8") == text
+    except UnicodeDecodeError:
+        return False
+
+
 def _write_in_place(path, text):
     with path.open("r+", encoding="utf-8") as handle:
         handle.seek(0)
@@ -1171,13 +1179,10 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             descriptor = None
             handle.write(new_source)
         os.chmod(temporary, mode)
-        if expected is not None:
-            try:
-                unchanged = path.read_text(encoding="utf-8") == expected
-            except UnicodeDecodeError:
-                unchanged = False
-            if not unchanged:
-                raise ConfigChangedError(f"{path} changed while it was being saved")
+        # Checked as late as possible: an editor that doesn't take
+        # CONFIG_FILE_MUTEX can still save between this and the replacement.
+        if expected is not None and not reads_text(path, expected):
+            raise ConfigChangedError(f"{path} changed while it was being saved")
         try:
             os.replace(temporary, path)
         except OSError as error:
@@ -1187,6 +1192,8 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             # use the atomic replacement above.
             if error.errno != errno.EBUSY:
                 raise
+            if expected is not None and not reads_text(path, expected):
+                raise ConfigChangedError(f"{path} changed while it was being saved")
             try:
                 _write_in_place(path, new_source)
             except Exception:
@@ -1549,25 +1556,32 @@ def late_import_repair(source, names, source_name="config.py"):
     objects again.
     """
     tree = ast.parse(source, filename=source_name)
-    imported = {
-        import_binding(node, alias)
-        for node in tree.body
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        for alias in node.names
-        if alias.name != "*"
-    }
+    # Each top-level statement binding exactly what the migration imports, as
+    # it is written: `import logging.config` binds logging too, but code above
+    # it may also read logging.config, so that's the statement to repeat.
+    imports = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                binding = import_binding(node, alias)
+                statement = (
+                    f"import {alias.name}"
+                    if isinstance(node, ast.Import)
+                    else f"from {'.' * node.level}{node.module or ''} import "
+                    f"{alias.name}"
+                )
+                statements = imports.setdefault(binding, [])
+                if statement not in statements:
+                    statements.append(statement)
     rebound = rebound_names(tree, module_scope=True)
     statements = []
     for name in names:
         binding = _MIGRATION_IMPORTS.get(name)
-        if binding is None or binding not in imported or name in rebound:
+        if binding is None or binding not in imports or name in rebound:
             return None
-        level, module, imported_name, _ = binding
-        statements.append(
-            f"import {imported_name}"
-            if module is None
-            else f"from {'.' * level}{module} import {imported_name}"
-        )
+        statements.extend(imports[binding])
     edit = _import_edit(source, _line_start_offsets(source), tree, 0, statements)
     try:
         return _checked_output(_apply_edits(source, [edit]), source_name)
