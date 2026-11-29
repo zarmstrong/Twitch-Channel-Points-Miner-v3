@@ -451,6 +451,24 @@ def test_an_import_request_says_why_history_is_off(recorded):
     assert database_files(recorded.tmp_path) == database
 
 
+def test_an_import_request_after_the_refusing_thread_stopped_says_why(recorded):
+    recorder = HistoryRecorder(
+        HistoryStore(recorded.path), recorded.folder, journal=recorded.journal
+    )
+    requests = _stub_backfill(recorder)
+    database = database_files(recorded.tmp_path)
+    recorder.start()
+    recorder.join(timeout=10)
+    assert not recorder.is_alive()
+    assert recorder.refused is not None
+
+    with pytest.raises(history.HistoryRefusedError) as error:
+        recorder.request_import()
+    assert "newer version" in str(error.value)
+    assert requests == []
+    assert database_files(recorded.tmp_path) == database
+
+
 def test_the_import_button_says_why_history_is_off(monkeypatch):
     monkeypatch.setattr(
         history,

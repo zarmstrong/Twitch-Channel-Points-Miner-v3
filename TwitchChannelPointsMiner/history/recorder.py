@@ -285,15 +285,15 @@ class HistoryRecorder(threading.Thread):
         if self.backfill is None:
             raise HistoryUnavailableError("History cannot import analytics data")
         with self._lock:
+            # Like a delete: a newer version's database (found now or
+            # earlier) says why instead of "starting" or "not running" (its
+            # thread has stopped), and nothing is saved in it.
+            if self.refused is not None:
+                raise HistoryRefusedError(self.refused)
             # Checked under the lock the last poll takes after stop(): a
             # request saved here is seen by that poll at the latest.
             if not self.accepts_imports():
                 raise HistoryUnavailableError("History is not running")
-            # Like a delete: a newer version's database (found now or
-            # earlier) says why instead of "starting", and nothing is saved
-            # in it.
-            if self.refused is not None:
-                raise HistoryRefusedError(self.refused)
             if self.store.ready and not self._still_usable():
                 if self.refused is not None:
                     raise HistoryRefusedError(self.refused)
