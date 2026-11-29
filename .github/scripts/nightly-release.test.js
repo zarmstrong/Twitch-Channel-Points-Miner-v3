@@ -90,7 +90,9 @@ function fakeRepository({ tag = null, release = null, latest = null, others = []
           repository.tag = sha;
         },
         createRef: async ({ ref, sha }) => {
+          repository.calls.push(['tag', sha]);
           assert.equal(ref, 'refs/tags/nightly');
+          if (repository.tag) throw apiError(422);
           repository.tag = sha;
         },
       },
@@ -379,7 +381,7 @@ test('a draft nightly release left behind is published instead of created again'
   const begin = repository.calls.find(([kind]) => kind === 'update')[1];
   assert.deepEqual(
     [begin.draft, begin.tag_name, begin.target_commitish, begin.prerelease, begin.make_latest],
-    [false, 'nightly', C2, true, 'false'],
+    [false, 'nightly', 'master', true, 'false'],
   );
   assert.deepEqual([repository.release.id, repository.release.draft], [9, false]);
   assert.equal(repository.tag, C2);
@@ -411,7 +413,7 @@ test('a release that exists although none was found is read again and updated', 
   repository.release = hidden;
   const begin = await run(beginPublishing, repository, C2);
   assert.deepEqual(begin, { ok: true, failures: [] });
-  assert.deepEqual(repository.calls.map(([kind]) => kind), ['create', 'update']);
+  assert.deepEqual(repository.calls.map(([kind]) => kind), ['tag', 'create', 'update']);
   assert.equal(publishingCommit(repository.release), C2);
   assert.equal(repository.release.draft, false);
 });
@@ -423,9 +425,11 @@ test('a create that keeps failing with 422 is not retried forever', async () => 
     throw apiError(422);
   };
   await assert.rejects(run(beginPublishing, repository, C2), /HTTP 422/);
-  assert.equal(repository.calls.length, 2);
+  assert.deepEqual(repository.calls.map(([kind]) => kind), ['tag', 'create', 'create']);
 });
 
+// Only publish_release, which can write, sees the draft here; the Docker
+// job's check before it would fail instead (see the test above).
 test('finishing publishes a release turned back into a draft meanwhile', async () => {
   const repository = fakeRepository();
   await run(beginPublishing, repository, C2);
@@ -477,14 +481,57 @@ test('the latest release is the highest plain version, not the newest or one mar
   await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
 });
 
-test('every release update names the nightly tag', async () => {
-  const draft = { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] };
-  const repository = fakeRepository({ release: draft });
-  await publish(repository, C1);
-  await publish(repository, C2);
-  const updates = repository.calls.filter(([kind]) => kind === 'update');
-  assert.equal(updates.length, 4);
-  for (const [, input] of updates) assert.equal(input.tag_name, 'nightly');
+test('every release write names the nightly tag and targets master, not a commit', async () => {
+  for (const release of [null, { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] }]) {
+    const repository = fakeRepository({ release });
+    await publish(repository, C1);
+    await publish(repository, C2);
+    const writes = repository.calls.filter(([kind]) => kind === 'create' || kind === 'update');
+    assert.equal(writes.length, 4);
+    for (const [, input] of writes) {
+      assert.deepEqual([input.tag_name, input.target_commitish], ['nightly', 'master']);
+    }
+  }
+});
+
+test('the first step creates a missing tag at the commit it publishes, before the release', async () => {
+  // Master has moved on since the run started: the tag must not follow it.
+  const repository = fakeRepository();
+  await run(beginPublishing, repository, C2);
+  assert.deepEqual(repository.calls.map(([kind]) => kind), ['tag', 'create']);
+  assert.equal(repository.tag, C2);
+
+  // An existing tag is left where it is until the last step.
+  const later = fakeRepository({ tag: C1, release: { id: 7, body: '', assets: [ZIP] } });
+  await run(beginPublishing, later, C2);
+  assert.deepEqual(later.calls.map(([kind]) => kind), ['update']);
+  assert.equal(later.tag, C1);
+});
+
+test('a tag created by someone else in the meantime is not an error', async () => {
+  const repository = fakeRepository();
+  const { createRef } = repository.github.rest.git;
+  repository.github.rest.git.createRef = async (input) => {
+    repository.tag = C1;
+    return createRef(input);
+  };
+  assert.deepEqual(await run(beginPublishing, repository, C2), { ok: true, failures: [] });
+  assert.equal(repository.tag, C1);
+  assert.equal(publishingCommit(repository.release), C2);
+  const broken = fakeRepository();
+  broken.github.rest.git.createRef = async () => { throw apiError(403); };
+  await assert.rejects(run(beginPublishing, broken, C2), /HTTP 403/);
+});
+
+test('a release turned back into a draft says how to publish again', async () => {
+  const repository = fakeRepository();
+  await run(beginPublishing, repository, C2);
+  // What a job that can only read sees: neither the draft nor drafts listed.
+  repository.release.draft = true;
+  repository.github.rest.repos.listReleases = async () => ({ data: [] });
+  const check = await run(assertPublishing, repository, C2);
+  assert.equal(check.ok, false);
+  assert.match(check.failures[0], /deleted or turned back into a draft\. Re-run all jobs/);
 });
 
 test('release notes link the commit, the changes and the downloads', () => {

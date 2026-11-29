@@ -163,7 +163,8 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
   // A run from before a release must not put nightly behind it. The release
   // commit itself may be published: nothing newer exists then. A release
   // published after a step checked this, while the run is still pushing,
-  // isn't caught; the next night's run, built from master, catches up.
+  // isn't caught. Nightly then stays on that build until something is
+  // merged after the release, as when a release follows a nightly build.
   if (releaseTag) {
     const released = await tagCommit(github, owner, repo, releaseTag);
     if (await isOlderThan(github, owner, repo, sha, released)) {
@@ -177,6 +178,25 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
 async function currentOutOfDateReason(github, owner, repo, state, sha, run) {
   const releaseTag = await latestReleaseTag(github, owner, repo);
   return outOfDateReason(github, owner, repo, state, sha, run, releaseTag);
+}
+
+// Every release write names the tag and sets the release's target to the
+// branch. GitHub refuses (404) to create or update a release whose target
+// commit changes a workflow file compared with the default branch, unless
+// the token may change workflows, which a workflow's GITHUB_TOKEN never
+// may. A commit's target would start failing every write as soon as a
+// workflow changed on master after it; the branch itself never differs.
+const RELEASE_TARGET = { tag_name: NIGHTLY_TAG, target_commitish: PUBLISH_BRANCH };
+
+// Creates the nightly tag at `sha`. Another run creating it first is fine:
+// the checks that follow read where it is.
+async function createTag(github, owner, repo, sha) {
+  try {
+    await github.rest.git.createRef({ owner, repo, ref: `refs/tags/${NIGHTLY_TAG}`, sha });
+  } catch (error) {
+    // 422 Reference already exists.
+    if (error.status !== 422) throw error;
+  }
 }
 
 function publishingBlock(sha, run) {
@@ -205,14 +225,15 @@ async function beginPublishing({ github, context, core, sha }) {
     }
     const previous = (state.release?.body || '').replace(PUBLISHING_BLOCK, '');
     const body = publishingBlock(sha, context.runId) + previous;
+    // The release's target is only used to create a missing tag, so the
+    // tag is created here instead, at `sha`.
+    if (!state.tag) await createTag(github, owner, repo, sha);
     if (state.release) {
-      // Publishing a draft creates the tag, at `sha`, when it is missing.
-      const publishDraft = state.release.draft ? { draft: false, target_commitish: sha } : {};
       // tag_name goes with every update: GitHub can drop a draft's tag
       // when an update leaves it out.
       await github.rest.repos.updateRelease({
-        owner, repo, release_id: state.release.id, tag_name: NIGHTLY_TAG, body,
-        prerelease: true, make_latest: 'false', ...publishDraft,
+        owner, repo, release_id: state.release.id, ...RELEASE_TARGET, body,
+        prerelease: true, make_latest: 'false', ...(state.release.draft ? { draft: false } : {}),
       });
       break;
     }
@@ -220,7 +241,7 @@ async function beginPublishing({ github, context, core, sha }) {
       // Created without its file, so it is never a draft. A prerelease is
       // never the latest release, which is what the miner's update check reads.
       await github.rest.repos.createRelease({
-        owner, repo, tag_name: NIGHTLY_TAG, target_commitish: sha, name: 'Nightly build',
+        owner, repo, ...RELEASE_TARGET, name: 'Nightly build',
         body, prerelease: true, draft: false, make_latest: 'false',
       });
       break;
@@ -244,11 +265,17 @@ async function assertPublishing({ github, context, core, sha }) {
   const state = await nightlyState(github, owner, repo);
   if (!isPublishing(state.release, sha, context.runId)) {
     const build = publishingBuild(state.release);
-    core.setFailed(
-      build
-        ? `Run ${build.run} is publishing ${build.sha} as the nightly build; this run is out of date.`
-        : `The nightly release doesn't record this run as publishing ${sha}; it is out of date.`,
-    );
+    let message;
+    if (build) {
+      message = `Run ${build.run} is publishing ${build.sha} as the nightly build; this run is out of date.`;
+    } else if (!state.release) {
+      // A job that can only read can't see a draft release.
+      message = 'There is no published nightly release: it was deleted or turned back into a draft. '
+        + 'Re-run all jobs, or wait for the next nightly run, to publish again.';
+    } else {
+      message = `The nightly release doesn't record this run as publishing ${sha}; it is out of date.`;
+    }
+    core.setFailed(message);
     return false;
   }
   // The commit can have gone out of date since this run recorded it, or a
@@ -317,7 +344,7 @@ async function finishPublishing({
     owner,
     repo,
     release_id: release.id,
-    tag_name: NIGHTLY_TAG,
+    ...RELEASE_TARGET,
     name: `Nightly build ${version}`,
     body: releaseNotes({ repoUrl, sha, run: context.runId, version, date, releaseTag, image }),
     // Published again if it was turned back into a draft since it began.
