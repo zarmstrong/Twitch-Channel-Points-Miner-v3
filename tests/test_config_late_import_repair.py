@@ -693,3 +693,26 @@ def test_load_config_releases_the_discarded_run_before_loading_an_edit(
 
     assert loaded.MINER_CONFIG["username"] == "bob"
     del loaded
+
+
+def test_write_config_keeps_the_damage_error_when_cleanup_fails(tmp_path, monkeypatch):
+    # The mount turns read-only after the partial write, so removing the
+    # temporary file fails too.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _bind_mounted(monkeypatch, fail_restore=True)
+    unlink = config_migration.Path.unlink
+
+    def read_only_unlink(self, *args, **kwargs):
+        if self.name.endswith(".migrating"):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(config_migration.Path, "unlink", read_only_unlink)
+
+    with pytest.raises(config_migration.ConfigDamagedError):
+        config_migration.write_config(
+            config,
+            EARLIER_LATE_IMPORT_OUTPUT,
+            "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT,
+            _backup(tmp_path),
+        )

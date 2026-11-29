@@ -4,6 +4,7 @@
 
 import ast
 import builtins
+import contextlib
 import errno
 import hashlib
 import logging
@@ -1233,12 +1234,16 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             temporary.unlink()
             temporary = None
     except Exception:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        if backup_created and not keep_backup:
-            backup.unlink(missing_ok=True)
+        # Best effort: a failure here must not hide the error being raised.
+        with contextlib.suppress(OSError):
+            if descriptor is not None:
+                os.close(descriptor)
+        with contextlib.suppress(OSError):
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if backup_created and not keep_backup:
+                backup.unlink(missing_ok=True)
         raise
 
 
