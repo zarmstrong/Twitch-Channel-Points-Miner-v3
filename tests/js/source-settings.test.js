@@ -64,6 +64,14 @@ test('a locked source shows off and a save leaves its setting alone', () => {
   assert.equal('badges' in saved(cfg), false);
 });
 
+test('a locked wildcard source names its prerequisite', () => {
+  const cfg = config({ locked_sources: ['wildcard_categories'] });
+  const state = sourceSwitchState('wildcard_categories', cfg);
+  assert.equal(state.disabled, true);
+  assert.match(state.title, /category_drops_enabled/);
+  assert.equal('wildcard_categories' in saved(cfg), false);
+});
+
 test('read-only switches send nothing', () => {
   const cfg = config({ sources_editable: false });
   for (const source of Object.keys(cfg.sources)) {

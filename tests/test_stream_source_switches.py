@@ -510,3 +510,75 @@ def test_badges_show_their_setting_with_the_badge_catalog(tmp_path, catalog):
 
     assert result["sources"]["badges"] is True
     assert result["locked_sources"] == []
+
+
+def test_a_computed_key_elsewhere_in_mine_config_hides_no_setting(tmp_path):
+    # str("category_limit") makes the whole dict unreadable as a value, but
+    # every source setting is a literal entry after it.
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (
+            '    "followers": False,\n',
+            '    str("category_limit"): 5,\n'
+            '    "followers": True,\n'
+            '    "wildcard_categories": True,\n'
+            '    "category_drops_override_streamers": True,\n'
+            '    "drop_badge_catalog": True,\n',
+        ),
+        ('"auto_mine_badge_drops": False,', '"auto_mine_badge_drops": True,'),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources_editable"] is True
+    assert result["sources"]["followers"] is True
+    assert result["sources"]["badges"] is True
+    assert result["sources"]["wildcard_categories"] is True
+    assert result["category_drops_override_streamers"] is True
+    # Saving what the dashboard shows keeps every setting on.
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {
+                name: result["sources"][name]
+                for name in ("followers", "badges", "wildcard_categories")
+            },
+            "order": result["source_order"],
+            "category_drops_override_streamers": result[
+                "category_drops_override_streamers"
+            ],
+        },
+    )
+    executed = _executed_config(config)["MINE_CONFIG"]
+    for key in (
+        "followers",
+        "auto_mine_badge_drops",
+        "wildcard_categories",
+        "category_drops_override_streamers",
+    ):
+        assert executed[key] is True
+
+
+def test_wildcard_is_locked_off_without_drops_only_channels(tmp_path):
+    # The wildcard pass returns nothing with category_drops_enabled False.
+    config = tmp_path / "config.py"
+    before = _edited_config(
+        config,
+        (
+            '"category_drops_enabled": True,',
+            '"category_drops_enabled": False,\n    "wildcard_categories": True,',
+        ),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources"]["wildcard_categories"] is False
+    assert result["locked_sources"] == ["wildcard_categories"]
+    with pytest.raises(ConfigEditError, match="category_drops_enabled"):
+        update_managed_web_config(
+            config,
+            {"action": "update_sources", "values": {"wildcard_categories": True}},
+        )
+    assert config.read_bytes() == before

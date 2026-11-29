@@ -8,7 +8,8 @@
 // would write over settings the switches can't show.
 
 var LOCKED_SOURCE_TITLES = {
-    badges: "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] = True in config.py."
+    badges: "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] = True in config.py.",
+    wildcard_categories: 'Wildcard categories need Drops-only channels (category_drops_enabled) turned on.'
 };
 
 // How one source's switch shows: { checked, disabled, title }.
