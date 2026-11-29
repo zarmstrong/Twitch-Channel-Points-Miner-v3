@@ -158,6 +158,10 @@ class ConfigMigrationError(ValueError):
     pass
 
 
+class ConfigChangedError(ConfigMigrationError):
+    """config.py changed on disk while it was being saved."""
+
+
 class GeneratedConfigError(ConfigMigrationError):
     """The migration's own output doesn't compile; the input was valid."""
 
@@ -1103,14 +1107,26 @@ def migrate_config(config_path):
     return True
 
 
-def write_config(path, current_source, new_source, backup=None):
+def _write_in_place(path, text):
+    with path.open("r+", encoding="utf-8") as handle:
+        handle.seek(0)
+        handle.write(text)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_config(path, current_source, new_source, backup=None, expected=None):
     """Replace config.py at path, whose text is current_source, with new_source.
 
     With a backup path, current_source (without the miner password) is kept
     there first. An existing backup is reused when it already holds that
-    text; any other one is refused rather than overwritten. Raises
-    ConfigMigrationError for a refused backup and OSError when writing fails,
-    leaving config.py as it was.
+    text; any other one is refused rather than overwritten. With expected,
+    the file is replaced only while it still reads exactly that, checked
+    right before the replacement; otherwise ConfigChangedError is raised.
+    Raises ConfigMigrationError for a refused backup and OSError when writing
+    fails. config.py is left as it was, unless an in-place write fails and
+    putting the old text back fails too: then the backup stays.
     """
     path = Path(path)
     reuse_backup = False
@@ -1121,7 +1137,12 @@ def write_config(path, current_source, new_source, backup=None):
             if not backup.is_file():
                 raise ConfigMigrationError(f"Backup path is not a file: {backup}")
             sanitized_source = _without_miner_password(current_source, path.name)
-            backup_source = backup.read_text(encoding="utf-8")
+            try:
+                backup_source = backup.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise ConfigMigrationError(
+                    f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
+                ) from error
             if backup_source == current_source and backup_source != sanitized_source:
                 backup.write_text(sanitized_source, encoding="utf-8")
             elif backup_source != sanitized_source:
@@ -1140,6 +1161,7 @@ def write_config(path, current_source, new_source, backup=None):
     mode = stat.S_IMODE(path.stat().st_mode)
     descriptor = None
     temporary = None
+    keep_backup = False
     try:
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".migrating", dir=path.parent
@@ -1149,6 +1171,13 @@ def write_config(path, current_source, new_source, backup=None):
             descriptor = None
             handle.write(new_source)
         os.chmod(temporary, mode)
+        if expected is not None:
+            try:
+                unchanged = path.read_text(encoding="utf-8") == expected
+            except UnicodeDecodeError:
+                unchanged = False
+            if not unchanged:
+                raise ConfigChangedError(f"{path} changed while it was being saved")
         try:
             os.replace(temporary, path)
         except OSError as error:
@@ -1158,12 +1187,15 @@ def write_config(path, current_source, new_source, backup=None):
             # use the atomic replacement above.
             if error.errno != errno.EBUSY:
                 raise
-            with path.open("r+", encoding="utf-8") as handle:
-                handle.seek(0)
-                handle.write(new_source)
-                handle.truncate()
-                handle.flush()
-                os.fsync(handle.fileno())
+            try:
+                _write_in_place(path, new_source)
+            except Exception:
+                # Part of new_source may be on disk already.
+                try:
+                    _write_in_place(path, current_source)
+                except Exception:
+                    keep_backup = True
+                raise
             temporary.unlink()
             temporary = None
     except Exception:
@@ -1171,7 +1203,7 @@ def write_config(path, current_source, new_source, backup=None):
             os.close(descriptor)
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        if backup_created:
+        if backup_created and not keep_backup:
             backup.unlink(missing_ok=True)
         raise
 

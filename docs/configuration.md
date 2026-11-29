@@ -154,9 +154,10 @@ defined". When loading stops like that for a name the migration imports, and
 the config imports that name further down, the runner adds the import at the
 top of the file, keeps the original as `config.py.v<N>.bak`, logs a warning and
 loads the config again. Each retry runs the config's top-level code once more. A
-config that loads is never changed this way. If the file can't be written, for
-example on a read-only mount, this start uses the repaired copy and the warning
-says which import to move yourself.
+config that loads is never changed this way. If the repaired file can't be
+saved, for example on a read-only mount, this start uses the repaired copy and
+the warning says which import to move yourself. A read-only config that also
+needs a schema upgrade still stops, because the upgrade is saved first.
 
 ### Configuration reload limitations
 

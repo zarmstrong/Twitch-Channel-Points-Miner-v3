@@ -4,12 +4,13 @@ The repair runs only after loading config.py raised NameError for one of the
 names the migration imports, so a config that starts is never rewritten.
 """
 
+import errno
 import logging
 import sys
 
 import pytest
 
-from TwitchChannelPointsMiner import runner
+from TwitchChannelPointsMiner import config_migration, runner
 from TwitchChannelPointsMiner.config_migration import (
     CONFIG_VERSION,
     late_import_repair,
@@ -245,7 +246,7 @@ def test_load_config_starts_from_the_repair_when_it_cant_be_saved(
     # A read-only config mount.
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
 
-    def read_only(*args):
+    def read_only(*args, **kwargs):
         raise PermissionError(13, "Read-only file system")
 
     monkeypatch.setattr(runner, "write_config", read_only)
@@ -345,3 +346,111 @@ def test_late_import_repair_needs_every_name_repairable():
     assert late_import_repair(source, ["logging"]).startswith("import logging\n")
     assert late_import_repair(source, ["logging", "ColorPalette"]) is None
     assert late_import_repair(source, ["CategorySort"]) is None
+
+
+def test_load_config_doesnt_rerun_a_config_for_an_unset_free_variable(tmp_path):
+    runs = tmp_path / "runs.txt"
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        f"open({str(runs)!r}, 'a').write('run\\n')\n"
+        "def outer():\n    def inner():\n        return logging.INFO\n"
+        "    level = inner()\n    logging = None\n    return level\n"
+        f"LEVEL = outer()\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+    assert runs.read_text(encoding="utf-8") == "run\n"
+    assert config.read_text(encoding="utf-8") == source
+
+
+def test_load_config_starts_when_the_existing_backup_isnt_utf8(tmp_path, caplog):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _backup(tmp_path).write_bytes(b"\xff\xfe not utf-8\n")
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    assert loaded.LOGGER.console_level == logging.INFO
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    assert _backup(tmp_path).read_bytes() == b"\xff\xfe not utf-8\n"
+    [message] = _warnings(caplog)
+    assert "isn't UTF-8" in message
+
+
+def test_load_config_doesnt_save_over_an_edit_made_while_it_saves(
+    tmp_path, monkeypatch, caplog
+):
+    # An editor that doesn't take the dashboard's lock saves after the first
+    # check, while the repaired copy is being written out.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+    chmod = config_migration.os.chmod
+
+    def edit_then_chmod(target, mode, **kwargs):
+        # The repaired copy's temporary file is ready to replace config.py.
+        if str(target).endswith(".migrating"):
+            config.write_text(edited, encoding="utf-8")
+        chmod(target, mode, **kwargs)
+
+    monkeypatch.setattr(config_migration.os, "chmod", edit_then_chmod)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == edited
+    assert not _backup(tmp_path).exists()
+    assert list(tmp_path.glob(".config.py.*")) == []
+    [message] = _warnings(caplog)
+    assert "changed while it loaded" in message
+
+
+def _bind_mounted(monkeypatch, fail_restore):
+    # Docker rejects replacing a bind-mounted file; the in-place write then
+    # fails part way, for example when the disk fills up.
+    def busy(source, target):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    write_in_place = config_migration._write_in_place
+    calls = []
+
+    def partial_write(path, text):
+        calls.append(text)
+        if len(calls) == 1 or fail_restore:
+            path.write_text(text[:20], encoding="utf-8")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write_in_place(path, text)
+
+    monkeypatch.setattr(config_migration.os, "replace", busy)
+    monkeypatch.setattr(config_migration, "_write_in_place", partial_write)
+
+
+def test_write_config_puts_the_old_text_back_when_an_in_place_write_fails(
+    tmp_path, monkeypatch
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _bind_mounted(monkeypatch, fail_restore=False)
+
+    with pytest.raises(OSError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", _backup(tmp_path)
+        )
+
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    assert not _backup(tmp_path).exists()
+
+
+def test_write_config_keeps_the_backup_when_the_old_text_cant_be_put_back(
+    tmp_path, monkeypatch
+):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _bind_mounted(monkeypatch, fail_restore=True)
+
+    with pytest.raises(OSError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", _backup(tmp_path)
+        )
+
+    assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)

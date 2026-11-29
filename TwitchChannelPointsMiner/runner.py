@@ -22,6 +22,7 @@ from TwitchChannelPointsMiner.config_editor import (
 )
 from TwitchChannelPointsMiner.config_migration import (
     CONFIG_VERSION,
+    ConfigChangedError,
     ConfigMigrationError,
     convert_runner,
     late_import_repair,
@@ -74,9 +75,14 @@ def _load_config(path):
             name = getattr(error, "name", None)
             # UnboundLocalError and an unset free variable come from a
             # function's own binding, which a module import can't supply.
+            global_name = (
+                type(error) is NameError
+                and name
+                and name not in traceback.tb_frame.f_code.co_freevars
+            )
             repaired = (
                 late_import_repair(original_source, [*moved, name], path.name)
-                if type(error) is NameError and name and name not in moved
+                if global_name and name not in moved
                 else None
             )
             if repaired is None:
@@ -128,20 +134,28 @@ def _save_late_import_repair(path, original_source, source, moved):
         f"{len(moved) + 1} times while loading."
     )
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
+    changed = (
+        "%s The file changed while it loaded, so it was left as it is: if it "
+        "still fails, add the import near the top yourself."
+    )
     try:
         # The dashboard writes config.py under this lock. Hold it and save
         # only over the text that was loaded, so a newer edit isn't lost.
         with CONFIG_FILE_MUTEX:
-            if path.read_text(encoding="utf-8") != original_source:
-                logger.warning(
-                    "%s The file changed while it loaded, so it was left as it "
-                    "is: if it still fails, add the import near the top "
-                    "yourself.",
-                    loaded,
-                )
+            try:
+                unchanged = path.read_text(encoding="utf-8") == original_source
+            except UnicodeDecodeError:
+                unchanged = False
+            if not unchanged:
+                logger.warning(changed, loaded)
                 return
-            write_config(path, original_source, source, backup)
-    except (ConfigMigrationError, OSError) as error:
+            write_config(
+                path, original_source, source, backup, expected=original_source
+            )
+    except ConfigChangedError:
+        logger.warning(changed, loaded)
+        return
+    except (ConfigMigrationError, OSError, ValueError) as error:
         logger.warning(
             "%s This start uses the repaired copy, but it couldn't be saved "
             "(%s): add the import near the top of %s yourself.",
