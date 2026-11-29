@@ -386,9 +386,17 @@ test('a draft nightly release left behind is published instead of created again'
 
   await publish(repository, C2);
   assert.deepEqual(repository.calls.filter(([kind]) => kind === 'create'), []);
-  const begin = repository.calls.find(([kind]) => kind === 'update')[1];
+  // The note goes on first, then the tag is created, then the draft is
+  // published.
+  const [note, tag, published] = repository.calls.slice(0, 3);
+  assert.equal(note[0], 'update');
+  assert.equal(note[1].draft, undefined);
+  assert.match(note[1].body, /nightly-publishing:start 2{40}/);
+  assert.deepEqual(tag, ['tag', C2]);
+  assert.equal(published[0], 'update');
   assert.deepEqual(
-    [begin.draft, begin.tag_name, begin.target_commitish, begin.prerelease, begin.make_latest],
+    [published[1].draft, published[1].tag_name, published[1].target_commitish,
+      published[1].prerelease, published[1].make_latest],
     [false, 'nightly', 'master', true, 'false'],
   );
   assert.deepEqual([repository.release.id, repository.release.draft], [9, false]);
@@ -434,7 +442,9 @@ test('a release that exists although none was found is read again and updated', 
   repository.release = hidden;
   const begin = await run(beginPublishing, repository, C2);
   assert.deepEqual(begin, { ok: true, failures: [] });
-  assert.deepEqual(repository.calls.map(([kind]) => kind), ['tag', 'create', 'update']);
+  // The tag the failed create made first is kept; the draft gets its note,
+  // then is published.
+  assert.deepEqual(repository.calls.map(([kind]) => kind), ['tag', 'create', 'update', 'update']);
   assert.equal(publishingCommit(repository.release), C2);
   assert.equal(repository.release.draft, false);
 });
@@ -543,7 +553,8 @@ test('every release write names the nightly tag and targets master, not a commit
     await publish(repository, C1);
     await publish(repository, C2);
     const writes = repository.calls.filter(([kind]) => kind === 'create' || kind === 'update');
-    assert.equal(writes.length, 4);
+    // Publishing the draft takes one write more.
+    assert.equal(writes.length, release ? 5 : 4);
     for (const [, input] of writes) {
       assert.deepEqual([input.tag_name, input.target_commitish], ['nightly', 'master']);
     }
@@ -564,15 +575,41 @@ test('the first step creates a missing tag at the commit it publishes, before th
   assert.equal(later.tag, C1);
 });
 
-test('a tag created before a failed first step is not taken for a finished build', async () => {
+test('a missing tag is created only after the release explains it', async () => {
   const repository = fakeRepository();
   await publish(repository, C1);
-  // The tag went missing; the next run creates it, then fails to record.
+  // The tag went missing. When the note can't be written, the tag stays
+  // missing instead of moving to C2 under C1's notes.
   repository.tag = null;
+  const { updateRelease } = repository.github.rest.repos;
   repository.github.rest.repos.updateRelease = async () => { throw apiError(502); };
   await assert.rejects(run(beginPublishing, repository, C2), /HTTP 502/);
-  assert.equal(repository.tag, C2);
+  assert.equal(repository.tag, null);
+  assert.equal(isComplete(await state(repository), C1), false);
+
+  // When creating the tag fails, the note is there to say so.
+  repository.github.rest.repos.updateRelease = updateRelease;
+  repository.github.rest.git.createRef = async () => { throw apiError(403); };
+  await assert.rejects(run(beginPublishing, repository, C2), /HTTP 403/);
+  assert.equal(publishingCommit(repository.release), C2);
   assert.equal(isComplete(await state(repository), C2), false);
+});
+
+test('a draft whose publishing fails keeps the note and is published by the next attempt', async () => {
+  const draft = { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] };
+  const repository = fakeRepository({ release: draft });
+  const { updateRelease } = repository.github.rest.repos;
+  repository.github.rest.repos.updateRelease = async (input) => {
+    if (input.draft === false) throw apiError(502);
+    return updateRelease(input);
+  };
+  await assert.rejects(run(beginPublishing, repository, C2), /HTTP 502/);
+  assert.deepEqual([repository.release.draft, repository.tag], [true, C2]);
+  assert.equal(publishingCommit(repository.release), C2);
+
+  repository.github.rest.repos.updateRelease = updateRelease;
+  assert.equal((await run(beginPublishing, repository, C2)).ok, true);
+  assert.equal(repository.release.draft, false);
 });
 
 test('a release whose tag is gone stops publishing', async () => {

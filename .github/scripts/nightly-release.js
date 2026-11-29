@@ -251,17 +251,23 @@ async function beginPublishing({ github, context, core, sha }) {
     const previous = (state.release?.body || '').replace(PUBLISHING_BLOCK, '');
     const body = publishingBlock(sha, context.runId) + previous;
     // The release's target is only used to create a missing tag, so the
-    // tag is created here instead, at `sha`.
-    if (!state.tag) await createTag(github, owner, repo, sha);
+    // tag is created here instead, at `sha`. An existing release gets its
+    // note first: a tag moved to `sha` under the previous build's notes
+    // would otherwise go unexplained if a later write failed. A draft is
+    // published last, once the tag is there.
     if (state.release) {
       // tag_name goes with every update: GitHub can drop a draft's tag
       // when an update leaves it out.
-      await github.rest.repos.updateRelease({
-        owner, repo, release_id: state.release.id, ...RELEASE_TARGET, body,
-        prerelease: true, make_latest: 'false', ...(state.release.draft ? { draft: false } : {}),
-      });
+      const update = {
+        owner, repo, release_id: state.release.id, ...RELEASE_TARGET,
+        prerelease: true, make_latest: 'false',
+      };
+      await github.rest.repos.updateRelease({ ...update, body });
+      if (!state.tag) await createTag(github, owner, repo, sha);
+      if (state.release.draft) await github.rest.repos.updateRelease({ ...update, draft: false });
       break;
     }
+    if (!state.tag) await createTag(github, owner, repo, sha);
     try {
       // Created without its file, so it is never a draft. A prerelease is
       // never the latest release, which is what the miner's update check reads.
