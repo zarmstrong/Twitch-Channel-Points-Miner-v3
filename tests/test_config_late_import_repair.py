@@ -7,6 +7,7 @@ names the migration imports, so a config that starts is never rewritten.
 import errno
 import logging
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,7 +50,7 @@ def _config(tmp_path, source):
 
 
 def _backup(tmp_path):
-    return tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    return tmp_path / "config.py.late-imports.bak"
 
 
 def _warnings(caplog):
@@ -716,3 +717,55 @@ def test_write_config_keeps_the_damage_error_when_cleanup_fails(tmp_path, monkey
             "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT,
             _backup(tmp_path),
         )
+
+
+def test_a_repaired_config_still_takes_the_next_schema_upgrade(tmp_path, monkeypatch):
+    # The upgrade keeps the repaired file as config.py.v<N>.bak. The repair's
+    # own backup used to take that name, so the upgrade refused to start.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _load_config(config)
+    repaired = config.read_text(encoding="utf-8")
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert upgrade_backup.read_text(encoding="utf-8") == repaired
+    assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
+
+
+def test_the_watcher_doesnt_run_a_config_again_for_the_repair_it_saved(
+    tmp_path, monkeypatch
+):
+    runs = tmp_path / "runs.txt"
+    count = f"open({str(runs)!r}, 'a').write('run\\n')\n"
+    working = f"CONFIG_VERSION = {CONFIG_VERSION}\n{count}{_TAIL}"
+    broken = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n{count}LEVEL = logging.INFO\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, working)
+    initial = _load_config(config)
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: None,
+    )
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 1:
+            config.write_text(broken, encoding="utf-8")
+        elif len(polls) == 5:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    # Once at startup, then the edit's failed run and its repaired run.
+    assert runs.read_text(encoding="utf-8").count("run") == 3
+    assert config.read_text(encoding="utf-8") == "import logging\n" + broken

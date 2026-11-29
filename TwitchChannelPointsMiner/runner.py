@@ -23,7 +23,6 @@ from TwitchChannelPointsMiner.config_editor import (
     migrate_web_config,
 )
 from TwitchChannelPointsMiner.config_migration import (
-    CONFIG_VERSION,
     ConfigChangedError,
     ConfigDamagedError,
     ConfigMigrationError,
@@ -156,6 +155,11 @@ def _exec_config(path, source):
     return module
 
 
+# The digest of config.py right after _load_config saved a repair into it, so
+# the watcher doesn't take its own save for an edit and run the config again.
+_SAVED_REPAIRS = {}
+
+
 def _save_late_import_repair(path, original_source, source, moved):
     """Save the imports _load_config moved to the top of config.py.
 
@@ -169,7 +173,9 @@ def _save_late_import_repair(path, original_source, source, moved):
         "at the top of the file. Its top-level code ran "
         f"{len(moved) + 1} times while loading."
     )
-    backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
+    # Not config.py.v<N>.bak: the next schema upgrade keeps the repaired file
+    # under that name, and would refuse to replace a backup that differs.
+    backup = path.with_name(f"{path.name}.late-imports.bak")
     changed = (
         "%s The file changed while it loaded, so the repair wasn't saved and "
         "the newer file is loaded instead."
@@ -209,6 +215,10 @@ def _save_late_import_repair(path, original_source, source, moved):
         )
         return True
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    try:
+        _SAVED_REPAIRS[str(path)] = _config_digest(path)
+    except OSError:
+        pass
     return True
 
 
@@ -295,6 +305,7 @@ def _watch_config(path, miner, initial_config, interval):
             current_digest = _config_digest(path)
             if current_digest == digest:
                 continue
+            _SAVED_REPAIRS.pop(str(path), None)
             updated = _load_config(path)
             updated_streamers = {
                 _streamer_username(streamer): streamer for streamer in updated.STREAMERS
@@ -360,7 +371,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = current_digest
+            digest = _SAVED_REPAIRS.pop(str(path), current_digest)
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )
