@@ -1115,6 +1115,14 @@ def reads_text(path, text):
         return False
 
 
+def _partly_written(path, new, old):
+    """Whether path holds a failed in-place write of new over old: the start
+    of new, followed by the rest of old or by nothing."""
+    text = path.read_text(encoding="utf-8")
+    written = len(os.path.commonprefix([text, new]))
+    return written > 0 and text[written:] in ("", old[written:]) and text != old
+
+
 def _write_in_place(path, text):
     with path.open("r+", encoding="utf-8") as handle:
         handle.seek(0)
@@ -1197,9 +1205,13 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             try:
                 _write_in_place(path, new_source)
             except Exception:
-                # Part of new_source may be on disk already.
+                # Part of new_source may be on disk already. Put the old text
+                # back, unless the file holds something else by now.
                 try:
-                    _write_in_place(path, current_source)
+                    if _partly_written(path, new_source, current_source):
+                        _write_in_place(path, current_source)
+                    elif not reads_text(path, current_source):
+                        keep_backup = True
                 except Exception:
                     keep_backup = True
                 raise

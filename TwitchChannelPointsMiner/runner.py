@@ -3,6 +3,7 @@
 """Stable application runner and Docker configuration compatibility layer."""
 
 import argparse
+import dis
 import hashlib
 import logging
 import math
@@ -77,9 +78,7 @@ def _load_config(path, attempts=3):
             # UnboundLocalError and an unset free variable come from a
             # function's own binding, which a module import can't supply.
             global_name = (
-                type(error) is NameError
-                and name
-                and name not in traceback.tb_frame.f_code.co_freevars
+                type(error) is NameError and name and _reads_a_global(traceback, name)
             )
             repaired = (
                 late_import_repair(original_source, [*moved, name], path.name)
@@ -114,6 +113,21 @@ def _load_config(path, attempts=3):
             "authentication uses the TV activation flow."
         )
     return module
+
+
+# The instructions that look a name up in the module (or a class body, then
+# the module); a module import supplies the name for these only.
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
+def _reads_a_global(traceback, name):
+    """Whether the NameError at traceback came from a module-level lookup,
+    rather than an enclosing function's variable that isn't set yet."""
+    code = traceback.tb_frame.f_code
+    for instruction in dis.get_instructions(code):
+        if instruction.offset == traceback.tb_lasti:
+            return instruction.opname in _GLOBAL_LOADS
+    return name not in code.co_freevars
 
 
 def _exec_config(path, source):
@@ -163,6 +177,9 @@ def _save_late_import_repair(path, original_source, source, moved):
         logger.warning(changed, loaded)
         return False
     except (ConfigMigrationError, OSError, ValueError) as error:
+        if not reads_text(path, original_source):
+            logger.warning(changed, loaded)
+            return False
         logger.warning(
             "%s This start uses the repaired copy, but it couldn't be saved "
             "(%s): add the import near the top of %s yourself.",

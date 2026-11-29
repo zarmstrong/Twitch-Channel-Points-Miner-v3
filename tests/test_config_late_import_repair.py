@@ -524,3 +524,82 @@ def test_write_config_keeps_the_backup_when_the_old_text_cant_be_put_back(
         )
 
     assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
+
+
+def test_load_config_repairs_a_class_body_whose_method_captures_the_name(tmp_path):
+    # The class code lists logging as a free variable for its method, but the
+    # class body's own lookup goes to the module.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "def outer():\n"
+        "    logging = 'closure value'\n"
+        "    class Levels:\n"
+        "        LEVEL = logging.INFO\n"
+        "        import logging\n"
+        "        def captured(self):\n"
+        "            return logging\n"
+        "    return Levels\n"
+        f"LEVEL = outer().LEVEL\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(NameError):
+        exec(source, {})
+    loaded = _load_config(config)
+
+    assert loaded.LEVEL == logging.INFO
+    assert config.read_text(encoding="utf-8") == "import logging\n" + source
+
+
+def test_load_config_loads_an_edit_made_while_a_save_fails(
+    tmp_path, monkeypatch, caplog
+):
+    # A read-only mount, edited from the host while the repair is saved.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+
+    def edit_then_fail(*args, **kwargs):
+        if "alice" in config.read_text(encoding="utf-8"):
+            config.write_text(edited, encoding="utf-8")
+        raise PermissionError(13, "Read-only file system")
+
+    monkeypatch.setattr(runner, "write_config", edit_then_fail)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        loaded = _load_config(config)
+
+    assert loaded.MINER_CONFIG["username"] == "bob"
+    assert config.read_text(encoding="utf-8") == edited
+    changed, unsaved = _warnings(caplog)
+    assert "changed while it loaded" in changed
+    assert "couldn't be saved" in unsaved
+
+
+def test_write_config_doesnt_put_the_old_text_over_an_edit(tmp_path, monkeypatch):
+    # The in-place write fails, and an editor has saved by the time it does.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    edited = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+
+    def busy(source, target):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    write_in_place = config_migration._write_in_place
+    calls = []
+
+    def edited_then_fail(path, text):
+        calls.append(text)
+        if len(calls) > 1:
+            return write_in_place(path, text)
+        path.write_text(edited, encoding="utf-8")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(config_migration.os, "replace", busy)
+    monkeypatch.setattr(config_migration, "_write_in_place", edited_then_fail)
+
+    with pytest.raises(OSError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", _backup(tmp_path)
+        )
+
+    assert config.read_text(encoding="utf-8") == edited
+    assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
