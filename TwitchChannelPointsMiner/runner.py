@@ -108,6 +108,9 @@ def _load_config(path, attempts=3):
         # The file changed while it loaded: load the newer one instead, so
         # the miner doesn't start with settings the file no longer has.
         if attempts > 1:
+            # Release what the discarded run holds before the newer one runs.
+            del module
+            gc.collect()
             return _load_config(path, attempts - 1)
         raise RuntimeError(
             f"{path} kept changing while it loaded. Start again once it is saved."

@@ -657,3 +657,39 @@ def test_load_config_releases_the_failed_run_before_running_again(tmp_path):
 
     assert loaded.LEVEL == logging.INFO
     del loaded
+
+
+def test_load_config_releases_the_discarded_run_before_loading_an_edit(
+    tmp_path, monkeypatch
+):
+    lock = tmp_path / "config.lock"
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "import os\n"
+        "class Lock:\n"
+        f"    path = {str(lock)!r}\n"
+        "    def __init__(self):\n"
+        "        if os.path.exists(self.path):\n"
+        "            raise RuntimeError('already locked')\n"
+        "        open(self.path, 'w').close()\n"
+        "    def __del__(self):\n"
+        "        if os.path.exists(self.path):\n"
+        "            os.remove(self.path)\n"
+        "LOCK = Lock()\n"
+        f"LEVEL = logging.INFO\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+    edited = source.replace("alice", "bob")
+    exec_config = runner._exec_config
+
+    def edit_while_loading(path, source):
+        if "alice" in config.read_text(encoding="utf-8"):
+            config.write_text(edited, encoding="utf-8")
+        return exec_config(path, source)
+
+    monkeypatch.setattr(runner, "_exec_config", edit_while_loading)
+
+    loaded = _load_config(config)
+
+    assert loaded.MINER_CONFIG["username"] == "bob"
+    del loaded
