@@ -50,7 +50,9 @@ above, with every source on. The miner logs a warning for each source it
 skips at startup. The setting is read at startup, so restart the miner after
 changing it. A `config.py` older than `CONFIG_VERSION = 7` predates the
 dashboard's switches, and the miner then still ran every source its list
-left out, so migrating it adds those sources to the end of the list.
+left out, so migrating it adds those sources to the end of the list. When
+the list is an expression the migration can't read, such as
+`tuple([...])`, it logs a warning instead and leaves the list to you.
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
 category campaign before `Priority.ORDER` fills remaining slots with configured

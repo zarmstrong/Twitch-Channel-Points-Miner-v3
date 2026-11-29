@@ -996,6 +996,26 @@ def migrate_config_source(source, source_name="config.py"):
             edits.extend(
                 _closing_line_insertion(source, line_offsets, source_priority, missing)
             )
+    elif source_additions and (
+        # An expression, such as tuple([...]), or a ** mapping that may set
+        # it: the migration can't tell which sources it lists.
+        (
+            source_priority is not None
+            and not isinstance(source_priority, (ast.List, ast.Tuple))
+            and not (
+                isinstance(source_priority, ast.Constant)
+                and source_priority.value is None
+            )
+        )
+        or (source_priority is None and any(key is None for key in config.keys))
+    ):
+        logger.warning(
+            f"{source_name} sets MINER_CONFIG['streamer_source_priority'] in a "
+            "way the migration can't read, so it did not add "
+            f"{', '.join(source_additions)} to it. A source the list leaves "
+            "out is off: add the ones you want to mine there.",
+            extra={"emoji": ":warning:"},
+        )
 
     mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if isinstance(mine_config, ast.Dict):

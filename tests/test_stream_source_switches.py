@@ -608,5 +608,60 @@ def test_a_priority_set_through_unpacking_is_not_editable(tmp_path):
     assert read_managed_web_config(config)["sources_editable"] is False
 
 
+@pytest.mark.parametrize(
+    "priority",
+    [
+        "tuple([StreamerSource.STREAMERS])",
+        "[StreamerSource.STREAMERS] + []",
+    ],
+)
+def test_schema_migration_warns_about_a_list_it_cannot_complete(
+    tmp_path, caplog, priority
+):
+    config = tmp_path / "config.py"
+    _versioned_config(config, (_PRIORITY, priority), version=6)
+
+    with caplog.at_level(logging.WARNING):
+        _load_config(config)
+
+    assert any(
+        "way the migration can't read" in record.getMessage()
+        and "StreamerSource.CATEGORIES" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_schema_migration_warns_about_a_priority_unpacked_into_the_config(
+    tmp_path, caplog
+):
+    config = tmp_path / "config.py"
+    _versioned_config(
+        config,
+        (
+            f'"streamer_source_priority": {_PRIORITY},',
+            '**{"streamer_source_priority": [StreamerSource.STREAMERS]},',
+        ),
+        version=6,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _load_config(config)
+
+    assert "way the migration can't read" in caplog.text
+
+
+@pytest.mark.parametrize("priority", ["None", _PRIORITY])
+def test_schema_migration_reads_a_plain_or_missing_list_quietly(
+    tmp_path, caplog, priority
+):
+    config = tmp_path / "config.py"
+    _versioned_config(config, (_PRIORITY, priority), version=6)
+
+    with caplog.at_level(logging.WARNING):
+        _load_config(config)
+
+    assert "way the migration can't read" not in caplog.text
+
+
 def read_sources(config):
     return read_managed_web_config(config)["sources"]
