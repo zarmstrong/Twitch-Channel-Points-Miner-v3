@@ -1573,20 +1573,17 @@ def rebound_names(tree, expected=None, module_scope=False):
     return names
 
 
-def _classes_at(tree, name, first_line):
-    """The class statements named name whose code starts on first_line (its
-    first decorator's line, as a class body's co_firstlineno counts it)."""
-    return [
+def _class_at(tree, line):
+    """The innermost class statement whose body holds line, or None."""
+    classes = [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef)
-        and node.name == name
-        and (node.decorator_list[0] if node.decorator_list else node).lineno
-        == first_line
+        if isinstance(node, ast.ClassDef) and node.lineno <= line <= node.end_lineno
     ]
+    return max(classes, key=lambda node: node.lineno, default=None)
 
 
-def late_import_repair(source, names, source_name="config.py", class_scopes=None):
+def late_import_repair(source, names, source_name="config.py", class_lines=None):
     """Repair a config an earlier migration left with imports below their use.
 
     Before #327 the migration could add an import below the statement it had
@@ -1598,9 +1595,9 @@ def late_import_repair(source, names, source_name="config.py", class_scopes=None
     header, in the order given, where no other code runs before them. Returns
     None when a name isn't one the migration imports, the config has no
     top-level import of exactly that binding, or it binds the name in the
-    module some other way. class_scopes maps a name whose lookup failed in a
-    class body to that class, as (name, first line): a class that binds the
-    name itself is refused too. The imports further down stay: they bind the
+    module some other way. class_lines maps a name whose lookup looked in a
+    class namespace first to the line it failed on: the innermost class
+    around that line mustn't bind the name itself either. The imports further down stay: they bind the
     same objects again.
     """
     tree = ast.parse(source, filename=source_name)
@@ -1629,17 +1626,13 @@ def late_import_repair(source, names, source_name="config.py", class_scopes=None
         binding = _MIGRATION_IMPORTS.get(name)
         if binding is None or binding not in imports or name in rebound:
             return None
-        scope = (class_scopes or {}).get(name)
-        if scope is not None:
-            # A class body looks the name up in its own namespace first, so
-            # a class that binds it itself, below the use, means that binding.
-            classes = _classes_at(tree, *scope)
-            if not classes or any(
-                name
-                in rebound_names(
-                    ast.Module(body=node.body, type_ignores=[]), module_scope=True
-                )
-                for node in classes
+        line = (class_lines or {}).get(name)
+        if line is not None:
+            # A class looks the name up in its own namespace first, so a class
+            # that binds it itself, below the use, means that binding.
+            node = _class_at(tree, line)
+            if node is None or name in rebound_names(
+                ast.Module(body=node.body, type_ignores=[]), module_scope=True
             ):
                 return None
         statements.extend(imports[binding])

@@ -490,10 +490,12 @@ def _bind_mounted(monkeypatch, fail_restore):
 
     def partial_write(path, data):
         calls.append(data)
-        if len(calls) == 1 or fail_restore:
+        if len(calls) == 1:
             with path.open("r+b") as handle:
                 handle.write(data[:13])
             raise OSError(errno.ENOSPC, "No space left on device")
+        if fail_restore:
+            raise OSError(errno.EIO, "Input/output error")
         write_in_place(path, data)
 
     monkeypatch.setattr(config_migration.os, "replace", busy)
@@ -959,3 +961,77 @@ def test_the_watcher_loads_an_edit_saved_between_startup_and_its_start(
     runner._watch_config(config, miner, initial, 1)
 
     assert added == ["two"]
+
+
+def test_load_config_repairs_two_names_a_class_reads(tmp_path):
+    # The first repair moves the class down a line; the second lookup's line
+    # still has to find it in the original file.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "class Levels:\n    INFO = logging.INFO\n    PALETTE = ColorPalette()\n"
+        "import logging\nfrom TwitchChannelPointsMiner.logger import ColorPalette\n"
+        f"{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert _load_config(config).Levels.INFO == logging.INFO
+    assert config.read_text(encoding="utf-8") == (
+        "import logging\nfrom TwitchChannelPointsMiner.logger import ColorPalette\n"
+        + source
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statements are 3.12+")
+def test_load_config_doesnt_repair_a_type_alias_a_class_binds_itself(tmp_path):
+    # The alias's scope looks in the class namespace first.
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "from types import SimpleNamespace\n"
+        "class Levels:\n    type Alias = logging.INFO\n"
+        "    LEVEL = Alias.__value__\n    logging = SimpleNamespace(INFO=47)\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statements are 3.12+")
+def test_load_config_repairs_a_type_alias_in_a_class(tmp_path):
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\n"
+        "class Levels:\n    type Alias = logging.INFO\n"
+        "    LEVEL = Alias.__value__\n"
+        f"import logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    assert _load_config(config).Levels.LEVEL == logging.INFO
+
+
+def test_the_watcher_leaves_a_file_the_repair_damaged(tmp_path, monkeypatch):
+    # Reloading it could rebuild it from an older schema backup; the warning
+    # asks the user to restore it.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    _bind_mounted(monkeypatch, fail_restore=True)
+    initial = _load_config(config)
+    loads = []
+    monkeypatch.setattr(runner, "_load_config", lambda path: loads.append(path))
+    miner = SimpleNamespace(running=True, ws_pool=object())
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 3:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    assert not config_migration.reads_text(config, EARLIER_LATE_IMPORT_OUTPUT)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    assert loads == []

@@ -70,7 +70,7 @@ def _load_config(path, attempts=3):
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
     moved = []
-    class_scopes = {}
+    class_lines = {}
     while True:
         if moved:
             # Free the failed run's module and frames first (its functions
@@ -94,14 +94,18 @@ def _load_config(path, attempts=3):
                 if type(error) is NameError and name and name not in moved
                 else None
             )
-            if lookup is not None:
-                class_scopes[name] = lookup or None
+            if lookup == "class":
+                if traceback.tb_lineno is None:
+                    lookup = None
+                else:
+                    # The line in original_source: the repair only inserted
+                    # lines above every class.
+                    class_lines[name] = traceback.tb_lineno - (
+                        source.count("\n") - original_source.count("\n")
+                    )
             repaired = (
                 late_import_repair(
-                    original_source,
-                    [*moved, name],
-                    path.name,
-                    {key: value for key, value in class_scopes.items() if value},
+                    original_source, [*moved, name], path.name, class_lines
                 )
                 if lookup is not None
                 else None
@@ -150,9 +154,9 @@ def _global_lookup(traceback, name):
     """How the NameError at traceback looked its name up in the module.
 
     Returns None when it wasn't a module-level lookup but an enclosing
-    function's variable that isn't set yet. Otherwise returns (class name,
-    first line) when it ran in a class body, which looks in its own namespace
-    first, or False.
+    function's variable that isn't set yet, "class" when it looked in a class
+    namespace first (a class body, or an annotation scope inside a class),
+    and "module" otherwise.
     """
     code = traceback.tb_frame.f_code
     opname = None
@@ -163,14 +167,12 @@ def _global_lookup(traceback, name):
     if opname is None:
         if name in code.co_freevars:
             return None
+        in_class = not code.co_flags & inspect.CO_OPTIMIZED
     elif opname not in _GLOBAL_LOADS:
         return None
-    class_body = (
-        opname != "LOAD_GLOBAL"
-        and not code.co_flags & inspect.CO_OPTIMIZED
-        and code.co_name != "<module>"
-    )
-    return (code.co_name, code.co_firstlineno) if class_body else False
+    else:
+        in_class = opname == "LOAD_FROM_DICT_OR_GLOBALS" or opname == "LOAD_NAME"
+    return "class" if in_class and code.co_name != "<module>" else "module"
 
 
 def _exec_config(path, source):
@@ -228,6 +230,12 @@ def _save_late_import_repair(path, original_source, source, moved):
         logger.warning(changed, loaded)
         return False
     except ConfigDamagedError as error:
+        # The watcher mustn't load the damaged file, or let the migration
+        # rebuild it from an older backup, until someone changes it.
+        try:
+            _LOADED_DIGESTS[str(path)] = _config_digest(path)
+        except OSError:
+            pass
         logger.warning(
             "%s This start uses the repaired copy, but saving it failed part "
             "way (%s). Fix or restore %s before starting again.",
