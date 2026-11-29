@@ -1146,7 +1146,7 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
     Raises ConfigMigrationError for a refused backup and OSError when writing
     fails, leaving config.py as it was. When an in-place write fails and
     putting the old bytes back fails too, it raises ConfigDamagedError and
-    keeps the backup.
+    keeps the backup. Returns the bytes written.
     """
     path = Path(path)
     reuse_backup = False
@@ -1179,6 +1179,8 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
         shutil.copystat(path, backup)
         backup_created = True
     mode = stat.S_IMODE(path.stat().st_mode)
+    # Written as a text-mode file would: with the platform's line endings.
+    data = new_source.replace("\n", os.linesep).encode("utf-8")
     descriptor = None
     temporary = None
     keep_backup = False
@@ -1187,9 +1189,9 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             prefix=f".{path.name}.", suffix=".migrating", dir=path.parent
         )
         temporary = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             descriptor = None
-            handle.write(new_source)
+            handle.write(data)
         os.chmod(temporary, mode)
         # Checked as late as possible: an editor that doesn't take
         # CONFIG_FILE_MUTEX can still save between this and the replacement.
@@ -1207,8 +1209,6 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             if expected is not None and not reads_text(path, expected):
                 raise ConfigChangedError(f"{path} changed while it was being saved")
             before = path.read_bytes()
-            # What the text-mode temporary file above holds.
-            data = new_source.replace("\n", os.linesep).encode("utf-8")
             try:
                 _write_in_place(path, data)
             except Exception as write_error:
@@ -1245,6 +1245,7 @@ def write_config(path, current_source, new_source, backup=None, expected=None):
             if backup_created and not keep_backup:
                 backup.unlink(missing_ok=True)
         raise
+    return data
 
 
 def _call_name(node):

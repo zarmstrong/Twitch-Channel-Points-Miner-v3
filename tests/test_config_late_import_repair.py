@@ -769,3 +769,45 @@ def test_the_watcher_doesnt_run_a_config_again_for_the_repair_it_saved(
     # Once at startup, then the edit's failed run and its repaired run.
     assert runs.read_text(encoding="utf-8").count("run") == 3
     assert config.read_text(encoding="utf-8") == "import logging\n" + broken
+
+
+def test_the_watcher_loads_an_edit_saved_right_after_its_repair(tmp_path, monkeypatch):
+    working = f"CONFIG_VERSION = {CONFIG_VERSION}\n{_TAIL}"
+    broken = f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n"
+    broken += f"import logging\n{_TAIL}"
+    # The dashboard adds a streamer once the watcher's repair is saved.
+    edited = ("import logging\n" + broken).replace(
+        "STREAMERS = []", 'STREAMERS = ["two"]'
+    )
+    config = _config(tmp_path, working)
+    initial = _load_config(config)
+    added = []
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=added.extend,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: None,
+    )
+    write_config = runner.write_config
+
+    def save_then_edit(*args, **kwargs):
+        written = write_config(*args, **kwargs)
+        config.write_text(edited, encoding="utf-8")
+        return written
+
+    monkeypatch.setattr(runner, "write_config", save_then_edit)
+    polls = []
+
+    def poll(_interval):
+        polls.append(None)
+        if len(polls) == 1:
+            config.write_text(broken, encoding="utf-8")
+        elif len(polls) == 4:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", poll)
+
+    runner._watch_config(config, miner, initial, 1)
+
+    assert added == ["two"]

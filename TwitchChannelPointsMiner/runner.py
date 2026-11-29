@@ -187,7 +187,7 @@ def _save_late_import_repair(path, original_source, source, moved):
             if not reads_text(path, original_source):
                 logger.warning(changed, loaded)
                 return False
-            write_config(
+            written = write_config(
                 path, original_source, source, backup, expected=original_source
             )
     except ConfigChangedError:
@@ -215,10 +215,9 @@ def _save_late_import_repair(path, original_source, source, moved):
         )
         return True
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
-    try:
-        _SAVED_REPAIRS[str(path)] = _config_digest(path)
-    except OSError:
-        pass
+    # What was saved, not what the file holds by now: an edit saved since
+    # hasn't been loaded.
+    _SAVED_REPAIRS[str(path)] = hashlib.sha256(written).digest()
     return True
 
 
