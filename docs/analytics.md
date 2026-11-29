@@ -10,14 +10,14 @@ The interface also includes light and dark themes.
 
 The **Config** tab manages explicit streamers, categories and their order,
 per-streamer behavior, category discovery, stream sources, logging, daily
-reports, and notification providers. Streamer additions/removals and category
+reports, History settings, and notification providers. Streamer additions/removals and category
 list changes are detected by the running miner; controls marked in the page as
 restart-required take effect on the next start, or immediately through the
 **Restart now** button at the bottom of the Config tab (the in-process
 restart the dashboard already uses for reauthentication).
 
 Dashboard changes are written directly to their canonical `STREAMERS`,
-`MINER_CONFIG`, and `MINE_CONFIG` values in `config.py`; unrelated source and
+`MINER_CONFIG`, `MINE_CONFIG`, and `ANALYTICS_CONFIG` values in `config.py`; unrelated source and
 comments are preserved. An existing `web-config.json` is imported automatically
 and renamed to `.web-config.json.migrated.bak`. Notification
 credentials are write-only in the browser: existing values are reported only
@@ -63,8 +63,9 @@ ANALYTICS_CONFIG = {
 }
 ```
 
-The optional durable session, watch-time and streak history is stored in
-`analytics/<username>/history/` and `analytics/<username>/history.sqlite3`. See
+The optional durable session, watch-time, streak, drop and per-game history is
+stored in `analytics/<username>/history/` and
+`analytics/<username>/history.sqlite3`. See
 [History](history.md#history) for how it is recorded, storage, retention,
 Docker volume and SQLite network-share guidance.
 

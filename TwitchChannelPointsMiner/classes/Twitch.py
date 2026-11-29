@@ -21,7 +21,15 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import choice, token_hex
-from threading import BoundedSemaphore, Event, Lock, RLock, Thread, local
+from threading import (
+    BoundedSemaphore,
+    Event,
+    Lock,
+    RLock,
+    Thread,
+    current_thread,
+    local,
+)
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -79,6 +87,7 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
 )
 from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
 from TwitchChannelPointsMiner.classes.Settings import (
+    DROPS_FILE_MUTEX,
     Events,
     FollowersOrder,
     Priority,
@@ -249,6 +258,11 @@ CHANNEL_BAN_RETRY_SECONDS = 5 * 60
 # after the snapshot can only be miscounted for this long.
 INVENTORY_PROGRESS_OVERLAY_SECONDS = 900
 PROMPT_CLAIM_DEBOUNCE_SECONDS = 300
+# How often a PubSub claim worker waiting for a running claim pass checks
+# whether the miner is stopping.
+DROP_CLAIM_LOCK_POLL_SECONDS = 1.0
+# How long a PubSub claim worker waits for a running claim pass.
+DROP_CLAIM_LOCK_WAIT_SECONDS = 300
 # Twitch can accept a claim while the inventory keeps listing the drop as
 # unclaimed. Wait this long before claiming the same drop instance again.
 ACCEPTED_CLAIM_RETRY_SECONDS = 60 * 60
@@ -419,6 +433,9 @@ class Twitch(object):
         "inventory_completions_lock",
         "prompt_claim_lock",
         "prompt_claim_pass_lock",
+        "drop_claim_threads",
+        "drop_claim_threads_lock",
+        "drop_claim_stop_event",
         "prompt_claim_last",
         "accepted_drop_claims",
         "unlinked_drop_claims",
@@ -491,6 +508,10 @@ class Twitch(object):
         )
         self.gql = (gql_factory or GQLFactory()).create(gql_client_session)
         self.gql.on_unauthorized = self.__request_authentication_restart
+        # A failed drop claim is not retried once the miner stops.
+        self.gql.claims_cancelled = self.__claims_stopping
+        # A stop ends the wait before such a retry.
+        self.gql.claims_wait = self.__pause_claims
         self.twilight_build_id_pattern = re.compile(
             r'window\.__twilightBuildID\s*=\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"'
         )
@@ -597,6 +618,12 @@ class Twitch(object):
         self.prompt_claim_lock = Lock()
         self.prompt_claim_pass_lock = Lock()
         self.prompt_claim_last = {}
+        # Claim threads started by a PubSub drop-claim event or a drop that
+        # reached 100%, and the event that stops them when the miner stops
+        # (stop_drop_claim_workers, join_drop_claim_workers).
+        self.drop_claim_threads = set()
+        self.drop_claim_threads_lock = RLock()
+        self.drop_claim_stop_event = Event()
         # drop_instance_id -> monotonic time Twitch accepted its claim, or of
         # the last retry since then.
         self.accepted_drop_claims = {}
@@ -4283,9 +4310,11 @@ class Twitch(object):
             return []
 
         try:
-            with open(analytics_file, "r", encoding="utf-8") as current:
-                data = json.load(current)
-        except (OSError, json.JSONDecodeError):
+            with DROPS_FILE_MUTEX:
+                with open(analytics_file, "rb") as current:
+                    raw = current.read()
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return []
 
         drops = data.get("drops") if isinstance(data, dict) else None
@@ -8711,11 +8740,16 @@ class Twitch(object):
                                 },
                             )
                             return
+                        # Before the request: Twitch's report of this bet,
+                        # even its result, can arrive before its answer.
+                        before = event.begin_miner_bet()
                         try:
                             response = self.gql.make_prediction(
                                 event.event_id, decision["id"], amount
                             )
                         except RetryError as error:
+                            # Twitch may have placed it all the same.
+                            event.miner_bet_indeterminate()
                             logger.error(
                                 f"Failed to place bet: {error}",
                                 extra={
@@ -8733,6 +8767,7 @@ class Twitch(object):
                                     },
                                 )
                             else:
+                                event.miner_bet_accepted(before, amount)
                                 # Only the miner's own accepted bet: a bet placed
                                 # by hand also confirms the event, and the
                                 # decision is calculated before filters skip it.
@@ -8743,6 +8778,8 @@ class Twitch(object):
                                     f"prediction:{event.event_id}",
                                     title=getattr(event, "title", None),
                                 )
+                        finally:
+                            event.miner_bet_settled()
                 else:
                     logger.info(
                         f"Bet won't be placed as the amount {_millify(decision['amount'])} is less than the minimum required 10",
@@ -10490,7 +10527,8 @@ class Twitch(object):
         temp_file = analytics_file + ".temp"
         with open(temp_file, "w", encoding="utf-8") as temp_handle:
             json.dump(data, temp_handle, indent=4)
-        os.replace(temp_file, analytics_file)
+        with DROPS_FILE_MUTEX:
+            os.replace(temp_file, analytics_file)
 
     @staticmethod
     def __counted_repeat_waits_for_its_claim(drop, was) -> bool:
@@ -11387,6 +11425,7 @@ class Twitch(object):
             drop,
             campaign_name_override=campaign.get("name"),
             category_name_override=categories[0].get("displayName") or "Unknown",
+            campaign_id_override=campaign.get("id"),
         )
 
     @staticmethod
@@ -12217,6 +12256,79 @@ class Twitch(object):
                 json.dump(entries, temp_handle, indent=4)
             os.replace(temp_file, analytics_file)
 
+    @staticmethod
+    def __drop_report_category(
+        campaign, campaign_name_override=None, category_name_override=None
+    ):
+        """``(category, campaign name)`` a drop is reported under: the
+        dashboard's Drops data and History's drops use the same category, so
+        History can tell which of its claims the Drops data already holds."""
+        category_name = category_name_override or "Unknown"
+        campaign_name = campaign_name_override
+        if campaign is not None:
+            campaign_name = campaign_name or campaign.name
+            game = campaign.game or {}
+            category_name = (
+                category_name_override
+                or game.get("displayName")
+                or game.get("name")
+                or "Unknown"
+            )
+        return category_name, campaign_name
+
+    def __journal_drop_claim(
+        self,
+        drop,
+        variants,
+        campaign=None,
+        campaign_name_override=None,
+        category_name_override=None,
+        campaign_id=None,
+        already_claimed=False,
+    ):
+        """Write a claim Twitch accepted to History's journal; never raises."""
+        try:
+            category_name, campaign_name = self.__drop_report_category(
+                campaign, campaign_name_override, category_name_override
+            )
+            image = None
+            if getattr(self, "track_drop_item_art", False) is True:
+                image = next(
+                    (
+                        variant.get("item_art_url")
+                        for variant in variants
+                        if variant.get("item_art_url")
+                    ),
+                    None,
+                ) or getattr(drop, "item_art_url", None)
+            # Every reward the drop gives: the Drops tab shows a quest as one
+            # row (see __drop_variant_entries_from_drop), but it may give
+            # several.
+            benefits = [
+                (edge.get("benefit") or {}).get("name")
+                for edge in getattr(drop, "benefit_edges", None) or []
+                if isinstance(edge, dict) and isinstance(edge.get("benefit"), dict)
+            ]
+            if not any(benefits):
+                benefits = [variant.get("benefit") for variant in variants] or [
+                    getattr(drop, "benefit", None)
+                ]
+            history_journal.JOURNAL.record_drop(
+                drop.id,
+                f"{drop.drop_instance_id}|{drop.id}",
+                name=getattr(drop, "name", None),
+                benefits=benefits,
+                campaign=campaign_name,
+                campaign_id=str(campaign_id) if campaign_id else None,
+                game=category_name,
+                quest=self.__is_watch_reward_drop(drop.id),
+                minutes_required=getattr(drop, "minutes_required", None),
+                image=image,
+                already_claimed=already_claimed,
+            )
+        except Exception:
+            logger.debug("Unable to journal a drop claim", exc_info=True)
+
     def __save_drop_claim_analytics(
         self,
         drop,
@@ -12230,17 +12342,9 @@ class Twitch(object):
         benefit_override=None,
         item_art_url_override=None,
     ):
-        category_name = category_name_override or "Unknown"
-        campaign_name = campaign_name_override
-        if campaign is not None:
-            campaign_name = campaign_name or campaign.name
-            game = campaign.game or {}
-            category_name = (
-                category_name_override
-                or game.get("displayName")
-                or game.get("name")
-                or "Unknown"
-            )
+        category_name, campaign_name = self.__drop_report_category(
+            campaign, campaign_name_override, category_name_override
+        )
 
         # Ignore uncategorized drop entries to keep category views clean.
         if category_name == "Unknown":
@@ -12337,7 +12441,8 @@ class Twitch(object):
 
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
 
     def drop_report_snapshot(self):
         """Return the latest structured drop state tracked by this session."""
@@ -12470,7 +12575,8 @@ class Twitch(object):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(data, temp_handle, indent=4)
 
-            os.replace(temp_file, analytics_file)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
 
         if updated > 0:
             self.__log_drop_check(
@@ -12554,9 +12660,17 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.
+            # Outside those locks, which a row is saved under.  The claim is
+            # accepted whatever the Drops data does: its caller still
+            # records and reports it.
             for campaign in claimed_in:
-                self.__finish_earned_reward_rows(campaign, {})
+                try:
+                    self.__finish_earned_reward_rows(campaign, {})
+                except Exception:
+                    logger.debug(
+                        "Unable to update a quest's rows in the Drops data",
+                        exc_info=True,
+                    )
         self.__forget_inventory_minutes(drop)
 
     def __note_accepted_reward_claim(self, campaign, drop):
@@ -12830,6 +12944,7 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
     ):
         # Held across the request so a concurrent pass sees the accepted claim
         # instead of claiming and notifying a second time.
@@ -12841,6 +12956,7 @@ class Twitch(object):
                 campaign_name_override=campaign_name_override,
                 category_name_override=category_name_override,
                 campaign_link=campaign_link,
+                campaign_id_override=campaign_id_override,
             )
             if getattr(drop, "id", None):
                 self.__update_pending_drop_claim(
@@ -12856,6 +12972,7 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         campaign_link=None,
+        campaign_id_override=None,
     ):
         if getattr(self, "accepted_drop_claims", None) is None:
             self.accepted_drop_claims = {}
@@ -12917,6 +13034,44 @@ class Twitch(object):
                     **self.unlinked_drop_claims,
                     instance_id: {**unlinked, "stamp": now},
                 }
+
+        def journal_claim(already_claimed):
+            # Before the Drops data entry, which can only be written later.
+            # Never raises: on the retry paths it runs before the claim
+            # request, which must still be sent.  Returns the drop's reward
+            # variants, for the Drops data entry ([] when unreadable).
+            variants = []
+            try:
+                try:
+                    variants = self.__drop_variant_entries_from_drop(drop)
+                except Exception:
+                    logger.debug("Unable to read a drop's rewards", exc_info=True)
+                    variants = []
+                self.__journal_drop_claim(
+                    drop,
+                    variants,
+                    campaign=campaign,
+                    campaign_name_override=campaign_name_override,
+                    category_name_override=category_name_override,
+                    campaign_id=self.__link_campaign_id(campaign, campaign_link)
+                    or campaign_id_override,
+                    already_claimed=already_claimed,
+                )
+            except Exception:
+                logger.debug("Unable to journal a drop claim", exc_info=True)
+            return variants
+
+        def has_unwritten_claim():
+            try:
+                return bool(
+                    getattr(drop, "id", None)
+                ) and history_journal.JOURNAL.has_unwritten_claim(
+                    f"{drop.drop_instance_id}|{drop.id}"
+                )
+            except Exception:
+                logger.debug("Unable to read History's journal", exc_info=True)
+                return False
+
         accepted_at = self.accepted_drop_claims.get(instance_id)
         accepted_for = getattr(self, "accepted_claim_drop_ids", None)
         if accepted_for is None:
@@ -12930,6 +13085,10 @@ class Twitch(object):
             # claim, not a retry of the accepted one.
             accepted_at = None
         if accepted_at is not None:
+            # Twitch accepted it in this process.  Writes nothing once
+            # History has the claim; a record that could not be written then
+            # is written now, whatever this pass does with the claim.
+            journal_claim(False)
             if (now - accepted_at) < ACCEPTED_CLAIM_RETRY_SECONDS:
                 # Repeats on every claim pass while the inventory lags.
                 self.__log_drop_check(
@@ -12947,7 +13106,16 @@ class Twitch(object):
                 "unclaimed after Twitch accepted it",
                 extra={"emoji": ":package:"},
             )
+        elif has_unwritten_claim():
+            # Twitch accepted it before, but History's record could not be
+            # written then, and the accepted claim is no longer remembered
+            # here: written now, whatever this request does.
+            journal_claim(False)
 
+        if self.__claims_stopping():
+            # The miner stopped while this claim waited for the claim lock:
+            # no new request (one already sent is finished by its caller).
+            return False
         self.claim_requests_sent = getattr(self, "claim_requests_sent", 0) + 1
         try:
             response = self.gql.claim_drop_rewards(drop.drop_instance_id)
@@ -13024,16 +13192,27 @@ class Twitch(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                for variant in self.__drop_variant_entries_from_drop(drop):
-                    self.__save_drop_claim_analytics(
-                        drop,
-                        campaign=campaign,
-                        streamer_username=streamer_username,
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                        item_name_override=variant.get("name"),
-                        benefit_override=variant.get("benefit"),
-                        item_art_url_override=variant.get("item_art_url"),
+                variants = journal_claim(
+                    response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
+                )
+                # Twitch accepted the claim: the Drops data entry can't make
+                # this report it as failed.
+                try:
+                    for variant in variants:
+                        self.__save_drop_claim_analytics(
+                            drop,
+                            campaign=campaign,
+                            streamer_username=streamer_username,
+                            campaign_name_override=campaign_name_override,
+                            category_name_override=category_name_override,
+                            item_name_override=variant.get("name"),
+                            benefit_override=variant.get("benefit"),
+                            item_art_url_override=variant.get("item_art_url"),
+                        )
+                except Exception:
+                    logger.debug(
+                        "Unable to save a claimed drop to the Drops data",
+                        exc_info=True,
                     )
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
@@ -13066,7 +13245,10 @@ class Twitch(object):
                         drop = Drop(drop_dict)
                         drop.update(drop_dict["self"])
                         campaign_drops.append(drop)
-                        if drop.is_claimable is True:
+                        # Once the miner stops, nothing more is claimed (a
+                        # request already sent still completes); the drops
+                        # are still listed, so the checks below stay right.
+                        if drop.is_claimable is True and not self.__claims_stopping():
                             sent_before = getattr(self, "claim_requests_sent", 0)
                             drop.is_claimed = self.claim_drop(
                                 drop,
@@ -13079,7 +13261,7 @@ class Twitch(object):
                             # Pace requests only; a claim skipped by its
                             # backoff sent nothing.
                             if getattr(self, "claim_requests_sent", 0) != sent_before:
-                                time.sleep(random.uniform(5, 10))
+                                self.__pause_claims(random.uniform(5, 10))
                     if campaign_drops and all(
                         drop.is_claimed is True for drop in campaign_drops
                     ):
@@ -13099,23 +13281,33 @@ class Twitch(object):
         logger.debug(f"PubSub drop-claim received: {data}")
         if not data.get("drop_instance_id"):
             return
-        Thread(
-            target=self.__claim_drops_from_event_worker,
-            name="Drop claim (PubSub)",
-            daemon=True,
-        ).start()
+        self.__start_drop_claim_thread(
+            self.__claim_drops_from_event_worker, "Drop claim (PubSub)"
+        )
 
     def __claim_drops_from_event_worker(self):
-        # Give the inventory a moment to reflect the new dropInstanceID
-        time.sleep(random.uniform(2, 5))
+        # Give the inventory a moment to reflect the new dropInstanceID; a
+        # stop ends the wait at once.
+        if self.__pause_claims(random.uniform(2, 5)):
+            return
         # A running pass may hold an inventory that predates this drop: wait for
         # it to finish, then run our own sweep rather than dropping the event.
-        if not self.prompt_claim_pass_lock.acquire(timeout=300):
-            logger.warning(
-                "Drop claim after PubSub event timed out waiting for a running claim pass"
-            )
-            return
+        # Waits in short steps, so a stop is noticed while waiting.
+        deadline = time.monotonic() + DROP_CLAIM_LOCK_WAIT_SECONDS
+        while not self.prompt_claim_pass_lock.acquire(
+            timeout=DROP_CLAIM_LOCK_POLL_SECONDS
+        ):
+            if self.__claims_stopping():
+                return
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Drop claim after PubSub event timed out waiting for a running "
+                    "claim pass"
+                )
+                return
         try:
+            if self.__claims_stopping():
+                return
             self.claim_all_drops_from_inventory()
         except Exception:
             logger.error(
@@ -13143,12 +13335,10 @@ class Twitch(object):
                 for instance_id, stamp in self.prompt_claim_last.items()
                 if (now - stamp) < PROMPT_CLAIM_DEBOUNCE_SECONDS
             }
-        Thread(
-            target=self.__run_prompt_claim,
-            args=(drop, campaign),
-            name=f"prompt-claim-{campaign.id}",
-            daemon=True,
-        ).start()
+        if not self.__start_drop_claim_thread(
+            self.__run_prompt_claim, f"prompt-claim-{campaign.id}", (drop, campaign)
+        ):
+            self.__clear_prompt_claim_debounce(drop.drop_instance_id)
 
     def __clear_prompt_claim_debounce(self, drop_instance_id):
         # The debounce entry is written optimistically, before the claim is
@@ -13171,6 +13361,9 @@ class Twitch(object):
             self.__clear_prompt_claim_debounce(drop.drop_instance_id)
             return
         try:
+            if self.__claims_stopping():
+                self.__clear_prompt_claim_debounce(drop.drop_instance_id)
+                return
             logger.info(
                 f"Drop '{drop.name}' of campaign '{campaign.name}' reached 100%; "
                 "claiming inventory drops promptly"
@@ -13184,6 +13377,101 @@ class Twitch(object):
             self.__clear_prompt_claim_debounce(drop.drop_instance_id)
         finally:
             self.prompt_claim_pass_lock.release()
+
+    def __drop_claim_threads_lock(self):
+        # Reentrant: a claim thread's own end takes it, also when the thread
+        # ends inside start() (tests run threads synchronously).
+        lock = getattr(self, "drop_claim_threads_lock", None)
+        if lock is None:
+            with _drop_progress_lock_init:
+                lock = getattr(self, "drop_claim_threads_lock", None)
+                if lock is None:
+                    lock = self.drop_claim_threads_lock = RLock()
+        return lock
+
+    def __claims_stopping(self):
+        """The miner is stopping: no new claim work starts."""
+
+        event = getattr(self, "drop_claim_stop_event", None)
+        return getattr(self, "running", True) is False or (
+            event is not None and event.is_set()
+        )
+
+    def __pause_claims(self, seconds):
+        """Wait between claim steps.  Returns True (at once, when a stop ends
+        the wait) when the miner is stopping."""
+
+        event = getattr(self, "drop_claim_stop_event", None)
+        if event is None:
+            # Built without __init__ (tests): nothing can wake the wait.
+            time.sleep(seconds)
+        else:
+            event.wait(seconds)
+        return self.__claims_stopping()
+
+    def __start_drop_claim_thread(self, target, name, args=()):
+        """Start a claim thread that stop_drop_claim_workers and
+        join_drop_claim_workers know of.  Starts none once the miner is
+        stopping; returns whether it started one."""
+
+        lock = self.__drop_claim_threads_lock()
+
+        def run():
+            try:
+                target(*args)
+            finally:
+                with lock:
+                    threads.discard(thread)
+
+        with lock:
+            # Under the lock that join_drop_claim_workers takes to list the
+            # threads: either it sees this one, or this one sees the stop.
+            if self.__claims_stopping():
+                return False
+            thread = Thread(target=run, name=name, daemon=True)
+            threads = getattr(self, "drop_claim_threads", None)
+            if threads is None:
+                threads = self.drop_claim_threads = set()
+            threads.add(thread)
+            try:
+                thread.start()
+            except RuntimeError:
+                # No thread could be started (a thread limit): nothing to
+                # wait for at shutdown; the next claim pass claims the drop.
+                threads.discard(thread)
+                logger.warning(
+                    f"Unable to start the {name} thread; the next claim pass "
+                    "will claim the drop",
+                    exc_info=True,
+                )
+                return False
+        return True
+
+    def stop_drop_claim_workers(self):
+        """Start no more claim threads, and wake those waiting to claim (they
+        then end without claiming)."""
+
+        lock = self.__drop_claim_threads_lock()
+        with lock:
+            event = getattr(self, "drop_claim_stop_event", None)
+            if event is None:
+                event = self.drop_claim_stop_event = Event()
+        event.set()
+
+    def join_drop_claim_workers(self, timeout):
+        """Stop the claim threads and wait for them, up to ``timeout`` seconds
+        in all; a claim Twitch is answering is finished first.  Returns the
+        names of those still running."""
+
+        self.stop_drop_claim_workers()
+        lock = self.__drop_claim_threads_lock()
+        with lock:
+            threads = list(getattr(self, "drop_claim_threads", None) or ())
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            if thread is not current_thread():
+                thread.join(max(0.0, deadline - time.monotonic()))
+        return [thread.name for thread in threads if thread.is_alive()]
 
     def __drop_state_lock(self, name):
         lock = getattr(self, name, None)
@@ -13543,6 +13831,22 @@ class Twitch(object):
                 self.drop_inventory_progress_updated_at = time.time()
         return eligibility_changed
 
+    @staticmethod
+    def __session_channel(streamers, session):
+        """The channel a drop session credits: the miner's streamer with
+        the session's channel id, else the session's channel login, else
+        None."""
+
+        channel_id = getattr(session, "channel_id", None)
+        if channel_id:
+            for streamer in list(streamers):
+                if getattr(streamer, "channel_id", None) == channel_id:
+                    return streamer
+        login = getattr(session, "channel_login", None)
+        if isinstance(login, str) and login.strip():
+            return login
+        return None
+
     def __light_drop_progress(self, campaigns, streamers, events, now):
         reports = [(event[0], event[1], event[2]) for event in events]
         request_failed = False
@@ -13573,6 +13877,16 @@ class Twitch(object):
                     if session.errors:
                         raise ValueError("current drop session returned errors")
                     if session.has_session:
+                        # The channel credited with the drop, for History:
+                        # the one the session names.  The session is the
+                        # account's, so it can name a channel other than
+                        # the one asked about (and a reply without one
+                        # names none).
+                        credited = self.__session_channel(streamers, session)
+                        if credited is not None:
+                            history_journal.JOURNAL.note_drop_channel(
+                                credited, session.drop_id
+                            )
                         reports.append(
                             (
                                 session.drop_id,

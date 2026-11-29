@@ -388,6 +388,7 @@ $(document).ready(function () {
     $('#logging-settings-form').submit(saveLoggingSettings);
     $('#update-settings-form').submit(saveUpdateSettings);
     $('#login-settings-form').submit(saveLoginSettings);
+    $('#history-settings-form').submit(saveHistorySettings);
     $('#update-check-startup-only').change(toggleUpdateInterval);
     $('#restart-miner').on('click', restartMiner);
     $('#dismiss-update-banner').click(dismissUpdateBanner);
@@ -1351,6 +1352,7 @@ function renderWebConfig(config) {
     $('#update-check-interval').val(config.updates.interval_hours);
     $('#update-check-startup-only').prop('checked', config.updates.startup_only);
     $('#android-login-enabled').prop('checked', Boolean(config.login && config.login.android));
+    renderHistorySettings(config.history);
     toggleUpdateInterval();
     renderNotificationSettings(config);
 }
@@ -1578,6 +1580,7 @@ function addWebConfigValue(kind, input) {
         data: JSON.stringify({ action: 'add', kind: kind, value: value })
     }).done(function (config) {
         renderWebConfig(config);
+        window.dispatchEvent(new CustomEvent('web-config-updated'));
         input.val('');
         showConfigMessage(`${value} was added. The miner will reload it shortly.`, false);
     }).fail(function (xhr) {
@@ -1597,6 +1600,7 @@ function updateWebConfig(payload, successMessage, button) {
         data: JSON.stringify(payload)
     }).done(function (config) {
         renderWebConfig(config);
+        window.dispatchEvent(new CustomEvent('web-config-updated'));
         showConfigMessage(successMessage, false);
     }).fail(function (xhr) {
         showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
@@ -1807,6 +1811,51 @@ function saveLoginSettings(event) {
         action: 'update_login',
         values: { android: $('#android-login-enabled').prop('checked') }
     }, 'Login settings were saved. Restart the miner to apply them.', button);
+}
+
+// The History settings as loaded (normalizeHistorySettings() in
+// history_settings.js); only the fields changed from these are saved.  null
+// until a config has rendered, so a save before that writes nothing.
+var loadedHistorySettings = null;
+
+function renderHistorySettings(history) {
+    loadedHistorySettings = normalizeHistorySettings(history);
+    var form = historySettingsForm(loadedHistorySettings);
+    $('#history-retention-days')
+        .val(form.retentionValue)
+        .attr('placeholder', form.retentionPlaceholder)
+        .attr('max', form.retentionMax === '' ? null : form.retentionMax);
+    $('#history-import-analytics')
+        .prop('checked', form.importChecked)
+        .prop('indeterminate', form.importIndeterminate);
+    $('#history-retention-override').text(form.note).toggle(Boolean(form.note));
+}
+
+function historySettingsFormValues() {
+    var importBox = $('#history-import-analytics');
+    return {
+        retention: $('#history-retention-days').val(),
+        importChecked: importBox.prop('checked'),
+        importIndeterminate: importBox.prop('indeterminate')
+    };
+}
+
+function saveHistorySettings(event) {
+    event.preventDefault();
+    var button = $(this).find('button[type="submit"]');
+    var values = historySettingsChanges(loadedHistorySettings, historySettingsFormValues());
+    if (values === null) {
+        showConfigMessage('The History settings have not loaded yet. Reload the page and try again.', true);
+        return;
+    }
+    if (!Object.keys(values).length) {
+        showConfigMessage('No History settings were changed.', false);
+        return;
+    }
+    updateWebConfig({
+        action: 'update_history',
+        values: values
+    }, 'History settings were saved. Restart the miner to apply them.', button);
 }
 
 function renderNotificationSettings(config) {
