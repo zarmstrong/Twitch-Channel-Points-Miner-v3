@@ -162,6 +162,8 @@ test('marking finds the merged PR from the pushed merge commit', async () => {
   assert.equal(mutations.length, 1);
   assert.equal(mutations[0][0], 'comment');
   assert.match(mutations[0][1].body, /The fix in #9 was merged/);
+  // A retried comment could be posted twice; a re-run skips it instead.
+  assert.deepEqual(mutations[0][1].request, { retries: 0 });
 });
 
 test('marking includes the pushed head when the commit list is truncated', async () => {
@@ -350,6 +352,7 @@ test('release orchestration comments, closes, and tolerates an already removed l
 
   assert.equal(calls[0][0], 'comment');
   assert.equal(calls[0][1].body, 'Released in 2.');
+  assert.deepEqual(calls[0][1].request, { retries: 0 });
   assert.deepEqual(
     { state: calls[1][1].state, reason: calls[1][1].state_reason },
     { state: 'closed', reason: 'completed' },

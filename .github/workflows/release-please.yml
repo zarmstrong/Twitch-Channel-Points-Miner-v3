@@ -97,6 +97,7 @@ jobs:
           RECHECK: ${{ needs.release_please.result != 'success' || needs.release_please.outputs.first_attempt_failed == 'true' || github.run_attempt != '1' }}
           RERUN: ${{ github.run_attempt != '1' }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-resolve.js');
             await automation.resolveRelease({
@@ -123,6 +124,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag_name }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-pull-links.js');
             await automation.linkReleasePullRequests({
@@ -152,6 +154,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.resolve_release.outputs.tag_name }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-linked-issues.js');
             await automation.closeReleasedIssues({

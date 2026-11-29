@@ -25,6 +25,7 @@ jobs:
       - name: Mark linked issues awaiting release
         uses: actions/github-script@v9
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-linked-issues.js');
             await automation.markIssuesAwaitingRelease({ github, context, core });

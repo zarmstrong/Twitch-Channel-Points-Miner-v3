@@ -31,6 +31,12 @@ Read the root [AGENTS.md](../AGENTS.md) first. Its release sections explain how 
 - Pass untrusted values (tags, PR titles, inputs) to scripts through `env:`, never by expanding `${{ }}` inside `run:`.
 - Never print tokens or write them to files that get uploaded.
 
+## GitHub API retries
+
+- Every `actions/github-script` step sets `retries: 3`, so one GitHub API error (a 5xx such as a GraphQL `504`, or a network error) doesn't fail the run. 400, 401, 403, 404 and 422 aren't retried. `github-script-retries.test.js` fails on a step without it, so set it on any new step.
+- The retry repeats the request whatever its method. A call that must not be sent twice, because a 5xx can come back after it succeeded, opts out with `request: { retries: 0 }`, and the job must be safe to re-run instead. `issues.createComment` in `release-linked-issues.js` does this: both jobs find their own comment on a re-run and skip it.
+- Calls that are safe to repeat need nothing: reads, `updateRelease` and `updateRef` with the same values, `addLabels`, `issues.update`, a `removeLabel` that treats 404 as done, and creates whose repeat gets a 422 (`createRelease`, `createRef`), which isn't retried.
+
 ## Release scripts
 
 - `scripts/release-linked-issues.js` closes issues a release ships. A release cycle runs from one full release to the next: a GitHub prerelease, such as a nightly build, doesn't end one and closes no issues.
@@ -48,6 +54,7 @@ node .github/scripts/release-pull-links.test.js
 node .github/scripts/docker-latest-tag.test.js
 node .github/scripts/nightly-plan.test.js
 node .github/scripts/nightly-release.test.js
+node .github/scripts/github-script-retries.test.js
 ```
 
 The scripts receive `github`, `context` and `core` from `actions/github-script`. Tests pass fakes, so they run offline. Add a test with any behaviour change.

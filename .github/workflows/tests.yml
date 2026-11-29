@@ -79,6 +79,7 @@ jobs:
           node .github/scripts/docker-latest-tag.test.js
           node .github/scripts/nightly-plan.test.js
           node .github/scripts/nightly-release.test.js
+          node .github/scripts/github-script-retries.test.js
 
       - name: Run dashboard script tests
         run: |

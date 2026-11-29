@@ -7,6 +7,11 @@ const AUTOMATION_LOGIN = 'github-actions[bot]';
 const RELEASE_LABELS = new Set(['autorelease: pending', 'autorelease: tagged']);
 // Marker comments name the PR whose merge marked the issue.
 const MARKER_PULL = /^The fix in #(\d+) was merged/m;
+// The workflows retry failed API calls (github-script's `retries`). A
+// comment that was posted but answered with a 5xx would be posted twice, so
+// comments are never retried: a re-run of the job finds the comment and
+// skips it instead.
+const NO_RETRY = { retries: 0 };
 
 function isReleasePleasePullRequest(labels) {
   return labels.some((label) => RELEASE_LABELS.has(label));
@@ -176,6 +181,7 @@ async function markPullIssues(github, owner, repo, pull, cycle) {
       repo,
       issue_number: issue.number,
       body: `${AWAITING_MARKER}\nThe fix in #${pull.number} was merged and is awaiting release.`,
+      request: NO_RETRY,
     });
   }
 }
@@ -369,7 +375,7 @@ async function closeReleasedIssues({ github, context, core, tag }) {
     if (shouldCloseIssue(issue) || unmarked.has(issue.number)) {
       if (!(await automationComment(github, owner, repo, issue.number, releaseComment))) {
         await github.rest.issues.createComment({
-          owner, repo, issue_number: issue.number, body: releaseComment,
+          owner, repo, issue_number: issue.number, body: releaseComment, request: NO_RETRY,
         });
       }
       await github.rest.issues.update({
