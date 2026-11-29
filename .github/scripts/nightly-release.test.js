@@ -42,13 +42,15 @@ function fakeRepository({ tag = null, release = null, latest = null, others = []
           if (ref !== 'tags/nightly' || !repository.tag) throw apiError(422);
           return { data: { sha: repository.tag } };
         },
-        getLatestRelease: async () => {
-          if (!repository.latest) throw apiError(404);
-          return { data: { tag_name: repository.latest[0] } };
+        listReleases: async () => {
+          const latest = repository.latest && {
+            id: 1, tag_name: repository.latest[0], draft: false, prerelease: false,
+            published_at: '2026-11-01T00:00:00Z',
+          };
+          return {
+            data: structuredClone([repository.release, latest, ...repository.others].filter(Boolean)),
+          };
         },
-        listReleases: async () => ({
-          data: structuredClone([repository.release, ...repository.others].filter(Boolean)),
-        }),
         compareCommitsWithBasehead: async ({ basehead }) => {
           const [base, head] = basehead.split('...');
           const from = HISTORY.indexOf(base);
@@ -455,24 +457,34 @@ test('a run from before a release cannot publish a commit the release contains',
   assert.equal(isComplete(await state(repository), C3), true);
 });
 
-test('the latest release is the newest plain version, not a release marked by hand', async () => {
-  // Someone unticked "prerelease" on the nightly release and it became latest.
+test('the latest release is the highest plain version, not the newest or one marked by hand', async () => {
   const repository = fakeRepository({
-    latest: ['nightly', C3],
     others: [
-      { id: 1, tag_name: '3.22.0', draft: false, prerelease: false, published_at: '2026-11-01T00:00:00Z' },
+      // Someone unticked "prerelease" on the nightly release.
+      { id: 6, tag_name: 'nightly', draft: false, prerelease: false, published_at: '2026-11-25T00:00:00Z' },
       { id: 2, tag_name: '3.23.0', draft: false, prerelease: false, published_at: '2026-11-10T00:00:00Z' },
+      // An older release published again after 3.23.0.
+      { id: 1, tag_name: '3.22.0', draft: false, prerelease: false, published_at: '2026-11-15T00:00:00Z' },
       { id: 3, tag_name: '3.24.0-rc.1', draft: false, prerelease: false, published_at: '2026-11-20T00:00:00Z' },
       { id: 4, tag_name: '3.24.0', draft: true, prerelease: false, published_at: null },
       { id: 5, tag_name: '9.0.0', draft: false, prerelease: true, published_at: '2026-11-21T00:00:00Z' },
     ],
   });
   assert.equal(await latestReleaseTag(repository.github, 'o', 'r'), '3.23.0');
-  assert.equal(await latestReleaseTag(fakeRepository({ latest: ['3.25.0', C1] }).github, 'o', 'r'), '3.25.0');
   assert.equal(await latestReleaseTag(fakeRepository().github, 'o', 'r'), null);
   const broken = fakeRepository();
-  broken.github.rest.repos.getLatestRelease = async () => { throw apiError(502); };
+  broken.github.rest.repos.listReleases = async () => { throw apiError(502); };
   await assert.rejects(latestReleaseTag(broken.github, 'o', 'r'), /HTTP 502/);
+});
+
+test('every release update names the nightly tag', async () => {
+  const draft = { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] };
+  const repository = fakeRepository({ release: draft });
+  await publish(repository, C1);
+  await publish(repository, C2);
+  const updates = repository.calls.filter(([kind]) => kind === 'update');
+  assert.equal(updates.length, 4);
+  for (const [, input] of updates) assert.equal(input.tag_name, 'nightly');
 });
 
 test('release notes link the commit, the changes and the downloads', () => {

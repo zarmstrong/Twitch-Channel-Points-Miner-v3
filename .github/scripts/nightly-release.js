@@ -10,7 +10,7 @@
 // names the run as well as the commit, because two runs can build the same
 // commit into different builds: the version carries the build date.
 
-const { isStableTag } = require('./docker-latest-tag');
+const { newestStableTag } = require('./docker-latest-tag');
 
 const NIGHTLY_TAG = 'nightly';
 // Nightly builds are builds of this branch.
@@ -54,26 +54,20 @@ async function isOlderThan(github, owner, repo, sha, other) {
   return Boolean(other) && other !== sha && (await contains(github, owner, repo, other, sha));
 }
 
-// The tag of the latest full release, or null before the first one. GitHub
-// never reports a prerelease as the latest release, but the prerelease box
-// can be unticked by hand, so a tag that isn't a plain MAJOR.MINOR.PATCH
-// (`nightly`) doesn't count: the newest release with a plain tag does.
+// The tag of the latest full release, or null before the first one: the
+// highest plain MAJOR.MINOR.PATCH among published releases that aren't
+// prereleases, the release Docker's `latest` follows. Not GitHub's latest
+// release, which can be set by hand: on an older release published again,
+// or on `nightly` after its prerelease box was unticked.
 async function latestReleaseTag(github, owner, repo) {
-  try {
-    const { data } = await github.rest.repos.getLatestRelease({ owner, repo });
-    if (isStableTag(data.tag_name)) return data.tag_name;
-  } catch (error) {
-    if (error.status !== 404) throw error;
-    return null;
-  }
   const releases = await github.paginate(github.rest.repos.listReleases, {
     owner, repo, per_page: 100,
   });
-  const full = releases
-    .filter((release) => !release.draft && !release.prerelease && release.published_at)
-    .filter((release) => isStableTag(release.tag_name))
-    .sort((left, right) => new Date(right.published_at) - new Date(left.published_at));
-  return full[0]?.tag_name || null;
+  return newestStableTag(
+    releases
+      .filter((release) => !release.draft && !release.prerelease && release.published_at)
+      .map((release) => release.tag_name),
+  );
 }
 
 // The nightly release, or null when there is none. Normally it is the
@@ -167,7 +161,9 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
     }
   }
   // A run from before a release must not put nightly behind it. The release
-  // commit itself may be published: nothing newer exists then.
+  // commit itself may be published: nothing newer exists then. A release
+  // published after a step checked this, while the run is still pushing,
+  // isn't caught; the next night's run, built from master, catches up.
   if (releaseTag) {
     const released = await tagCommit(github, owner, repo, releaseTag);
     if (await isOlderThan(github, owner, repo, sha, released)) {
@@ -211,12 +207,12 @@ async function beginPublishing({ github, context, core, sha }) {
     const body = publishingBlock(sha, context.runId) + previous;
     if (state.release) {
       // Publishing a draft creates the tag, at `sha`, when it is missing.
-      const publishDraft = state.release.draft
-        ? { draft: false, tag_name: NIGHTLY_TAG, target_commitish: sha }
-        : {};
+      const publishDraft = state.release.draft ? { draft: false, target_commitish: sha } : {};
+      // tag_name goes with every update: GitHub can drop a draft's tag
+      // when an update leaves it out.
       await github.rest.repos.updateRelease({
-        owner, repo, release_id: state.release.id, body, prerelease: true, make_latest: 'false',
-        ...publishDraft,
+        owner, repo, release_id: state.release.id, tag_name: NIGHTLY_TAG, body,
+        prerelease: true, make_latest: 'false', ...publishDraft,
       });
       break;
     }
@@ -321,6 +317,7 @@ async function finishPublishing({
     owner,
     repo,
     release_id: release.id,
+    tag_name: NIGHTLY_TAG,
     name: `Nightly build ${version}`,
     body: releaseNotes({ repoUrl, sha, run: context.runId, version, date, releaseTag, image }),
     // Published again if it was turned back into a draft since it began.
