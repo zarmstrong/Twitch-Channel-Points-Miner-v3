@@ -141,6 +141,7 @@ class TwitchLogin(object):
         "email",
         "cookies",
         "stop_event",
+        "user_lookup_unauthorized",
     ]
 
     def __init__(self, client_id, device_id, username, user_agent):
@@ -164,6 +165,8 @@ class TwitchLogin(object):
         # Set by Twitch to its restart_requested Event: a restart requested
         # while the TV flow waits for the user ends the flow.
         self.stop_event = None
+        # Whether Twitch rejected the token on the last account lookup.
+        self.user_lookup_unauthorized = False
 
     def __stop_requested(self, timeout=0):
         """Wait up to timeout seconds; True as soon as a restart is requested."""
@@ -529,6 +532,7 @@ class TwitchLogin(object):
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
 
+        self.user_lookup_unauthorized = response.status_code == 401
         if response.status_code != 200:
             logger.error(
                 f"Couldn't look up the Twitch account {self.username!r}: "

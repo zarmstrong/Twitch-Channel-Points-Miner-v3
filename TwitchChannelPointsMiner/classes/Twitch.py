@@ -1876,8 +1876,9 @@ class Twitch(object):
                     "Android login failed; see the messages above"
                 )
             else:
-                # The TV flow only gives up after an error (for example a
-                # username Twitch doesn't know); running on would start
+                # The TV flow gives up when Twitch refuses a device code or
+                # the account lookup after activation fails (for example a
+                # username Twitch doesn't know). Running on would start
                 # mining without an account id or a saved login.
                 raise WrongCookiesException("TV login failed; see the messages above")
         else:
@@ -1890,6 +1891,24 @@ class Twitch(object):
                     f"{ANDROID_LOGIN_ENV_VAR} is only read when that file "
                     "doesn't exist",
                     extra={"emoji": ":iphone:", "default_color": ANDROID_LOGIN_COLOR},
+                )
+            if (
+                self.twitch_login.get_cookie_value("persistent") is None
+                and not self.twitch_login.check_login()
+            ):
+                # A saved login without an account id (an old or hand-made
+                # cookies file) needs the lookup; without it the miner would
+                # mine and send watch events with no user id.
+                if getattr(self.twitch_login, "user_lookup_unauthorized", False):
+                    # The saved token is no longer valid: clear it and
+                    # restart into a new login, as a rejected token does
+                    # anywhere else.
+                    self.__request_authentication_restart()
+                    if self.__restart_pending():
+                        return
+                raise WrongCookiesException(
+                    "The saved login has no account id and looking it up "
+                    "failed; see the messages above"
                 )
         # Keep the shared typed-GQL session in sync with Twitch's current web
         # client version. The legacy transport refreshed this before every
