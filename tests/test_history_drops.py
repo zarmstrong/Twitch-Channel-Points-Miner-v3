@@ -1619,6 +1619,32 @@ def test_an_accepted_claims_rewards_are_read_once(journal, monkeypatch):
     assert written(journal, "drop")[0]["benefits"] == ["Badge"]
 
 
+def test_one_reward_failing_to_save_does_not_skip_the_others(journal, monkeypatch):
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = claiming_twitch(monkeypatch)
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drop_variant_entries_from_drop",
+        lambda self, drop: [
+            {"name": "Badge", "benefit": "Badge"},
+            {"name": "Emote", "benefit": "Emote"},
+            {"name": "Skin", "benefit": "Skin"},
+        ],
+    )
+    attempted = []
+
+    def save(self, drop, **kwargs):
+        attempted.append(kwargs["benefit_override"])
+        if kwargs["benefit_override"] == "Badge":
+            raise OSError("disk full")
+
+    monkeypatch.setattr(Twitch, "_Twitch__save_drop_claim_analytics", save)
+    assert twitch.claim_drop(claimed_drop(), category_name_override="Game A") is True
+    assert attempted == ["Badge", "Emote", "Skin"]
+    assert "instance-1" in twitch.accepted_drop_claims
+
+
 def test_a_refused_or_unlinked_claim_is_not_journalled(journal, monkeypatch):
     from TwitchChannelPointsMiner.classes.Twitch import Twitch
 
