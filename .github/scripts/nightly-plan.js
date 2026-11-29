@@ -54,9 +54,11 @@ async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) 
   const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run, releaseTag);
   if (outOfDate) return { reason: outOfDate };
   // A run that started publishing and failed is finished first, whatever
-  // the commit: its note would otherwise stay on the release.
+  // the commit: its note would otherwise stay on the release. So is a
+  // nightly release this job can't see, or one without its download: this
+  // job can't see a draft, or the note in it.
   if (
-    !force && !state.publishing && releaseTag &&
+    !force && !state.publishing && state.hasDownload && releaseTag &&
     (await tagCommit(github, owner, repo, releaseTag)) === sha
   ) {
     return { reason: `${sha} is release ${releaseTag}, with nothing merged since` };

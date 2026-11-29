@@ -263,12 +263,16 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
+      # The Docker image is out already, so a release published since
+      # doesn't stop this job (see assertPublishing).
       - name: Check this run is still the one publishing
         uses: actions/github-script@v9
         with:
           script: |
             const automation = require('./.github/scripts/nightly-release.js');
-            await automation.assertPublishing({ github, context, core, sha: context.sha });
+            await automation.assertPublishing({
+              github, context, core, sha: context.sha, dockerPushed: true,
+            });
 
       - name: Download portable zip
         uses: actions/download-artifact@v8

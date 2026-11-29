@@ -222,6 +222,16 @@ test('a commit newer than the latest release is published', async () => {
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
 });
 
+test('master at the latest release is published when no published nightly with its download is seen', async () => {
+  // A draft (invisible to the plan, note included), no release yet, or a
+  // release without its download.
+  for (const nightlyAssets of [null, [], [{ ...ZIP, state: 'starter' }]]) {
+    const github = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD }, nightlyAssets });
+    const { outputs } = await plan({ github });
+    assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
+  }
+});
+
 test('a nightly release ticked as a full release is not taken for the latest release', async () => {
   // Someone unticked "prerelease" on it.
   const github = fakeGithub({

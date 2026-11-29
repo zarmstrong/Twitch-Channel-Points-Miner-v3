@@ -162,9 +162,9 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
   }
   // A run from before a release must not put nightly behind it. The release
   // commit itself may be published: nothing newer exists then. A release
-  // published after a step checked this, while the run is still pushing,
-  // isn't caught. Nightly then stays on that build until something is
-  // merged after the release, as when a release follows a nightly build.
+  // published after the Docker job checked this isn't caught: the run
+  // finishes, and nightly stays on that build until something is merged
+  // after the release, as when a release follows a nightly build.
   if (releaseTag) {
     const released = await tagCommit(github, owner, repo, releaseTag);
     if (await isOlderThan(github, owner, repo, sha, released)) {
@@ -260,7 +260,10 @@ async function beginPublishing({ github, context, core, sha }) {
 // Run by each publishing job right before it publishes. The plan's answer
 // and beginPublishing can both be stale by then: "Re-run failed jobs" on an
 // earlier run re-runs neither. Only the run recorded in the release may go on.
-async function assertPublishing({ github, context, core, sha }) {
+// `dockerPushed` is set by the jobs after the Docker push. A release that
+// contains the commit no longer stops them: the image is out already, and
+// stopping would leave the download and the image on different builds.
+async function assertPublishing({ github, context, core, sha, dockerPushed = false }) {
   const { owner, repo } = context.repo;
   const state = await nightlyState(github, owner, repo);
   if (!isPublishing(state.release, sha, context.runId)) {
@@ -280,7 +283,9 @@ async function assertPublishing({ github, context, core, sha }) {
   }
   // The commit can have gone out of date since this run recorded it, or a
   // release can have shipped it since.
-  const outOfDate = await currentOutOfDateReason(github, owner, repo, state, sha, context.runId);
+  const outOfDate = dockerPushed
+    ? await outOfDateReason(github, owner, repo, state, sha, context.runId, null)
+    : await currentOutOfDateReason(github, owner, repo, state, sha, context.runId);
   if (outOfDate) {
     core.setFailed(`This run is out of date and publishes nothing: ${outOfDate}.`);
     return false;
@@ -326,7 +331,7 @@ async function finishPublishing({
   github, context, core, sha, version, date, releaseTag, image,
 }) {
   const { owner, repo } = context.repo;
-  if (!(await assertPublishing({ github, context, core, sha }))) return false;
+  if (!(await assertPublishing({ github, context, core, sha, dockerPushed: true }))) return false;
   const release = await nightlyRelease(github, owner, repo);
   if (!(release.assets || []).some((asset) => asset.name === NIGHTLY_ASSET && asset.state === 'uploaded')) {
     core.setFailed(`The nightly release has no ${NIGHTLY_ASSET}; the upload did not finish.`);

@@ -446,19 +446,38 @@ test('a run from before a release cannot publish a commit the release contains',
   const repository = fakeRepository();
   await run(beginPublishing, repository, C1);
   repository.latest = ['3.23.0', C2];
+  // The Docker job's check, and the first step of "Re-run all jobs".
   for (const step of [assertPublishing, beginPublishing]) {
     const rerun = await run(step, repository, C1);
     assert.equal(rerun.ok, false);
     assert.match(rerun.failures[0], /release 3\.23\.0 \(2{40}\) already contains 1{40}/);
   }
-  upload(repository);
-  assert.equal((await run(finishPublishing, repository, C1, DETAILS)).ok, false);
   assert.equal(publishingCommit(repository.release), C1);
 
   // The release commit itself, and anything newer, may still be published.
   await publish(repository, C2, 200);
   await publish(repository, C3, 300);
   assert.equal(isComplete(await state(repository), C3), true);
+});
+
+test('a release published after the Docker push does not stop the run finishing', async () => {
+  // The Docker job checked and pushed C1; release 3.23.0 was cut from C2
+  // before the last job ran, or before its failed job was re-run.
+  const repository = fakeRepository();
+  await publish(repository, C1, 50);
+  await run(beginPublishing, repository, C2);
+  assert.equal((await run(assertPublishing, repository, C2)).ok, true);
+  repository.latest = ['3.23.0', C3];
+  assert.equal((await run(assertPublishing, repository, C2, { dockerPushed: true })).ok, true);
+  upload(repository);
+  assert.equal((await run(finishPublishing, repository, C2, DETAILS)).ok, true);
+  assert.equal(isComplete(await state(repository), C2), true);
+
+  // The other checks still apply after the push.
+  await run(beginPublishing, repository, C3, { runId: 200 });
+  const stale = await run(assertPublishing, repository, C2, { dockerPushed: true });
+  assert.equal(stale.ok, false);
+  assert.match(stale.failures[0], /Run 200 is publishing 3{40}/);
 });
 
 test('the latest release is the highest plain version, not the newest or one marked by hand', async () => {
