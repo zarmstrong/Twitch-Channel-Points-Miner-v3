@@ -1,5 +1,44 @@
 # Changelog
 
+## [3.25.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.24.0...3.25.0) (2026-11-29)
+
+
+### Features
+
+* **history:** configure History and import analytics data from the Config tab ([#409](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/409)) ([f65bf8e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f65bf8e9f9b6abab06b7bcb7ef810c483eb3e325))
+* **history:** record claimed drops and per-game totals ([#412](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/412)) ([a2ec017](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a2ec0175ccfd89548482853687551146338efc99)), closes [#413](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/413)
+
+
+### Bug Fixes
+
+* **config:** edit config.py files that start with a UTF-8 BOM or use CR-only line breaks ([2d9bc9a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2d9bc9ac6ecd0b1cc8fdccfee5d261ca39f7ee09))
+* **config:** insert imports and CONFIG_VERSION where the config can use them ([#327](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/327)) ([#339](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/339)) ([d68e069](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d68e06974fafff183650fc998da3b7d58850959e))
+* **config:** keep config.py parseable when a comment contains U+2028 or a form feed ([#417](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/417)) ([2d9bc9a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2d9bc9ac6ecd0b1cc8fdccfee5d261ca39f7ee09)), closes [#410](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/410) [#411](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/411)
+* **config:** never restore a stale backup over a valid config.py when migration output is invalid ([d68e069](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d68e06974fafff183650fc998da3b7d58850959e))
+* **config:** refuse Config tab saves that ** unpacking would override ([#411](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/411)) ([2d9bc9a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2d9bc9ac6ecd0b1cc8fdccfee5d261ca39f7ee09))
+* **config:** replace notifier and LoggerSettings arguments passed positionally instead of repeating them as keywords ([2d9bc9a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2d9bc9ac6ecd0b1cc8fdccfee5d261ca39f7ee09))
+* **drops:** save each reward of an accepted claim to the Drops data on its own ([#432](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/432)) ([6a37634](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6a376344dc586ba4075bd71be112bc1fb9907b09))
+* **drops:** serialize replacing drops_by_category.json so Windows readers don't fail ([a2ec017](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a2ec0175ccfd89548482853687551146338efc99))
+* **drops:** stop drop claim workers on a requested restart ([#430](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/430)) ([f01bcc8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f01bcc8904ee94a388c09691deb2a2a7daf4776e))
+* **drops:** stop drop claim workers when the miner stops ([#424](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/424)) ([8bcacf3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/8bcacf365458b90a0e0bf6f0c1bb8f9a77602ac6)), closes [#418](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/418)
+* **history:** check the database version before every History write and never create a missing database from one ([4f50602](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4f5060279a7caa7e424273e414d77f5dd19a1f57))
+* **history:** don't rebuild a database written by a newer build ([#426](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/426)) ([48974f9](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/48974f97551fb34dd45f8eb8cd21bfeb4adaf79e)), closes [#415](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/415)
+* **login:** don't crash when Twitch has no account for the username ([#423](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/423)) ([284a0b2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/284a0b277129cbb969d5a8dfe3ea6ca5e251c107)), closes [#401](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/401)
+* **login:** stop the miner when a TV login or a saved login's account lookup fails instead of starting with no account id ([284a0b2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/284a0b277129cbb969d5a8dfe3ea6ca5e251c107))
+* **predictions:** report a bet placed by hand from what Twitch says was bet ([#407](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/407)) ([79c8f7f](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/79c8f7fda3a953147851212013968b33f2a9d735)), closes [#404](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/404)
+* **pubsub:** keep drop events for different drops that share a timestamp ([#421](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/421)) ([81fa374](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/81fa374b15be63f64252b28003b9370eb0647d70)), closes [#416](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/416)
+* **pubsub:** tell drop events apart by drop instance when there is no drop id ([#428](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/428)) ([c73dd7e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/c73dd7eececf5645c69ae2ce00b08931bf52b035))
+
+
+### Performance Improvements
+
+* **history:** read the database version once a minute while idle ([#433](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/433)) ([4f50602](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4f5060279a7caa7e424273e414d77f5dd19a1f57))
+
+
+### Documentation
+
+* **history:** describe the Python 3.11 caveat for a database a newer build upgraded ([4f50602](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4f5060279a7caa7e424273e414d77f5dd19a1f57))
+
 ## [3.24.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.23.0...3.24.0) (2026-11-28)
 
 
