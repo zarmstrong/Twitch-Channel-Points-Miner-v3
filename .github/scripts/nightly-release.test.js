@@ -537,9 +537,13 @@ test('a tag created by someone else in the meantime is not an error', async () =
   assert.deepEqual(await run(beginPublishing, repository, C2), { ok: true, failures: [] });
   assert.equal(repository.tag, C1);
   assert.equal(publishingCommit(repository.release), C2);
-  const broken = fakeRepository();
-  broken.github.rest.git.createRef = async () => { throw apiError(403); };
-  await assert.rejects(run(beginPublishing, broken, C2), /HTTP 403/);
+  for (const status of [403, 422]) {
+    // A 422 that leaves no tag is a rejected request, not a tag created first.
+    const broken = fakeRepository();
+    broken.github.rest.git.createRef = async () => { throw apiError(status); };
+    await assert.rejects(run(beginPublishing, broken, C2), new RegExp(`HTTP ${status}`));
+    assert.equal(broken.release, null);
+  }
 });
 
 test('a release turned back into a draft says how to publish again', async () => {

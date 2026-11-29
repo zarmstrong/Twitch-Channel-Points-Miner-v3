@@ -161,9 +161,10 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTag)
     }
   }
   // A run from before a release must not put nightly behind it. The release
-  // commit itself may be published: nothing newer exists then. A release
-  // published after the Docker job checked this isn't caught: the run
-  // finishes, and nightly stays on that build until something is merged
+  // commit itself may be published: nothing newer exists then. Releases are
+  // published by another workflow, outside this one's concurrency group,
+  // so one published after the Docker job checked this isn't caught: the
+  // run finishes, and nightly stays on that build until something is merged
   // after the release, as when a release follows a nightly build.
   if (releaseTag) {
     const released = await tagCommit(github, owner, repo, releaseTag);
@@ -194,8 +195,9 @@ async function createTag(github, owner, repo, sha) {
   try {
     await github.rest.git.createRef({ owner, repo, ref: `refs/tags/${NIGHTLY_TAG}`, sha });
   } catch (error) {
-    // 422 Reference already exists.
-    if (error.status !== 422) throw error;
+    // 422 is also how the API answers a request it rejects for another
+    // reason, so the tag must really be there now.
+    if (error.status !== 422 || !(await tagCommit(github, owner, repo, NIGHTLY_TAG))) throw error;
   }
 }
 
