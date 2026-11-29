@@ -308,8 +308,35 @@ def run_config(config, path, on_miner_ready=None):
     # miner stopped or is restarting, before the process exits or is replaced.
     miner.queue_listener.stop()
     if miner.twitch.restart_requested.is_set():
+        _stop_drop_claims_before_restart(miner)
         _stop_history_before_restart()
         restart_process()
+
+
+def _stop_drop_claims_before_restart(miner):
+    """Stop the drop claim threads, and wait for a claim Twitch is still
+    answering, before History's journal stops.
+
+    A requested restart skips the miner's worker shutdown, which does this
+    otherwise: a claim accepted after the journal stopped would be missing
+    from History, and ``os.execv`` would cut off one still being sent.
+    """
+
+    join_claims = getattr(miner.twitch, "join_drop_claim_workers", None)
+    if join_claims is None:
+        return
+    try:
+        still_running = join_claims(timeout=60)
+    except Exception:
+        logger.warning(
+            "Unable to stop the drop claim threads before restarting", exc_info=True
+        )
+        return
+    if still_running:
+        logger.warning(
+            "Drop claim threads did not stop before the restart: "
+            f"{', '.join(still_running)}"
+        )
 
 
 def _stop_history_before_restart():

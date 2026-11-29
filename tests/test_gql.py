@@ -569,6 +569,68 @@ def test_authentication_recovery_clears_cookie_and_requests_restart(tmp_path):
     assert twitch.running is False
 
 
+@pytest.mark.parametrize("cookie_cleared", [True, False])
+def test_an_authentication_restart_ends_a_drop_claim_retry_wait(
+    tmp_path, monkeypatch, cookie_cleared
+):
+    # Twitch rejected the token: the miner restarts (or, when the cached
+    # login can't be cleared, stops). A claim waiting to retry ends at once,
+    # as on Stop, instead of waiting out the interval.
+    import threading
+    from unittest.mock import MagicMock
+
+    twitch = Twitch("someone", "agent", gql_factory=MagicMock())
+    cookie = tmp_path / "cookies.json"
+    cookie.write_text("cached", encoding="utf-8")
+    twitch.cookies_file = str(cookie)
+    if not cookie_cleared:
+
+        def unlink(self, missing_ok=False):
+            raise OSError("read-only")
+
+        monkeypatch.setattr("pathlib.Path.unlink", unlink)
+    posts = []
+    waiting = threading.Event()
+
+    def post(url, json, headers):
+        posts.append(json["operationName"])
+        raise requests.exceptions.ConnectionError("down")
+
+    def claims_wait(seconds):
+        waiting.set()
+        return twitch.gql.claims_wait(seconds)
+
+    gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=3, attempt_interval_seconds=60),
+        post_request=post,
+    )
+    gql.claims_cancelled = twitch.gql.claims_cancelled
+    gql.claims_wait = claims_wait
+    raised = []
+
+    def claim():
+        try:
+            gql.claim_drop_rewards("instance-1")
+        except RetryError as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=claim, daemon=True)
+    thread.start()
+    assert waiting.wait(5)
+    thread.join(0.2)
+    assert thread.is_alive()
+
+    twitch._Twitch__request_authentication_restart()
+
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(raised) == 1
+    assert posts == ["DropsPage_ClaimDropRewards"]
+    assert twitch.restart_requested.is_set() is cookie_cleared
+    assert twitch.running is False
+
+
 def test_raw_batch_transport_preserves_variable_response_shapes():
     payload = [
         {"data": {"user": {"dropCampaign": {"id": "campaign-1"}}}},
