@@ -781,6 +781,73 @@ def test_the_drops_data_is_read_under_the_lock_the_miner_replaces_it_under(
     assert len(rows(store, "SELECT * FROM drops")) == 1
 
 
+def manual_backfill(store, folder, importer):
+    return AnalyticsBackfill(
+        store,
+        folder.root,
+        importer,
+        lambda: [],
+        monotonic=lambda: 0.0,
+        automatic=False,
+    )
+
+
+def test_with_the_automatic_import_off_the_drops_data_waits_for_a_request(
+    folder, importer, store
+):
+    folder.drops_data([captured(T0)])
+    backfill = manual_backfill(store, folder, importer)
+    backfill.poll()
+    assert rows(store, "SELECT * FROM drops") == []
+    # No streamer is left, but the Drops data is: the button stays.
+    assert backfill.status()["complete"] is False
+
+    backfill.request()
+    backfill.poll()
+    assert len(rows(store, "SELECT * FROM drops")) == 1
+    status = backfill.status()
+    assert status["complete"] is True
+    assert status["requested"] is False
+
+
+def test_a_request_is_kept_until_the_drops_data_can_be_read(
+    folder, importer, store, monkeypatch
+):
+    from TwitchChannelPointsMiner.history import backfill as backfill_module
+
+    folder.drops_data([captured(T0)])
+    real_open = open
+    failing = {"on": True}
+
+    def flaky_open(path, *args, **kwargs):
+        if failing["on"] and str(path).endswith("drops_by_category.json"):
+            raise PermissionError("busy")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(backfill_module, "open", flaky_open, raising=False)
+    backfill = manual_backfill(store, folder, importer)
+    backfill.request()
+    backfill.poll()
+    assert backfill.read_failed is True
+    status = backfill.status()
+    assert status["requested"] is True
+    assert status["complete"] is False
+
+    failing["on"] = False
+    backfill.poll()
+    assert backfill.read_failed is False
+    assert len(rows(store, "SELECT * FROM drops")) == 1
+    assert backfill.status()["requested"] is False
+
+
+def test_with_no_drops_data_the_import_is_complete_without_a_request(
+    folder, importer, store
+):
+    backfill = manual_backfill(store, folder, importer)
+    backfill.poll()
+    assert backfill.status()["complete"] is True
+
+
 def test_a_delete_removes_the_streamers_drops_and_game_totals(folder, importer, store):
     folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
     folder.add("watch", at=T0 + 20, streamer="alice", broadcast_id="b1", seconds=20)

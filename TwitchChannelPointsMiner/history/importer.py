@@ -139,6 +139,9 @@ class JournalImporter(object):
         self.batch_size = max(1, int(batch_size))
         self.stall_seconds = stall_seconds
         self._stall = None
+        # The last poll stopped at a file (or the folder) it couldn't read.
+        self._read_error = False
+        self._list_error_logged = False
         self._last_ack = None
         self._bad_line_logged = False
         # Delete cutoffs from DELETES_FILE (loaded when first needed): all
@@ -304,8 +307,18 @@ class JournalImporter(object):
     def poll(self):
         """Import everything complete; returns the number of lines read."""
 
+        self._read_error = False
         self.apply_saved_deletes()
-        names = list_segments(self.folder)
+        try:
+            names = list_segments(self.folder, strict=True)
+        except OSError as error:
+            # Not an empty journal: the files there can't be found now.
+            self._read_error = True
+            if not self._list_error_logged:
+                self._list_error_logged = True
+                logger.warning("Unable to list the History journal: %s", error)
+            return 0
+        self._list_error_logged = False
         if not names:
             return 0
         with self.store._read_connection() as connection:
@@ -387,7 +400,15 @@ class JournalImporter(object):
             position = newline + 1
         return lines, offset + position
 
+    @property
+    def stalled(self):
+        """True when the last poll stopped at a journal file, or the
+        journal folder, it couldn't read."""
+
+        return self._read_error
+
     def _read_failed(self, name, is_newest, names, error):
+        self._read_error = True
         now = self.monotonic()
         if self._stall is None or self._stall[0] != name:
             self._stall = (name, now)

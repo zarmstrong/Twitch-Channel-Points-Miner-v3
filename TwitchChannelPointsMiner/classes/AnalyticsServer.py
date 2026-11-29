@@ -675,6 +675,7 @@ def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         "dark-theme.css",
         "history.js",
         "history.css",
+        "history_settings.js",
     )
     asset_version = max(
         os.path.getmtime(os.path.join(assets_folder, filename))

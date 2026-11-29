@@ -17,6 +17,11 @@ the database:
   read again.  A rebuilt database starts over against its own boundary.
 - Work is done in small steps from the History thread, so a large
   analytics folder never holds up startup, the journal import or a delete.
+- With ``history_import_analytics`` off it runs only when the dashboard asks
+  (``request()``).  The request covers the streamers listed while it is
+  saved in ``meta``: a restart finishes it, and it is cleared once they are
+  all done.  A streamer listed only later (added, or not loaded at a start)
+  waits for the next request, which resumes from its saved progress.
 
 The claimed drops in the dashboard's Drops data (``drops_by_category.json``)
 are imported once too.  That file keeps one entry per drop and category, and
@@ -27,7 +32,9 @@ of the same drop (or recorded one as deleted), and the importer removes an
 imported entry when the journal's claim of it arrives later.  An entry is "captured"
 once the drop's minutes are complete, before its claim is accepted: one whose
 claim never went through (an unlinked game account, say) is counted too, as
-it is in the Drops tab.
+it is in the Drops tab.  It runs when the streamers' import does (on its own,
+or on a request), and a request isn't cleared, nor the import complete, until
+it is done.
 """
 
 import json
@@ -43,6 +50,7 @@ from TwitchChannelPointsMiner.history.importer import (
     _number,
     _text,
 )
+from TwitchChannelPointsMiner.history.journal import read_delete_cutoffs
 from TwitchChannelPointsMiner.history.store import (
     _float_or_none,
     clean_streamer,
@@ -59,6 +67,7 @@ STEP_SECONDS = 1.0
 META_JOURNAL_FIRST_AT = "journal_first_at"
 META_BOUNDARY = "backfill_boundary"
 META_IMPORTED = "backfill_imported"
+META_REQUESTED = "backfill_requested"
 META_STATE_PREFIX = "backfill:"
 # The Drops data's import: {"done": bool, "skipped": reason, "added": n}.
 META_DROPS = "backfill_drops"
@@ -96,7 +105,12 @@ def drops_file_lock():
 
 
 class _Retry(Exception):
-    """A file that cannot be read now; try again on a later poll."""
+    """A file that cannot be read now; try again on a later poll.
+    ``io_error`` is False when only the miner's lock on it was busy."""
+
+    def __init__(self, io_error=False):
+        super().__init__()
+        self.io_error = io_error
 
 
 class AnalyticsBackfill(object):
@@ -110,9 +124,11 @@ class AnalyticsBackfill(object):
         batch_size=BACKFILL_BATCH,
         step_seconds=STEP_SECONDS,
         file_mutex=None,
+        automatic=True,
     ):
         """``streamers`` returns the usernames History records, or None
-        while the miner has not listed them yet."""
+        while the miner has not listed them yet.  With ``automatic`` off,
+        nothing is imported until ``request()``."""
 
         self.store = store
         self.analytics_path = analytics_path
@@ -130,6 +146,21 @@ class AnalyticsBackfill(object):
         self._snapshots = {}
         self._snapshot_boundary = None
         self._logged = set()
+        self.automatic = automatic is True
+        # A request seen in this process and not finished yet.  A database
+        # rebuilt after corruption starts with an empty meta table: the
+        # next poll saves the request in it again.
+        self._active_request = False
+        # Set by the recorder: True while its last poll could not run this
+        # import (the journal import or this one failed), so the dashboard
+        # shows that instead of progress that never moves.
+        self.failing = False
+        # The last poll's outcome, for the recorder: a file or the folder
+        # could not be read (not a busy lock), or there was no journal
+        # record to start from.
+        self.read_failed = False
+        self.blocked_by_journal = False
+        self._folder_error_logged = False
 
     # -- state ---------------------------------------------------------------
     @staticmethod
@@ -185,6 +216,22 @@ class AnalyticsBackfill(object):
             )
         }
 
+    def _boundary_known(self, connection):
+        """Whether ``_boundary()`` would return a boundary now, without
+        saving one."""
+
+        if self._meta_time(connection, META_BOUNDARY) is not None:
+            return True
+        if (
+            connection.execute("SELECT 1 FROM journal_cursor WHERE id = 1").fetchone()
+            is None
+        ):
+            return False
+        return (
+            self._meta_time(connection, META_JOURNAL_FIRST_AT) is not None
+            or earliest_held(connection) is not None
+        )
+
     def _boundary(self):
         """The saved boundary, saving it first when the import starts; None
         while History holds no journal record."""
@@ -226,26 +273,103 @@ class AnalyticsBackfill(object):
             return None
         return sorted({clean_streamer(name) for name in names} - {""})
 
+    def request(self):
+        """Import now, even with the automatic import off; the recorder
+        calls this under its lock.  With the automatic import on, the
+        import runs anyway, so nothing is saved."""
+
+        if self.automatic:
+            self._requested()
+            return
+        with self.store.transaction() as connection:
+            self._set_meta(connection, META_REQUESTED, "1")
+        self._active_request = True
+
+    def _clear_request(self):
+        with self.store.transaction() as connection:
+            connection.execute("DELETE FROM meta WHERE key = ?", (META_REQUESTED,))
+        self._active_request = False
+
+    def drop_obsolete_request(self):
+        """With the automatic import on, clear a request saved while it was
+        off; the recorder calls this on every poll, even when the journal
+        import fails, so the request can't outlive a switch back."""
+
+        if self.automatic:
+            self._requested()
+
+    def _requested(self):
+        """Whether an import was requested and isn't finished; saves a
+        request this process knows of when the database lost it.  With the
+        automatic import on, a saved request is cleared: it must not
+        outlive a switch to the manual import."""
+
+        with self.store._read_connection() as connection:
+            saved = self._meta(connection, META_REQUESTED) == "1"
+        if self.automatic:
+            if saved or self._active_request:
+                self._clear_request()
+            return False
+        if saved:
+            self._active_request = True
+        elif self._active_request:
+            with self.store.transaction() as connection:
+                self._set_meta(connection, META_REQUESTED, "1")
+        return self._active_request
+
     def status(self):
-        """For /history/health."""
+        """For /history/health and /history/import."""
 
         with self.store._read_connection() as connection:
             boundary = self._meta_time(connection, META_BOUNDARY)
+            boundary_known = self._boundary_known(connection)
             states = self._states(connection)
             imported = self._meta(connection, META_IMPORTED) == "1"
             drops = self._drops_state(connection)
+            requested = not self.automatic and (
+                self._meta(connection, META_REQUESTED) == "1" or self._active_request
+            )
+            deleted = {
+                row["streamer"]
+                for row in connection.execute("SELECT streamer FROM deleted_streamers")
+            }
         eligible = self._eligible()
+        waiting = None
+        if eligible is not None:
+            pending = [
+                name for name in eligible if not states.get(name, {}).get("done")
+            ]
+            if pending:
+                # A deleted streamer is never imported, so it isn't waiting.
+                # Read here, not from the importer's cache, which the History
+                # thread updates.
+                try:
+                    deleted.update(
+                        read_delete_cutoffs(getattr(self.importer, "folder", None))
+                    )
+                except (OSError, TypeError):
+                    logger.debug(
+                        "Unable to read the History delete cutoffs", exc_info=True
+                    )
+            waiting = sum(1 for name in pending if name not in deleted)
         return {
             "drops": drops,
             "boundary": boundary,
             "imported": imported,
             "streamers_done": sum(1 for state in states.values() if state["done"]),
             # None until the miner has listed its streamers.
-            "streamers_waiting": (
-                None
-                if eligible is None
-                else sum(1 for name in eligible if not states.get(name, {}).get("done"))
-            ),
+            "streamers_waiting": waiting,
+            "automatic": self.automatic,
+            "requested": requested,
+            # The import starts from History's first journal record: until
+            # there is one, nothing can be imported.
+            "waiting_for_journal": not boundary_known,
+            "failing": self.failing is True,
+            # Every streamer History records has been imported (or had
+            # nothing to import), and so has the Drops data; False while
+            # that is unknown.
+            "complete": waiting == 0
+            and (drops["done"] or not self._drops_file_exists()),
         }
 
     # -- importing -------------------------------------------------------------
@@ -254,13 +378,25 @@ class AnalyticsBackfill(object):
         finished the import for the streamers it knows of and rows were
         imported (retention should then run)."""
 
+        self.read_failed = False
+        self.blocked_by_journal = False
+        requested = self._requested()
+        if not (self.automatic or requested):
+            return False
         # Drops are the account's: no streamer list or boundary needed.
         self._import_drops()
         names = self._eligible()
+        if names is None:
+            return False
         if not names:
+            if requested:
+                with self.store._read_connection() as connection:
+                    states = self._states(connection)
+                self._clear_request_if_done(states)
             return False
         boundary = self._boundary()
         if boundary is None:
+            self.blocked_by_journal = True
             return False
         # The analytics data keeps whole seconds: an entry in the boundary's
         # own second may come after the journal's first record.
@@ -270,13 +406,16 @@ class AnalyticsBackfill(object):
             imported = self._meta(connection, META_IMPORTED) == "1"
         pending = [name for name in names if not states.get(name, {}).get("done")]
         if not pending:
+            if requested:
+                self._clear_request_if_done(states)
             return False
         # Raises when the cutoffs cannot be read: importing without them
         # could bring a deleted streamer back.
         file_deletes = self.importer._load_deletes()
         try:
             files = self._files()
-        except _Retry:
+        except _Retry as retry:
+            self.read_failed = retry.io_error
             return False
         if boundary != self._snapshot_boundary:
             # A rebuilt database with a later boundary: a file read earlier
@@ -297,14 +436,33 @@ class AnalyticsBackfill(object):
                         name, state, cutoff, file_deletes, files, payloads, deadline
                     )
                     added += rows
-            except _Retry:
-                pass
+            except _Retry as retry:
+                if retry.io_error:
+                    self.read_failed = True
             states[name] = state
             if state["done"]:
                 payloads.pop(name, None)
+        finished = all(states[name]["done"] for name in pending)
+        if finished and requested:
+            self._clear_request_if_done(states)
         # The poll that finishes runs retention, even if its own steps added
         # nothing (the rows came in earlier polls).
-        return (imported or added > 0) and all(states[name]["done"] for name in pending)
+        return (imported or added > 0) and finished
+
+    def _clear_request_if_done(self, states):
+        """Clear the request unless a streamer loaded since this poll listed
+        them is still to do: the next poll imports it."""
+
+        names = self._eligible()
+        if names is not None and any(
+            not states.get(name, {}).get("done") for name in names
+        ):
+            return
+        with self.store._read_connection() as connection:
+            if not self._drops_state(connection)["done"]:
+                # Not read yet (the file couldn't be): the next poll does.
+                return
+        self._clear_request()
 
     def _files(self):
         """``streamer -> file name`` of the analytics JSON files."""
@@ -312,7 +470,15 @@ class AnalyticsBackfill(object):
         try:
             names = os.listdir(self.analytics_path)
         except OSError as error:
-            raise _Retry() from error
+            # Logged once until it can be listed again, like a file.
+            if not self._folder_error_logged:
+                self._folder_error_logged = True
+                logger.warning(
+                    "Unable to list the analytics folder for History; retrying: %s",
+                    error,
+                )
+            raise _Retry(io_error=True) from error
+        self._folder_error_logged = False
         files = {}
         for name in sorted(names):
             if not name.endswith(".json"):
@@ -350,7 +516,7 @@ class AnalyticsBackfill(object):
                 logger.warning(
                     "Unable to read %s for History; retrying: %s", filename, error
                 )
-            raise _Retry() from error
+            raise _Retry(io_error=True) from error
 
     def _read_bytes(self, path, deadline):
         """The file's bytes, read under the miner's lock for it: the miner
@@ -549,6 +715,15 @@ class AnalyticsBackfill(object):
             "added": max(0, _int(state.get("added")) or 0),
         }
 
+    def _drops_file_exists(self):
+        """Whether there may be Drops data to import: True unless the file is
+        known to be missing."""
+
+        try:
+            return os.path.lexists(os.path.join(self.analytics_path, DROPS_FILE))
+        except (OSError, TypeError, ValueError):
+            return True
+
     def _save_drops_state(self, connection, done, skipped=None, added=0):
         self._set_meta(
             connection,
@@ -586,6 +761,7 @@ class AnalyticsBackfill(object):
                 )
             payload = False
         except OSError as error:
+            self.read_failed = True
             if DROPS_FILE not in self._logged:
                 self._logged.add(DROPS_FILE)
                 logger.warning(
