@@ -70,9 +70,11 @@ class HistoryRecorder(threading.Thread):
         # Serializes imports with deletes.
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
+        # Set to poll before the interval is up (an import was requested).
+        self._wake = threading.Event()
         self._last_retention = None
         self._last_warning = {}
-        # The analytics JSON import (see backfill.py), when enabled.
+        # The analytics JSON import (see backfill.py), if any.
         self.backfill = None
 
     # -- thread ----------------------------------------------------------------
@@ -83,12 +85,14 @@ class HistoryRecorder(threading.Thread):
             self._stop_event.wait(_RETRY_SECONDS)
         while not self._stop_event.is_set():
             self.poll_once()
-            self._stop_event.wait(self.interval)
+            self._wake.wait(self.interval)
+            self._wake.clear()
         # The miner wrote run_end before stopping History: take it in.
         self.poll_once()
 
     def stop(self):
         self._stop_event.set()
+        self._wake.set()
 
     def _warn(self, message):
         """Log the current exception; a repeat within the interval logs one
@@ -134,9 +138,12 @@ class HistoryRecorder(threading.Thread):
             if not self.store.ready and not self._initialize():
                 return False
             self._sync_active_run()
+            self._drop_obsolete_request()
             try:
                 self.importer.poll()
             except Exception as error:
+                # The analytics import waits for the journal import.
+                self._set_import_failing(True)
                 try:
                     if self.store.recover_if_corrupt(error):
                         return False
@@ -147,11 +154,28 @@ class HistoryRecorder(threading.Thread):
                     return False
                 self._warn("Unable to import the History journal; retrying")
                 return False
-            self._import_analytics()
+            self._import_analytics(getattr(self.importer, "stalled", False) is True)
             self._maybe_apply_retention()
             return True
 
-    def _import_analytics(self):
+    def _drop_obsolete_request(self):
+        if self.backfill is None:
+            return
+        try:
+            self.backfill.drop_obsolete_request()
+        except Exception:
+            # The analytics import's own poll clears it too.
+            self._warn("Unable to clear the analytics import request; retrying")
+
+    def _set_import_failing(self, failing):
+        if self.backfill is not None:
+            self.backfill.failing = failing
+
+    def _import_analytics(self, journal_stalled=False):
+        """``journal_stalled``: the journal import stopped at a file it
+        can't read.  That holds up this import only while there is no
+        journal record to start from."""
+
         if self.backfill is None:
             return
         try:
@@ -159,7 +183,12 @@ class HistoryRecorder(threading.Thread):
                 # Imported rows older than the retention window are pruned
                 # now rather than after a day.
                 self._last_retention = None
+            self._set_import_failing(
+                self.backfill.read_failed is True
+                or (journal_stalled and self.backfill.blocked_by_journal is True)
+            )
         except Exception as error:
+            self._set_import_failing(True)
             try:
                 if self.store.recover_if_corrupt(error):
                     return
@@ -168,6 +197,31 @@ class HistoryRecorder(threading.Thread):
                 self._warn("Unable to rebuild the History database; retrying")
                 return
             self._warn("Unable to import the analytics data into History; retrying")
+
+    def request_import(self):
+        """Import the analytics data now (the dashboard's button); returns
+        the import's status."""
+
+        if self.backfill is None:
+            raise HistoryUnavailableError("History cannot import analytics data")
+        with self._lock:
+            # Checked under the lock the last poll takes after stop(): a
+            # request saved here is seen by that poll at the latest.
+            if not self.accepts_imports():
+                raise HistoryUnavailableError("History is not running")
+            if not self.store.ready and not self._initialize():
+                raise HistoryUnavailableError("History is still starting")
+            self.backfill.request()
+        self._wake.set()
+        return self.backfill.status()
+
+    def accepts_imports(self):
+        """False once History is stopping or stopped: nothing would import
+        a request until the next start."""
+
+        if self._stop_event.is_set():
+            return False
+        return self.ident is None or self.is_alive()
 
     def drain(self):
         """One last import (the miner stopped)."""
@@ -276,9 +330,9 @@ def build_recorder(
     import_analytics=False,
     streamers=None,
 ):
-    """The account's recorder; with ``import_analytics``, it also imports
-    the analytics JSON of the streamers ``streamers()`` lists (see
-    ``backfill.py``)."""
+    """The account's recorder.  It imports the analytics JSON of the
+    streamers ``streamers()`` lists (see ``backfill.py``): by itself with
+    ``import_analytics``, otherwise when the dashboard asks."""
 
     store = HistoryStore(os.path.join(analytics_path, "history.sqlite3"))
     recorder = HistoryRecorder(
@@ -286,13 +340,13 @@ def build_recorder(
         os.path.join(analytics_path, "history"),
         retention_days=retention_days,
     )
-    if import_analytics:
-        recorder.backfill = AnalyticsBackfill(
-            store,
-            analytics_path,
-            recorder.importer,
-            streamers,
-            monotonic=recorder.monotonic,
-            file_mutex=analytics_file_mutex(),
-        )
+    recorder.backfill = AnalyticsBackfill(
+        store,
+        analytics_path,
+        recorder.importer,
+        streamers,
+        monotonic=recorder.monotonic,
+        file_mutex=analytics_file_mutex(),
+        automatic=import_analytics is True,
+    )
     return recorder
