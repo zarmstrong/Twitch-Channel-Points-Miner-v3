@@ -11006,7 +11006,8 @@ class Twitch(object):
             # Stored as before, whatever errors came with the answer.
             return campaign, {}
         if any(
-            self.__reward_groups_error(error) for error in response.get("errors") or []
+            self.__reward_groups_error(error, details)
+            for error in response.get("errors") or []
         ):
             # A field that failed comes back null: a group missing, or its
             # criteria, is no answer about what watching can earn.
@@ -11014,11 +11015,13 @@ class Twitch(object):
         return None, unwatchable_reward_groups(details)
 
     @staticmethod
-    def __reward_groups_error(error) -> bool:
-        """Whether an error of a RewardCampaignDetails answer can have left
-        out part of what converting the campaign reads (its ID, dates and
-        each reward group's ID, lane and criteria): one that names no field,
-        or names the campaign itself or one of those, rather than another
+    def __reward_groups_error(error, details) -> bool:
+        """Whether an error of a RewardCampaignDetails answer (whose
+        dropsCampaign is details) can have left out part of what converting
+        the campaign reads (its ID, dates and each reward group's ID, lane
+        and criteria): one that names no field, or names the campaign itself
+        or one of those, or a field of a group that came back null (a field
+        that cannot be null takes the group with it), rather than another
         field (its game, or a reward's image, say)."""
         path = error.get("path") if isinstance(error, dict) else None
         if not isinstance(path, list) or len(path) < 2:
@@ -11027,9 +11030,21 @@ class Twitch(object):
             return True
         if path[1] != "rewardGroups":
             return path[1] in ("id", "startAt", "endAt")
+        if len(path) < 4:
+            return True
+        groups = details.get("rewardGroups")
+        index = path[2]
+        if (
+            not isinstance(groups, list)
+            or not isinstance(index, int)
+            or isinstance(index, bool)
+            or not 0 <= index < len(groups)
+            or not isinstance(groups[index], dict)
+        ):
+            return True
         # Within a group, what says whether watching can earn it; a reward's
         # own fields (its image, say) do not.
-        return len(path) < 4 or path[3] in ("id", "lane", "progressCriteria")
+        return path[3] in ("id", "lane", "progressCriteria")
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
@@ -11083,6 +11098,10 @@ class Twitch(object):
             failed_at is not None
             and (time.time() - failed_at) < WATCH_REWARD_LOOKUP_RETRY_SECONDS
         ):
+            if listing_order is None:
+                listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+            with _watch_reward_lock(self):
+                self.__note_watch_time_listing(campaign_id, listing_order)
             return None, None
         request_order = next(_WATCH_REWARD_REQUEST_ORDER)
         if listing_order is None:
@@ -11120,20 +11139,13 @@ class Twitch(object):
                             current.get("listing", current["order"]),
                         )
                     unwatchable_by_id[campaign_id] = said
-                elif (
-                    known is None
-                    and current is not None
-                    and current.get("asks_for_no_watch_time") is not True
-                ):
-                    if listing_order >= (current.get("floor") or 0):
-                        # A listing requested after any that said it asks
-                        # for no watch time says it does: one requested
-                        # before this listing leaves what is known be.
-                        current = unwatchable_by_id[campaign_id] = {
-                            **current,
-                            "asked": max(current.get("asked") or 0, listing_order),
-                        }
-                    if unwatchable is None:
+                elif known is None:
+                    current = self.__note_watch_time_listing(campaign_id, listing_order)
+                    if (
+                        unwatchable is None
+                        and current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
                         said = current
             if known is not None:
                 return known, None
@@ -11159,6 +11171,27 @@ class Twitch(object):
             return None, said
         failures.pop(campaign_id, None)
         return self.__remember_watch_reward_campaign(campaign), None
+
+    def __note_watch_time_listing(self, campaign_id, listing_order):
+        """A listing requested as listing_order says the campaign asks for
+        watch time, and what the reward-group lookup said of it stands: a
+        listing requested before this one that says it asks for none leaves
+        it be (see __forget_watch_reward_lookup). Called with
+        watch_reward_lock held; returns the campaign's entry."""
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
+        current = unwatchable_by_id.get(campaign_id)
+        if (
+            current is not None
+            and current.get("asks_for_no_watch_time") is not True
+            and listing_order >= (current.get("floor") or 0)
+        ):
+            current = unwatchable_by_id[campaign_id] = {
+                **current,
+                "asked": max(current.get("asked") or 0, listing_order),
+            }
+        return current
 
     @staticmethod
     def __watch_reward_lookup_replaces(

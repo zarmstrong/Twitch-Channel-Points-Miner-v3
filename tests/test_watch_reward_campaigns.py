@@ -1447,6 +1447,66 @@ def test_error_elsewhere_in_the_answer_does_not_hide_the_groups(
     assert [entry["skip_reason"] for entry in entries] == [expected]
 
 
+def test_error_that_took_its_group_with_it_leaves_the_groups_unknown(monkeypatch):
+    # A group's field that cannot be null failed, and Twitch nulled the
+    # group in its place.
+    twitch, _, _ = evaluation_twitch()
+    structure = reward_campaign(lane_group())
+    structure["rewardGroups"] = [None]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": structure},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 0, "name"],
+            }
+        ],
+    }
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_watch_time_listing_during_the_lookup_cooldown_outranks_an_older_one(
+    monkeypatch,
+):
+    # A lookup found every group on a lane. Evaluation A requests a listing
+    # that says the quest asks for no watch time; before it answers,
+    # evaluation B reads a newer one that says it asks for watch time, while
+    # the lookup waits out its retry delay.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+
+    def dashboard(self):
+        _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+        assert [entry["skip_reason"] for entry in entries] == [
+            "reward_campaign_not_watchable"
+        ]
+        return [listing(unlockRequirements=SUB_ONLY)]
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__awarded_benefits", lambda self, inventory: (set(), set())
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status="OPEN": dashboard(self),
+    )
+    twitch._Twitch__active_drop_category_slugs_from_campaigns({}, {"example-game"})
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)]
+    )
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+
+
 def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
     monkeypatch,
 ):
