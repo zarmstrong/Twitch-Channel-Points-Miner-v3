@@ -107,6 +107,10 @@ test('release PR and new release bodies are relinked, unchanged bodies are left 
   }
   // Each number is looked up once across the release PR and the release.
   assert.deepEqual(github.lookups.sort(), [176, 196, 197]);
+  // A retry would resend this body over any edit made after it was read.
+  for (const [kind, input] of github.calls) {
+    assert.deepEqual(input.request, { retries: 0 }, kind);
+  }
 });
 
 test('the freshly read body is written so concurrent entries are kept', async () => {
