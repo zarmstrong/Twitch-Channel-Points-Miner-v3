@@ -1121,20 +1121,35 @@ def reads_text(path, text):
         return False
 
 
-def drop_current_version_backup(path, text):
-    """Remove config.py.v<CONFIG_VERSION>.bak when it holds exactly text.
+def update_current_version_backup(path, old_text, new_text):
+    """Replace the text of config.py.v<CONFIG_VERSION>.bak with new_text (the
+    miner password removed) when it holds exactly old_text.
 
     Removing the miner password from a config already at CONFIG_VERSION keeps
-    the result under that name. Once config.py is changed some other way, the
-    next schema upgrade, which keeps config.py under the same name, would
-    refuse to replace a backup that differs. Call this only when text is kept
-    elsewhere too. Returns whether it was removed."""
+    the result under that name. Once config.py changes from that text to
+    new_text some other way, the next schema upgrade, which keeps config.py
+    under the same name, would refuse a backup that differs. Bringing it up to
+    date keeps it for recovering a config.py that no longer parses. Call this
+    only when old_text is kept elsewhere too. Returns whether it was updated.
+    """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
-    if backup.is_symlink() or not reads_text(backup, text):
+    if backup.is_symlink() or not reads_text(backup, old_text):
         return False
+    data = _without_miner_password(new_text, path.name).replace("\n", os.linesep)
+    temporary = None
     try:
-        backup.unlink()
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{backup.name}.", suffix=".updating", dir=backup.parent
+        )
+        temporary = Path(temporary_name)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data.encode("utf-8"))
+        shutil.copystat(backup, temporary)
+        os.replace(temporary, backup)
     except OSError:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
         return False
     return True
 

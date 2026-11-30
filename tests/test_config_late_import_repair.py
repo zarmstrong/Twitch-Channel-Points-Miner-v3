@@ -769,26 +769,66 @@ def test_load_config_doesnt_repair_a_name_a_wildcard_import_may_bind(
     assert not _backup(tmp_path).exists()
 
 
+_WITH_PASSWORD = EARLIER_LATE_IMPORT_OUTPUT.replace(
+    '"username": "alice"', '"username": "alice", "password": "secret"'
+)
+
+
 def test_a_repaired_config_without_its_password_takes_the_next_schema_upgrade(
     tmp_path, monkeypatch
 ):
     # Removing the password at this version keeps config.py.v<N>.bak. After
     # the repair it no longer matched config.py, so the upgrade refused it.
-    with_password = EARLIER_LATE_IMPORT_OUTPUT.replace(
-        '"username": "alice"', '"username": "alice", "password": "secret"'
-    )
-    config = _config(tmp_path, with_password)
+    config = _config(tmp_path, _WITH_PASSWORD)
     _load_config(config)
     repaired = config.read_text(encoding="utf-8")
     upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
-    assert not upgrade_backup.exists()
+    assert upgrade_backup.read_text(encoding="utf-8") == repaired
     # The text the repair replaced, without the password, is kept once.
-    assert "secret" not in _backup(tmp_path).read_text(encoding="utf-8")
+    replaced = _backup(tmp_path).read_text(encoding="utf-8")
+    assert "secret" not in replaced
+    assert repaired != replaced and repaired.endswith(replaced)
     monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
 
     assert config_migration.migrate_config(config) is True
 
     assert upgrade_backup.read_text(encoding="utf-8") == repaired
+
+
+def test_a_repaired_config_without_its_password_can_be_recovered(tmp_path):
+    config = _config(tmp_path, _WITH_PASSWORD)
+    _load_config(config)
+    repaired = config.read_text(encoding="utf-8")
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+
+
+@pytest.mark.parametrize("kind", ["other-text", "symlink"])
+def test_the_repair_keeps_a_current_version_backup_it_didnt_replace(tmp_path, kind):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    other = EARLIER_LATE_IMPORT_OUTPUT.replace("alice", "bob")
+    if kind == "symlink":
+        target = tmp_path / "elsewhere.py"
+        target.write_text(EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8")
+        try:
+            backup.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks aren't available")
+    else:
+        backup.write_text(other, encoding="utf-8")
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8").startswith("import logging\n")
+    if kind == "symlink":
+        assert backup.is_symlink()
+        assert target.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+    else:
+        assert backup.read_text(encoding="utf-8") == other
 
 
 def test_load_config_reports_a_config_removed_while_a_save_fails(tmp_path, monkeypatch):
