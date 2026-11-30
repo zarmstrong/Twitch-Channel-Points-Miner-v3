@@ -60,7 +60,8 @@ def test_dashboard_page_probes_a_static_file_that_exists(monkeypatch):
 
 # Runs waitForMinerRestart() from script.js with a fake clock, setTimeout and
 # $.ajax. Each scripted poll answer is an instance id, null (no header),
-# "down" (no answer) or {"status": ..., "instance": ...} (an error response).
+# "down" (connection refused), "timeout", or {"status": ..., "instance": ...,
+# "textStatus": ...} (an error response).
 HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let now = 0;
@@ -79,13 +80,16 @@ global.$ = {
       fail(fn) { handlers.fail = fn; return request; },
     };
     timers.push({ at: now, fn: () => {
-      if (answer === "down") return handlers.fail({ status: 0 });
+      // jQuery calls fail(xhr, textStatus); a refused connection or a
+      // timeout has status 0 and no readable headers.
+      if (answer === "down") return handlers.fail({ status: 0 }, "error");
+      if (answer === "timeout") return handlers.fail({ status: 0 }, "timeout");
       if (answer !== null && typeof answer === "object") {
         return handlers.fail({
           status: answer.status,
           getResponseHeader: (name) =>
             name === "X-Miner-Instance" ? answer.instance : null,
-        });
+        }, answer.textStatus || "error");
       }
       handlers.done("", "success", {
         getResponseHeader: (name) =>
@@ -207,7 +211,7 @@ def test_without_the_header_an_error_from_a_running_server_is_not_a_restart(stat
 
 
 @needs_node
-@pytest.mark.parametrize("status", [502, 503, 504])
+@pytest.mark.parametrize("status", [502, 503, 504, 520, 521, 522, 523, 524])
 def test_without_the_header_a_proxy_reporting_the_upstream_gone_is_a_restart(status):
     outcome = _wait_for_restart("old", [None, {"status": status}, None])
 
@@ -216,11 +220,32 @@ def test_without_the_header_a_proxy_reporting_the_upstream_gone_is_a_restart(sta
 
 
 @needs_node
-def test_without_the_header_a_timeout_or_refused_connection_is_a_restart():
-    outcome = _wait_for_restart("old", [None, {"status": 0}, None])
+def test_without_the_header_a_refused_connection_is_a_restart():
+    outcome = _wait_for_restart("old", [None, "down", None])
 
     assert outcome["result"] == "back"
     assert outcome["polls"] == 3
+
+
+@needs_node
+@pytest.mark.parametrize("text_status", ["timeout", "abort"])
+def test_without_the_header_a_timed_out_or_aborted_probe_is_not_a_restart(
+    text_status,
+):
+    # A slow old process can time a probe out and then answer again.
+    outcome = _wait_for_restart(
+        "old", [None, {"status": 0, "textStatus": text_status}], rest=None
+    )
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+def test_a_timeout_while_the_server_restarts_does_not_hide_the_new_process():
+    outcome = _wait_for_restart("old", ["old", "timeout", "down", "new"])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 4
 
 
 @needs_node

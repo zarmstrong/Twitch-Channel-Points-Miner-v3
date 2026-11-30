@@ -1670,19 +1670,27 @@ var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 // safer than reloading while the old process is still running. Only a probe
 // that shows the server gone counts as it going away (see probeSawServerDown).
 // Whether a failed probe shows the miner gone, rather than an error from a
-// server that is still up: no answer at all (connection refused or reset, a
-// timeout), or a proxy saying its upstream is unavailable (502, 503, 504).
-// An answer that carries X-Miner-Instance came from a miner process, so it
-// is never one of these, whatever its status. Any other error (a 404 or 500,
-// a proxy's 401) leaves the old process possibly still running, and taking it
-// as the restart would reload the page before the restart lands.
-function probeSawServerDown(xhr) {
+// server that is still up or a probe that proves nothing either way. It is
+// gone when the connection failed outright (refused or reset: jQuery reports
+// status 0 with "error"), or when a proxy says it couldn't reach its upstream
+// (502, 503, 504, or Cloudflare's 520 to 524). A timeout or an aborted probe
+// doesn't count: the old process may just be slow while it shuts down. An
+// answer that carries X-Miner-Instance came from a miner process, so it never
+// counts, whatever its status. Any other error (a 404 or 500, a proxy's 401)
+// leaves the old process possibly still running, and taking it as the
+// restart would reload the page before the restart lands.
+var PROXY_UPSTREAM_DOWN_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524];
+
+function probeSawServerDown(xhr, textStatus) {
     if (xhr && typeof xhr.getResponseHeader === 'function'
         && xhr.getResponseHeader('X-Miner-Instance')) {
         return false;
     }
     var status = xhr ? xhr.status : 0;
-    return !status || status === 502 || status === 503 || status === 504;
+    if (!status) {
+        return textStatus === 'error';
+    }
+    return PROXY_UPSTREAM_DOWN_STATUSES.indexOf(status) !== -1;
 }
 
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
@@ -1711,8 +1719,8 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
                 return;
             }
             schedule();
-        }).fail(function (xhr) {
-            if (probeSawServerDown(xhr)) {
+        }).fail(function (xhr, textStatus) {
+            if (probeSawServerDown(xhr, textStatus)) {
                 sawServerDown = true;
             }
             schedule();
