@@ -189,6 +189,10 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
     assert outcome["result"] == "gave up"
 
 
+# Runs restartMiner() from script.js: the confirm dialog accepts, the POST
+# either succeeds with input.post.acceptedBy as its X-Miner-Instance header
+# (null for none) or gets no answer at all (input.post == "down"), and each
+# probe after it answers with the next scripted instance id.
 RESTART_HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let now = 0;
@@ -207,9 +211,13 @@ const element = { prop() { return element; } };
 global.$ = (selector) => element;
 global.$.ajax = (options) => {
   if (options.method === "POST") {
+    if (input.post === "down") {
+      options.error({ status: 0 });
+      return;
+    }
     options.success("", "success", {
       getResponseHeader: (name) =>
-        name === "X-Miner-Instance" ? input.acceptedBy : null,
+        name === "X-Miner-Instance" ? input.post.acceptedBy : null,
     });
     return;
   }
@@ -237,11 +245,7 @@ console.log(JSON.stringify({ reloaded, polls }));
 """
 
 
-@needs_node
-def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
-    # The page was served by "page", but "accepted" took the restart request
-    # (an earlier restart already replaced "page"): "accepted" still answering
-    # is not the new process.
+def _restart_miner(post, answers, rest):
     script = (ROOT / "assets" / "script.js").read_text(encoding="utf-8")
     source = (
         "var RESTART_POLL_INTERVAL_MS"
@@ -252,18 +256,54 @@ def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
     completed = subprocess.run(
         [shutil.which("node"), "-e", RESTART_HARNESS],
         input=json.dumps(
-            {
-                "source": source,
-                "acceptedBy": "accepted",
-                "answers": ["accepted", "accepted", "next"],
-                "rest": "accepted",
-            }
+            {"source": source, "post": post, "answers": answers, "rest": rest}
         ),
         capture_output=True,
         text=True,
         timeout=30,
         check=True,
     )
+    return json.loads(completed.stdout)
 
-    outcome = json.loads(completed.stdout)
+
+@needs_node
+def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
+    # The page was served by "page", but "accepted" took the restart request
+    # (an earlier restart already replaced "page"): "accepted" still answering
+    # is not the new process.
+    outcome = _restart_miner(
+        {"acceptedBy": "accepted"},
+        ["accepted", "accepted", "next"],
+        rest="accepted",
+    )
+
     assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_without_an_accepting_instance_waits_against_the_page_instance():
+    # The 202 reached the page without X-Miner-Instance (a proxy dropped it):
+    # the page's own instance is the one to wait out, so "page" still
+    # answering is not the restart and "next" is.
+    outcome = _restart_miner(
+        {"acceptedBy": None}, ["page", "page", "next"], rest="next"
+    )
+
+    assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_with_no_answer_waits_against_the_page_instance():
+    # No response reached the page at all, so the restart may or may not have
+    # been accepted: a process other than the page's own one answering shows
+    # that it was.
+    outcome = _restart_miner("down", ["page", "page", "next"], rest="next")
+
+    assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_with_no_answer_does_not_reload_while_the_page_instance_answers():
+    outcome = _restart_miner("down", [], rest="page")
+
+    assert outcome["reloaded"] is False
