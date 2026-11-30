@@ -1337,16 +1337,27 @@ def test_completed_record_stands_in_for_an_unlisted_quest_the_lookup_knows(
     twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
     evaluation_entries(monkeypatch, twitch, [listing()])
 
-    (_, twitch_games), entries = evaluation_entries(
-        monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME
-    )
+    for _ in range(2):
+        (_, twitch_games), entries = evaluation_entries(
+            monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME
+        )
 
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
-    assert "quest-1" not in twitch.campaign_game_slugs
-    assert "special-events" not in twitch_games
+        assert [entry["skip_reason"] for entry in entries] == [
+            "reward_campaign_not_watchable"
+        ]
+        assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+        assert "special-events" not in twitch_games
+
+
+def test_completed_record_of_an_ended_quest_is_reported_completed(monkeypatch):
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    inventory = copy.deepcopy(COMPLETED_QUEST_WITH_GAME)
+    inventory["completedRewardCampaigns"][0]["endAt"] = "2020-02-01T00:00:00Z"
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [], inventory)
+
+    assert [entry["skip_reason"] for entry in entries] == ["completed_campaign"]
 
 
 def test_stand_in_for_an_unlisted_quest_does_not_exclude_it_from_channels(
@@ -1663,47 +1674,38 @@ def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
     assert [entry["skip_reason"] for entry in entries] == [
         "reward_campaign_not_watchable"
     ]
-    assert "quest-1" not in twitch.campaign_game_slugs
+    assert "special-events" not in twitch_games
+
+    # Resolved once, as a completed Drop campaign's details are.
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST
+    )
+    assert resolved == ["quest-1"]
     assert "special-events" not in twitch_games
 
 
-def test_quest_filed_under_a_category_before_its_lookup_is_resolved_again(
+def test_quest_filed_under_a_category_before_its_lookup_is_not_counted_there(
     monkeypatch,
 ):
     # A pass before any lookup files the quest's completed record under
     # "Special Events". Its lookup then finds every group on a lane; later
     # the inventory gives only its ID and no listing names it.
     twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
-    _, entries = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
+    evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
     assert twitch.campaign_game_slugs.get("quest-1") == "special-events"
     evaluation_entries(monkeypatch, twitch, [listing()])
     resolved = []
 
     def details(self, campaigns, may_be_stale=False, **_):
         resolved.extend(campaign["id"] for campaign in campaigns)
-        return [
-            {
-                "id": campaign["id"],
-                "name": "Launch Celebration",
-                "status": "ACTIVE",
-                "startAt": START_AT,
-                "endAt": END_AT,
-                "game": {"id": "509663", "displayName": "Special Events"},
-                "timeBasedDrops": [],
-            }
-            for campaign in campaigns
-        ]
+        return []
 
     monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
 
-    (_, twitch_games), entries = evaluation_entries(
-        monkeypatch, twitch, [], COMPLETED_QUEST
-    )
+    (_, twitch_games), _ = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST)
 
-    assert resolved == ["quest-1"]
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    # Not asked for again, as for a completed Drop campaign.
+    assert resolved == []
     assert "special-events" not in twitch_games
 
 
@@ -2000,6 +2002,42 @@ def test_listing_stored_during_the_evaluation_keeps_the_reason_it_skipped(
     ]
     assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
     assert "quest-1" in twitch.watch_reward_campaigns
+    # Stored, so channel discovery may pick it.
+    assert "quest-1" not in twitch.reward_campaign_ids
+
+
+def test_quest_stored_during_an_evaluation_without_requirements_stays_eligible(
+    monkeypatch,
+):
+    # A lookup found every group on a lane. This evaluation's listing leaves
+    # out the requirements, and the inventory has the completed record; a
+    # channel listing on another thread stores the quest after conversion.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    twitch.reward_campaign_ids.discard("quest-1")
+    real = Twitch._Twitch__completed_drop_ids_from_inventory
+
+    def store_meanwhile(self, inventory):
+        self._Twitch__remember_watch_reward_campaign(
+            campaign_from_channel_progress(
+                reward_campaign(watch_group(progress(minutes=5)))
+            )
+        )
+        return real(self, inventory)
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__completed_drop_ids_from_inventory", store_meanwhile
+    )
+
+    evaluation_entries(
+        monkeypatch,
+        twitch,
+        [listing(unlockRequirements=None)],
+        COMPLETED_QUEST_WITH_GAME,
+    )
+
+    assert "quest-1" in twitch.watch_reward_campaigns
+    assert "quest-1" not in twitch.reward_campaign_ids
 
 
 @pytest.mark.parametrize(

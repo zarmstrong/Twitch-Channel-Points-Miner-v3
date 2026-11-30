@@ -3467,10 +3467,11 @@ class Twitch(object):
                 # its groups is; the listing is what the evaluation below
                 # needs to judge one that watching earns by its own groups.
                 continue
-            if lookup is not None:
+            if lookup is not None and self.__is_open_drop_campaign(campaign) is True:
                 # No listing names it this pass: the completed record stands
                 # in for it, still a reward campaign, and not a Drop campaign
-                # of the category it is filed under ("Special Events").
+                # of the category it is filed under ("Special Events"). One
+                # that has ended is reported completed, as before.
                 campaign = {
                     **campaign,
                     "_is_reward_campaign": True,
@@ -3636,13 +3637,7 @@ class Twitch(object):
             {"id": campaign_id}
             for campaign_id in completed_campaign_ids
             if campaign_id not in campaigns_by_id
-            and (
-                campaign_id not in self.campaign_game_slugs
-                # A quest filed under its completed record's category before
-                # the reward-group lookup knew it: resolved again to stand in
-                # for it below.
-                or _pass_lookup(campaign_id) is not None
-            )
+            and campaign_id not in self.campaign_game_slugs
         ]
         for campaign in self.__get_campaigns_details(
             completed_campaigns_to_resolve, may_be_stale=True
@@ -3665,6 +3660,7 @@ class Twitch(object):
                     _pass_lookup(str(campaign_id)) is not None
                     and not is_watch_reward_campaign(campaign)
                     and not stored_now
+                    and self.__is_open_drop_campaign(campaign) is True
                 ):
                     # A quest the reward-group lookup knows, as for a
                     # completed record with a game above.
@@ -3720,8 +3716,12 @@ class Twitch(object):
                 # Record this globally (independent of completion/category
                 # match below) so per-channel discovery -- which has no
                 # earn-mechanism field of its own -- can also recognize and
-                # exclude it.
-                self.reward_campaign_ids.add(campaign_id)
+                # exclude it. Not one a channel listing on another thread
+                # has stored since: storing it takes it out of this set
+                # after the record is in.
+                with _watch_reward_lock(self):
+                    if campaign_id not in self.__watch_reward_campaigns():
+                        self.reward_campaign_ids.add(campaign_id)
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
@@ -3757,6 +3757,11 @@ class Twitch(object):
                 if unwatchable is not None:
                     evaluation["excluded_reward_groups"] = copy.deepcopy(unwatchable)
                 campaign_evaluations.append(evaluation)
+                if campaign.get("_quest_stand_in") is True and game_slug:
+                    # Its details resolved, as a completed Drop campaign's
+                    # are below: not asked for again (and, as the reward-
+                    # group lookup knows it, not counted in that category).
+                    self.campaign_game_slugs[campaign_id] = game_slug
                 continue
             if campaign_id in completed_campaign_ids:
                 # A purchase-gated reward campaign's completion status says
