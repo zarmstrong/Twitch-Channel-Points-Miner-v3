@@ -11576,9 +11576,10 @@ class Twitch(object):
         The thread takes the watch-reward lock to read these moments. A row
         of the report is decided and recorded under that lock and written
         under the report-order lock (see __save_drop_snapshot_if_new), so a
-        write stalled on disk does not hold up a claim that is due. Sending
-        the claim still waits for the claim lock, which an accepted claim
-        holds while its rows are written (#377)."""
+        write stalled on disk does not hold up reading them. Sending the
+        claim still waits for the claim lock, which an accepted claim holds
+        while its rows are written, and for the claim thread's pass lock,
+        when the thread sent that claim (#377)."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -12692,10 +12693,12 @@ class Twitch(object):
             # Under the report-order lock as well: this can note rewards as
             # earned, like a listing (see __remember_watch_reward_campaign).
             # The claim lock is held here, as it is for the rows the caller
-            # writes next: a write stalled on disk holds up whatever takes
-            # the claim lock meanwhile (the claim after this one, and the
-            # inventory sync in __reconcile_unlinked_claims), though no
-            # longer a claim that is only due (#377).
+            # writes next, and so is the claim thread's pass lock when that
+            # thread sent this claim: a write stalled on disk holds up
+            # whatever takes either meanwhile. That is every other claim, a
+            # due one the claim thread sends again included, and the
+            # inventory sync in __reconcile_unlinked_claims (#377). The
+            # main loop's checks of what is due take neither.
             with _drop_report_order_lock(self), _watch_reward_lock(self):
                 for campaign in list(
                     (getattr(self, "watch_reward_campaigns", None) or {}).values()
