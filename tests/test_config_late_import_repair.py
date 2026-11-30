@@ -744,6 +744,31 @@ def test_a_repaired_config_still_takes_the_next_schema_upgrade(tmp_path, monkeyp
     assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
 
 
+def test_load_config_doesnt_repair_a_name_a_wildcard_import_may_bind(
+    tmp_path, monkeypatch
+):
+    # Moving the wildcard above the use is what would fix this config: its
+    # logging is the one it means, not the standard library's.
+    settings = tmp_path / "late_import_wildcard_settings.py"
+    settings.write_text(
+        "from types import SimpleNamespace\nlogging = SimpleNamespace(INFO=47)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "late_import_wildcard_settings", raising=False)
+    source = (
+        f"CONFIG_VERSION = {CONFIG_VERSION}\nLEVEL = logging.INFO\n"
+        f"from late_import_wildcard_settings import *\nimport logging\n{_TAIL}"
+    )
+    config = _config(tmp_path, source)
+
+    with pytest.raises(RuntimeError, match=r"logging is used but not defined"):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == source
+    assert not _backup(tmp_path).exists()
+
+
 def test_a_repaired_config_without_its_password_takes_the_next_schema_upgrade(
     tmp_path, monkeypatch
 ):
@@ -1254,6 +1279,12 @@ def test_the_watcher_isnt_misled_by_another_load_of_the_config(tmp_path, monkeyp
             True,
         ),
         ("    INFO = (logging := SimpleNamespace(INFO=47)).INFO\n", True),
+        # An annotation without a value binds nothing.
+        (
+            "    logging: object\n    INFO = logging.INFO\n"
+            "    logging = SimpleNamespace(INFO=47)\n",
+            False,
+        ),
         # Deleting the class's binding sends later reads to the module.
         (
             "    logging = SimpleNamespace(INFO=47)\n    del logging\n"
@@ -1280,6 +1311,7 @@ def test_the_watcher_isnt_misled_by_another_load_of_the_config(tmp_path, monkeyp
         "with-target",
         "except-target",
         "walrus",
+        "annotation-only",
         "reads-after-del",
         "reads-after-except",
         "deletes-in-a-loop",

@@ -1624,9 +1624,13 @@ def _class_binding_events(nodes, parents):
             child, parent = parent, parents.get(parent)
         return None
 
+    # `x: int` without a value binds nothing.
+    declared_only = _annotation_only_targets(nodes)
     for node in nodes:
         if not hasattr(node, "lineno"):
             # A name a method declares global: a module binding.
+            continue
+        if id(node) in declared_only:
             continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             yield takes_effect(node), node.id, True, node
@@ -1760,6 +1764,18 @@ def late_import_repair(source, names, source_name="config.py"):
     rebound = rebound_names(tree, module_scope=True) | _class_rebinds_after_reading(
         tree
     )
+    # rebound_names lets an exact import below a wildcard rebind the name, as
+    # the dashboard needs; here the wildcard may have bound it for the use
+    # above that import, so any wildcard from another module counts.
+    for node in _module_scope_nodes(tree):
+        if isinstance(node, ast.ImportFrom) and any(
+            alias.name == "*" for alias in node.names
+        ):
+            rebound |= {
+                bound
+                for bound, binding in _MIGRATION_IMPORTS.items()
+                if binding[:2] != (node.level, node.module)
+            }
     statements = []
     for name in names:
         binding = _MIGRATION_IMPORTS.get(name)
