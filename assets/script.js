@@ -1720,9 +1720,10 @@ function probeSawServerDown(xhr, textStatus) {
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
     var sawServerDown = false;
-    // Whether the last probe was answered without naming a process: the
-    // server is up, but this page can't tell which process it is, so giving
-    // up then must not claim the miner hasn't come back.
+    // Whether the last probe got an answer that names no process. Whatever
+    // sent it (the miner, or a proxy in front of it), this page can't tell
+    // whether the restart landed, so giving up then must not claim the miner
+    // hasn't come back, nor that it has.
     var lastAnswerUnnamed = false;
     function schedule() {
         if (Date.now() - started >= RESTART_GIVE_UP_MS) {
@@ -1803,7 +1804,7 @@ function restartMiner() {
         }, function (answeringUnnamed) {
             $('#restart-miner').prop('disabled', false);
             showConfigMessage(answeringUnnamed
-                ? 'The dashboard is answering, but this page could not confirm that the miner restarted. Reload this page to check.'
+                ? 'Could not confirm that the miner restarted. Reload this page to check.'
                 : 'The miner has not come back after 3 minutes. Check its logs, then reload this page.', true);
         });
     }

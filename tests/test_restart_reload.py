@@ -274,7 +274,7 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
 @pytest.mark.parametrize(
     "rest, answering",
     [
-        # Answers that name no process: the server is up but unidentified.
+        # Answers that name no process: something answered, unidentified.
         (None, True),
         ({"text": "<html>proxy page</html>"}, True),
         # The old process still answering, or no answer at all.

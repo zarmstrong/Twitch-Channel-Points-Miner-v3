@@ -152,12 +152,15 @@ def test_accepted_restart_that_was_never_confirmed_says_why():
 
 
 @needs_node
-def test_accepted_restart_with_the_server_answering_does_not_say_it_is_gone():
-    # The server answered the last probe, but nothing in the answer named a
-    # process: the page can't tell whether it restarted, not that it's gone.
+def test_accepted_restart_answered_unidentified_says_it_is_unconfirmed():
+    # Something answered the last probe, but nothing in the answer named a
+    # process: the page can't tell whether the miner restarted, so it must
+    # claim neither that it's gone nor that the dashboard is up.
     record = _click_restart("success", probe="gave_up_answering")
 
     assert record["disabled"][-1] is False
-    message = record["messages"][-1]["message"]
-    assert "could not confirm that the miner restarted" in message
-    assert "has not come back" not in message
+    assert record["messages"][-1] == {
+        "message": "Could not confirm that the miner restarted. Reload this page "
+        "to check.",
+        "isError": True,
+    }
