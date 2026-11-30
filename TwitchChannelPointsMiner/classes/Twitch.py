@@ -10492,8 +10492,9 @@ class Twitch(object):
                 f"unable to mark earned reward rows in the report: {error}",
                 level=logging.DEBUG,
             )
-        # Outside the report's lock: a row is saved under the report-order
-        # and watch-reward locks, which are taken before that one. The rows
+        # Outside the report's lock: a row is decided and recorded under the
+        # watch-reward lock and written under the report-order lock, both
+        # taken before that one (see __save_drop_snapshot_if_new). The rows
         # an earlier record could not write come first: its repeat is in no
         # later record.
         with _watch_reward_lock(self):
@@ -11572,10 +11573,12 @@ class Twitch(object):
         for whatever that is busy with: a report written to a stalled disk,
         or a category refresh, can take longer than the reward has left.
 
-        One wait the thread shares with every other: it takes the
-        watch-reward lock to read these moments, and a row of the report is
-        written under that lock (see __save_drop_snapshot_if_new). A write
-        stalled there holds the claim up for as long."""
+        The thread takes the watch-reward lock to read these moments. A row
+        of the report is decided and recorded under that lock and written
+        under the report-order lock (see __save_drop_snapshot_if_new), so a
+        write stalled on disk does not hold up a claim that is due. Sending
+        the claim still waits for the claim lock, which an accepted claim
+        holds while its rows are written (#377)."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -12703,9 +12706,11 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.  The claim is
-            # accepted whatever the Drops data does: its caller still
-            # records and reports it.
+            # Outside those locks: a row is decided and recorded under the
+            # watch-reward lock and written under the report-order lock alone
+            # (see __save_drop_snapshot_if_new). The claim is accepted
+            # whatever the Drops data does: its caller still records and
+            # reports it.
             for campaign in claimed_in:
                 try:
                     self.__finish_earned_reward_rows(campaign, {})
