@@ -10934,11 +10934,24 @@ class Twitch(object):
         campaign = campaign_from_reward_groups(details)
         if campaign is not None:
             return campaign, {}
-        if response.get("errors"):
+        if any(
+            self.__reward_groups_error(error) for error in response.get("errors") or []
+        ):
             # A field that failed comes back null: a group missing, or its
             # criteria, is no answer about what watching can earn.
             return None, None
         return None, unwatchable_reward_groups(details)
+
+    @staticmethod
+    def __reward_groups_error(error) -> bool:
+        """Whether an error of a RewardCampaignDetails answer can have left
+        out part of the campaign's reward groups: one that names no field,
+        or names the campaign itself or its groups, rather than another
+        field of it (its game, say)."""
+        path = error.get("path") if isinstance(error, dict) else None
+        if not isinstance(path, list) or len(path) < 2:
+            return True
+        return path[0] != "dropsCampaign" or path[1] == "rewardGroups"
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
@@ -11007,6 +11020,9 @@ class Twitch(object):
                 if known is None and self.__watch_reward_lookup_replaces(
                     current, request_order, unwatchable
                 ):
+                    # The newest no-watch-time marker's order stays with
+                    # what replaces it, for a lookup still on its way.
+                    said["floor"] = (current or {}).get("floor") or 0
                     unwatchable_by_id[campaign_id] = said
                 if (
                     unwatchable is None
@@ -11047,6 +11063,9 @@ class Twitch(object):
         at once, and the slower answer can be the older one."""
         if previous is None:
             return True
+        if request_order < (previous.get("floor") or 0):
+            # Sent before a listing said it asks for no watch time.
+            return False
         if previous.get("asks_for_no_watch_time") is True:
             # A listing said so after this lookup was sent; one sent after
             # it came from a listing that asks for watch time again.
@@ -11075,10 +11094,12 @@ class Twitch(object):
         if unwatchable_by_id is None:
             unwatchable_by_id = self.watch_reward_unwatchable = {}
         with _watch_reward_lock(self):
+            order = next(_WATCH_REWARD_REQUEST_ORDER)
             unwatchable_by_id[campaign_id] = {
-                "order": next(_WATCH_REWARD_REQUEST_ORDER),
+                "order": order,
                 "groups": None,
                 "asks_for_no_watch_time": True,
+                "floor": order,
             }
 
     def __watch_reward_windows_opened(self, campaign) -> list:

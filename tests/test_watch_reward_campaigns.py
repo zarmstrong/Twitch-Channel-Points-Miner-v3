@@ -1387,6 +1387,69 @@ def test_no_watch_time_listing_elsewhere_does_not_change_this_pass(
     assert [entry["skip_reason"] for entry in entries] == [expected]
 
 
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        (["dropsCampaign", "game"], "reward_campaign_not_watchable"),
+        (["dropsCampaign", "game", "displayName"], "reward_campaign_not_watchable"),
+        (["dropsCampaign", "rewardGroups", 0, "rewards"], "reward_groups_not_loaded"),
+        (["dropsCampaign"], "reward_groups_not_loaded"),
+        (None, "reward_groups_not_loaded"),
+    ],
+)
+def test_error_elsewhere_in_the_answer_does_not_hide_the_groups(
+    monkeypatch, path, expected
+):
+    error = {"message": "service error"}
+    if path is not None:
+        error["path"] = path
+    twitch, _, _ = evaluation_twitch()
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(lane_group())},
+        "errors": [error],
+    }
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == [expected]
+
+
+def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
+    monkeypatch,
+):
+    # Lookup A is on its way back while another evaluation gets a listing
+    # that asks for no watch time, and then a listing that asks for watch
+    # time again sends lookup B, which fails.
+    twitch, _, _ = evaluation_twitch()
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__forget_watch_reward_lookup("quest-1")
+            assert twitch._Twitch__load_watch_reward_campaign(listing()) == (
+                None,
+                {
+                    "order": twitch.watch_reward_unwatchable["quest-1"]["order"],
+                    "groups": None,
+                    "floor": twitch.watch_reward_unwatchable["quest-1"]["floor"],
+                },
+            )
+            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    assert twitch._Twitch__load_watch_reward_campaign(listing())[0] is None
+
+    assert len(calls) == 2
+    assert twitch.watch_reward_unwatchable["quest-1"]["groups"] is None
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)]
+    )
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
 def channel_limited_group():
     group = watch_group(channels=[{"id": "1"}])
     group["name"] = "Channel Chest"
