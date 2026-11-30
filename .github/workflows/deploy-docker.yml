@@ -181,6 +181,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.ref }}
         with:
+          retries: 3
           script: |
             const automation = require('./automation/.github/scripts/docker-latest-tag.js');
             await automation.decideLatestTag({

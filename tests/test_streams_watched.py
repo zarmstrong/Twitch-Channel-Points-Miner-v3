@@ -2238,6 +2238,7 @@ def test_drop_pick_logs_only_slotted_candidate_reason(monkeypatch):
     assert "fav-later" in selection[0]
     assert "only slotted category candidate" in selection[0]
     assert "urgent-drop" in selection[0]
+    assert "soonest-expiring eligible stream (urgent-drop" in selection[0]
     assert "got no watch slot this cycle" in selection[0]
     assert "soonest-expiring of" not in selection[0]
 
@@ -2284,9 +2285,187 @@ def test_drop_pick_logs_slotted_subset_reason(monkeypatch):
     ]
     assert len(selection) == 1
     assert "fav-a" in selection[0]
-    assert "soonest-expiring of 2 slotted category campaigns" in selection[0]
-    assert "1 eligible campaigns not slotted this cycle" in selection[0]
+    assert (
+        "soonest-expiring of 2 slotted category streams in 2 categories" in selection[0]
+    )
+    assert "1 eligible stream not slotted this cycle" in selection[0]
+    assert "campaigns" not in selection[0]
     assert "urgent-drop" in selection[0]
+
+
+def _drop_pick_selection(monkeypatch, streamers, deadlines, **kwargs):
+    messages = []
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    monkeypatch.setattr(
+        twitch_module.logger,
+        "info",
+        lambda message, **kwargs: messages.append(message),
+    )
+    _run_one_watch_iteration(
+        monkeypatch,
+        streamers,
+        category_campaign_deadlines=deadlines,
+        **kwargs,
+    )
+    return [
+        message
+        for message in messages
+        if "Selected" in message and "for drops" in message
+    ]
+
+
+def _category_streamers(*names_and_games, **kwargs):
+    streamers = []
+    for name, game in names_and_games:
+        streamer = _watch_streamer(
+            name, from_category=True, drops_eligible=True, **kwargs
+        )
+        streamer.stream.game_name = lambda game=game: game
+        streamer.stream.game = {"displayName": game}
+        streamers.append(streamer)
+    return streamers
+
+
+def test_drop_pick_log_counts_streams_of_one_category(monkeypatch):
+    # #355: five live channels of one campaign are five streams in one
+    # category, not "5 eligible campaigns", and with one shared deadline
+    # "soonest-expiring" decides nothing.
+    streamers = _category_streamers(
+        *[(f"gta-{number}", "Grand Theft Auto VI") for number in range(1, 6)]
+    )
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        streamers,
+        {"grand-theft-auto-vi": datetime(2099, 1, 1)},
+        streams_watched=1,
+    )
+
+    assert len(selection) == 1
+    assert "one of 5 eligible streams in 1 category (" in selection[0]
+    assert "soonest-expiring" not in selection[0]
+    assert "campaign" not in selection[0]
+    assert "same deadline" not in selection[0]
+
+
+def test_drop_pick_log_names_shared_deadline_across_categories(monkeypatch):
+    streamers = _category_streamers(("first", "Game A"), ("second", "Game B"))
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        streamers,
+        {"game-a": datetime(2099, 1, 1), "game-b": datetime(2099, 1, 1)},
+        streams_watched=1,
+    )
+
+    assert len(selection) == 1
+    assert (
+        "one of 2 eligible streams in 2 categories, all with the same deadline ("
+        in selection[0]
+    )
+    assert "soonest-expiring" not in selection[0]
+
+
+def test_drop_pick_log_names_no_known_deadline_across_categories(monkeypatch):
+    streamers = _category_streamers(("first", "Game A"), ("second", "Game B"))
+
+    selection = _drop_pick_selection(monkeypatch, streamers, {}, streams_watched=1)
+
+    assert len(selection) == 1
+    assert (
+        "one of 2 eligible streams in 2 categories, none with a known deadline ("
+        in selection[0]
+    )
+    assert "soonest-expiring" not in selection[0]
+
+
+def test_drop_pick_log_keeps_soonest_expiring_for_different_deadlines(
+    monkeypatch,
+):
+    streamers = _category_streamers(
+        ("later-1", "Later Game"),
+        ("later-2", "Later Game"),
+        ("urgent", "Urgent Game"),
+    )
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        streamers,
+        {"later-game": datetime(2099, 1, 2), "urgent-game": datetime(2099, 1, 1)},
+        streams_watched=1,
+    )
+
+    assert len(selection) == 1
+    assert "Selected urgent for drops" in selection[0]
+    assert "soonest-expiring of 3 eligible streams in 2 categories (" in selection[0]
+
+
+def test_drop_pick_log_counts_slotted_streams_with_one_deadline(monkeypatch):
+    # The slotted variant of #355: two favorite streams of one category took
+    # the slots, and an unslotted stream of another category is sooner.
+    urgent = _category_streamers(("urgent-drop", "Urgent Game"))
+    favorites = _category_streamers(
+        ("fav-a", "Fav Game"), ("fav-b", "Fav Game"), favorite=True
+    )
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        [*favorites, *urgent],
+        {"urgent-game": datetime(2099, 1, 1), "fav-game": datetime(2099, 1, 2)},
+        streams_watched=2,
+        priority=[Priority.FAVORITE, Priority.DROPS],
+    )
+
+    assert len(selection) == 1
+    assert "one of 2 slotted category streams in 1 category (" in selection[0]
+    assert "1 eligible stream not slotted this cycle" in selection[0]
+    assert "soonest: urgent-drop" in selection[0]
+    assert "soonest-expiring of" not in selection[0]
+
+
+def test_drop_pick_log_only_slotted_candidate_ties_unslotted(monkeypatch):
+    # The pick is the only slotted stream and the unslotted one, listed first,
+    # shares its deadline: that stream is not "soonest-expiring", only as soon.
+    unslotted = _category_streamers(("tied-drop", "Tied Game"))
+    favorite = _category_streamers(("fav-tied", "Tied Game"), favorite=True)
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        [*unslotted, *favorite],
+        {"tied-game": datetime(2099, 1, 1)},
+        streams_watched=1,
+        priority=[Priority.FAVORITE, Priority.DROPS],
+    )
+
+    assert len(selection) == 1
+    assert "Selected fav-tied for drops" in selection[0]
+    assert "only slotted category candidate (fav-tied)" in selection[0]
+    assert "eligible stream with the same deadline (tied-drop" in selection[0]
+    assert "soonest-expiring" not in selection[0]
+
+
+def test_drop_pick_log_only_slotted_candidate_no_known_deadlines(monkeypatch):
+    # Neither the pick nor the unslotted stream has a known deadline: that is
+    # not "the same deadline", and the unslotted one is not "soonest-expiring".
+    unslotted = _category_streamers(("unslotted", "Fortnite"))
+    favorite = _category_streamers(("fav-unknown", "Other Game"), favorite=True)
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        [*unslotted, *favorite],
+        {},
+        streams_watched=1,
+        priority=[Priority.FAVORITE, Priority.DROPS],
+    )
+
+    assert len(selection) == 1
+    assert "only slotted category candidate (fav-unknown)" in selection[0]
+    assert (
+        "; eligible stream (unslotted (Fortnite: no known deadline)) got no "
+        "watch slot" in selection[0]
+    )
+    assert "same deadline" not in selection[0]
+    assert "soonest-expiring" not in selection[0]
 
 
 def test_drop_pick_stickiness_hold_logs_stickiness_reason(monkeypatch):
