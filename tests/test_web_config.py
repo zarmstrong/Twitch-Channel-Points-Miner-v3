@@ -5725,37 +5725,38 @@ def test_category_sort_save_adds_an_import_a_later_one_would_bind_too_late(tmp_p
     assert _load_config(config).MINE_CONFIG["category_sort"].name == "VIEWERS_ASC"
 
 
-_REPEATED_CATEGORIES = (
+_REPEATED_FOLLOWERS = (
     "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]",
-    "[StreamerSource.CATEGORIES, StreamerSource.STREAMERS, "
-    "StreamerSource.CATEGORIES]",
+    "[StreamerSource.FOLLOWERS, StreamerSource.STREAMERS, "
+    "StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES]",
 )
 
 
 def test_source_disable_removes_every_copy_of_a_repeated_source(tmp_path):
     config = tmp_path / "config.py"
-    _edited_config(config, _REPEATED_CATEGORIES)
+    _edited_config(config, _REPEATED_FOLLOWERS)
 
     result = update_managed_web_config(
-        config, {"action": "update_sources", "values": {"categories": False}}
+        config, {"action": "update_sources", "values": {"followers": False}}
     )
 
-    assert result["sources"]["categories"] is False
-    assert '"streamer_source_priority": [StreamerSource.STREAMERS]' in config.read_text(
-        encoding="utf-8"
-    )
+    assert result["sources"]["followers"] is False
+    assert (
+        '"streamer_source_priority": '
+        "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]"
+    ) in config.read_text(encoding="utf-8")
 
 
 def test_source_migration_removes_every_copy_of_a_repeated_source(tmp_path):
     config = tmp_path / "config.py"
-    _edited_config(config, _REPEATED_CATEGORIES)
+    _edited_config(config, _REPEATED_FOLLOWERS)
     (tmp_path / "web-config.json").write_text(
-        json.dumps({"sources": {"categories": False}}), encoding="utf-8"
+        json.dumps({"sources": {"followers": False}}), encoding="utf-8"
     )
 
     migrate_web_config(config)
 
-    assert read_managed_web_config(config)["sources"]["categories"] is False
+    assert read_managed_web_config(config)["sources"]["followers"] is False
 
 
 @pytest.mark.parametrize("migrate", [False, True], ids=["save", "migration"])
@@ -5865,17 +5866,17 @@ def test_source_disable_starts_an_empty_priority_from_the_default_order(
 
     if migrate:
         (tmp_path / "web-config.json").write_text(
-            json.dumps({"sources": {"streamers": False}}), encoding="utf-8"
+            json.dumps({"sources": {"followers": False}}), encoding="utf-8"
         )
         migrate_web_config(config)
     else:
         update_managed_web_config(
-            config, {"action": "update_sources", "values": {"streamers": False}}
+            config, {"action": "update_sources", "values": {"followers": False}}
         )
 
     priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
     assert priority == [
-        StreamerSource.FOLLOWERS,
+        StreamerSource.STREAMERS,
         StreamerSource.CATEGORIES,
         StreamerSource.BADGES,
         StreamerSource.WILDCARD_CATEGORIES,
