@@ -31,6 +31,14 @@ Read the root [AGENTS.md](../AGENTS.md) first. Its release sections explain how 
 - Pass untrusted values (tags, PR titles, inputs) to scripts through `env:`, never by expanding `${{ }}` inside `run:`.
 - Never print tokens or write them to files that get uploaded.
 
+## GitHub API retries
+
+- Every `actions/github-script` step, in a workflow or a composite action under `actions/`, sets `retries: 3`, so one GitHub API error (a 5xx such as a GraphQL `504`, or a network error) doesn't fail the run. A 5xx is retried after about 1 s, 4 s and 9 s. `github-script-retries.test.js` fails on a step without it, so set it on any new step.
+- `retry-exempt-status-codes` doesn't stop retries here: with `retries` set, `@octokit/plugin-retry` also retries 400, 401, 403, 404 and 422, immediately. Code that expects a 4xx (a 404 read as "missing", a 422 answering a duplicate create) still gets it, after three extra requests.
+- A retry resends the same request without the checks the script ran before it, whatever its method. So a write that must not be repeated opts out with `request: { retries: 0 }`, and its job must be safe to re-run instead. `release-linked-issues.js` does this for all its writes (labels, comments, closing): a comment that was posted but answered with a 5xx would be posted twice, and a label or close a maintainer undid in the meantime would be redone. `release-pull-links.js` does it for its release-notes (`repos.updateRelease`) and release-PR body (`pulls.update`) writes, which would otherwise resend an old body over an edit made in between.
+- A step that runs a script from a release tag doesn't set `retries`, because an older tag's script has none of these opt-outs. That's `Close issues included in the release` in `release-please.yml`. The test lists it; add any new such step there.
+- The other writes are in `nightly-release.js` and repeat safely: `updateRelease` and `updateRef` resend the same values to the `nightly` release and tag inside the workflow's concurrency group, and the last step replaces the nightly notes whole anyway. `createRelease` and `createRef` answer a repeat with 422, which the script already handles: it reads the release or tag again and carries on.
+
 ## Release scripts
 
 - `scripts/release-linked-issues.js` closes issues a release ships. A release cycle runs from one full release to the next. A full release is one that isn't a GitHub prerelease and has a plain `MAJOR.MINOR.PATCH` tag. Anything else, such as the nightly build, doesn't end a cycle and closes no issues, even if someone unticks its prerelease box.
@@ -51,6 +59,7 @@ node .github/scripts/release-pull-links.test.js
 node .github/scripts/docker-latest-tag.test.js
 node .github/scripts/nightly-plan.test.js
 node .github/scripts/nightly-release.test.js
+node .github/scripts/github-script-retries.test.js
 ```
 
 The scripts receive `github`, `context` and `core` from `actions/github-script`. Tests pass fakes, so they run offline. Add a test with any behaviour change.

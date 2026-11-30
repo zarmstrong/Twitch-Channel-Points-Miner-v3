@@ -97,6 +97,7 @@ jobs:
           RECHECK: ${{ needs.release_please.result != 'success' || needs.release_please.outputs.first_attempt_failed == 'true' || github.run_attempt != '1' }}
           RERUN: ${{ github.run_attempt != '1' }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-resolve.js');
             await automation.resolveRelease({
@@ -123,6 +124,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag_name }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/release-pull-links.js');
             await automation.linkReleasePullRequests({
@@ -147,6 +149,9 @@ jobs:
         with:
           ref: ${{ needs.resolve_release.outputs.tag_name }}
 
+      # Never retried: this runs the released tag's script, and a tag made
+      # before its writes opted out of retries would repeat them unchecked
+      # (see .github/AGENTS.md). A re-run of the job is safe instead.
       - name: Close issues included in the release
         uses: actions/github-script@v9
         env:
