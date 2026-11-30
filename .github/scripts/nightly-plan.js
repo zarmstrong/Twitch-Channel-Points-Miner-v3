@@ -4,22 +4,12 @@
 // the build is published (Docker's `nightly` tag and the rolling `nightly`
 // prerelease) or is only a dry run.
 
-const { isComplete, nightlyState, outOfDateReason, tagCommit } = require('./nightly-release');
+const {
+  isComplete, nightlyState, outOfDateReason, releaseTags, tagCommit,
+} = require('./nightly-release');
 
 const PUBLISH_REF = 'refs/heads/master';
 const TESTS_WORKFLOW = 'tests.yml';
-
-// The tag of the latest full release, or null before the first one. GitHub
-// never reports a prerelease here, so the nightly release itself can't be it.
-async function latestReleaseTag(github, owner, repo) {
-  try {
-    const { data } = await github.rest.repos.getLatestRelease({ owner, repo });
-    return data.tag_name || null;
-  } catch (error) {
-    if (error.status === 404) return null;
-    throw error;
-  }
-}
 
 // How the push that put `sha` on master did in the Tests workflow: 'success',
 // another conclusion, the status of a run still going, or 'missing'.
@@ -30,6 +20,18 @@ async function testsOutcome(github, owner, repo, sha) {
   const run = (data.workflow_runs || [])[0];
   if (!run) return 'missing';
   return run.status === 'completed' ? run.conclusion || 'unknown' : run.status;
+}
+
+// True when `tag` is a published full release, not only a tag: Release
+// Please can push a release's tag and fail before the release is published.
+async function isPublishedRelease(github, owner, repo, tag) {
+  try {
+    const { data } = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+    return !data.draft && !data.prerelease;
+  } catch (error) {
+    if (error.status === 404) return false;
+    throw error;
+  }
 }
 
 // Whether this run publishes, and why not when it doesn't.
@@ -50,7 +52,8 @@ function publishDecision({ eventName, ref, publishRequested, hasDockerCredential
 }
 
 // Why a run that would publish `sha` must not, or null when it should.
-async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) {
+async function skipReason({ github, owner, repo, sha, run, force, tags }) {
+  const releaseTag = tags[0] || null;
   const tests = await testsOutcome(github, owner, repo, sha);
   if (tests !== 'success') {
     return { failedTests: true, reason: `the Tests run for ${sha} is ${tests}, not success` };
@@ -59,14 +62,19 @@ async function skipReason({ github, owner, repo, sha, run, force, releaseTag }) 
   if (!force && isComplete(state, sha)) {
     return { reason: `the last nightly build was already made from ${sha}` };
   }
-  // A re-run of an earlier night's run must not move nightly backwards.
-  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run);
+  // A re-run of an earlier night's run must not move nightly backwards, or
+  // behind the latest release.
+  const outOfDate = await outOfDateReason(github, owner, repo, state, sha, run, tags);
   if (outOfDate) return { reason: outOfDate };
-  // A run that started publishing and failed is finished first, whatever
-  // the commit: its note would otherwise stay on the release.
+  // Only a finished nightly build, whatever its commit, lets the release
+  // commit go unpublished. A run that started publishing and failed is
+  // finished first, or its note would stay on the release. So is a release
+  // this job can't see (it can't see a draft, or the note in it), one
+  // without its download, or one whose tag and notes disagree.
   if (
-    !force && !state.publishing && releaseTag &&
-    (await tagCommit(github, owner, repo, releaseTag)) === sha
+    !force && isComplete(state, state.tag) && releaseTag &&
+    (await tagCommit(github, owner, repo, releaseTag)) === sha &&
+    (await isPublishedRelease(github, owner, repo, releaseTag))
   ) {
     return { reason: `${sha} is release ${releaseTag}, with nothing merged since` };
   }
@@ -77,7 +85,8 @@ async function planNightly({
   github, context, core, sha, publishRequested = false, force = false, hasDockerCredentials = false,
 }) {
   const { owner, repo } = context.repo;
-  const releaseTag = await latestReleaseTag(github, owner, repo);
+  const tags = await releaseTags(github, owner, repo);
+  const releaseTag = tags[0] || null;
   const { publish, reason: dryRunReason } = publishDecision({
     eventName: context.eventName, ref: context.ref, publishRequested, hasDockerCredentials,
   });
@@ -94,7 +103,7 @@ async function planNightly({
       : `Nothing to do: ${dryRunReason}.`;
   } else {
     const skip = await skipReason({
-      github, owner, repo, sha, run: context.runId, force, releaseTag,
+      github, owner, repo, sha, run: context.runId, force, tags,
     });
     build = !skip;
     reason = skip ? `Skipped: ${skip.reason}.` : `Building and publishing ${sha}.`;
