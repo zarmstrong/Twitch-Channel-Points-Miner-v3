@@ -1468,6 +1468,41 @@ def test_error_that_took_its_group_with_it_leaves_the_groups_unknown(monkeypatch
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
 
 
+def test_null_reward_groups_leave_the_groups_unknown(monkeypatch):
+    twitch, _, _ = evaluation_twitch()
+    structure = reward_campaign()
+    structure["rewardGroups"] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": structure}
+    }
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_watch_time_listing_during_the_lookup_cooldown_undoes_a_no_watch_one(
+    monkeypatch,
+):
+    # A lookup failed; a listing then said the quest asks for no watch time,
+    # and a newer one says it asks for watch time while the lookup waits out
+    # its retry delay.
+    twitch, _, _ = evaluation_twitch()
+
+    def post_gql_request_raw(operation_name, payload):
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    evaluation_entries(monkeypatch, twitch, [listing(unlockRequirements=SUB_ONLY)])
+    evaluation_entries(monkeypatch, twitch, [listing()])
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)]
+    )
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
 def test_watch_time_listing_during_the_lookup_cooldown_outranks_an_older_one(
     monkeypatch,
 ):

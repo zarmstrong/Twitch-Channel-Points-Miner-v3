@@ -3810,7 +3810,9 @@ class Twitch(object):
                     evaluation["skip_reason"] = "category_not_configured"
                 elif is_reward_campaign is True and asks_for_no_watch_time(campaign):
                     # A reward campaign has no game of its own; one that
-                    # says it asks for no watch time is skipped for that.
+                    # says it asks for no watch time is skipped for that,
+                    # under the label any reward campaign that watching
+                    # does not earn gets (below).
                     evaluation["skip_reason"] = "requires_subscription_or_purchase"
                 else:
                     evaluation["skip_reason"] = "missing_game_metadata"
@@ -11005,7 +11007,7 @@ class Twitch(object):
         if campaign is not None:
             # Stored as before, whatever errors came with the answer.
             return campaign, {}
-        if any(
+        if not isinstance(details.get("rewardGroups"), list) or any(
             self.__reward_groups_error(error, details)
             for error in response.get("errors") or []
         ):
@@ -11176,20 +11178,28 @@ class Twitch(object):
         """A listing requested as listing_order says the campaign asks for
         watch time, and what the reward-group lookup said of it stands: a
         listing requested before this one that says it asks for none leaves
-        it be (see __forget_watch_reward_lookup). Called with
-        watch_reward_lock held; returns the campaign's entry."""
+        it be (see __forget_watch_reward_lookup), and a marker such a listing
+        left gives way to it. Called with watch_reward_lock held; returns
+        the campaign's entry."""
         unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
         if unwatchable_by_id is None:
             unwatchable_by_id = self.watch_reward_unwatchable = {}
         current = unwatchable_by_id.get(campaign_id)
-        if (
-            current is not None
-            and current.get("asks_for_no_watch_time") is not True
-            and listing_order >= (current.get("floor") or 0)
-        ):
+        if current is None or listing_order < (current.get("floor") or 0):
+            return current
+        if current.get("asks_for_no_watch_time") is not True:
             current = unwatchable_by_id[campaign_id] = {
                 **current,
                 "asked": max(current.get("asked") or 0, listing_order),
+            }
+        elif current.get("listing", current["order"]) < listing_order:
+            # Newer than the listing that said it asks for none: it does
+            # again, and what its groups are is not known.
+            current = unwatchable_by_id[campaign_id] = {
+                "order": listing_order,
+                "listing": listing_order,
+                "groups": None,
+                "floor": current.get("floor") or 0,
             }
         return current
 
