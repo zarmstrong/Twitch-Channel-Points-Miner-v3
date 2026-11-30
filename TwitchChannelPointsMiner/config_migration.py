@@ -1129,12 +1129,14 @@ def update_current_version_backup(path, old_text, new_text):
     the result under that name. Once config.py changes from that text to
     new_text some other way, the next schema upgrade, which keeps config.py
     under the same name, would refuse a backup that differs. Bringing it up to
-    date keeps it for recovering a config.py that no longer parses. Call this
-    only when old_text is kept elsewhere too. Returns whether it was updated.
+    date keeps it for recovering a config.py that no longer parses; when that
+    fails it is removed, and the upgrade keeps its own. Call this only when
+    old_text is kept elsewhere too. Returns the backup's path when it still
+    holds old_text, otherwise None.
     """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
     if backup.is_symlink() or not reads_text(backup, old_text):
-        return False
+        return None
     data = _without_miner_password(new_text, path.name).replace("\n", os.linesep)
     temporary = None
     try:
@@ -1150,8 +1152,12 @@ def update_current_version_backup(path, old_text, new_text):
         if temporary is not None:
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        return False
-    return True
+        try:
+            # Possible on a full disk too, where the update above fails.
+            backup.unlink()
+        except OSError:
+            return backup
+    return None
 
 
 def _partly_written(data, new, old):

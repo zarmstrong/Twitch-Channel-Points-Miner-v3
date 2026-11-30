@@ -219,7 +219,7 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
             # The late-imports backup holds the replaced text now. A copy of
             # it a password removal kept would block the next schema upgrade,
             # so it gets the repair too and stays usable for recovery.
-            update_current_version_backup(path, original_source, source)
+            stale = update_current_version_backup(path, original_source, source)
     except ConfigChangedError:
         logger.warning(changed, loaded)
         return None
@@ -236,6 +236,13 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
         )
         return loaded_digest
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    if stale is not None:
+        logger.warning(
+            "%s still holds the text before the repair and couldn't be updated "
+            "or removed. Remove it before the next update, whose schema "
+            "upgrade would otherwise refuse to replace it.",
+            stale.name,
+        )
     # What was saved, not what the file holds by now: an edit saved since
     # hasn't been loaded.
     return hashlib.sha256(written).digest()

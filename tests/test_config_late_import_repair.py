@@ -806,6 +806,47 @@ def test_a_repaired_config_without_its_password_can_be_recovered(tmp_path):
     assert config.read_text(encoding="utf-8") == repaired
 
 
+@pytest.mark.parametrize("removable", [True, False])
+def test_the_repair_removes_a_current_version_backup_it_cant_update(
+    tmp_path, monkeypatch, caplog, removable
+):
+    # The disk fills up after config.py is saved.
+    config = _config(tmp_path, _WITH_PASSWORD)
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    replace = config_migration.os.replace
+
+    def full_disk(source, target):
+        if str(source).endswith(".updating"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return replace(source, target)
+
+    monkeypatch.setattr(config_migration.os, "replace", full_disk)
+    if not removable:
+        unlink = config_migration.Path.unlink
+
+        def keep_backup(self, *args, **kwargs):
+            if self == upgrade_backup:
+                raise OSError(errno.EACCES, "Permission denied")
+            return unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(config_migration.Path, "unlink", keep_backup)
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+
+    assert config.read_text(encoding="utf-8").startswith("import logging\n")
+    assert list(tmp_path.glob(".config.py.*")) == []
+    if removable:
+        assert not upgrade_backup.exists()
+        assert len(_warnings(caplog)) == 1
+        monkeypatch.undo()
+        monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+        assert config_migration.migrate_config(config) is True
+    else:
+        assert "secret" not in upgrade_backup.read_text(encoding="utf-8")
+        assert upgrade_backup.name in _warnings(caplog)[-1]
+
+
 @pytest.mark.parametrize("kind", ["other-text", "symlink"])
 def test_the_repair_keeps_a_current_version_backup_it_didnt_replace(tmp_path, kind):
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
