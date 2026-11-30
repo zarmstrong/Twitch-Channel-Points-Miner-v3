@@ -1217,7 +1217,21 @@ def test_lookup_finding_nothing_does_not_outlive_a_listing_stored_meanwhile(
     assert twitch.watch_reward_unwatchable == {}
 
 
-@pytest.mark.parametrize("inventory", [COMPLETED_QUEST, {}])
+COMPLETED_QUEST_WITH_GAME = {
+    # Some inventory responses carry the whole completed campaign, filed
+    # under "Special Events".
+    "completedRewardCampaigns": [
+        {
+            "id": "quest-1",
+            "name": "Launch Celebration",
+            "status": "COMPLETED",
+            "game": {"id": "509663", "displayName": "Special Events"},
+        }
+    ]
+}
+
+
+@pytest.mark.parametrize("inventory", [COMPLETED_QUEST, COMPLETED_QUEST_WITH_GAME, {}])
 def test_reason_stands_when_a_later_listing_leaves_out_the_requirements(
     monkeypatch, inventory
 ):
@@ -1233,6 +1247,93 @@ def test_reason_stands_when_a_later_listing_leaves_out_the_requirements(
     ]
     assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
     assert len(lookups) == 1
+    assert "quest-1" not in twitch.campaign_game_slugs
+
+
+@pytest.mark.parametrize("inventory", [COMPLETED_QUEST, COMPLETED_QUEST_WITH_GAME, {}])
+def test_failed_lookup_stands_when_a_later_listing_leaves_out_the_requirements(
+    monkeypatch, inventory
+):
+    twitch, _, _ = evaluation_twitch()
+
+    def post_gql_request_raw(operation_name, payload):
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+    evaluation_entries(monkeypatch, twitch, [listing()])
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)], inventory
+    )
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_listing_that_now_asks_for_no_watch_time_outranks_the_lookup(monkeypatch):
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=SUB_ONLY)]
+    )
+
+    assert [entry["skip_reason"] for entry in entries] == [
+        "requires_subscription_or_purchase"
+    ]
+
+
+def channel_limited_group():
+    group = watch_group(channels=[{"id": "1"}])
+    group["name"] = "Channel Chest"
+    return group
+
+
+@pytest.mark.parametrize(
+    "older,newer,expected",
+    [
+        # The slower, older answer does not replace the newer one.
+        (
+            reward_campaign(lane_group("Fire")),
+            reward_campaign(channel_limited_group()),
+            {"channel_limited": ["Channel Chest"]},
+        ),
+        # An answer that says nothing keeps what one that did said.
+        (
+            RetryError("RewardCampaignDetails", []),
+            reward_campaign(lane_group("Fire")),
+            {"lane": ["Fire"]},
+        ),
+        (
+            reward_campaign(lane_group("Fire")),
+            RetryError("RewardCampaignDetails", []),
+            {"lane": ["Fire"]},
+        ),
+    ],
+)
+def test_lookups_answered_out_of_order_keep_the_newer_word(older, newer, expected):
+    # Two evaluation threads look the campaign up at once; the second is
+    # sent and answered while the first is on its way back.
+    twitch = bare_twitch(SimpleNamespace())
+    answers = []
+
+    def answer(value):
+        if isinstance(value, Exception):
+            raise value
+        return {"data": {"dropsCampaign": copy.deepcopy(value)}}
+
+    def post_gql_request_raw(operation_name, payload):
+        answers.append(operation_name)
+        if len(answers) == 1:
+            assert twitch._Twitch__load_watch_reward_campaign(listing()) is None
+            return answer(older)
+        return answer(newer)
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    assert twitch._Twitch__load_watch_reward_campaign(listing()) is None
+
+    assert len(answers) == 2
+    assert twitch.watch_reward_unwatchable["quest-1"]["groups"] == expected
 
 
 def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
