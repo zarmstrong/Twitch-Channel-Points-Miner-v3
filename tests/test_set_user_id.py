@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -631,3 +632,60 @@ def test_android_login_lookup_network_errors_use_up_a_paste_each(
     assert login.stop_event.waits == [5, 15] * ANDROID_LOGIN_ATTEMPTS
     assert login.user_id is None
     assert LOOKUP_FAILED in caplog.text
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_android_login_stops_prompting_after_a_restart_during_the_lookup(
+    monkeypatch, caplog, error
+):
+    login, posts = android_lookup_login(monkeypatch, [error])
+    login.stop_event = RecordingEvent(restart_on_wait=1)
+    read_input = MagicMock(return_value=ANDROID_TOKEN)
+
+    with caplog.at_level(logging.INFO):
+        assert login.android_login_flow(read_input=read_input) is False
+
+    assert read_input.call_count == 1
+    assert len(posts) == 1
+    assert "the miner is restarting" in caplog.text
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS)
+def test_android_environment_login_stops_after_a_restart_during_the_lookup(
+    monkeypatch, caplog, error
+):
+    login, posts = android_lookup_login(monkeypatch, [error])
+    login.stop_event = RecordingEvent(restart_on_wait=1)
+    monkeypatch.setenv(ANDROID_LOGIN_ENV_VAR, ANDROID_TOKEN)
+    read_input = MagicMock(return_value=ANDROID_TOKEN)
+
+    with caplog.at_level(logging.INFO):
+        assert login.android_login_flow(read_input=read_input) is False
+
+    read_input.assert_not_called()
+    assert len(posts) == 1
+    assert "does not hold a valid Android login" not in caplog.text
+    assert "the miner is restarting" in caplog.text
+
+
+@pytest.mark.parametrize("save_fails", [False, True], ids=["saved", "not-saved"])
+def test_tv_login_restart_requested_while_saving_wins(
+    tmp_path, monkeypatch, save_fails
+):
+    twitch, _posts = tv_twitch(tmp_path, monkeypatch, [requests.ConnectionError()])
+    save_cookies = TwitchLogin.save_cookies
+
+    def save_then_restart(self, cookies_file):
+        # The dashboard asks for a restart while the login is being saved.
+        twitch.restart_requested.set()
+        if save_fails:
+            raise PermissionError("read-only")
+        save_cookies(self, cookies_file)
+
+    monkeypatch.setattr(TwitchLogin, "save_cookies", save_then_restart)
+
+    twitch.login()
+
+    assert twitch.restart_requested.is_set()
+    assert (tmp_path / "cookies" / "miner.pkl").exists() is not save_fails
+    Twitch.update_client_version.assert_not_called()

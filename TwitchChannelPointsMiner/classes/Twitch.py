@@ -1914,7 +1914,11 @@ class Twitch(object):
                 # the account lookup after activation fails (for example a
                 # username Twitch doesn't know). Running on would start
                 # mining without an account id or a saved login.
-                if self.__save_tv_login_after_network_error():
+                saved = self.__save_tv_login_after_network_error()
+                if self.__restart_pending():
+                    # Requested while the login was saved; run() returns next.
+                    return
+                if saved:
                     raise WrongCookiesException(
                         "Twitch couldn't be reached to look up the account "
                         "after the TV login; the login was saved, so the next "

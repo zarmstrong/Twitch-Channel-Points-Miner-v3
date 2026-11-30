@@ -322,6 +322,8 @@ class TwitchLogin(object):
         if supplied and supplied.strip():
             if self.__accept_android_token(parse_android_login(supplied)):
                 return True
+            if self.__android_login_stopped():
+                return False
             _android_error(
                 f"{ANDROID_LOGIN_ENV_VAR} does not hold a valid Android login "
                 "for this account"
@@ -351,6 +353,10 @@ class TwitchLogin(object):
                 "don't share it."
             )
         for _ in range(ANDROID_LOGIN_ATTEMPTS):
+            # A restart requested during the last token's account lookup
+            # must not wait on a prompt nobody may answer.
+            if self.__android_login_stopped():
+                return False
             # Log lines go through a background queue, but input() writes its
             # prompt straight away; let the steps above print first.
             _wait_for_queued_logs()
@@ -377,6 +383,12 @@ class TwitchLogin(object):
             if self.__accept_android_token(token):
                 return True
         return False
+
+    def __android_login_stopped(self):
+        if not self.__stop_requested():
+            return False
+        _android_info("Stopping the Android login: the miner is restarting")
+        return True
 
     def __accept_android_token(self, token):
         """Use the token only if Twitch confirms it belongs to the Android
