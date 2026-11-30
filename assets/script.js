@@ -1667,7 +1667,24 @@ var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 // is missing (a proxy that drops it), the server going away and answering
 // again is taken as the restart instead. A restart that falls entirely between
 // two probes then goes unnoticed and the page gives up with a message, which is
-// safer than reloading while the old process is still running.
+// safer than reloading while the old process is still running. Only a probe
+// that shows the server gone counts as it going away (see probeSawServerDown).
+// Whether a failed probe shows the miner gone, rather than an error from a
+// server that is still up: no answer at all (connection refused or reset, a
+// timeout), or a proxy saying its upstream is unavailable (502, 503, 504).
+// An answer that carries X-Miner-Instance came from a miner process, so it
+// is never one of these, whatever its status. Any other error (a 404 or 500,
+// a proxy's 401) leaves the old process possibly still running, and taking it
+// as the restart would reload the page before the restart lands.
+function probeSawServerDown(xhr) {
+    if (xhr && typeof xhr.getResponseHeader === 'function'
+        && xhr.getResponseHeader('X-Miner-Instance')) {
+        return false;
+    }
+    var status = xhr ? xhr.status : 0;
+    return !status || status === 502 || status === 503 || status === 504;
+}
+
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
     var sawServerDown = false;
@@ -1694,8 +1711,10 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
                 return;
             }
             schedule();
-        }).fail(function () {
-            sawServerDown = true;
+        }).fail(function (xhr) {
+            if (probeSawServerDown(xhr)) {
+                sawServerDown = true;
+            }
             schedule();
         });
     }

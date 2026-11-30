@@ -59,8 +59,8 @@ def test_dashboard_page_probes_a_static_file_that_exists(monkeypatch):
 
 
 # Runs waitForMinerRestart() from script.js with a fake clock, setTimeout and
-# $.ajax. Each scripted poll answer is an instance id, null (no header) or
-# "down" (no answer).
+# $.ajax. Each scripted poll answer is an instance id, null (no header),
+# "down" (no answer) or {"status": ..., "instance": ...} (an error response).
 HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let now = 0;
@@ -80,6 +80,13 @@ global.$ = {
     };
     timers.push({ at: now, fn: () => {
       if (answer === "down") return handlers.fail({ status: 0 });
+      if (answer !== null && typeof answer === "object") {
+        return handlers.fail({
+          status: answer.status,
+          getResponseHeader: (name) =>
+            name === "X-Miner-Instance" ? answer.instance : null,
+        });
+      }
       handlers.done("", "success", {
         getResponseHeader: (name) =>
           name === "X-Miner-Instance" ? answer : null,
@@ -187,6 +194,54 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
     outcome = _wait_for_restart("old", [], rest=None)
 
     assert outcome["result"] == "gave up"
+
+
+@needs_node
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
+def test_without_the_header_an_error_from_a_running_server_is_not_a_restart(status):
+    # A transient error while the old process is still up: the next answer
+    # without the header must not be taken as a new process.
+    outcome = _wait_for_restart("old", [None, {"status": status}], rest=None)
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_without_the_header_a_proxy_reporting_the_upstream_gone_is_a_restart(status):
+    outcome = _wait_for_restart("old", [None, {"status": status}, None])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
+def test_without_the_header_a_timeout_or_refused_connection_is_a_restart():
+    outcome = _wait_for_restart("old", [None, {"status": 0}, None])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
+def test_an_error_carrying_the_header_came_from_a_running_miner():
+    # The miner itself answered with 503 (and its header), so it never went
+    # away; a later headerless answer must not be taken as the restart.
+    outcome = _wait_for_restart(
+        None, [{"status": 503, "instance": "old"}, None], rest=None
+    )
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+def test_after_an_error_from_the_old_process_the_new_one_is_still_recognised():
+    outcome = _wait_for_restart(
+        "old", [{"status": 500, "instance": "old"}, "down", "new"]
+    )
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
 
 
 RESTART_HARNESS = r"""
