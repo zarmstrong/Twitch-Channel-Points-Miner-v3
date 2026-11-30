@@ -5981,11 +5981,11 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
     "payload, expected, expected_mine",
     [
         (
-            {"values": {"streamers": False}},
+            {"values": {"badges": False}},
             [
+                StreamerSource.STREAMERS,
                 StreamerSource.FOLLOWERS,
                 StreamerSource.CATEGORIES,
-                StreamerSource.BADGES,
                 StreamerSource.WILDCARD_CATEGORIES,
             ],
             {"followers": True, "auto_mine_badge_drops": False},
@@ -6003,14 +6003,18 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
         ),
         (
             # Also adds wildcard_categories to MINE_CONFIG on a new line.
-            {"values": {"streamers": False, "wildcard_categories": True}},
+            {"values": {"badges": False, "wildcard_categories": True}},
             [
+                StreamerSource.STREAMERS,
                 StreamerSource.FOLLOWERS,
                 StreamerSource.CATEGORIES,
-                StreamerSource.BADGES,
                 StreamerSource.WILDCARD_CATEGORIES,
             ],
-            {"followers": True, "wildcard_categories": True},
+            {
+                "followers": True,
+                "auto_mine_badge_drops": False,
+                "wildcard_categories": True,
+            },
         ),
         (
             {
@@ -6058,8 +6062,9 @@ def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
 def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
     tmp_path, variant, layout, payload
 ):
-    # A save that keeps the default order writes nothing, so [] and the
-    # file's line breaks and BOM stay byte for byte.
+    # A save that keeps the default order leaves [] in place. Turning
+    # followers on rewrites their value with the same bytes, so the file,
+    # with its line breaks and BOM, stays byte for byte the same.
     config = tmp_path / "config.py"
     before = _write_variant(config, _empty_priority_source(config, layout), variant)
 
