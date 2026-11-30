@@ -1172,13 +1172,11 @@ def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
     assert entries[0]["skip_reason"] == "reward_campaign_not_watchable"
     assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire"]}
 
-    # Once a group can be watched for, the campaign is evaluated as such and
-    # the old reason is forgotten.
+    # Once a group can be watched for, the campaign is evaluated as such.
     after_the_retry_window()
     (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
     assert set(deadlines) == {"example-game"}
     assert [entry.get("skip_reason") for entry in entries] == [None]
-    assert twitch.watch_reward_unwatchable == {}
     assert answers == []
 
 
@@ -1280,6 +1278,12 @@ def test_listing_that_now_asks_for_no_watch_time_outranks_the_lookup(monkeypatch
     assert [entry["skip_reason"] for entry in entries] == [
         "requires_subscription_or_purchase"
     ]
+    # A later listing that leaves the requirements out does not bring the
+    # lookup's old reason back.
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)], COMPLETED_QUEST
+    )
+    assert [entry["skip_reason"] for entry in entries] == ["completed_campaign"]
 
 
 def channel_limited_group():
@@ -1336,7 +1340,8 @@ def test_lookups_answered_out_of_order_keep_the_newer_word(older, newer, expecte
     assert twitch.watch_reward_unwatchable["quest-1"]["groups"] == expected
 
 
-def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
+@pytest.mark.parametrize("requirements", [listing()["unlockRequirements"], None])
+def test_listing_stored_later_outranks_what_the_lookup_found(monkeypatch, requirements):
     twitch, _, _ = evaluation_twitch(
         watch_group(progress(minutes=5)), structure=reward_campaign(lane_group())
     )
@@ -1349,9 +1354,42 @@ def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
         )
     )
 
-    assert twitch.watch_reward_unwatchable == {}
-    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    (deadlines, _), entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=requirements)]
+    )
     assert set(deadlines) == {"example-game"}
+    assert [entry.get("skip_reason") for entry in entries] == [None]
+
+
+def test_listing_stored_during_the_evaluation_keeps_the_reason_it_skipped(
+    monkeypatch,
+):
+    # Another thread stores the campaign after this evaluation found nothing
+    # to watch for in it, before the evaluation logs it.
+    twitch, _, _ = evaluation_twitch(
+        watch_group(progress(minutes=5)), structure=reward_campaign(lane_group())
+    )
+    real = Twitch._Twitch__completed_drop_ids_from_inventory
+
+    def store_meanwhile(self, inventory):
+        self._Twitch__remember_watch_reward_campaign(
+            campaign_from_channel_progress(
+                reward_campaign(watch_group(progress(minutes=5)))
+            )
+        )
+        return real(self, inventory)
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__completed_drop_ids_from_inventory", store_meanwhile
+    )
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert "quest-1" in twitch.watch_reward_campaigns
 
 
 @pytest.mark.parametrize(

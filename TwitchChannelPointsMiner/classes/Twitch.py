@@ -667,9 +667,12 @@ class Twitch(object):
         # not repeated on every refresh.
         self.watch_reward_lookup_failures = {}
         # What the reward-group lookup last said of a campaign that asks for
-        # watch time and has no record, by campaign ID, for the campaign
-        # evaluation log: {"order": request order, "groups": why each group
-        # was left out, or None when Twitch did not answer}.
+        # watch time, when it found nothing to store, by campaign ID:
+        # {"order": request order, "groups": why each group was left out, or
+        # None when Twitch did not answer}. Read only for the campaign
+        # evaluation log of a campaign that has no record, so one stored
+        # later leaves it be: it still says why an evaluation that started
+        # before did not watch for it.
         self.watch_reward_unwatchable = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
@@ -3631,6 +3634,18 @@ class Twitch(object):
             lookup = (getattr(self, "watch_reward_unwatchable", None) or {}).get(
                 campaign_id
             )
+            if (
+                lookup is not None
+                and is_reward_campaign is True
+                and asks_for_no_watch_time(campaign)
+            ):
+                # Twitch now says it asks for no watch time: what the lookup
+                # said no longer holds, for later listings that leave out
+                # the requirements either.
+                with _watch_reward_lock(self):
+                    if self.watch_reward_unwatchable.get(campaign_id) is lookup:
+                        del self.watch_reward_unwatchable[campaign_id]
+                lookup = None
             unwatchable = lookup.get("groups") if lookup is not None else None
             if is_reward_campaign is True and (
                 is_watch_reward_listing(campaign)
@@ -10354,11 +10369,6 @@ class Twitch(object):
             self.__note_read_for_locked_reward_group(stored, read_at)
             counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
-            # What the reward-group lookup found nothing to watch for in no
-            # longer holds for a campaign with a record.
-            (getattr(self, "watch_reward_unwatchable", None) or {}).pop(
-                campaign_id, None
-            )
         # The inventory lists a reward campaign as completed once any of its
         # groups is (a claimed subscription reward, say), and the account-wide
         # evaluation files every reward campaign as purchase-gated. Neither
@@ -11002,8 +11012,7 @@ class Twitch(object):
                 # What an earlier answer said still stands for the log.
                 self.__log_drop_check(
                     f"reward campaign '{name}' asks for watch time, but "
-                    "Twitch did not answer with its reward groups; trying "
-                    "again later",
+                    "Twitch did not answer with its reward groups",
                     level=logging.DEBUG,
                 )
                 return None
@@ -11019,7 +11028,6 @@ class Twitch(object):
             )
             return None
         failures.pop(campaign_id, None)
-        # Storing the record forgets what an earlier lookup said.
         return self.__remember_watch_reward_campaign(campaign)
 
     def __watch_reward_windows_opened(self, campaign) -> list:
