@@ -3486,7 +3486,11 @@ class Twitch(object):
         # the next repeat open.
         unlisted_reward_ids = set()
         reward_claims_tried = set()
-        for campaign_id, stored in list(self.__watch_reward_campaigns().items()):
+        # The stored campaigns as this evaluation converts them: one a
+        # channel listing on another thread stores after this is met again
+        # only as resolved details below.
+        stored_at_conversion = dict(self.__watch_reward_campaigns())
+        for campaign_id, stored in stored_at_conversion.items():
             named_closed = self.__reward_campaign_named_closed(
                 campaign_id,
                 named_open=campaign_id in campaigns_by_id,
@@ -3656,6 +3660,15 @@ class Twitch(object):
                         "_is_reward_campaign": True,
                         "_quest_stand_in": True,
                     }
+                elif (
+                    is_watch_reward_campaign(campaign)
+                    and str(campaign_id) not in stored_at_conversion
+                    and self.__is_open_drop_campaign(campaign) is True
+                ):
+                    # Stored meanwhile: its record, not Twitch's completed
+                    # flag, says what is left to watch for, as for the stored
+                    # campaigns converted above.
+                    completed_campaign_ids.discard(str(campaign_id))
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {
@@ -11084,7 +11097,7 @@ class Twitch(object):
                     # what replaces it, for a lookup still on its way.
                     said["floor"] = (current or {}).get("floor") or 0
                     unwatchable_by_id[campaign_id] = said
-                if (
+                elif (
                     unwatchable is None
                     and current is not None
                     and current.get("asks_for_no_watch_time") is not True
@@ -11131,8 +11144,9 @@ class Twitch(object):
             # it came from a listing that asks for watch time again.
             return previous["order"] < request_order
         if groups is None:
-            # An answer that says nothing keeps what an earlier one said.
-            return False
+            # An answer that says nothing keeps what an earlier one said,
+            # and takes the place of an older one that said nothing either.
+            return previous["groups"] is None and previous["order"] < request_order
         return previous["groups"] is None or previous["order"] < request_order
 
     def __watch_reward_lookup(self, campaign_id):
