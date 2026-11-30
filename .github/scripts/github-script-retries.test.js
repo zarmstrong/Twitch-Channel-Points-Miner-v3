@@ -1,6 +1,7 @@
 'use strict';
 
-// Every actions/github-script step retries failed GitHub API calls, so a
+// Every actions/github-script step, in a workflow or a composite action under
+// .github/actions, retries failed GitHub API calls, so a
 // single 5xx (such as a GraphQL 504) doesn't fail a release, nightly or
 // issue-labelling run. Calls that can't be repeated safely opt out in the
 // scripts with `request: { retries: 0 }`.
@@ -13,10 +14,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const WORKFLOWS = path.join(__dirname, '..', 'workflows');
+const GITHUB_DIR = path.join(__dirname, '..');
 const RETRIES = 3;
-// Steps that run a release tag's script, by file and step name.
-const NO_RETRIES = new Set(['release-please.yml/Close issues included in the release']);
+// Steps that run a release tag's script, by file (relative to .github) and
+// step name.
+const NO_RETRIES = new Set(['workflows/release-please.yml/Close issues included in the release']);
 
 function githubScriptSteps(text) {
   const lines = text.split('\n');
@@ -58,11 +60,29 @@ function retriesOf(step) {
   return null;
 }
 
-const files = fs.readdirSync(WORKFLOWS).filter((name) => /\.ya?ml$/.test(name));
+// Workflows, plus each composite action's action.yml.
+function yamlFiles() {
+  const yaml = (name) => /\.ya?ml$/.test(name);
+  const workflows = fs.readdirSync(path.join(GITHUB_DIR, 'workflows'))
+    .filter(yaml)
+    .map((name) => `workflows/${name}`);
+  const actionsDir = path.join(GITHUB_DIR, 'actions');
+  const actions = fs.existsSync(actionsDir)
+    ? fs.readdirSync(actionsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .flatMap((entry) => ['action.yml', 'action.yaml']
+        .filter((name) => fs.existsSync(path.join(actionsDir, entry.name, name)))
+        .map((name) => `actions/${entry.name}/${name}`))
+    : [];
+  return [...workflows, ...actions];
+}
+
+const files = yamlFiles();
+const read = (name) => fs.readFileSync(path.join(GITHUB_DIR, name), 'utf8');
 
 test('the workflows have github-script steps to check', () => {
   const total = files.reduce(
-    (count, name) => count + githubScriptSteps(fs.readFileSync(path.join(WORKFLOWS, name), 'utf8')).length,
+    (count, name) => count + githubScriptSteps(read(name)).length,
     0,
   );
   assert.ok(total >= 10, `found only ${total} github-script steps`);
@@ -70,7 +90,7 @@ test('the workflows have github-script steps to check', () => {
 
 const exempted = new Set();
 for (const name of files) {
-  const steps = githubScriptSteps(fs.readFileSync(path.join(WORKFLOWS, name), 'utf8'));
+  const steps = githubScriptSteps(read(name));
   for (const step of steps) {
     const key = `${name}/${step.name}`;
     if (NO_RETRIES.has(key)) {
@@ -85,6 +105,13 @@ for (const name of files) {
     }
   }
 }
+
+test('composite actions are checked too', () => {
+  assert.ok(
+    files.some((name) => name.startsWith('actions/')),
+    `no composite action found among ${files.join(', ')}`,
+  );
+});
 
 test('every step that runs a release tag\'s script is still there', () => {
   assert.deepEqual([...exempted].sort(), [...NO_RETRIES].sort());
