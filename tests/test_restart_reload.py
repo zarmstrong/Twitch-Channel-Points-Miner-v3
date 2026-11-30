@@ -99,10 +99,14 @@ def test_restart_response_names_the_process_in_its_body():
 
 
 # Runs waitForMinerRestart() from script.js with a fake clock, setTimeout and
-# $.ajax. Each scripted poll answer is one of:
-#   an instance id: the header and the JSON body both name it;
-#   null: an answer that names no process (no header, no readable body);
-#   {"body": id}: a proxy dropped the header, the body still names it;
+# $.ajax. The probe reads its body as text, so like jQuery the fake hands
+# done() the raw body of any 2xx and gives fail() the status and responseText.
+# Each scripted poll answer is one of:
+#   an instance id: a 200 whose header and JSON body both name it;
+#   null: a 200 with an empty body and no header;
+#   {"body": id} / {"text": ..., "instance": ...}: a 200 whose JSON body names
+#   "body", or whose raw body is "text" (e.g. a proxy's HTML), with a header
+#   naming "instance" when given;
 #   "down": connection refused; "timeout": the probe timed out;
 #   {"status": ..., "instance": ..., "body": ..., "textStatus": ...}: an error
 #   response, its header naming "instance" and its JSON body naming "body".
@@ -118,11 +122,13 @@ const headers = (instance) => ({
   getResponseHeader: (name) =>
     name === "X-Miner-Instance" ? (instance || null) : null,
 });
+const bodyOf = (answer) =>
+  answer.body ? JSON.stringify({ instance: answer.body }) : (answer.text || "");
 global.$ = {
   ajax(options) {
     polls += 1;
-    if (options.method !== "GET" || options.dataType !== "json") {
-      throw new Error("probe must GET JSON: " + JSON.stringify(options));
+    if (options.method !== "GET" || options.dataType !== "text") {
+      throw new Error("probe must GET text: " + JSON.stringify(options));
     }
     const answer = answers.length ? answers.shift() : input.rest;
     const handlers = {};
@@ -136,15 +142,18 @@ global.$ = {
       if (answer === "down") return handlers.fail({ status: 0 }, "error");
       if (answer === "timeout") return handlers.fail({ status: 0 }, "timeout");
       if (answer !== null && typeof answer === "object" && "status" in answer) {
-        const xhr = { status: answer.status, ...headers(answer.instance) };
-        if (answer.body) xhr.responseJSON = { instance: answer.body };
+        const xhr = {
+          status: answer.status,
+          responseText: bodyOf(answer),
+          ...headers(answer.instance),
+        };
         return handlers.fail(xhr, answer.textStatus || "error");
       }
       if (answer !== null && typeof answer === "object") {
-        return handlers.done({ instance: answer.body }, "success", headers(null));
+        return handlers.done(bodyOf(answer), "success", headers(answer.instance));
       }
       handlers.done(
-        answer === null ? undefined : { instance: answer },
+        answer === null ? "" : JSON.stringify({ instance: answer }),
         "success",
         headers(answer),
       );
@@ -284,9 +293,6 @@ def test_without_the_header_an_error_naming_a_process_in_its_body_is_not_down(
         # The new process refuses the probe (e.g. its allowed_hosts changed).
         {"status": 403, "instance": "new"},
         {"status": 403, "body": "new"},
-        # A proxy turned the body into something that isn't JSON, under the
-        # new process's header.
-        {"status": 200, "instance": "new", "textStatus": "parsererror"},
     ],
 )
 def test_an_error_naming_the_new_process_is_the_restart(error):
@@ -297,12 +303,38 @@ def test_an_error_naming_the_new_process_is_the_restart(error):
 
 
 @needs_node
-def test_an_error_naming_the_old_process_is_not_the_restart():
+def test_a_body_that_is_not_json_under_the_new_header_is_the_restart():
     outcome = _wait_for_restart(
-        "old", [{"status": 200, "instance": "old", "textStatus": "parsererror"}]
+        "old", ["old", {"text": "<html>proxy page</html>", "instance": "new"}]
+    )
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 2
+
+
+@needs_node
+def test_a_body_that_is_not_json_under_the_old_header_is_not_the_restart():
+    outcome = _wait_for_restart(
+        "old", [], rest={"text": "<html>proxy page</html>", "instance": "old"}
     )
 
     assert outcome["result"] == "gave up"
+
+
+@needs_node
+@pytest.mark.parametrize("previous", ["old", None])
+@pytest.mark.parametrize("body", ["", "<html>proxy page</html>"])
+@pytest.mark.parametrize("gone", ["down", {"status": 502}])
+def test_without_header_or_json_body_the_server_answering_again_is_a_restart(
+    previous, body, gone
+):
+    # A proxy that drops the header and replaces the body: the probe still
+    # sees the server go away and answer again.
+    unnamed = {"text": body}
+    outcome = _wait_for_restart(previous, [unnamed, gone, unnamed], rest=unnamed)
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
 
 
 @needs_node
@@ -406,7 +438,7 @@ global.$.ajax = (options) => {
     fail(fn) { handlers.fail = fn; return request; },
   };
   timers.push({ at: now, fn: () => handlers.done(
-    input.bodyOnly ? { instance: answer } : undefined,
+    input.bodyOnly ? JSON.stringify({ instance: answer }) : "",
     "success",
     { getResponseHeader: () => (input.bodyOnly ? null : answer) },
   )});

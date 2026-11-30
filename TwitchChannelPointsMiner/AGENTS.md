@@ -31,7 +31,7 @@ The miner runs many threads against the same objects: the main loop in `TwitchCh
 
 `classes/AnalyticsServer.py` serves the dashboard and its Config tab.
 
-- `require_authentication()` guards every route except an allowlist of static asset extensions. Page templates in the same folder still go through it.
+- `require_authentication()` guards every route except an allowlist of static asset extensions and `/miner-instance`, which returns only the process's instance ID (already in the `X-Miner-Instance` header of every response) for the restart probe. Page templates in the same folder still go through it. The Host check against DNS rebinding runs before both exemptions.
 - The Config tab needs a configured analytics password. Without one, `/config` routes are refused.
 - The Windows desktop app passes a per-process token in `TCPM_SHELL_ANALYTICS_TOKEN` (`SHELL_BYPASS_TOKEN_ENV_VAR`). The server exchanges it for a cookie so the embedded window skips the Basic Auth prompt. Compare secrets with `_secret_matches()` in the same file. It runs `secrets.compare_digest` on UTF-8 bytes; calling `compare_digest` on `str` values raises `TypeError` for non-ASCII text and turns a login into an HTTP 500.
 - Any new route that reads account data or changes the config must stay behind these checks.

@@ -1661,13 +1661,22 @@ var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 
 // The miner process that sent this answer: its X-Miner-Instance header, or,
 // when a proxy dropped the header, the instance in its JSON body (from the
-// /miner-instance probe or the restart request). Null when neither is there.
+// /miner-instance probe or the restart request). The body may be parsed
+// already or still be text; text that isn't JSON (an empty body, a proxy's
+// HTML page) names no process. Null when neither names one.
 function minerInstanceOf(xhr, data) {
     var instance = xhr && typeof xhr.getResponseHeader === 'function'
         ? xhr.getResponseHeader('X-Miner-Instance')
         : null;
     if (instance) {
         return instance;
+    }
+    if (typeof data === 'string') {
+        try {
+            data = JSON.parse(data);
+        } catch (e) {
+            return null;
+        }
     }
     if (data && typeof data === 'object' && typeof data.instance === 'string' && data.instance) {
         return data.instance;
@@ -1719,7 +1728,11 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
         $.ajax({
             url: typeof minerProbeUrl === 'undefined' ? './miner-instance' : minerProbeUrl,
             method: 'GET',
-            dataType: 'json',
+            // Read as text and parsed in minerInstanceOf: with 'json', a 2xx
+            // whose body isn't JSON (a proxy's page, an empty body) would
+            // land in fail() as a parse error, and a server that answers
+            // again after going away would never count as back.
+            dataType: 'text',
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
@@ -1734,10 +1747,10 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             schedule();
         }).fail(function (xhr, textStatus) {
             // An error that names a miner process (a 403 from the new one,
-            // or a body that isn't JSON under its header) came from one that
-            // is running: the server hasn't gone away, and a process other
-            // than the old one is the restart having landed.
-            var instance = minerInstanceOf(xhr, xhr && xhr.responseJSON);
+            // say) came from one that is running: the server hasn't gone
+            // away, and a process other than the old one is the restart
+            // having landed.
+            var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
             if (instance) {
                 if (previousInstance && instance !== previousInstance) {
                     onBack();
