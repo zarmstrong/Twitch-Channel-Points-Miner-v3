@@ -51,7 +51,8 @@ def _running_in_container():
 
 
 class _LookupUnavailable(Exception):
-    """Twitch answered the account lookup with a server error (HTTP 5xx)."""
+    """Twitch answered the account lookup with a server error: HTTP 5xx, or
+    GraphQL errors and no user."""
 
 
 def _describe_unavailable(error):
@@ -627,7 +628,8 @@ class TwitchLogin(object):
 
     def __set_user_id(self, raise_unavailable=False):
         """Look the account up. With raise_unavailable, a server error
-        (HTTP 5xx) raises _LookupUnavailable so the caller can retry."""
+        (HTTP 5xx, or GraphQL errors and no user) raises _LookupUnavailable
+        so the caller can retry."""
         json_data = copy.deepcopy(GQLOperations.GetIDFromLogin)
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
@@ -672,6 +674,8 @@ class TwitchLogin(object):
         if json_response.get("errors"):
             # A failed lookup also leaves the user null; that says nothing
             # about whether the account exists.
+            if raise_unavailable:
+                raise _LookupUnavailable("Twitch returned an error")
             logger.error(
                 f"Couldn't look up the Twitch account {self.username!r}: "
                 "Twitch returned an error. Try again later."

@@ -498,8 +498,16 @@ def tv_twitch(tmp_path, monkeypatch, outcomes):
     return twitch, posts
 
 
+GQL_ERROR = {
+    "data": {"user": None},
+    "errors": [{"message": "service unavailable", "path": ["user"]}],
+}
+
+
 @pytest.mark.parametrize(
-    "error", NETWORK_ERRORS + [FakeResponse(500, {}), FakeResponse(503, {})]
+    "error",
+    NETWORK_ERRORS
+    + [FakeResponse(500, {}), FakeResponse(503, {}), FakeResponse(200, GQL_ERROR)],
 )
 def test_tv_login_lookup_unavailable_saves_the_login(tmp_path, monkeypatch, error):
     twitch, posts = tv_twitch(tmp_path, monkeypatch, [error])
@@ -847,3 +855,53 @@ def test_android_environment_login_ignores_an_earlier_unavailable_lookup(
 
     assert posts == []
     assert "does not hold a valid Android login" in caplog.text
+
+
+def test_lookup_retries_a_graphql_error(monkeypatch, caplog):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts(
+        [
+            FakeResponse(200, GQL_ERROR),
+            FakeResponse(200, {"data": {"user": {"id": "1"}}}),
+        ]
+    )
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is True
+    assert len(posts) == 2
+    assert login.stop_event.waits == [5]
+    assert "Twitch returned an error. Retrying" in caplog.text
+
+
+def test_lookup_fails_after_repeated_graphql_errors(monkeypatch, caplog):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts([FakeResponse(200, GQL_ERROR)])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is False
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert login.user_lookup_unavailable is True
+    assert NO_ACCOUNT not in caplog.text
+    assert "Twitch returned an error. Try again later." in caplog.text
+
+
+def test_lookup_with_graphql_errors_and_a_user_succeeds(monkeypatch):
+    payload = {
+        "data": {"user": {"id": "12345"}},
+        "errors": [{"message": "partial", "path": ["user", "other"]}],
+    }
+    login = make_login(monkeypatch, FakeResponse(200, payload))
+
+    assert login.check_login() is True
+    assert login.user_id == "12345"
+
+
+def test_lookup_during_the_run_does_not_retry_a_graphql_error(monkeypatch, caplog):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts([FakeResponse(200, GQL_ERROR)])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.get_user_id() is None
+    assert len(posts) == 1
+    assert login.stop_event.waits == []
+    assert "Twitch returned an error. Try again later." in caplog.text
