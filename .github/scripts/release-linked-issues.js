@@ -1,5 +1,7 @@
 'use strict';
 
+const { isStableTag } = require('./docker-latest-tag');
+
 const AWAITING_LABEL = 'awaiting-release';
 const AWAITING_MARKER = '<!-- awaiting-release -->';
 // Marker comments are workflow state only when this automation wrote them.
@@ -248,17 +250,24 @@ async function releaseContains(github, owner, repo, tag, sha) {
   return data.status === 'ahead' || data.status === 'identical';
 }
 
-// Published releases, newest first. Prereleases are left out unless asked
-// for. A release cycle runs from one full release to the next: a prerelease,
-// such as the rolling nightly build, neither ends one nor closes issues, so
-// the fixes it contains are still awaiting release.
-async function publishedReleases(github, owner, repo, { prereleases = false } = {}) {
+// A full release is one that isn't a prerelease and has a plain
+// MAJOR.MINOR.PATCH tag. The prerelease box can be unticked by hand, so the
+// tag is checked too: the rolling `nightly` release never counts.
+function isFullRelease(release) {
+  return !release.prerelease && isStableTag(release.tag_name);
+}
+
+// Published releases, newest first. Only full releases are included unless
+// all are asked for. A release cycle runs from one full release to the
+// next: anything else, such as the rolling nightly build, neither ends one
+// nor closes issues, so the fixes it contains are still awaiting release.
+async function publishedReleases(github, owner, repo, { all = false } = {}) {
   const releases = await github.paginate(github.rest.repos.listReleases, {
     owner, repo, per_page: 100,
   });
   return releases
     .filter((release) => !release.draft && release.published_at)
-    .filter((release) => prereleases || !release.prerelease)
+    .filter((release) => all || isFullRelease(release))
     .sort((left, right) => new Date(right.published_at) - new Date(left.published_at));
 }
 
@@ -275,20 +284,20 @@ async function releaseCutoff(github, owner, repo, release) {
 // The newest full release published before `newTag`, or null when `newTag`
 // isn't a published release.
 async function previousPublishedRelease(github, owner, repo, newTag) {
-  const published = await publishedReleases(github, owner, repo, { prereleases: true });
+  const published = await publishedReleases(github, owner, repo, { all: true });
   const current = published.find((release) => release.tag_name === newTag);
   if (!current) return null;
   return published.find(
     (release) =>
-      !release.prerelease &&
+      isFullRelease(release) &&
       new Date(release.published_at) < new Date(current.published_at),
   ) || null;
 }
 
-// True when `tag` is a published prerelease.
-async function isPrerelease(github, owner, repo, tag) {
-  const published = await publishedReleases(github, owner, repo, { prereleases: true });
-  return published.some((release) => release.tag_name === tag && release.prerelease);
+// True when `tag` is a published release that isn't a full release.
+async function isPartialRelease(github, owner, repo, tag) {
+  const published = await publishedReleases(github, owner, repo, { all: true });
+  return published.some((release) => release.tag_name === tag && !isFullRelease(release));
 }
 
 async function commitsBetween(github, owner, repo, previousTag, newTag) {
@@ -316,7 +325,13 @@ async function closeReleasedIssues({ github, context, core, tag }) {
   // Closing here would leave the cycle open: the markers of the fixes a
   // prerelease closed would still count as current, so a later fix for a
   // reopened issue would never be marked.
-  if (await isPrerelease(github, owner, repo, tag)) {
+  if (!isStableTag(tag)) {
+    core.info(
+      `${tag} is not a plain MAJOR.MINOR.PATCH release; its issues stay open until a full release ships them`,
+    );
+    return;
+  }
+  if (await isPartialRelease(github, owner, repo, tag)) {
     core.info(`${tag} is a prerelease; its issues stay open until a full release ships them`);
     return;
   }
