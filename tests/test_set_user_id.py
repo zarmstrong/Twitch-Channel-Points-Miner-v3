@@ -39,6 +39,7 @@ class FakeResponse:
 def make_login(monkeypatch, response):
     login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
     login.set_token("t" * 30)
+    login.stop_event = RecordingEvent()
     monkeypatch.setattr(login.session, "post", lambda *args, **kwargs: response)
     return login
 
@@ -116,6 +117,13 @@ def test_failed_tv_login_stops_instead_of_mining_without_an_account(
     assert not (tmp_path / "cookies" / "miner.pkl").exists()
 
 
+def saved_cookies(tmp_path):
+    return {
+        cookie["name"]: cookie["value"]
+        for cookie in json.loads((tmp_path / "cookies" / "miner.pkl").read_text())
+    }
+
+
 def saved_login(tmp_path, monkeypatch, cookies, response):
     monkeypatch.chdir(tmp_path)
     twitch = Twitch("miner", "agent", gql_factory=MagicMock())
@@ -160,7 +168,8 @@ def test_saved_login_without_an_account_id_looks_it_up(tmp_path, monkeypatch):
     twitch.login()
 
     assert len(posts) == 1
-    assert twitch.twitch_login.get_user_id() == "12345"
+    assert twitch.twitch_login.get_user_id() == 12345
+    assert saved_cookies(tmp_path)["persistent"] == "12345"
     Twitch.update_client_version.assert_called_once()
 
 
@@ -377,8 +386,8 @@ def test_a_network_error_clears_an_earlier_rejected_token(monkeypatch):
     assert login.user_lookup_unauthorized is False
 
 
-@pytest.mark.parametrize("error", NETWORK_ERRORS)
-def test_saved_login_lookup_network_error_stops_with_a_login_error(
+@pytest.mark.parametrize("error", NETWORK_ERRORS + [FakeResponse(503, {})])
+def test_saved_login_lookup_unavailable_stops_with_a_login_error(
     tmp_path, monkeypatch, caplog, error
 ):
     twitch, _posts = saved_login(
@@ -413,7 +422,8 @@ def test_saved_login_lookup_retry_recovers(tmp_path, monkeypatch, error):
     twitch.login()
 
     assert len(posts) == 3
-    assert twitch.twitch_login.get_user_id() == "12345"
+    assert twitch.twitch_login.get_user_id() == 12345
+    assert saved_cookies(tmp_path)["persistent"] == "12345"
     Twitch.update_client_version.assert_called_once()
 
 
@@ -488,8 +498,10 @@ def tv_twitch(tmp_path, monkeypatch, outcomes):
     return twitch, posts
 
 
-@pytest.mark.parametrize("error", NETWORK_ERRORS)
-def test_tv_login_lookup_network_error_saves_the_login(tmp_path, monkeypatch, error):
+@pytest.mark.parametrize(
+    "error", NETWORK_ERRORS + [FakeResponse(500, {}), FakeResponse(503, {})]
+)
+def test_tv_login_lookup_unavailable_saves_the_login(tmp_path, monkeypatch, error):
     twitch, posts = tv_twitch(tmp_path, monkeypatch, [error])
 
     with pytest.raises(WrongCookiesException, match="the login was saved"):
@@ -497,10 +509,7 @@ def test_tv_login_lookup_network_error_saves_the_login(tmp_path, monkeypatch, er
 
     assert len(posts) == USER_LOOKUP_ATTEMPTS
     Twitch.update_client_version.assert_not_called()
-    saved = {
-        cookie["name"]: cookie["value"]
-        for cookie in json.loads((tmp_path / "cookies" / "miner.pkl").read_text())
-    }
+    saved = saved_cookies(tmp_path)
     assert saved["auth-token"] == "a" * 30
     # No account id yet, so the next start looks it up.
     assert saved["persistent"] is None
@@ -515,7 +524,9 @@ def test_tv_login_lookup_network_error_saves_the_login(tmp_path, monkeypatch, er
     restarted.login()
 
     assert len(lookups) == 1
-    assert restarted.twitch_login.get_user_id() == "12345"
+    assert restarted.twitch_login.get_user_id() == 12345
+    # The account id is saved, so later starts skip the lookup.
+    assert saved_cookies(tmp_path) == {"auth-token": "a" * 30, "persistent": "12345"}
 
 
 @pytest.mark.parametrize(
@@ -524,7 +535,7 @@ def test_tv_login_lookup_network_error_saves_the_login(tmp_path, monkeypatch, er
         FakeResponse(200, {"data": {"user": None}}),
         FakeResponse(401, {"error": "Unauthorized"}),
         FakeResponse(200, {"status": 401, "message": "Unauthorized"}),
-        FakeResponse(500, {}),
+        FakeResponse(404, {}),
     ],
 )
 def test_tv_login_lookup_refused_saves_nothing(tmp_path, monkeypatch, response):
@@ -689,3 +700,150 @@ def test_tv_login_restart_requested_while_saving_wins(
     assert twitch.restart_requested.is_set()
     assert (tmp_path / "cookies" / "miner.pkl").exists() is not save_fails
     Twitch.update_client_version.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_lookup_retries_a_server_error(monkeypatch, caplog, status):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts(
+        [FakeResponse(status, {}), FakeResponse(200, {"data": {"user": {"id": "1"}}})]
+    )
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is True
+    assert len(posts) == 2
+    assert login.stop_event.waits == [5]
+    assert f"Twitch answered with HTTP {status}. Retrying" in caplog.text
+
+
+def test_lookup_fails_after_repeated_server_errors(monkeypatch, caplog):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts([FakeResponse(503, {})])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is False
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert login.user_lookup_unavailable is True
+    assert login.user_lookup_unauthorized is False
+    assert "Twitch answered with HTTP 503. Try again later." in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 429])
+def test_lookup_does_not_retry_a_client_error(monkeypatch, status):
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts([FakeResponse(status, {})])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.check_login() is False
+    assert len(posts) == 1
+    assert login.stop_event.waits == []
+    assert login.user_lookup_unavailable is False
+
+
+def test_lookup_during_the_run_does_not_retry_a_server_error(monkeypatch):
+    # get_user_id() runs mid-run, where the lookup was never retried.
+    login = make_login(monkeypatch, None)
+    post, posts = failing_posts([FakeResponse(503, {})])
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.get_user_id() is None
+    assert len(posts) == 1
+    assert login.stop_event.waits == []
+
+
+def test_saved_login_keeps_its_other_cookies_when_the_account_id_is_saved(
+    tmp_path, monkeypatch
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [
+            {"name": "auth-token", "value": "t" * 30},
+            {"name": "unique_id", "value": "abc"},
+            {"name": "persistent", "value": None},
+        ],
+        FakeResponse(200, {"data": {"user": {"id": "12345"}}}),
+    )
+
+    twitch.login()
+
+    assert saved_cookies(tmp_path) == {
+        "auth-token": "t" * 30,
+        "unique_id": "abc",
+        "persistent": "12345",
+    }
+
+
+def test_saved_login_that_cannot_save_the_account_id_still_logs_in(
+    tmp_path, monkeypatch, caplog
+):
+    twitch, _posts = saved_login(
+        tmp_path,
+        monkeypatch,
+        [{"name": "auth-token", "value": "t" * 30}],
+        FakeResponse(200, {"data": {"user": {"id": "12345"}}}),
+    )
+
+    def refuse(self, cookies_file):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(TwitchLogin, "_write_cookies", refuse)
+
+    twitch.login()
+
+    assert twitch.twitch_login.user_id == "12345"
+    assert "Could not save the account id" in caplog.text
+    Twitch.update_client_version.assert_called_once()
+    assert saved_cookies(tmp_path) == {"auth-token": "t" * 30}
+
+
+@pytest.mark.parametrize("error", NETWORK_ERRORS + [FakeResponse(503, {})])
+def test_android_environment_login_reports_an_unavailable_lookup(
+    monkeypatch, caplog, error
+):
+    login, posts = android_lookup_login(monkeypatch, [error])
+    monkeypatch.setenv(ANDROID_LOGIN_ENV_VAR, ANDROID_TOKEN)
+    read_input = MagicMock(return_value=ANDROID_TOKEN)
+
+    assert login.android_login_flow(read_input=read_input) is False
+
+    # The token may be fine: no prompt, and no claim that it is invalid.
+    read_input.assert_not_called()
+    assert len(posts) == USER_LOOKUP_ATTEMPTS
+    assert "does not hold a valid Android login" not in caplog.text
+    assert "Twitch was unavailable to look up the account" in caplog.text
+
+
+def test_android_environment_login_refused_by_the_lookup_asks_again(
+    monkeypatch, caplog
+):
+    login, _posts = android_lookup_login(
+        monkeypatch, [FakeResponse(200, {"data": {"user": None}})]
+    )
+    monkeypatch.setenv(ANDROID_LOGIN_ENV_VAR, ANDROID_TOKEN)
+    read_input = MagicMock(side_effect=EOFError)
+
+    assert login.android_login_flow(read_input=read_input) is False
+
+    assert "does not hold a valid Android login" in caplog.text
+    read_input.assert_called_once()
+
+
+def test_android_environment_login_ignores_an_earlier_unavailable_lookup(
+    monkeypatch, caplog
+):
+    # Twitch refuses the token before any lookup runs this time.
+    login, posts = android_lookup_login(monkeypatch, [])
+    login.user_lookup_unavailable = True
+    monkeypatch.setattr(
+        twitch_login_module.requests,
+        "get",
+        lambda *args, **kwargs: FakeResponse(401, {}),
+    )
+    monkeypatch.setenv(ANDROID_LOGIN_ENV_VAR, ANDROID_TOKEN)
+    read_input = MagicMock(side_effect=EOFError)
+
+    assert login.android_login_flow(read_input=read_input) is False
+
+    assert posts == []
+    assert "does not hold a valid Android login" in caplog.text
