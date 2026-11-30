@@ -3648,12 +3648,20 @@ class Twitch(object):
                 continue
             campaign_id = campaign.get("id")
             if campaign_id not in [None, ""]:
+                stored_now = str(campaign_id) in self.__watch_reward_campaigns()
+                if stored_now and str(campaign_id) not in stored_at_conversion:
+                    # A channel listing on another thread stored it while
+                    # this evaluation ran, before or after its details were
+                    # requested: Twitch's completed flag does not say what
+                    # is left to watch for, and neither these details nor
+                    # its record were checked against the listings and the
+                    # configured categories as the stored campaigns above
+                    # were. The next evaluation converts it as one of them.
+                    continue
                 if (
                     _pass_lookup(str(campaign_id)) is not None
-                    # The stored record of one a channel listing has stored
-                    # meanwhile is no stand-in: it is watched for.
                     and not is_watch_reward_campaign(campaign)
-                    and str(campaign_id) not in self.__watch_reward_campaigns()
+                    and not stored_now
                 ):
                     # A quest the reward-group lookup knows, as for a
                     # completed record with a game above.
@@ -3662,16 +3670,6 @@ class Twitch(object):
                         "_is_reward_campaign": True,
                         "_quest_stand_in": True,
                     }
-                elif (
-                    is_watch_reward_campaign(campaign)
-                    and str(campaign_id) not in stored_at_conversion
-                ):
-                    # Stored meanwhile: Twitch's completed flag does not say
-                    # what is left to watch for, and this record was not
-                    # checked against the listings and the configured
-                    # categories as the stored campaigns above were. The
-                    # next evaluation converts it as one of them.
-                    continue
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {

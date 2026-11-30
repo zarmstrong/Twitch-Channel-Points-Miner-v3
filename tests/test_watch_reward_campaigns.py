@@ -1596,14 +1596,15 @@ def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     ]
 
 
+@pytest.mark.parametrize("in_flight", [False, True])
 @pytest.mark.parametrize("closed", [False, True])
 def test_quest_stored_while_its_details_resolve_waits_for_the_next_evaluation(
-    monkeypatch, closed
+    monkeypatch, closed, in_flight
 ):
     # An earlier lookup failed. Neither listing source names the quest as
     # open this pass, and the inventory gives only its ID; a channel listing
-    # on another thread stores the quest before its details are looked up,
-    # which then answer from that record.
+    # on another thread stores the quest before its details are looked up
+    # (which then answer from that record), or while Twitch answers them.
     twitch, _, _ = evaluation_twitch()
 
     def post_gql_request_raw(operation_name, payload):
@@ -1614,13 +1615,28 @@ def test_quest_stored_while_its_details_resolve_waits_for_the_next_evaluation(
     real = Twitch._Twitch__get_campaigns_details
 
     def details(self, campaigns, *args, **kwargs):
-        if kwargs.get("may_be_stale") and campaigns:
-            self._Twitch__remember_watch_reward_campaign(
-                campaign_from_channel_progress(
-                    reward_campaign(watch_group(progress(minutes=5)))
-                )
+        if not (kwargs.get("may_be_stale") and campaigns):
+            return real(self, campaigns, *args, **kwargs)
+        self._Twitch__remember_watch_reward_campaign(
+            campaign_from_channel_progress(
+                reward_campaign(watch_group(progress(minutes=5)))
             )
-        return real(self, campaigns, *args, **kwargs)
+        )
+        if not in_flight:
+            return real(self, campaigns, *args, **kwargs)
+        # Twitch's own answer, sent before the quest was stored.
+        assert [campaign["id"] for campaign in campaigns] == ["quest-1"]
+        return [
+            {
+                "id": "quest-1",
+                "name": "Launch Celebration",
+                "status": "ACTIVE",
+                "startAt": START_AT,
+                "endAt": END_AT,
+                "game": {"id": "509663", "displayName": "Special Events"},
+                "timeBasedDrops": [],
+            }
+        ]
 
     monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
     # The listing query names it as ended, or not at all.
@@ -1638,6 +1654,7 @@ def test_quest_stored_while_its_details_resolve_waits_for_the_next_evaluation(
     # check against the listings.
     assert entries == [] and deadlines == {}
     assert "quest-1" not in twitch.reward_campaign_ids
+    assert "quest-1" not in twitch.campaign_game_slugs
 
     monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", real)
     (deadlines, _), entries = evaluation_entries(
