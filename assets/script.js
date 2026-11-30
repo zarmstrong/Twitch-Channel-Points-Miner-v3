@@ -1771,14 +1771,21 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             // say) came from one that is running, so the server hasn't gone
             // away; one that names no process may show it gone.
             var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
-            lastAnswerUnnamed = false;
             if (answeredBy(instance, false)) {
                 onBack();
                 return;
             }
-            if (!instance && probeSawServerDown(xhr, textStatus)) {
+            var down = !instance && probeSawServerDown(xhr, textStatus);
+            if (down) {
                 sawServerDown = true;
             }
+            // An HTTP error that names no process (a proxy's own error page
+            // in place of the miner's answer, say) is still a server
+            // answering; only a failure that shows it gone, or a timeout,
+            // says nothing is.
+            lastAnswerUnnamed = instance
+                ? !previousInstance
+                : Boolean(xhr && xhr.status) && !down;
             schedule();
         });
     }

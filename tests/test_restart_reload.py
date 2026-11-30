@@ -278,10 +278,18 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
         (None, True),
         ({"text": "<html>proxy page</html>"}, True),
         # The old process still answering, or no answer at all.
+        # An HTTP error that names no process: e.g. nginx replacing the new
+        # miner's 403 (allowed_hosts changed) with its own page.
+        ({"status": 500}, True),
+        ({"status": 403, "text": "<html>403 Forbidden</html>"}, True),
+        # The old process still answering, no answer at all, a timeout, or a
+        # proxy saying the miner is gone.
         ("old", False),
         ({"body": "old"}, False),
+        ({"status": 500, "instance": "old"}, False),
         ("down", False),
-        ({"status": 500}, False),
+        ("timeout", False),
+        ({"status": 502}, False),
     ],
 )
 def test_giving_up_says_whether_the_server_was_answering_unnamed(rest, answering):
