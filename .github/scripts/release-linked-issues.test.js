@@ -162,6 +162,30 @@ test('marking finds the merged PR from the pushed merge commit', async () => {
   assert.equal(mutations.length, 1);
   assert.equal(mutations[0][0], 'comment');
   assert.match(mutations[0][1].body, /The fix in #9 was merged/);
+  // A retried comment could be posted twice; a re-run skips it instead.
+  assert.deepEqual(mutations[0][1].request, { retries: 0 });
+});
+
+test('marking never retries its writes', async () => {
+  const mutations = [];
+  const github = markingGithub({
+    pulls: [{ number: 9, merged_at: '2026-01-01', merge_commit_sha: 'abc', labels: [] }],
+    mutations,
+  });
+  // Unlabelled, so marking both labels and comments.
+  github.graphql = issueGraphql({ number: 1, state: 'OPEN', labels: { nodes: [] } });
+  await markIssuesAwaitingRelease({
+    github,
+    context: {
+      repo: { owner: 'o', repo: 'r' },
+      payload: { after: 'abc', commits: [{ id: 'abc' }] },
+    },
+    core: { info() {} },
+  });
+  assert.deepEqual(mutations.map(([kind]) => kind), ['label', 'comment']);
+  for (const [kind, input] of mutations) {
+    assert.deepEqual(input.request, { retries: 0 }, kind);
+  }
 });
 
 test('marking includes the pushed head when the commit list is truncated', async () => {
@@ -350,6 +374,10 @@ test('release orchestration comments, closes, and tolerates an already removed l
 
   assert.equal(calls[0][0], 'comment');
   assert.equal(calls[0][1].body, 'Released in 2.0.0.');
+  // A retry resends a write without the checks before it, so none are retried.
+  for (const [kind, input] of calls) {
+    assert.deepEqual(input.request, { retries: 0 }, kind);
+  }
   assert.deepEqual(
     { state: calls[1][1].state, reason: calls[1][1].state_reason },
     { state: 'closed', reason: 'completed' },

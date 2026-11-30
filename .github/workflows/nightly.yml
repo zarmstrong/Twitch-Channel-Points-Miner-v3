@@ -74,6 +74,7 @@ jobs:
           FORCE_INPUT: ${{ inputs.force }}
           HAS_DOCKER_CREDENTIALS: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_TOKEN != '' }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/nightly-plan.js');
             await automation.planNightly({
@@ -160,6 +161,7 @@ jobs:
       - name: Record the build being published
         uses: actions/github-script@v9
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/nightly-release.js');
             await automation.beginPublishing({ github, context, core, sha: context.sha });
@@ -226,6 +228,7 @@ jobs:
         if: needs.plan.outputs.publish == 'true'
         uses: actions/github-script@v9
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/nightly-release.js');
             await automation.assertPublishing({ github, context, core, sha: context.sha });
@@ -268,6 +271,7 @@ jobs:
       - name: Check this run is still the one publishing
         uses: actions/github-script@v9
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/nightly-release.js');
             await automation.assertPublishing({
@@ -299,6 +303,7 @@ jobs:
           BUILD_DATE: ${{ needs.plan.outputs.date }}
           RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         with:
+          retries: 3
           script: |
             const automation = require('./.github/scripts/nightly-release.js');
             await automation.finishPublishing({
