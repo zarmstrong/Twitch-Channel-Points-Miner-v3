@@ -3388,6 +3388,10 @@ class Twitch(object):
                         existing[key] = campaign[key]
                         if key == "unlockRequirements":
                             requirements_order[campaign_id] = source_order
+        # The record kept above is what the miner acts on this pass (it looks
+        # up the groups of one whose requirements say watch time), so the
+        # reason logged for a quest follows that record, not a source the
+        # merge left out.
         for campaign_id, campaign in campaigns_by_id.items():
             if campaign.get("_is_reward_campaign") is True and (
                 asks_for_no_watch_time(campaign)
@@ -3623,7 +3627,13 @@ class Twitch(object):
             {"id": campaign_id}
             for campaign_id in completed_campaign_ids
             if campaign_id not in campaigns_by_id
-            and campaign_id not in self.campaign_game_slugs
+            and (
+                campaign_id not in self.campaign_game_slugs
+                # A quest filed under its completed record's category before
+                # the reward-group lookup knew it: resolved again to stand in
+                # for it below.
+                or _pass_lookup(campaign_id) is not None
+            )
         ]
         for campaign in self.__get_campaigns_details(
             completed_campaigns_to_resolve, may_be_stale=True
@@ -3664,7 +3674,9 @@ class Twitch(object):
         # eligible through the catalog.
         for campaign_id in tuple(self.completed_drop_campaigns):
             game_slug = self.campaign_game_slugs.get(str(campaign_id))
-            if game_slug:
+            # A quest the reward-group lookup knows is no Drop campaign of the
+            # category an earlier pass filed it under (see the stand-ins).
+            if game_slug and _pass_lookup(str(campaign_id)) is None:
                 _record_twitch_campaign(game_slug, campaign_id)
         awarded_benefit_ids, awarded_benefit_fingerprints = self.__awarded_benefits(
             inventory

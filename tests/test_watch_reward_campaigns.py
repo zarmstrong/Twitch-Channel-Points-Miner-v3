@@ -1522,6 +1522,46 @@ def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
     assert "special-events" not in twitch_games
 
 
+def test_quest_filed_under_a_category_before_its_lookup_is_resolved_again(
+    monkeypatch,
+):
+    # A pass before any lookup files the quest's completed record under
+    # "Special Events". Its lookup then finds every group on a lane; later
+    # the inventory gives only its ID and no listing names it.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    _, entries = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
+    assert twitch.campaign_game_slugs.get("quest-1") == "special-events"
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    resolved = []
+
+    def details(self, campaigns, may_be_stale=False, **_):
+        resolved.extend(campaign["id"] for campaign in campaigns)
+        return [
+            {
+                "id": campaign["id"],
+                "name": "Launch Celebration",
+                "status": "ACTIVE",
+                "startAt": START_AT,
+                "endAt": END_AT,
+                "game": {"id": "509663", "displayName": "Special Events"},
+                "timeBasedDrops": [],
+            }
+            for campaign in campaigns
+        ]
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
+
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST
+    )
+
+    assert resolved == ["quest-1"]
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert "special-events" not in twitch_games
+
+
 def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     monkeypatch,
 ):
