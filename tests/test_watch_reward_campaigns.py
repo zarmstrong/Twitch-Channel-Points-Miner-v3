@@ -1464,6 +1464,7 @@ def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
                 None,
                 {
                     "order": twitch.watch_reward_unwatchable["quest-1"]["order"],
+                    "listing": twitch.watch_reward_unwatchable["quest-1"]["order"],
                     "groups": None,
                     "floor": twitch.watch_reward_unwatchable["quest-1"]["floor"],
                 },
@@ -1481,6 +1482,55 @@ def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
         monkeypatch, twitch, [listing(unlockRequirements=None)]
     )
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_lookup_for_a_listing_older_than_a_no_watch_time_one_does_not_undo_it(
+    monkeypatch,
+):
+    # Evaluation A reads a listing that asks for watch time; before it sends
+    # the lookup, evaluation B reads a newer listing that asks for none. A's
+    # lookup, sent last, fails.
+    twitch, _, _ = evaluation_twitch()
+
+    def post_gql_request_raw(operation_name, payload):
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    def dashboard(self):
+        if not getattr(dashboard, "ran", False):
+            dashboard.ran = True
+            _, entries = evaluation_entries(
+                monkeypatch, twitch, [listing(unlockRequirements=SUB_ONLY)]
+            )
+            assert [entry["skip_reason"] for entry in entries] == [
+                "requires_subscription_or_purchase"
+            ]
+            monkeypatch.setattr(
+                Twitch,
+                "_Twitch__get_drops_dashboard",
+                lambda self, status="OPEN": [listing()],
+            )
+        return [listing()]
+
+    # A's listing is requested (and its order taken) before B runs inside it.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__awarded_benefits", lambda self, inventory: (set(), set())
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status="OPEN": dashboard(self),
+    )
+    twitch._Twitch__active_drop_category_slugs_from_campaigns({}, {"example-game"})
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)]
+    )
+    assert [entry["skip_reason"] for entry in entries] == ["missing_game_metadata"]
 
 
 def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
