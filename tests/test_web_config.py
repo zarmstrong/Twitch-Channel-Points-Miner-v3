@@ -5889,10 +5889,15 @@ _FILLED_PRIORITY = (
 
 
 def _empty_priority_source(path, layout):
-    """Return an LF config.py whose MINER_CONFIG has an empty priority."""
+    """Return an LF config.py whose MINER_CONFIG has an empty priority.
+
+    MINE_CONFIG has followers on, so a save can turn them off.
+    """
     write_config(path)
     source = path.read_text(encoding="utf-8")
     assert _FILLED_PRIORITY in source
+    assert '    "followers": False,\n' in source
+    source = source.replace('    "followers": False,\n', '    "followers": True,\n')
     if layout == "inline":
         return source.replace(_FILLED_PRIORITY, '"streamer_source_priority": [],\n')
     if layout == "multiline":
@@ -5924,6 +5929,8 @@ _LAYOUTS = ["inline", "multiline", "first-line", "after-import"]
 _NO_CHANGE_SOURCE_PAYLOADS = [
     {"values": {"streamers": True}},
     {"values": {"categories": True}},
+    # MINE_CONFIG already has followers on.
+    {"values": {"followers": True}},
     # The default order, with each source's on/off state left as it is.
     {"values": {}, "order": list(config_editor.DEFAULT_SOURCE_ORDER)},
 ]
@@ -5970,7 +5977,7 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
-    "payload, expected",
+    "payload, expected, expected_mine",
     [
         (
             {"values": {"streamers": False}},
@@ -5980,9 +5987,10 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
                 StreamerSource.BADGES,
                 StreamerSource.WILDCARD_CATEGORIES,
             ],
+            {"followers": True, "auto_mine_badge_drops": False},
         ),
         (
-            # Also edits MINE_CONFIG's followers.
+            # Also replaces MINE_CONFIG's followers on its line.
             {"values": {"followers": False}},
             [
                 StreamerSource.STREAMERS,
@@ -5990,6 +5998,7 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
                 StreamerSource.BADGES,
                 StreamerSource.WILDCARD_CATEGORIES,
             ],
+            {"followers": False},
         ),
         (
             # Also adds wildcard_categories to MINE_CONFIG on a new line.
@@ -6000,6 +6009,7 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
                 StreamerSource.BADGES,
                 StreamerSource.WILDCARD_CATEGORIES,
             ],
+            {"followers": True, "wildcard_categories": True},
         ),
         (
             {
@@ -6013,12 +6023,17 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
                 StreamerSource.FOLLOWERS,
                 StreamerSource.STREAMERS,
             ],
+            {
+                "followers": True,
+                "auto_mine_badge_drops": True,
+                "wildcard_categories": True,
+            },
         ),
     ],
     ids=["disable", "disable-followers", "disable-and-insert", "reorder"],
 )
 def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
-    tmp_path, variant, layout, payload, expected
+    tmp_path, variant, layout, payload, expected, expected_mine
 ):
     # Filling [] from the default order replaces it with a new list. A CRLF
     # or CR-only file gets the LF file's result with its own line breaks,
@@ -6028,12 +6043,16 @@ def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
     for written, executed in results.values():
         assert executed["MINER_CONFIG"]["streamer_source_priority"] == expected
         assert b'"streamer_source_priority": []' not in written
+        mine = executed["MINE_CONFIG"]
+        assert {name: mine.get(name) for name in expected_mine} == expected_mine
 
 
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
-    "payload", _NO_CHANGE_SOURCE_PAYLOADS, ids=["streamers", "categories", "order"]
+    "payload",
+    _NO_CHANGE_SOURCE_PAYLOADS,
+    ids=["streamers", "categories", "followers", "order"],
 )
 def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
     tmp_path, variant, layout, payload
@@ -6055,19 +6074,23 @@ def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
-    "key",
-    # MINE_CONFIG has followers, so its value is replaced on its line, but
-    # not wildcard_categories, so that entry is added on a new line.
-    ["followers", "wildcard_categories"],
+    "source, key",
+    # MINE_CONFIG has auto_mine_badge_drops (off), so its value is replaced
+    # on its line, but not wildcard_categories, so that entry is added on a
+    # new line.
+    [
+        ("badges", "auto_mine_badge_drops"),
+        ("wildcard_categories", "wildcard_categories"),
+    ],
     ids=["replace", "insert"],
 )
 def test_source_update_keeps_an_empty_priority_while_saving_mine_config_in_cr_crlf_and_bom_files(
-    tmp_path, variant, layout, key
+    tmp_path, variant, layout, source, key
 ):
     # Turning on a source in the default order keeps [] but writes
     # MINE_CONFIG, which must get the file's line breaks too.
     results = _save_sources_in_lf_and(
-        tmp_path, variant, layout, {"values": {key: True}}
+        tmp_path, variant, layout, {"values": {source: True}}
     )
 
     for written, executed in results.values():
