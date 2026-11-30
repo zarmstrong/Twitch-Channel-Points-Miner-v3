@@ -10565,8 +10565,9 @@ class Twitch(object):
                 f"unable to mark earned reward rows in the report: {error}",
                 level=logging.DEBUG,
             )
-        # Outside the report's lock: a row is saved under the report-order
-        # and watch-reward locks, which are taken before that one. The rows
+        # Outside the report's lock: a row is decided and recorded under the
+        # watch-reward lock and written under the report-order lock, both
+        # taken before that one (see __save_drop_snapshot_if_new). The rows
         # an earlier record could not write come first: its repeat is in no
         # later record.
         with _watch_reward_lock(self):
@@ -11645,10 +11646,14 @@ class Twitch(object):
         for whatever that is busy with: a report written to a stalled disk,
         or a category refresh, can take longer than the reward has left.
 
-        One wait the thread shares with every other: it takes the
-        watch-reward lock to read these moments, and a row of the report is
-        written under that lock (see __save_drop_snapshot_if_new). A write
-        stalled there holds the claim up for as long."""
+        The thread takes the watch-reward lock to read these moments. A row
+        of the report is decided and recorded under that lock and written
+        under the report-order lock (see __save_drop_snapshot_if_new), so a
+        write stalled on disk does not hold up reading them. Sending the
+        claim still waits for the claim lock, which an accepted claim holds
+        while its rows are written, and for the claim pass lock, when a
+        claim pass sent that claim (see
+        __claim_waiting_watch_rewards_by_deadline; #377)."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -12762,10 +12767,13 @@ class Twitch(object):
             # Under the report-order lock as well: this can note rewards as
             # earned, like a listing (see __remember_watch_reward_campaign).
             # The claim lock is held here, as it is for the rows the caller
-            # writes next: a write stalled on disk holds up whatever takes
-            # the claim lock meanwhile (the claim after this one, and the
-            # inventory sync in __reconcile_unlinked_claims), though no
-            # longer a claim that is only due (#377).
+            # writes next, and so is the claim pass lock when a claim pass
+            # sent this claim (see __claim_waiting_watch_rewards_by_deadline):
+            # a write stalled on disk holds up whatever takes either
+            # meanwhile. That is every other claim, a due one the claim
+            # thread sends again included, and the inventory sync in
+            # __reconcile_unlinked_claims (#377). The main loop's checks of
+            # what is due take neither.
             with _drop_report_order_lock(self), _watch_reward_lock(self):
                 for campaign in list(
                     (getattr(self, "watch_reward_campaigns", None) or {}).values()
@@ -12776,9 +12784,11 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.  The claim is
-            # accepted whatever the Drops data does: its caller still
-            # records and reports it.
+            # Outside those locks: a row is decided and recorded under the
+            # watch-reward lock and written under the report-order lock alone
+            # (see __save_drop_snapshot_if_new). The claim is accepted
+            # whatever the Drops data does: its caller still records and
+            # reports it.
             for campaign in claimed_in:
                 try:
                     self.__finish_earned_reward_rows(campaign, {})
