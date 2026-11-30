@@ -278,6 +278,34 @@ def test_without_the_header_an_error_naming_a_process_in_its_body_is_not_down(
 
 
 @needs_node
+@pytest.mark.parametrize(
+    "error",
+    [
+        # The new process refuses the probe (e.g. its allowed_hosts changed).
+        {"status": 403, "instance": "new"},
+        {"status": 403, "body": "new"},
+        # A proxy turned the body into something that isn't JSON, under the
+        # new process's header.
+        {"status": 200, "instance": "new", "textStatus": "parsererror"},
+    ],
+)
+def test_an_error_naming_the_new_process_is_the_restart(error):
+    outcome = _wait_for_restart("old", ["old", "down", error])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
+def test_an_error_naming_the_old_process_is_not_the_restart():
+    outcome = _wait_for_restart(
+        "old", [{"status": 200, "instance": "old", "textStatus": "parsererror"}]
+    )
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
 def test_without_the_header_an_error_from_a_running_server_is_not_a_restart(status):
     # A transient error while the old process is still up: the next answer

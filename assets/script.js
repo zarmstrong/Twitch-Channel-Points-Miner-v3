@@ -1733,10 +1733,17 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             }
             schedule();
         }).fail(function (xhr, textStatus) {
-            // An error that names a miner process came from one that is
-            // running, so the server hasn't gone away.
-            if (!minerInstanceOf(xhr, xhr && xhr.responseJSON)
-                && probeSawServerDown(xhr, textStatus)) {
+            // An error that names a miner process (a 403 from the new one,
+            // or a body that isn't JSON under its header) came from one that
+            // is running: the server hasn't gone away, and a process other
+            // than the old one is the restart having landed.
+            var instance = minerInstanceOf(xhr, xhr && xhr.responseJSON);
+            if (instance) {
+                if (previousInstance && instance !== previousInstance) {
+                    onBack();
+                    return;
+                }
+            } else if (probeSawServerDown(xhr, textStatus)) {
                 sawServerDown = true;
             }
             schedule();
