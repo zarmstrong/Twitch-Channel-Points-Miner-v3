@@ -277,6 +277,94 @@ def test_a_streak_shows_on_the_live_stream_it_was_claimed_on(writer, importer, s
     assert item["streak_count"] == 1
 
 
+def test_a_confirmed_streak_shows_on_the_live_stream(writer, importer, store):
+    """A milestone confirmation counts for the live badge when the award
+    itself was credited to an earlier broadcast."""
+
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add("offline", at=T0 + 60, streamer="alice", broadcast_id="b1")
+    writer.add("live", at=T0 + 4000, streamer="alice", broadcast_id="b2")
+    writer.add(
+        "points",
+        at=T0 + 4035,
+        streamer="alice",
+        broadcast_id="b1",
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0 + 4034,
+    )
+    writer.add(
+        "watch_streak_confirmed",
+        at=T0 + 4100,
+        streamer="alice",
+        broadcast_id="b2",
+        upstream_at=T0 + 4034,
+    )
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 4200)
+    assert item["live_streak_at"] == T0 + 4034
+    assert item["streak_count"] == 1
+    # The confirmation only feeds the live badge; it must not duplicate the
+    # WATCH_STREAK award in Recent events.
+    assert [event["type"] for event in store.events(now=T0 + 4200)["events"]] == [
+        "watch_streak"
+    ]
+    assert (
+        store.events(event_type="watch_streak_confirmed", now=T0 + 4200)["events"][0][
+            "type"
+        ]
+        == "watch_streak_confirmed"
+    )
+
+
+def test_a_streak_without_broadcast_metadata_shows_on_the_live_stream(
+    writer, importer, store
+):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "points",
+        at=T0 + 300,
+        streamer="alice",
+        broadcast_id=None,
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0 + 299,
+    )
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 400)
+    assert item["live_streak_at"] == T0 + 299
+
+
+def test_a_streak_without_broadcast_metadata_before_the_stream_is_hidden(
+    writer, importer, store
+):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "points",
+        at=T0 - 1,
+        streamer="alice",
+        broadcast_id=None,
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0 - 2,
+    )
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 400)
+    assert item["live_streak_at"] is None
+
+
 # -- points and spends ---------------------------------------------------------
 def points(writer, key, delta=10, run=1, at=T0, upstream_at=None, reason="WATCH"):
     writer.add(

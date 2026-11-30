@@ -2411,6 +2411,21 @@ class Twitch(object):
             return False
         if cache is not None:
             cache.mark_claimed(streamer.username, broadcast_id)
+        achieved_at = None
+        achievement = getattr(milestone, "achievement_timestamp", None)
+        if achievement is not None:
+            if achievement.tzinfo is None:
+                achievement = achievement.replace(tzinfo=timezone.utc)
+            try:
+                achieved_at = achievement.timestamp()
+            except (OverflowError, OSError, ValueError):
+                achieved_at = None
+        # The points message may have been credited to an earlier broadcast
+        # (or never sent at all): tell History that this broadcast's streak is
+        # claimed, so its live streamer badge reflects Twitch's milestone.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=achieved_at
+        )
         logger.info(
             "[watch-streak] Twitch already confirmed streak for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
@@ -2446,15 +2461,20 @@ class Twitch(object):
             return False
         started_at = created_at.replace(tzinfo=timezone.utc).timestamp()
         cache.record_started_at(streamer.username, broadcast_id, started_at)
+        claimed_at = cache.claimed_at_for_logical_stream(
+            streamer.username, broadcast_id, started_at=started_at
+        )
         if (
-            cache.claimed_at_for_logical_stream(
-                streamer.username, broadcast_id, started_at=started_at
-            )
-            is None
+            claimed_at is None
             or self._clear_pending_watch_streak(streamer.stream, broadcast_id)
             is not True
         ):
             return False
+        # Twitch counts this broadcast as part of the claimed stream, even
+        # when the award was credited to an earlier one: show the badge here.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=claimed_at
+        )
         logger.info(
             "[watch-streak] broadcast continues an already-claimed stream for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
