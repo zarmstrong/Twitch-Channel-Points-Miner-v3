@@ -155,6 +155,7 @@ class TwitchLogin(object):
         "cookies",
         "stop_event",
         "user_lookup_unauthorized",
+        "user_lookup_network_error",
     ]
 
     def __init__(self, client_id, device_id, username, user_agent):
@@ -180,6 +181,9 @@ class TwitchLogin(object):
         self.stop_event = None
         # Whether Twitch rejected the token on the last account lookup.
         self.user_lookup_unauthorized = False
+        # Whether the last account lookup failed because Twitch couldn't be
+        # reached, so the token may still be good.
+        self.user_lookup_network_error = False
 
     def __stop_requested(self, timeout=0):
         """Wait up to timeout seconds; True as soon as a restart is requested."""
@@ -467,6 +471,7 @@ class TwitchLogin(object):
         A network error that outlasts the retries fails the lookup like any
         other failed lookup. A restart requested while waiting to retry ends
         the wait and fails the lookup, so the caller can restart."""
+        self.user_lookup_network_error = False
         for attempt in range(USER_LOOKUP_ATTEMPTS):
             try:
                 return self.__set_user_id()
@@ -475,6 +480,7 @@ class TwitchLogin(object):
                 self.user_lookup_unauthorized = False
                 reason = _describe_network_error(error)
                 if attempt + 1 >= USER_LOOKUP_ATTEMPTS:
+                    self.user_lookup_network_error = True
                     logger.error(
                         f"Couldn't look up the Twitch account {self.username!r}: "
                         f"{reason}. Check your connection and try again later."

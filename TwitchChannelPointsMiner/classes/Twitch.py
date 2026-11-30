@@ -1914,6 +1914,12 @@ class Twitch(object):
                 # the account lookup after activation fails (for example a
                 # username Twitch doesn't know). Running on would start
                 # mining without an account id or a saved login.
+                if self.__save_tv_login_after_network_error():
+                    raise WrongCookiesException(
+                        "Twitch couldn't be reached to look up the account "
+                        "after the TV login; the login was saved, so the next "
+                        "start won't ask for a new activation"
+                    )
                 raise WrongCookiesException("TV login failed; see the messages above")
         else:
             self.twitch_login.load_cookies(self.cookies_file)
@@ -1947,6 +1953,25 @@ class Twitch(object):
         # request; once per authenticated startup avoids stale headers without
         # adding a network request to every operation.
         self.update_client_version()
+
+    def __save_tv_login_after_network_error(self):
+        """Save the token from a TV login whose account lookup failed only
+        because Twitch couldn't be reached, so the next start looks the
+        account up again instead of asking for a new activation. A refused
+        login or an unknown account saves nothing. True once saved."""
+        twitch_login = self.twitch_login
+        if not getattr(twitch_login, "user_lookup_network_error", False):
+            return False
+        if not twitch_login.token:
+            return False
+        try:
+            # No account id yet: the saved login has no "persistent" value,
+            # and the next start looks the account up.
+            twitch_login.save_cookies(self.cookies_file)
+        except Exception:
+            logger.exception("Could not save the TV login")
+            return False
+        return True
 
     def __saved_login_lookup_failed(self):
         if self.__restart_pending():
