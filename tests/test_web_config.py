@@ -5992,6 +5992,16 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
             ],
         ),
         (
+            # Also adds wildcard_categories to MINE_CONFIG on a new line.
+            {"values": {"streamers": False, "wildcard_categories": True}},
+            [
+                StreamerSource.FOLLOWERS,
+                StreamerSource.CATEGORIES,
+                StreamerSource.BADGES,
+                StreamerSource.WILDCARD_CATEGORIES,
+            ],
+        ),
+        (
             {
                 "values": {name: True for name in config_editor.DEFAULT_SOURCE_ORDER},
                 "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER)),
@@ -6005,7 +6015,7 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
             ],
         ),
     ],
-    ids=["disable", "disable-followers", "reorder"],
+    ids=["disable", "disable-followers", "disable-and-insert", "reorder"],
 )
 def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
     tmp_path, variant, layout, payload, expected
@@ -6044,18 +6054,25 @@ def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
 
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    "key",
+    # MINE_CONFIG has followers, so its value is replaced on its line, but
+    # not wildcard_categories, so that entry is added on a new line.
+    ["followers", "wildcard_categories"],
+    ids=["replace", "insert"],
+)
 def test_source_update_keeps_an_empty_priority_while_saving_mine_config_in_cr_crlf_and_bom_files(
-    tmp_path, variant, layout
+    tmp_path, variant, layout, key
 ):
-    # Turning followers on keeps [] (followers is in the default order) but
-    # writes MINE_CONFIG, which must get the file's line breaks too.
+    # Turning on a source in the default order keeps [] but writes
+    # MINE_CONFIG, which must get the file's line breaks too.
     results = _save_sources_in_lf_and(
-        tmp_path, variant, layout, {"values": {"followers": True}}
+        tmp_path, variant, layout, {"values": {key: True}}
     )
 
     for written, executed in results.values():
         assert executed["MINER_CONFIG"]["streamer_source_priority"] == []
-        assert executed["MINE_CONFIG"]["followers"] is True
+        assert executed["MINE_CONFIG"][key] is True
 
 
 @pytest.mark.parametrize(
