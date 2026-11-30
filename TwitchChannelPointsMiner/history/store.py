@@ -1126,7 +1126,8 @@ class HistoryStore(object):
                 for row in connection.execute(
                     f"""
                     SELECT streamer, ts, metadata FROM events
-                    WHERE type = 'watch_streak' AND streamer IN ({placeholders})
+                    WHERE type IN ('watch_streak', 'watch_streak_confirmed')
+                      AND streamer IN ({placeholders})
                     """,
                     tuple(live_streams),
                 ).fetchall():
@@ -1160,14 +1161,21 @@ class HistoryStore(object):
             item["last_streak_at"] = last_streak.get(streamer)
             item["live_streak_at"] = None
             if item["live_stream"] is not None:
-                broadcast_ids, _started = _logical_stream_window(
+                broadcast_ids, started = _logical_stream_window(
                     item["live_stream"], stream_history.get(streamer)
                 )
-                claimed = [
-                    ts
-                    for ts, broadcast_id in streak_claims.get(streamer, ())
-                    if broadcast_id in broadcast_ids
-                ]
+                # Older events (and imports from the analytics JSON) carry no
+                # broadcast id. An award sent after the logical stream began
+                # belongs to it: a delayed award for an ended broadcast can
+                # only be this close when Twitch counts the two as one stream.
+                claimed = []
+                for ts, broadcast_id in streak_claims.get(streamer, ()):
+                    if broadcast_id is not None:
+                        belongs = broadcast_id in broadcast_ids
+                    else:
+                        belongs = ts >= started
+                    if belongs:
+                        claimed.append(ts)
                 item["live_streak_at"] = max(claimed) if claimed else None
             observed = [item.get("last_seen")]
             if item["active_watch"] is not None:
@@ -1497,6 +1505,11 @@ class HistoryStore(object):
             "AND (? IS NULL OR type = ?)"
         )
         params = (cutoff, _window_end(now), streamer, streamer, event_type, event_type)
+        if event_type is None:
+            # Milestone confirmations only feed the live streak badge. The
+            # WATCH_STREAK points event already says the streak happened, so
+            # showing both would duplicate the entry in Recent events.
+            where += " AND type <> 'watch_streak_confirmed'"
         with self._read_connection() as connection:
             total = connection.execute(
                 f"SELECT COUNT(*) FROM events WHERE {where}", params

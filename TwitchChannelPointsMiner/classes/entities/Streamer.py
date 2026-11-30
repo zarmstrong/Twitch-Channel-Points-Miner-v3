@@ -486,6 +486,12 @@ class Streamer(object):
                     # purposes. If that stream was already claimed, do not farm
                     # this continuation again.
                     self.stream.watch_streak_missing = False
+            if self.stream.watch_streak_missing is not True:
+                # The cache survived the restart, but History's confirmation
+                # event may not have been written by an older build (or the
+                # broadcast was claimed before the miner reconnected). Record
+                # it again so the live streak badge survives the restart.
+                self._record_cached_watch_streak_claim()
 
         self.toggle_chat()
 
@@ -501,6 +507,38 @@ class Streamer(object):
                 "event": Events.STREAMER_ONLINE,
             },
         )
+
+    def _record_cached_watch_streak_claim(self):
+        """Tell History that the durable cache says this stream is claimed.
+
+        The confirmation event written when the streak was awarded is not in
+        History yet when an older build missed it, and a restart starts a new
+        in-memory state. The watch-streak cache still knows the current
+        broadcast, or the logical stream it continues, was claimed, so write
+        the confirmation again for the live streamer badge.
+        """
+
+        cache = getattr(self, "watch_streak_cache", None)
+        broadcast_id = getattr(self.stream, "broadcast_id", None)
+        if cache is None or broadcast_id in (None, ""):
+            return False
+        session = cache.get(self.username, broadcast_id)
+        if session is not None and session.claimed is True:
+            claimed_at = (
+                session.claimed_at
+                if session.claimed_at is not None
+                else session.started_at
+            )
+        else:
+            claimed_at = cache.claimed_at_for_logical_stream(
+                self.username, broadcast_id, started_at=self.online_at
+            )
+        if claimed_at is None:
+            return False
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            self, broadcast_id, achieved_at=claimed_at
+        )
+        return True
 
     def _last_seen_live_at(self, seen_live_at=None):
         """The earliest the broadcast that just went offline can have ended.
