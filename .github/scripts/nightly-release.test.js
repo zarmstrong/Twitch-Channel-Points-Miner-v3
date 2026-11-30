@@ -611,6 +611,38 @@ test('a tag GitHub creates from the release target is moved to the commit being 
   assert.equal((await run(assertPublishing, repository, C2)).ok, true);
 });
 
+test('a re-run moves a tag GitHub created from the target when the first move failed', async () => {
+  const repository = fakeRepository();
+  await publish(repository, C1);
+  // The tag went missing. The note's update makes GitHub create it at
+  // master's head (C3), and moving it to C2 fails.
+  repository.tag = null;
+  const { updateRelease } = repository.github.rest.repos;
+  repository.github.rest.repos.updateRelease = async (input) => {
+    await updateRelease(input);
+    if (!repository.tag) repository.tag = C3;
+  };
+  const { updateRef } = repository.github.rest.git;
+  repository.github.rest.git.updateRef = async () => { throw apiError(502); };
+  await assert.rejects(run(beginPublishing, repository, C2), /HTTP 502/);
+  assert.deepEqual([repository.tag, publishingCommit(repository.release)], [C3, C2]);
+
+  // C3 was never published: the re-run isn't refused, and moves the tag.
+  repository.github.rest.git.updateRef = updateRef;
+  assert.equal((await run(beginPublishing, repository, C2)).ok, true);
+  assert.equal(repository.tag, C2);
+  assert.equal((await run(assertPublishing, repository, C2)).ok, true);
+
+  // Another run's tag stays a newer build.
+  const other = fakeRepository();
+  await publish(other, C1);
+  await run(beginPublishing, other, C2, { runId: 200 });
+  other.tag = C3;
+  const stale = await run(beginPublishing, other, C2, { runId: 100 });
+  assert.equal(stale.ok, false);
+  assert.match(stale.failures[0], /newer nightly build \(3{40}\)/);
+});
+
 test('a draft whose publishing fails keeps the note and is published by the next attempt', async () => {
   const draft = { id: 9, tag_name: 'nightly', draft: true, body: '', assets: [] };
   const repository = fakeRepository({ release: draft });

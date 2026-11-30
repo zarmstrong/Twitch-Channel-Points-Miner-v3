@@ -5,6 +5,7 @@ const test = require('node:test');
 const {
   decideLatestTag,
   isNewestStableTag,
+  compareStableTags,
   isStableTag,
   newestStableTag,
 } = require('./docker-latest-tag');
@@ -40,6 +41,12 @@ test('only plain MAJOR.MINOR.PATCH tags are stable', () => {
   for (const tag of ['nightly', 'v3.22.0', '3.22', '3.22.0-rc.1', '3.22.0+build', '03.1.0', '', null]) {
     assert.equal(isStableTag(tag), false, String(tag));
   }
+});
+
+test('stable tags compare as versions', () => {
+  assert.ok(compareStableTags('3.10.0', '3.9.0') > 0);
+  assert.ok(compareStableTags('3.9.0', '3.10.0') < 0);
+  assert.equal(compareStableTags('3.9.0', '3.9.0'), 0);
 });
 
 test('leading zeros are not plain versions', () => {

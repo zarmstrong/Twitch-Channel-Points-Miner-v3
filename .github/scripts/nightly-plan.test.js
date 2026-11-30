@@ -211,6 +211,31 @@ test('a hand-made version tag on an old commit does not hide the latest full rel
   assert.match(messages.at(-1)[1], /release 3\.23\.0 \(c{40}\) already contains a{40}/);
 });
 
+test('a version on Docker without a GitHub release is checked even under a higher unused tag', async () => {
+  // 3.22.0 is the only GitHub release; 3.23.0 was published to Docker from
+  // its tag alone and contains this commit; 99.0.0 was made by hand on an
+  // old commit.
+  const RELEASED = 'c'.repeat(40);
+  const github = fakeGithub({
+    tags: { '3.22.0': OLD, '3.23.0': RELEASED, '99.0.0': OLD, nightly: OLD },
+    ahead: ['master', RELEASED],
+    releases: ['3.22.0'],
+    listed: [{ tag_name: '3.22.0', draft: false, prerelease: false }],
+  });
+  const { outputs, messages } = await plan({ github, force: true });
+  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+  assert.match(messages.at(-1)[1], /release 3\.23\.0 \(c{40}\) already contains a{40}/);
+});
+
+test('a finished nightly of an unchanged master skips without reading release tags', async () => {
+  // Nothing to publish, so a deleted release tag doesn't fail this run.
+  const github = fakeGithub({ tags: { nightly: SHA } });
+  github.rest.repos.listTags = async () => ({ data: [{ name: '3.22.0' }, { name: 'nightly' }] });
+  const { outputs, messages } = await plan({ github });
+  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
+  assert.match(messages.at(-1)[1], /already made from a{40}/);
+});
+
 test('nothing is built when master is exactly the latest release', async () => {
   const github = fakeGithub({ tags: { '3.22.0': SHA, nightly: OLD } });
   const { outputs, messages } = await plan({ github });

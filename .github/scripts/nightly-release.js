@@ -10,7 +10,7 @@
 // names the run as well as the commit, because two runs can build the same
 // commit into different builds: the version carries the build date.
 
-const { newestStableTag } = require('./docker-latest-tag');
+const { compareStableTags, isStableTag, newestStableTag } = require('./docker-latest-tag');
 
 const NIGHTLY_TAG = 'nightly';
 // Nightly builds are builds of this branch.
@@ -59,11 +59,13 @@ async function isOlderThan(github, owner, repo, sha, other) {
 // highest plain MAJOR.MINOR.PATCH among the tags, which is what Docker's
 // `latest` follows (docker-latest-tag.js), and the published full
 // releases, so a release whose tag was deleted is still found and its
-// missing tag then stops publishing. The second, when it differs, is the
-// highest published full release, which a plain tag made by hand with no
-// release could otherwise hide. Not GitHub's latest release, which can be
-// set by hand: on an older release published again, or on `nightly` after
-// its prerelease box was unticked.
+// missing tag then stops publishing. The others are the highest published
+// full release and every plain tag at or above it: Docker's `latest` can
+// be on any of them (a version published to Docker without a GitHub
+// release), and a plain tag made by hand on an old commit could otherwise
+// hide them. Not GitHub's latest release, which can be set by hand: on an
+// older release published again, or on `nightly` after its prerelease box
+// was unticked.
 async function releaseTags(github, owner, repo) {
   const tags = await github.paginate(
     github.rest.repos.listTags,
@@ -76,7 +78,11 @@ async function releaseTags(github, owner, repo) {
   const published = releases
     .filter((release) => !release.draft && !release.prerelease)
     .map((release) => release.tag_name);
-  const candidates = [newestStableTag([...tags, ...published]), newestStableTag(published)];
+  const full = newestStableTag(published);
+  const above = tags
+    .filter((tag) => isStableTag(tag) && (!full || compareStableTags(tag, full) >= 0))
+    .sort((left, right) => compareStableTags(right, left));
+  const candidates = [newestStableTag([...tags, ...published]), full, ...above];
   return [...new Set(candidates.filter(Boolean))];
 }
 
@@ -158,6 +164,15 @@ function isComplete(state, sha) {
     && !state.publishing;
 }
 
+// True when the tag is on a commit no finished build is from, while the
+// release records this run as publishing `sha`: GitHub created it from the
+// release's target when this run's first step wrote its note, and moving
+// it to `sha` failed. It is no newer build, and the first step moves it.
+function isStrayTag(state, sha, run) {
+  return Boolean(state.tag) && state.tag !== sha && state.tag !== state.published
+    && isPublishing(state.release, sha, run);
+}
+
 // Why run `run` must not publish `sha` now, or null when it may. A run can
 // be re-run long after it was started, in whole or only its failed jobs,
 // and it keeps the commit and the build it was started with.
@@ -169,7 +184,8 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTags
   }
   // The finished nightly build (where the tag is, and what the notes name:
   // the tag can be missing), or one another run has started publishing.
-  for (const other of new Set([state.tag, state.published, state.publishing].filter(Boolean))) {
+  const tag = isStrayTag(state, sha, run) ? null : state.tag;
+  for (const other of new Set([tag, state.published, state.publishing].filter(Boolean))) {
     if (await isOlderThan(github, owner, repo, sha, other)) {
       return `a newer nightly build (${other}) is published or being published`;
     }
@@ -280,7 +296,9 @@ async function beginPublishing({ github, context, core, sha }) {
       };
       await github.rest.repos.updateRelease({ ...update, body });
       // GitHub may create a missing tag from the target with this update.
-      if (!state.tag) await createTag(github, owner, repo, sha, { move: true });
+      if (!state.tag || isStrayTag(state, sha, context.runId)) {
+        await createTag(github, owner, repo, sha, { move: true });
+      }
       if (state.release.draft) await github.rest.repos.updateRelease({ ...update, draft: false });
       break;
     }

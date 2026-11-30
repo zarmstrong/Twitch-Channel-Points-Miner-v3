@@ -22,6 +22,11 @@ function compareVersions(a, b) {
   return 0;
 }
 
+// Compares two stable tags as versions: negative, zero or positive.
+function compareStableTags(a, b) {
+  return compareVersions(stableVersion(a), stableVersion(b));
+}
+
 // The newest stable tag among the names, or null when there is none.
 function newestStableTag(names) {
   let newest = null;
@@ -64,6 +69,7 @@ async function decideLatestTag({ github, context, core, tag }) {
 }
 
 module.exports = {
+  compareStableTags,
   decideLatestTag,
   isNewestStableTag,
   isStableTag,
