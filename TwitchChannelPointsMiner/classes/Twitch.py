@@ -3337,20 +3337,26 @@ class Twitch(object):
 
         with self.__inventory_completions_lock():
             completed_campaign_ids = self.__merge_completed_drop_campaigns(inventory)
-        # Taken before the listings are requested: a listing that says a
-        # quest asks for no watch time is as new as this, not as the moment
+        # Each taken before its listing is requested: a listing that says a
+        # quest asks for no watch time is as new as that, not as the moment
         # it is read (see __forget_watch_reward_lookup).
-        listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
         dashboard_campaigns = self.__get_drops_dashboard(status="OPEN")
         # Snapshot this thread's dashboard outcome for the discovery filters.
         # Stubs that never write the thread-local count as a loaded dashboard.
         self.campaign_lookup_unavailable = getattr(
             _drops_dashboard_state, "unavailable", False
         )
+        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
         raw_query_campaigns, _ = self.__get_reward_campaigns_raw_query()
         campaigns_by_id = {}
+        # The request order of the listing each kept record's requirements
+        # came from.
+        requirements_order = {}
         closed_campaign_ids = set()
-        for campaign in dashboard_campaigns + raw_query_campaigns:
+        for source_order, campaign in [
+            (dashboard_order, campaign) for campaign in dashboard_campaigns
+        ] + [(raw_query_order, campaign) for campaign in raw_query_campaigns]:
             if not isinstance(campaign, dict):
                 continue
             campaign_id = campaign.get("id")
@@ -3373,19 +3379,24 @@ class Twitch(object):
                         existing.get("_is_reward_campaign", False),
                     )
                 campaigns_by_id[campaign_id] = campaign
+                requirements_order[campaign_id] = source_order
             else:
                 # What says a reward campaign is earned by watching may come
                 # from either source; the record kept must not lose it.
                 for key in ("unlockRequirements", "isSitewide"):
                     if existing.get(key) is None and campaign.get(key) is not None:
                         existing[key] = campaign[key]
+                        if key == "unlockRequirements":
+                            requirements_order[campaign_id] = source_order
         for campaign_id, campaign in campaigns_by_id.items():
             if campaign.get("_is_reward_campaign") is True and (
                 asks_for_no_watch_time(campaign)
             ):
                 # Before any other source can replace the listing that says
                 # so (a completed record with a game, say).
-                self.__forget_watch_reward_lookup(campaign_id, listing_order)
+                self.__forget_watch_reward_lookup(
+                    campaign_id, requirements_order[campaign_id]
+                )
         # What the reward-group lookup said of each campaign, read once a
         # pass (or as this pass's own lookup answered), so that another
         # thread's evaluation cannot change it between the steps below.
@@ -3617,7 +3628,13 @@ class Twitch(object):
                 continue
             campaign_id = campaign.get("id")
             if campaign_id not in [None, ""]:
-                if _pass_lookup(str(campaign_id)) is not None:
+                if (
+                    _pass_lookup(str(campaign_id)) is not None
+                    # The stored record of one a channel listing has stored
+                    # meanwhile is no stand-in: it is watched for.
+                    and not is_watch_reward_campaign(campaign)
+                    and str(campaign_id) not in self.__watch_reward_campaigns()
+                ):
                     # A quest the reward-group lookup knows, as for a
                     # completed record with a game above.
                     campaign = {**campaign, "_is_reward_campaign": True}
@@ -10954,18 +10971,19 @@ class Twitch(object):
     def __reward_groups_error(error) -> bool:
         """Whether an error of a RewardCampaignDetails answer can have left
         out part of what converting the campaign reads (its ID, dates and
-        reward groups): one that names no field, or names the campaign
-        itself or one of those, rather than another field of it (its game,
-        say)."""
+        each reward group's ID, lane and criteria): one that names no field,
+        or names the campaign itself or one of those, rather than another
+        field (its game, or a reward's image, say)."""
         path = error.get("path") if isinstance(error, dict) else None
         if not isinstance(path, list) or len(path) < 2:
             return True
-        return path[0] != "dropsCampaign" or path[1] in (
-            "id",
-            "startAt",
-            "endAt",
-            "rewardGroups",
-        )
+        if path[0] != "dropsCampaign":
+            return True
+        if path[1] != "rewardGroups":
+            return path[1] in ("id", "startAt", "endAt")
+        # Within a group, what says whether watching can earn it; a reward's
+        # own fields (its image, say) do not.
+        return len(path) < 4 or path[3] in ("id", "lane", "progressCriteria")
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given

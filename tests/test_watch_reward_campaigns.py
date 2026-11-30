@@ -741,7 +741,9 @@ def evaluate(
     monkeypatch.setattr(
         Twitch,
         "_Twitch__get_drops_dashboard",
-        lambda self, status="OPEN": copy.deepcopy(dashboard),
+        lambda self, status="OPEN": (
+            dashboard(self) if callable(dashboard) else copy.deepcopy(dashboard)
+        ),
     )
     if not raw_query_patched:
         monkeypatch.setattr(
@@ -1392,7 +1394,17 @@ def test_no_watch_time_listing_elsewhere_does_not_change_this_pass(
     [
         (["dropsCampaign", "game"], "reward_campaign_not_watchable"),
         (["dropsCampaign", "game", "displayName"], "reward_campaign_not_watchable"),
-        (["dropsCampaign", "rewardGroups", 0, "rewards"], "reward_groups_not_loaded"),
+        # A reward's own image says nothing of whether watching earns it.
+        (
+            ["dropsCampaign", "rewardGroups", 0, "rewards", 0, "thumbnailURL"],
+            "reward_campaign_not_watchable",
+        ),
+        (
+            ["dropsCampaign", "rewardGroups", 0, "progressCriteria", "channels"],
+            "reward_groups_not_loaded",
+        ),
+        (["dropsCampaign", "rewardGroups", 0, "lane"], "reward_groups_not_loaded"),
+        (["dropsCampaign", "rewardGroups", 0], "reward_groups_not_loaded"),
         # Converting the campaign reads its dates.
         (["dropsCampaign", "startAt"], "reward_groups_not_loaded"),
         (["dropsCampaign", "endAt"], "reward_groups_not_loaded"),
@@ -1524,6 +1536,70 @@ def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     assert [entry["skip_reason"] for entry in entries] == [
         "reward_campaign_not_watchable"
     ]
+
+
+def test_resolved_details_of_a_quest_stored_meanwhile_are_watched_for(monkeypatch):
+    # An earlier lookup failed. Neither listing source names the quest this
+    # pass, and the inventory gives only its ID; a channel listing on another
+    # thread stores the quest before its details are looked up, which then
+    # answer from that record.
+    twitch, _, _ = evaluation_twitch()
+
+    def post_gql_request_raw(operation_name, payload):
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    real = Twitch._Twitch__get_campaigns_details
+
+    def details(self, campaigns, *args, **kwargs):
+        if kwargs.get("may_be_stale") and campaigns:
+            self._Twitch__remember_watch_reward_campaign(
+                campaign_from_channel_progress(
+                    reward_campaign(watch_group(progress(minutes=5)))
+                )
+            )
+        return real(self, campaigns, *args, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST)
+
+    assert [entry.get("skip_reason") for entry in entries] != [
+        "reward_groups_not_loaded"
+    ]
+    assert "quest-1" not in twitch.reward_campaign_ids
+
+
+def test_raw_listing_requested_after_a_lookup_outranks_it(monkeypatch):
+    # While the dashboard request (which leaves out the requirements) is on
+    # its way, another evaluation's lookup answers; the listing query, sent
+    # after that, says the quest asks for no watch time.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+
+    def dashboard(self):
+        assert self._Twitch__load_watch_reward_campaign(listing())[0] is None
+        return [listing(unlockRequirements=None)]
+
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_reward_campaigns_raw_query",
+        lambda self: ([listing(unlockRequirements=SUB_ONLY)], []),
+    )
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, dashboard, raw_query_patched=True
+    )
+    assert [entry["skip_reason"] for entry in entries] == [
+        "requires_subscription_or_purchase"
+    ]
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)], raw_query_patched=True
+    )
+    assert [entry["skip_reason"] for entry in entries] == ["missing_game_metadata"]
 
 
 def channel_limited_group():
