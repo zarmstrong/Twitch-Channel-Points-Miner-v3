@@ -10,11 +10,21 @@ function stableVersion(tag) {
   return match ? match.slice(1).map(BigInt) : null;
 }
 
+// True for a plain MAJOR.MINOR.PATCH tag, the only kind a stable release has.
+function isStableTag(tag) {
+  return stableVersion(tag) !== null;
+}
+
 function compareVersions(a, b) {
   for (let i = 0; i < 3; i += 1) {
     if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
   }
   return 0;
+}
+
+// Compares two stable tags as versions: negative, zero or positive.
+function compareStableTags(a, b) {
+  return compareVersions(stableVersion(a), stableVersion(b));
 }
 
 // The newest stable tag among the names, or null when there is none.
@@ -59,7 +69,9 @@ async function decideLatestTag({ github, context, core, tag }) {
 }
 
 module.exports = {
+  compareStableTags,
   decideLatestTag,
   isNewestStableTag,
+  isStableTag,
   newestStableTag,
 };
