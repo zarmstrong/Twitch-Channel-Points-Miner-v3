@@ -3464,7 +3464,11 @@ class Twitch(object):
                 # No listing names it this pass: the completed record stands
                 # in for it, still a reward campaign, and not a Drop campaign
                 # of the category it is filed under ("Special Events").
-                campaign = {**campaign, "_is_reward_campaign": True}
+                campaign = {
+                    **campaign,
+                    "_is_reward_campaign": True,
+                    "_quest_stand_in": True,
+                }
             campaigns_by_id[str(campaign_id)] = campaign
 
         # A reward campaign (quest) that watching can earn is evaluated as a
@@ -3637,7 +3641,11 @@ class Twitch(object):
                 ):
                     # A quest the reward-group lookup knows, as for a
                     # completed record with a game above.
-                    campaign = {**campaign, "_is_reward_campaign": True}
+                    campaign = {
+                        **campaign,
+                        "_is_reward_campaign": True,
+                        "_quest_stand_in": True,
+                    }
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {
@@ -3671,7 +3679,15 @@ class Twitch(object):
             if not isinstance(campaign, dict):
                 continue
             is_reward_campaign = campaign.get("_is_reward_campaign") is True
-            if is_reward_campaign is True:
+            if (
+                is_reward_campaign is True
+                and campaign.get("_quest_stand_in") is not True
+            ):
+                # A stand-in for an unlisted quest is tagged only for its
+                # label here: no listing named it, so, as before, it is not
+                # recorded (a channel listing on another thread may have
+                # stored the quest since).
+                #
                 # Record this globally (independent of completion/category
                 # match below) so per-channel discovery -- which has no
                 # earn-mechanism field of its own -- can also recognize and

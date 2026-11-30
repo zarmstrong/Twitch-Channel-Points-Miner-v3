@@ -1349,6 +1349,24 @@ def test_completed_record_stands_in_for_an_unlisted_quest_the_lookup_knows(
     assert "special-events" not in twitch_games
 
 
+def test_stand_in_for_an_unlisted_quest_does_not_exclude_it_from_channels(
+    monkeypatch,
+):
+    # A channel listing on another thread stores the quest (and drops it
+    # from the reward-campaign exclusions) while this evaluation holds the
+    # completed record standing in for it.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    twitch.reward_campaign_ids.discard("quest-1")
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
+
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert "quest-1" not in twitch.reward_campaign_ids
+
+
 @pytest.mark.parametrize(
     "answer,expected",
     [
