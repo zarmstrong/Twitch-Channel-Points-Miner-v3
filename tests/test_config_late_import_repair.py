@@ -744,6 +744,41 @@ def test_a_repaired_config_still_takes_the_next_schema_upgrade(tmp_path, monkeyp
     assert _backup(tmp_path).read_text(encoding="utf-8") == (EARLIER_LATE_IMPORT_OUTPUT)
 
 
+def test_a_repaired_config_without_its_password_takes_the_next_schema_upgrade(
+    tmp_path, monkeypatch
+):
+    # Removing the password at this version keeps config.py.v<N>.bak. After
+    # the repair it no longer matched config.py, so the upgrade refused it.
+    with_password = EARLIER_LATE_IMPORT_OUTPUT.replace(
+        '"username": "alice"', '"username": "alice", "password": "secret"'
+    )
+    config = _config(tmp_path, with_password)
+    _load_config(config)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert not upgrade_backup.exists()
+    # The text the repair replaced, without the password, is kept once.
+    assert "secret" not in _backup(tmp_path).read_text(encoding="utf-8")
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+    assert upgrade_backup.read_text(encoding="utf-8") == repaired
+
+
+def test_load_config_reports_a_config_removed_while_a_save_fails(tmp_path, monkeypatch):
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+
+    def remove_then_fail(*args, **kwargs):
+        config.unlink()
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(runner, "write_config", remove_then_fail)
+
+    with pytest.raises(RuntimeError, match="Unable to migrate configuration"):
+        _load_config(config)
+
+
 def test_the_watcher_doesnt_run_a_config_again_for_the_repair_it_saved(
     tmp_path, monkeypatch
 ):

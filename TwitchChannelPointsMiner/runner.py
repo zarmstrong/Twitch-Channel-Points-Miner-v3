@@ -26,6 +26,7 @@ from TwitchChannelPointsMiner.config_migration import (
     ConfigChangedError,
     ConfigMigrationError,
     convert_runner,
+    drop_current_version_backup,
     late_import_repair,
     migrate_config,
     reads_text,
@@ -215,6 +216,9 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
                 expected=original_source,
                 in_place=False,
             )
+            # The late-imports backup holds that text now, so a copy a
+            # password removal kept can't block the next schema upgrade.
+            drop_current_version_backup(path, original_source)
     except ConfigChangedError:
         logger.warning(changed, loaded)
         return None

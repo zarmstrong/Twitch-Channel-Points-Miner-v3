@@ -1113,11 +1113,30 @@ def migrate_config(config_path):
 
 
 def reads_text(path, text):
-    """Whether the file at path holds exactly text."""
+    """Whether the file at path holds exactly text. False when it can't be
+    read, for example because it's gone."""
     try:
         return path.read_text(encoding="utf-8") == text
-    except UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return False
+
+
+def drop_current_version_backup(path, text):
+    """Remove config.py.v<CONFIG_VERSION>.bak when it holds exactly text.
+
+    Removing the miner password from a config already at CONFIG_VERSION keeps
+    the result under that name. Once config.py is changed some other way, the
+    next schema upgrade, which keeps config.py under the same name, would
+    refuse to replace a backup that differs. Call this only when text is kept
+    elsewhere too. Returns whether it was removed."""
+    backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
+    if backup.is_symlink() or not reads_text(backup, text):
+        return False
+    try:
+        backup.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def _partly_written(data, new, old):
