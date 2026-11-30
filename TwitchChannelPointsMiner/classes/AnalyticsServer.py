@@ -1148,7 +1148,7 @@ class AnalyticsServer(Thread):
                             # drops the header still sees which process
                             # refused it (allowed_hosts can change with a
                             # restart).
-                            "instance": self.instance_id,
+                            "miner_instance": self.instance_id,
                         }
                     ),
                     status=403,
@@ -1268,7 +1268,7 @@ class AnalyticsServer(Thread):
             # proxy may drop the header: the page then still knows which
             # process is about to go away.
             return Response(
-                json.dumps({"ok": True, "instance": self.instance_id}),
+                json.dumps({"ok": True, "miner_instance": self.instance_id}),
                 status=202,
                 mimetype="application/json",
             )
@@ -1277,7 +1277,7 @@ class AnalyticsServer(Thread):
             # In the body as well as the header: a proxy may drop unknown
             # headers, but it passes the body through.
             return Response(
-                json.dumps({"instance": self.instance_id}),
+                json.dumps({"miner_instance": self.instance_id}),
                 status=200,
                 mimetype="application/json",
                 headers={"Cache-Control": "no-store"},

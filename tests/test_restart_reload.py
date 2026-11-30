@@ -56,7 +56,7 @@ def test_dashboard_page_probes_the_instance_route(monkeypatch):
     probe = client.get(match.group(1))
     assert probe.status_code == 200
     assert probe.headers[MINER_INSTANCE_HEADER] == server.instance_id
-    assert probe.get_json() == {"instance": server.instance_id}
+    assert probe.get_json() == {"miner_instance": server.instance_id}
 
 
 def test_instance_route_names_the_process_in_its_body_without_authentication():
@@ -68,7 +68,7 @@ def test_instance_route_names_the_process_in_its_body_without_authentication():
     probe = client.get("/miner-instance?_=123")
 
     assert probe.status_code == 200
-    assert probe.get_json() == {"instance": server.instance_id}
+    assert probe.get_json() == {"miner_instance": server.instance_id}
     assert "no-store" in probe.headers["Cache-Control"]
     assert client.get("/").status_code == 401
     assert client.get("/json_all").status_code == 401
@@ -85,7 +85,7 @@ def test_instance_route_keeps_the_dns_rebinding_guard():
     # The refusal still names the process (as its header already does), so a
     # restart that changed allowed_hosts is seen behind a header-dropping
     # proxy.
-    assert probe.get_json()["instance"] == server.instance_id
+    assert probe.get_json()["miner_instance"] == server.instance_id
     assert probe.headers[MINER_INSTANCE_HEADER] == server.instance_id
 
 
@@ -100,7 +100,7 @@ def test_restart_response_names_the_process_in_its_body():
     )
 
     assert response.status_code == 202
-    assert response.get_json() == {"ok": True, "instance": server.instance_id}
+    assert response.get_json() == {"ok": True, "miner_instance": server.instance_id}
 
 
 # Runs waitForMinerRestart() from script.js with a fake clock, setTimeout and
@@ -128,7 +128,7 @@ const headers = (instance) => ({
     name === "X-Miner-Instance" ? (instance || null) : null,
 });
 const bodyOf = (answer) =>
-  answer.body ? JSON.stringify({ instance: answer.body }) : (answer.text || "");
+  answer.body ? JSON.stringify({ miner_instance: answer.body }) : (answer.text || "");
 global.$ = {
   ajax(options) {
     polls += 1;
@@ -158,7 +158,7 @@ global.$ = {
         return handlers.done(bodyOf(answer), "success", headers(answer.instance));
       }
       handlers.done(
-        answer === null ? "" : JSON.stringify({ instance: answer }),
+        answer === null ? "" : JSON.stringify({ miner_instance: answer }),
         "success",
         headers(answer),
       );
@@ -346,6 +346,18 @@ def test_the_new_process_refusing_the_host_is_seen_without_the_header():
 
 
 @needs_node
+@pytest.mark.parametrize("status", [200, 429, 500])
+def test_a_proxys_json_naming_an_instance_of_its_own_is_not_a_process(status):
+    # An RFC 9457 problem body has an "instance" member that names the
+    # problem occurrence, not a miner process.
+    problem = '{"type": "about:blank", "instance": "/miner-instance"}'
+    answer = {"text": problem} if status == 200 else {"status": status, "text": problem}
+    outcome = _wait_for_restart("old", ["old", answer], rest="old")
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
 def test_a_body_that_is_not_json_under_the_new_header_is_the_restart():
     outcome = _wait_for_restart(
         "old", ["old", {"text": "<html>proxy page</html>", "instance": "new"}]
@@ -467,7 +479,7 @@ const element = { prop() { return element; } };
 global.$ = (selector) => element;
 global.$.ajax = (options) => {
   if (options.method === "POST") {
-    options.success({ ok: true, instance: input.acceptedBody }, "success", {
+    options.success({ ok: true, miner_instance: input.acceptedBody }, "success", {
       getResponseHeader: (name) =>
         name === "X-Miner-Instance" ? input.acceptedBy : null,
     });
@@ -481,7 +493,7 @@ global.$.ajax = (options) => {
     fail(fn) { handlers.fail = fn; return request; },
   };
   timers.push({ at: now, fn: () => handlers.done(
-    input.bodyOnly ? JSON.stringify({ instance: answer }) : "",
+    input.bodyOnly ? JSON.stringify({ miner_instance: answer }) : "",
     "success",
     { getResponseHeader: () => (input.bodyOnly ? null : answer) },
   )});

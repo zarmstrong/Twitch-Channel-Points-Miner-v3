@@ -1660,7 +1660,7 @@ var RESTART_POLL_INTERVAL_MS = 2000;
 var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 
 // The miner process that sent this answer: its X-Miner-Instance header, or,
-// when a proxy dropped the header, the instance in its JSON body (from the
+// when a proxy dropped the header, the miner_instance in its JSON body (from the
 // /miner-instance probe or the restart request). The body may be parsed
 // already or still be text; text that isn't JSON (an empty body, a proxy's
 // HTML page) names no process. Null when neither names one.
@@ -1678,8 +1678,11 @@ function minerInstanceOf(xhr, data) {
             return null;
         }
     }
-    if (data && typeof data === 'object' && typeof data.instance === 'string' && data.instance) {
-        return data.instance;
+    // A key of our own: a proxy's JSON error (an RFC 9457 problem, say) can
+    // carry an "instance" of its own that names no miner process.
+    if (data && typeof data === 'object'
+        && typeof data.miner_instance === 'string' && data.miner_instance) {
+        return data.miner_instance;
     }
     return null;
 }
