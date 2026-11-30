@@ -10,8 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # Runs restartMiner() from script.js against stubs: the confirm dialog is
 # accepted at once, $.ajax answers with input.xhr (through its success
 # callback when it is "success", its error callback otherwise), and
-# waitForMinerRestart ends as input.probe says ("back", "gave_up", or left
-# waiting). Every message, probe, reload and button change is recorded.
+# waitForMinerRestart ends as input.probe says ("back", "gave_up",
+# "gave_up_answering" when the last probe was answered without naming a
+# process, or left waiting). Every message, probe, reload and button change is recorded.
 HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const record = { messages: [], probes: [], reloads: 0, disabled: [] };
@@ -23,7 +24,8 @@ global.showConfigMessage = (message, isError) =>
 global.waitForMinerRestart = (previousInstance, onBack, onGiveUp) => {
   record.probes.push(previousInstance);
   if (input.probe === "back") onBack();
-  else if (input.probe === "gave_up") onGiveUp();
+  else if (input.probe === "gave_up") onGiveUp(false);
+  else if (input.probe === "gave_up_answering") onGiveUp(true);
 };
 const button = {
   prop(name, value) { record.disabled.push(value); return button; },
@@ -135,3 +137,27 @@ def test_accepted_restart_waits_for_an_instance_other_than_the_one_that_accepted
     assert record["disabled"] == [True]
     assert record["reloads"] == 1
     assert record["messages"][0]["isError"] is False
+
+
+@needs_node
+def test_accepted_restart_that_was_never_confirmed_says_why():
+    record = _click_restart("success", probe="gave_up")
+
+    assert record["disabled"][-1] is False
+    assert record["messages"][-1] == {
+        "message": "The miner has not come back after 3 minutes. Check its logs, "
+        "then reload this page.",
+        "isError": True,
+    }
+
+
+@needs_node
+def test_accepted_restart_with_the_server_answering_does_not_say_it_is_gone():
+    # The server answered the last probe, but nothing in the answer named a
+    # process: the page can't tell whether it restarted, not that it's gone.
+    record = _click_restart("success", probe="gave_up_answering")
+
+    assert record["disabled"][-1] is False
+    message = record["messages"][-1]["message"]
+    assert "could not confirm that the miner restarted" in message
+    assert "has not come back" not in message

@@ -1720,9 +1720,13 @@ function probeSawServerDown(xhr, textStatus) {
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
     var sawServerDown = false;
+    // Whether the last probe was answered without naming a process: the
+    // server is up, but this page can't tell which process it is, so giving
+    // up then must not claim the miner hasn't come back.
+    var lastAnswerUnnamed = false;
     function schedule() {
         if (Date.now() - started >= RESTART_GIVE_UP_MS) {
-            onGiveUp();
+            onGiveUp(lastAnswerUnnamed);
             return;
         }
         setTimeout(poll, RESTART_POLL_INTERVAL_MS);
@@ -1755,7 +1759,9 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
-            if (answeredBy(minerInstanceOf(xhr, data), true)) {
+            var instance = minerInstanceOf(xhr, data);
+            lastAnswerUnnamed = !instance || !previousInstance;
+            if (answeredBy(instance, true)) {
                 onBack();
                 return;
             }
@@ -1765,6 +1771,7 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             // say) came from one that is running, so the server hasn't gone
             // away; one that names no process may show it gone.
             var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
+            lastAnswerUnnamed = false;
             if (answeredBy(instance, false)) {
                 onBack();
                 return;
@@ -1786,9 +1793,11 @@ function restartMiner() {
         var servedBy = acceptedBy || (typeof minerInstance === 'undefined' ? null : minerInstance);
         waitForMinerRestart(servedBy, function () {
             location.reload();
-        }, function () {
+        }, function (answeringUnnamed) {
             $('#restart-miner').prop('disabled', false);
-            showConfigMessage('The miner has not come back after 3 minutes. Check its logs, then reload this page.', true);
+            showConfigMessage(answeringUnnamed
+                ? 'The dashboard is answering, but this page could not confirm that the miner restarted. Reload this page to check.'
+                : 'The miner has not come back after 3 minutes. Check its logs, then reload this page.', true);
         });
     }
     showConfirmDialog({

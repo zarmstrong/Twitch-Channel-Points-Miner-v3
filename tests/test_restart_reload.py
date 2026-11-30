@@ -168,10 +168,11 @@ global.$ = {
 };
 eval(input.source);
 let result = null;
+let givenUpAnswering = null;
 waitForMinerRestart(
   input.previous,
   () => { result = "back"; },
-  () => { result = "gave up"; },
+  (answering) => { result = "gave up"; givenUpAnswering = answering; },
 );
 while (result === null && timers.length) {
   timers.sort((a, b) => a.at - b.at);
@@ -179,7 +180,9 @@ while (result === null && timers.length) {
   now = timer.at;
   timer.fn();
 }
-console.log(JSON.stringify({ result, polls, seconds: now / 1000 }));
+console.log(JSON.stringify({
+  result, polls, seconds: now / 1000, answering: givenUpAnswering,
+}));
 """
 
 
@@ -265,6 +268,35 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
     outcome = _wait_for_restart("old", [], rest=None)
 
     assert outcome["result"] == "gave up"
+
+
+@needs_node
+@pytest.mark.parametrize(
+    "rest, answering",
+    [
+        # Answers that name no process: the server is up but unidentified.
+        (None, True),
+        ({"text": "<html>proxy page</html>"}, True),
+        # The old process still answering, or no answer at all.
+        ("old", False),
+        ({"body": "old"}, False),
+        ("down", False),
+        ({"status": 500}, False),
+    ],
+)
+def test_giving_up_says_whether_the_server_was_answering_unnamed(rest, answering):
+    outcome = _wait_for_restart("old", [], rest=rest)
+
+    assert outcome["result"] == "gave up"
+    assert outcome["answering"] is answering
+
+
+@needs_node
+def test_giving_up_without_a_page_instance_counts_named_answers_as_unconfirmed():
+    outcome = _wait_for_restart(None, [], rest="some")
+
+    assert outcome["result"] == "gave up"
+    assert outcome["answering"] is True
 
 
 @needs_node
