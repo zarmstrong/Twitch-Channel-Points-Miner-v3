@@ -1142,7 +1142,13 @@ class AnalyticsServer(Thread):
                                 "ANALYTICS_CONFIG['allowed_hosts'], or set an "
                                 "analytics username and password to reach the "
                                 "dashboard under another host name."
-                            )
+                            ),
+                            # Already in this response's header; in the body
+                            # too so the restart probe behind a proxy that
+                            # drops the header still sees which process
+                            # refused it (allowed_hosts can change with a
+                            # restart).
+                            "instance": self.instance_id,
                         }
                     ),
                     status=403,

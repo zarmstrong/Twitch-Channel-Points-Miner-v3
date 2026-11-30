@@ -82,6 +82,11 @@ def test_instance_route_keeps_the_dns_rebinding_guard():
     )
 
     assert probe.status_code == 403
+    # The refusal still names the process (as its header already does), so a
+    # restart that changed allowed_hosts is seen behind a header-dropping
+    # proxy.
+    assert probe.get_json()["instance"] == server.instance_id
+    assert probe.headers[MINER_INSTANCE_HEADER] == server.instance_id
 
 
 def test_restart_response_names_the_process_in_its_body():
@@ -297,6 +302,44 @@ def test_without_the_header_an_error_naming_a_process_in_its_body_is_not_down(
 )
 def test_an_error_naming_the_new_process_is_the_restart(error):
     outcome = _wait_for_restart("old", ["old", "down", error])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
+@pytest.mark.parametrize(
+    "old_answer", [{"body": "old"}, {"status": 500, "body": "old"}, "old"]
+)
+@pytest.mark.parametrize("gone", ["down", {"status": 502}])
+def test_an_answer_from_the_old_process_clears_an_earlier_sign_of_downtime(
+    old_answer, gone
+):
+    # The old process answering again shows the earlier failure was
+    # something else; a later answer that names no process is not the new one.
+    unnamed = {"text": "<html>proxy page</html>"}
+    outcome = _wait_for_restart("old", [gone, old_answer, unnamed], rest=unnamed)
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+def test_after_the_old_process_answers_a_new_outage_still_counts():
+    unnamed = {"text": ""}
+    outcome = _wait_for_restart(
+        "old", ["down", {"body": "old"}, "down", unnamed], rest=unnamed
+    )
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 4
+
+
+@needs_node
+def test_the_new_process_refusing_the_host_is_seen_without_the_header():
+    # A restart removed the proxy's host name from allowed_hosts: the new
+    # process's 403 names it only in the body.
+    refused = {"status": 403, "body": "new"}
+    outcome = _wait_for_restart("old", [{"body": "old"}, "down", refused])
 
     assert outcome["result"] == "back"
     assert outcome["polls"] == 3

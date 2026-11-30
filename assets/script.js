@@ -1724,6 +1724,22 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
         }
         setTimeout(poll, RESTART_POLL_INTERVAL_MS);
     }
+    // Whether an answer from instance (null when it named no process) is the
+    // restart having landed. An answer from the old process shows it is
+    // still up, so any earlier sign of the server going away was something
+    // else, and a later answer that names no process must not count as the
+    // new one because of it. Without both names to compare, only an answer
+    // that succeeded after the server went away counts as it coming back.
+    function answeredBy(instance, succeeded) {
+        if (instance && previousInstance) {
+            if (instance === previousInstance) {
+                sawServerDown = false;
+                return false;
+            }
+            return true;
+        }
+        return succeeded && sawServerDown;
+    }
     function poll() {
         $.ajax({
             url: typeof minerProbeUrl === 'undefined' ? './miner-instance' : minerProbeUrl,
@@ -1736,27 +1752,21 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
-            var instance = minerInstanceOf(xhr, data);
-            var back = instance && previousInstance
-                ? instance !== previousInstance
-                : sawServerDown;
-            if (back) {
+            if (answeredBy(minerInstanceOf(xhr, data), true)) {
                 onBack();
                 return;
             }
             schedule();
         }).fail(function (xhr, textStatus) {
             // An error that names a miner process (a 403 from the new one,
-            // say) came from one that is running: the server hasn't gone
-            // away, and a process other than the old one is the restart
-            // having landed.
+            // say) came from one that is running, so the server hasn't gone
+            // away; one that names no process may show it gone.
             var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
-            if (instance) {
-                if (previousInstance && instance !== previousInstance) {
-                    onBack();
-                    return;
-                }
-            } else if (probeSawServerDown(xhr, textStatus)) {
+            if (answeredBy(instance, false)) {
+                onBack();
+                return;
+            }
+            if (!instance && probeSawServerDown(xhr, textStatus)) {
                 sawServerDown = true;
             }
             schedule();
