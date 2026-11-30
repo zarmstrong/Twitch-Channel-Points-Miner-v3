@@ -628,12 +628,18 @@ test('a draft whose publishing fails keeps the note and is published by the next
   assert.equal(repository.release.draft, false);
 });
 
-test('a release whose tag is gone stops publishing', async () => {
+test('a release whose tag is gone fails the publishing steps before they publish', async () => {
   // Listed, then deleted before its commit was read.
   const repository = fakeRepository({ latest: ['3.23.0', null] });
-  const begin = await run(beginPublishing, repository, C2);
-  assert.equal(begin.ok, false);
-  assert.match(begin.failures[0], /the tag of release 3\.23\.0 can't be found/);
+  await assert.rejects(run(beginPublishing, repository, C2), /The tag of release 3\.23\.0 can't be found/);
+  assert.equal(repository.release, null);
+  // A run that began before the tag went is stopped at the Docker check.
+  const begun = fakeRepository();
+  await run(beginPublishing, begun, C2);
+  begun.latest = ['3.23.0', null];
+  await assert.rejects(run(assertPublishing, begun, C2), /The tag of release 3\.23\.0 can't be found/);
+  // After the Docker push, the release check no longer applies.
+  assert.equal((await run(assertPublishing, begun, C2, { dockerPushed: true })).ok, true);
 });
 
 test('a tag created by someone else in the meantime is not an error', async () => {

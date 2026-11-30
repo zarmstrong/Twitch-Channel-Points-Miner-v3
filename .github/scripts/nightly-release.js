@@ -189,8 +189,16 @@ async function outOfDateReason(github, owner, repo, state, sha, run, releaseTags
   // after the release, as when a release follows a nightly build.
   for (const releaseTag of releaseTags) {
     const released = await tagCommit(github, owner, repo, releaseTag);
-    // Without the commit there is nothing to tell an older build by.
-    if (!released) return `the tag of release ${releaseTag} can't be found`;
+    // Without the commit there is nothing to tell an older build by. This
+    // needs someone to restore the tag, so it fails the run instead of
+    // skipping it: a skipped scheduled run looks green while nightly
+    // stops updating.
+    if (!released) {
+      throw new Error(
+        `The tag of release ${releaseTag} can't be found, so no nightly build can be checked `
+        + 'against it. Restore the tag (or delete the release) before nightly builds can publish.',
+      );
+    }
     if (await isOlderThan(github, owner, repo, sha, released)) {
       return `release ${releaseTag} (${released}) already contains ${sha}`;
     }

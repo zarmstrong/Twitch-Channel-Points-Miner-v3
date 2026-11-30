@@ -136,13 +136,24 @@ test('a tag on the commit is not a finished build unless the notes name it', asy
   assert.deepEqual([outputs.build, outputs.publish], ['true', 'true']);
 });
 
-test('nothing is published when the latest release has no tag to compare with', async () => {
-  // Listed, then deleted before its commit was read.
+test('a latest release with no tag to compare with fails the plan', async () => {
+  // Listed, then deleted before its commit was read. A skip would leave
+  // every scheduled run green while nightly stops updating.
   const github = fakeGithub({ tags: { nightly: OLD } });
   github.rest.repos.listTags = async () => ({ data: [{ name: '3.22.0' }, { name: 'nightly' }] });
-  const { outputs, messages } = await plan({ github, force: true });
-  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
-  assert.match(messages.at(-1)[1], /the tag of release 3\.22\.0 can't be found/);
+  const outputs = {};
+  await assert.rejects(
+    planNightly({
+      github,
+      context: { repo: { owner: 'o', repo: 'r' }, eventName: 'schedule', ref: 'refs/heads/master', runId: 300 },
+      core: { setOutput: (name, value) => { outputs[name] = value; }, notice() {}, warning() {} },
+      sha: SHA,
+      hasDockerCredentials: true,
+    }),
+    /The tag of release 3\.22\.0 can't be found/,
+  );
+  // The workflow's later jobs need `build` to be 'true'; it was never set.
+  assert.equal(outputs.build, undefined);
 });
 
 test('master on a version tag whose release was never published is published', async () => {
@@ -176,9 +187,7 @@ test('a published release whose tag was deleted still stops older builds', async
     tags: { '3.22.0': OLD, nightly: OLD },
     listed: [{ tag_name: '3.23.0', draft: false, prerelease: false }],
   });
-  const { outputs, messages } = await plan({ github, force: true });
-  assert.deepEqual([outputs.build, outputs.publish], ['false', 'false']);
-  assert.match(messages.at(-1)[1], /the tag of release 3\.23\.0 can't be found/);
+  await assert.rejects(plan({ github, force: true }), /The tag of release 3\.23\.0 can't be found/);
   // A draft doesn't count.
   const draft = fakeGithub({
     tags: { '3.22.0': OLD, nightly: OLD },
