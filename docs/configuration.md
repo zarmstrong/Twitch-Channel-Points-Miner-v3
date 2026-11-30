@@ -87,8 +87,9 @@ an empty `STREAMERS` or `categories` list stops them; their rows set only
 their order. Turning Followed channels on there also adds
 `StreamerSource.FOLLOWERS` to the list. When `streamer_source_priority`
 isn't a plain list of `StreamerSource` values, or a source's `MINE_CONFIG`
-setting isn't a plain `True` or `False`, or `config.py` changes
-or replaces `MINER_CONFIG` or `MINE_CONFIG` after building it, the checkboxes and the
+setting isn't a plain `True` or `False`, or `config.py` uses
+or replaces `MINER_CONFIG` or `MINE_CONFIG` after building it (even only to
+read it, such as `print(MINE_CONFIG)`), the checkboxes and the
 Save button are disabled: edit them in `config.py`. With `drop_badge_catalog` off, the
 Badge campaigns checkbox stays off and can't be ticked, and so does the
 Wildcard categories checkbox with `category_drops_enabled` off.

@@ -378,7 +378,7 @@
                         <h3 class="title is-5">Stream sources</h3>
                         <p class="config-help">Choose which discovery sources are active after restart. Drag to reorder; order sets which source wins a watch slot first. Explicit streamers and Categories are always on while config.py lists any.</p>
                         <form id="source-settings-form" class="config-toggle-grid">
-                            <p id="source-settings-note" class="config-help" hidden>config.py sets streamer_source_priority or a source's MINE_CONFIG setting in a way these switches can't change, so they may not show what the miner mines. Edit them in config.py.</p>
+                            <p id="source-settings-note" class="config-help" hidden>config.py sets streamer_source_priority or a source's MINE_CONFIG setting in a way these switches can't read, or uses or replaces MINER_CONFIG or MINE_CONFIG after building it, so they may not show what the miner mines. Edit them in config.py.</p>
                             <div id="source-settings-list" class="config-items"></div>
                             <label class="checkbox config-checkbox" title="Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched.">
                                 <input id="category-drops-override-streamers" type="checkbox"> Category Drops override explicit/followed streamer Drops for games not in my category list

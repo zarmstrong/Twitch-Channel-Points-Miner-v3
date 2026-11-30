@@ -2838,6 +2838,17 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                     "the dashboard can't tell whether it is on. Edit it in "
                     "config.py instead."
                 )
+        for name, (key, _, _) in SOURCE_PREREQUISITES.items() if not migrating else ():
+            # Turning a source on needs its prerequisite read as the miner
+            # reads it: a later ** mapping or computed key can turn it off.
+            if values.get(name) is True and isinstance(mine_node, ast.Dict):
+                _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+                if _source_flag_unreadable(mine_node, key):
+                    raise ConfigEditError(
+                        f"MINE_CONFIG[{key!r}] in config.py isn't True or False, "
+                        "so the dashboard can't tell whether it is on. Edit it "
+                        "in config.py instead."
+                    )
         for name in _locked_sources(mine_node) if not migrating else ():
             # Shown locked off: turning it on would change nothing.
             if values.get(name) is True:

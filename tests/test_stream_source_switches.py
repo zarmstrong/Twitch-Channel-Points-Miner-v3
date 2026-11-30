@@ -585,6 +585,39 @@ def test_wildcard_is_locked_off_without_drops_only_channels(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "source, key, prerequisite",
+    [
+        ("badges", "auto_mine_badge_drops", '**{"drop_badge_catalog": False}'),
+        ("badges", "auto_mine_badge_drops", 'str("drop_badge_catalog"): False'),
+        ("badges", "auto_mine_badge_drops", '"drop_badge_catalog": bool(0)'),
+        (
+            "wildcard_categories",
+            "wildcard_categories",
+            '**{"category_drops_enabled": False}',
+        ),
+    ],
+)
+def test_a_save_wont_turn_on_a_source_whose_prerequisite_it_cant_read(
+    tmp_path, source, key, prerequisite
+):
+    # The dashboard shows the switches read-only; a direct POST /config gets
+    # the same refusal instead of a setting the miner wouldn't act on.
+    # After every literal entry, so it is the one the miner uses.
+    last = '"auto_mine_badge_drops": False,'
+    config = tmp_path / "config.py"
+    before = _edited_config(config, (last, f"{last}\n    {prerequisite},"))
+    assert read_managed_web_config(config)["sources_editable"] is False
+
+    with pytest.raises(ConfigEditError, match="config.py"):
+        update_managed_web_config(
+            config, {"action": "update_sources", "values": {source: True}}
+        )
+
+    assert config.read_bytes() == before
+    assert _executed_config(config)["MINE_CONFIG"].get(key) is not True
+
+
+@pytest.mark.parametrize(
     "later",
     [
         'MINE_CONFIG["followers"] = False',
