@@ -1393,6 +1393,9 @@ def test_no_watch_time_listing_elsewhere_does_not_change_this_pass(
         (["dropsCampaign", "game"], "reward_campaign_not_watchable"),
         (["dropsCampaign", "game", "displayName"], "reward_campaign_not_watchable"),
         (["dropsCampaign", "rewardGroups", 0, "rewards"], "reward_groups_not_loaded"),
+        # Converting the campaign reads its dates.
+        (["dropsCampaign", "startAt"], "reward_groups_not_loaded"),
+        (["dropsCampaign", "endAt"], "reward_groups_not_loaded"),
         (["dropsCampaign"], "reward_groups_not_loaded"),
         (None, "reward_groups_not_loaded"),
     ],
@@ -1448,6 +1451,79 @@ def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
         monkeypatch, twitch, [listing(unlockRequirements=None)]
     )
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
+    monkeypatch,
+):
+    # Neither listing source names the quest this pass, and the inventory
+    # gives only its ID: its details are looked up, filed under "Special
+    # Events".
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    resolved = []
+
+    def details(self, campaigns, may_be_stale=False, **_):
+        resolved.extend(campaign["id"] for campaign in campaigns)
+        return [
+            {
+                "id": campaign["id"],
+                "name": "Launch Celebration",
+                "status": "ACTIVE",
+                "startAt": START_AT,
+                "endAt": END_AT,
+                "game": {"id": "509663", "displayName": "Special Events"},
+                "timeBasedDrops": [],
+            }
+            for campaign in campaigns
+        ]
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
+
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST
+    )
+
+    assert resolved == ["quest-1"]
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert "quest-1" not in twitch.campaign_game_slugs
+    assert "special-events" not in twitch_games
+
+
+def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
+    monkeypatch,
+):
+    # This evaluation's listing, requested first, says the quest asks for no
+    # watch time; another evaluation's reward-group lookup, sent after it was
+    # requested, answers before it is read.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+
+    def raw_query(self):
+        assert self._Twitch__load_watch_reward_campaign(listing())[0] is None
+        return [], []
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_reward_campaigns_raw_query", raw_query)
+    _, entries = evaluation_entries(
+        monkeypatch,
+        twitch,
+        [listing(unlockRequirements=SUB_ONLY)],
+        raw_query_patched=True,
+    )
+    assert [entry["skip_reason"] for entry in entries] == [
+        "requires_subscription_or_purchase"
+    ]
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)], raw_query_patched=True
+    )
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
 
 
 def channel_limited_group():
