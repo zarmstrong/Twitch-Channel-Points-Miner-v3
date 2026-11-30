@@ -5688,6 +5688,36 @@ class Twitch(object):
                 labels.append(f"{len(candidate_indexes) - 5} more")
             return ", ".join(labels)
 
+        def counted(amount, singular, plural):
+            return f"{amount} {singular if amount == 1 else plural}"
+
+        def category_key(index):
+            # The same key the deadline is looked up by (see category_expiration
+            # in the watch loop): candidates are ranked per category, and every
+            # stream of one category shares that category's soonest deadline.
+            return self.__slugify(streamers[index].stream.game_name() or "")
+
+        def describe_pool(indexes, streams_word):
+            # "5 eligible streams in 1 category": the candidates are streams,
+            # not campaigns, and several of them can serve the same category.
+            categories = len({category_key(index) for index in indexes})
+            return (
+                f"{counted(len(indexes), streams_word, streams_word + 's')} in "
+                f"{counted(categories, 'category', 'categories')}"
+            )
+
+        def pick_lead(indexes):
+            # "soonest-expiring" only says something when the deadlines differ;
+            # with one shared deadline any of the streams would have done.
+            deadlines = {category_expiration(index) for index in indexes}
+            if len(deadlines) > 1:
+                return "soonest-expiring of", ""
+            if len({category_key(index) for index in indexes}) < 2:
+                return "one of", ""
+            if deadlines == {datetime.max}:
+                return "one of", ", none with a known deadline"
+            return "one of", ", all with the same deadline"
+
         if chosen_index is None:
             if candidate_indexes and covered_by is None:
                 # Eligible category streams exist but none of them were given
@@ -5715,13 +5745,14 @@ class Twitch(object):
             ):
                 # The picked stream really is the soonest-expiring of the whole
                 # eligible tier (or slot-allocation details are unknown).
-                reason_text = (
-                    f"soonest-expiring of {len(candidate_indexes)} eligible "
-                    "campaigns "
-                    f"({describe_candidates()})"
-                    if len(candidate_indexes) > 1
-                    else f"only eligible {label} drops stream currently live"
-                )
+                if len(candidate_indexes) > 1:
+                    lead, same_deadline = pick_lead(candidate_indexes)
+                    reason_text = (
+                        f"{lead} {describe_pool(candidate_indexes, 'eligible stream')}"
+                        f"{same_deadline} ({describe_candidates()})"
+                    )
+                else:
+                    reason_text = f"only eligible {label} drops stream currently live"
             else:
                 slotted = [
                     index for index in candidate_indexes if index in slotted_candidates
@@ -5741,23 +5772,45 @@ class Twitch(object):
                         if unslotted
                         else "none"
                     )
+                    lead, same_deadline = pick_lead(slotted)
+                    slotted_pool = describe_pool(slotted, f"slotted {label} stream")
+                    unslotted_count = counted(
+                        len(unslotted), "eligible stream", "eligible streams"
+                    )
                     reason_text = (
-                        f"soonest-expiring of {len(slotted)} slotted {label} "
-                        f"campaigns ({', '.join(slotted_labels)}); "
-                        f"{len(unslotted)} eligible campaigns not slotted this "
+                        f"{lead} {slotted_pool}{same_deadline} "
+                        f"({', '.join(slotted_labels)}); "
+                        f"{unslotted_count} not slotted this "
                         f"cycle (soonest: {unslotted_best})"
                     )
                 else:
                     # Only one discovered stream received a watch slot - the
                     # remaining tier never competed for it this cycle.
+                    unslotted_index = (
+                        min(unslotted, key=category_expiration) if unslotted else None
+                    )
                     unslotted_best = (
-                        describe(min(unslotted, key=category_expiration))
-                        if unslotted
+                        describe(unslotted_index)
+                        if unslotted_index is not None
                         else "none"
                     )
+                    # A stream that only ties with the pick is not "sooner", and
+                    # two unknown deadlines are not "the same deadline".
+                    unslotted_deadline = (
+                        category_expiration(unslotted_index)
+                        if unslotted_index is not None
+                        else None
+                    )
+                    if unslotted_deadline != category_expiration(chosen_index):
+                        unslotted_word = "soonest-expiring eligible stream"
+                    elif unslotted_deadline == datetime.max:
+                        # Its label already reads "no known deadline".
+                        unslotted_word = "eligible stream"
+                    else:
+                        unslotted_word = "eligible stream with the same deadline"
                     reason_text = (
                         f"only slotted {label} candidate ({chosen_username}); "
-                        "soonest-expiring eligible campaign "
+                        f"{unslotted_word} "
                         f"({unslotted_best}) got no watch slot this cycle "
                         "(slot allocated by higher priority)"
                     )
