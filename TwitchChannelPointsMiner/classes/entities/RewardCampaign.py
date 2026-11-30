@@ -85,20 +85,20 @@ def watch_reward_categories(campaign) -> list:
     return list(campaign[WATCH_REWARD_KEY].get("categories") or [])
 
 
-def _watch_group_categories(group) -> list:
-    """The categories ({"id", "displayName", "name"}) a reward group counts
-    in when watching one of them can earn it, whatever its progress; empty
-    when watching a category cannot earn it."""
+def _watch_group_exclusion(group) -> Optional[str]:
+    """Why watching a category cannot earn a reward group, whatever its
+    progress, or None when it can. The reasons are the names the campaign
+    evaluation log uses."""
     if not isinstance(group, dict) or not group.get("id"):
-        return []
+        return "malformed_group"
     # Only the lane the account selected on a track earns progress, and the
     # miner does not read selections. A group on a track without a lane is
     # not a choice, and earns like any other.
     if group.get("lane") is not None:
-        return []
+        return "lane"
     criteria = group.get("progressCriteria")
     if not isinstance(criteria, dict) or criteria.get("requirementType") != "WATCH":
-        return []
+        return "no_watch_requirement"
     requirements = criteria.get("requirements")
     if (
         _count(
@@ -108,10 +108,16 @@ def _watch_group_categories(group) -> list:
         )
         <= 0
     ):
-        return []
+        return "no_watch_requirement"
     # A group limited to channels by ID cannot be matched to a category.
     if criteria.get("channels"):
-        return []
+        return "channel_limited"
+    if not _group_categories(criteria):
+        return "no_category"
+    return None
+
+
+def _group_categories(criteria) -> list:
     return [
         {
             "id": str(category["id"]),
@@ -121,6 +127,45 @@ def _watch_group_categories(group) -> list:
         for category in criteria.get("categories") or []
         if isinstance(category, dict) and category.get("id")
     ]
+
+
+def _watch_group_categories(group) -> list:
+    """The categories ({"id", "displayName", "name"}) a reward group counts
+    in when watching one of them can earn it, whatever its progress; empty
+    when watching a category cannot earn it."""
+    if _watch_group_exclusion(group) is not None:
+        return []
+    return _group_categories(group["progressCriteria"])
+
+
+def unwatchable_reward_groups(campaign) -> dict:
+    """Why campaign_from_reward_groups found nothing to watch for in a
+    reward campaign: each reason (see _watch_group_exclusion) with the names
+    of the groups it left out, in Twitch's order.
+
+    "malformed_campaign" means the campaign itself could not be read, and
+    "no_reward_groups" that Twitch listed no group in it. Empty when the
+    campaign has a group watching a category can earn."""
+    if (
+        not isinstance(campaign, dict)
+        or not campaign.get("id")
+        or not _parse_datetime(campaign.get("startAt"))
+        or not _parse_datetime(campaign.get("endAt"))
+    ):
+        return {"malformed_campaign": []}
+    groups = campaign.get("rewardGroups")
+    if not isinstance(groups, list) or not groups:
+        return {"no_reward_groups": []}
+    excluded = {}
+    for group in groups:
+        reason = _watch_group_exclusion(group)
+        if reason is None:
+            return {}
+        name = (
+            (group.get("name") or group.get("id")) if isinstance(group, dict) else None
+        )
+        excluded.setdefault(reason, []).append(str(name or ""))
+    return excluded
 
 
 def repeat_drop_id(group_id, repeat_number) -> str:

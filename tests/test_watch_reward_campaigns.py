@@ -35,6 +35,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     is_watch_reward_campaign,
     is_watch_reward_listing,
     reward_category_views,
+    unwatchable_reward_groups,
     with_claim_instance_ids,
     with_reward_category,
 )
@@ -970,6 +971,238 @@ def test_evaluation_does_not_probe_a_category_that_is_not_configured(monkeypatch
 
     assert deadlines == {}
     assert len(lookups) == 1 and listing_calls == []
+
+
+def lane_group(name="Pick a Pokemon"):
+    group = watch_group(progress()) | {"track": "track-1", "lane": "lane-1"}
+    group["id"] = f"group-{name}"
+    group["name"] = name
+    return group
+
+
+@pytest.mark.parametrize(
+    "groups,expected",
+    [
+        ([lane_group("Fire"), lane_group("Water")], {"lane": ["Fire", "Water"]}),
+        (
+            [
+                watch_group(channels=[{"id": "1"}]),
+                watch_group(requirementType="CHEER") | {"name": "Cheer"},
+                watch_group(requirements={"minutesWatched": 0, "subs": None})
+                | {"name": "Zero"},
+                watch_group(categories=[]) | {"name": "Nowhere"},
+                sub_group(),
+                {"name": "No ID"},
+                "not a group",
+            ],
+            {
+                "channel_limited": ["Daily Chest"],
+                "no_watch_requirement": ["Cheer", "Zero", "Sub Badge"],
+                "no_category": ["Nowhere"],
+                "malformed_group": ["No ID", ""],
+            },
+        ),
+        ([], {"no_reward_groups": []}),
+        # One group watching can earn: nothing to explain.
+        ([lane_group(), watch_group()], {}),
+    ],
+)
+def test_unwatchable_reward_groups_names_the_rule_that_left_each_out(groups, expected):
+    campaign = reward_campaign(*groups)
+
+    assert unwatchable_reward_groups(campaign) == expected
+    assert (campaign_from_reward_groups(campaign, now=NOW) is None) is bool(expected)
+
+
+def test_unwatchable_reward_groups_of_a_malformed_campaign():
+    campaign = reward_campaign(lane_group())
+    del campaign["startAt"]
+
+    assert unwatchable_reward_groups(campaign) == {"malformed_campaign": []}
+    assert unwatchable_reward_groups(None) == {"malformed_campaign": []}
+
+
+def evaluation_entries(monkeypatch, twitch, dashboard, inventory=None, **kwargs):
+    """Run evaluate() and return the campaign evaluation log's entries."""
+    logged = []
+    real = Twitch._Twitch__log_drop_check_json
+
+    def capture(self, label, payload, *args, **log_kwargs):
+        if label == "Twitch campaign evaluation for configured categories":
+            logged.append(copy.deepcopy(payload))
+        return real(self, label, payload, *args, **log_kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__log_drop_check_json", capture)
+    result = evaluate(monkeypatch, twitch, dashboard, inventory, **kwargs)
+    assert len(logged) == 1
+    return result, logged[0]
+
+
+@pytest.mark.parametrize(
+    "inventory",
+    [
+        # Twitch lists the quest as completed once any one reward is claimed.
+        {"completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]},
+        {},
+    ],
+)
+def test_evaluation_says_why_a_watch_quest_cannot_be_watched_for(
+    monkeypatch, caplog, inventory
+):
+    twitch, lookups, listing_calls = evaluation_twitch(
+        structure=reward_campaign(lane_group("Fire"), lane_group("Water"), sub_group())
+    )
+    twitch.log_drop_checks = True
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        (deadlines, _), entries = evaluation_entries(
+            monkeypatch, twitch, [listing()], inventory
+        )
+
+    expected = {
+        "campaign": "Launch Celebration",
+        "campaign_id": "quest-1",
+        "game": "",
+        "game_slug": "",
+        "matches_configured_category": False,
+        "drops": [],
+        "active_incomplete": None,
+        "skip_reason": "reward_campaign_not_watchable",
+        "excluded_reward_groups": {
+            "lane": ["Fire", "Water"],
+            "no_watch_requirement": ["Sub Badge"],
+        },
+    }
+    assert entries == [expected]
+    assert deadlines == {} and listing_calls == []
+    assert twitch.reward_campaign_ids == {"quest-1"}
+    assert any(
+        "no reward group that watching a category can earn "
+        "(lane (2), no_watch_requirement (1))" in record.getMessage()
+        for record in caplog.records
+    )
+
+    # Within the retry window the lookup is not repeated, and the reason is
+    # still given.
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()], inventory)
+    assert entries == [expected]
+    assert len(lookups) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        RetryError("RewardCampaignDetails", []),
+        {"data": {"dropsCampaign": None}},
+        {"errors": [{"message": "service error"}]},
+    ],
+)
+def test_evaluation_says_when_a_watch_quests_groups_were_not_loaded(
+    monkeypatch, caplog, answer
+):
+    twitch, _, _ = evaluation_twitch()
+
+    def post_gql_request_raw(operation_name, payload):
+        if isinstance(answer, Exception):
+            raise answer
+        return copy.deepcopy(answer)
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+    twitch.log_drop_checks = True
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+    assert "excluded_reward_groups" not in entries[0]
+    assert not any(
+        "no reward group that watching" in record.getMessage()
+        for record in caplog.records
+    )
+    assert any(
+        "did not answer with its reward groups" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
+    answers = [
+        {"data": {"dropsCampaign": reward_campaign(lane_group("Fire"))}},
+        RetryError("RewardCampaignDetails", []),
+        {"data": {"dropsCampaign": reward_campaign(watch_group())}},
+    ]
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+
+    def post_gql_request_raw(operation_name, payload):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return copy.deepcopy(answer)
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    def after_the_retry_window():
+        for campaign_id in twitch.watch_reward_lookup_failures:
+            twitch.watch_reward_lookup_failures[campaign_id] -= 7 * 86400
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire"]}
+
+    after_the_retry_window()
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert entries[0]["skip_reason"] == "reward_campaign_not_watchable"
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire"]}
+
+    # Once a group can be watched for, the campaign is evaluated as such and
+    # the old reason is forgotten.
+    after_the_retry_window()
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert set(deadlines) == {"example-game"}
+    assert [entry.get("skip_reason") for entry in entries] == [None]
+    assert twitch.watch_reward_unwatchable == {}
+    assert answers == []
+
+
+@pytest.mark.parametrize(
+    "inventory,expected",
+    [
+        ({}, "requires_subscription_or_purchase"),
+        (
+            {"completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]},
+            "completed_campaign",
+        ),
+    ],
+)
+def test_evaluation_says_a_subscription_only_quest_is_not_minable(
+    monkeypatch, inventory, expected
+):
+    twitch, lookups, _ = evaluation_twitch()
+    sub_only = listing(unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0})
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [sub_only], inventory)
+
+    assert [entry["skip_reason"] for entry in entries] == [expected]
+    assert lookups == []
+
+
+def test_drop_campaign_without_a_game_is_still_missing_game_metadata(monkeypatch):
+    twitch, _, _ = evaluation_twitch()
+    campaign = {
+        "id": "drop-1",
+        "name": "No Game",
+        "status": "ACTIVE",
+        "startAt": START_AT,
+        "endAt": END_AT,
+        "game": None,
+        "timeBasedDrops": [],
+    }
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_campaigns_details", lambda self, campaigns, **_: []
+    )
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [campaign])
+
+    assert [entry["skip_reason"] for entry in entries] == ["missing_game_metadata"]
 
 
 def category_streamer():

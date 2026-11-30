@@ -61,6 +61,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     repeat_drop_id,
     repeat_drop_name,
     reward_category_views,
+    unwatchable_reward_groups,
     with_claim_instance_ids,
     with_reward_category,
 )
@@ -446,6 +447,7 @@ class Twitch(object):
         "watch_reward_lock",
         "drop_report_order_lock",
         "watch_reward_lookup_failures",
+        "watch_reward_unwatchable",
         "watch_reward_claim_thread",
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
@@ -663,6 +665,9 @@ class Twitch(object):
         # When the reward-group lookup of a campaign last failed, so it is
         # not repeated on every refresh.
         self.watch_reward_lookup_failures = {}
+        # Why the reward-group lookup last found nothing to watch for in a
+        # campaign, by campaign ID, for the campaign evaluation log.
+        self.watch_reward_unwatchable = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
         # (see __claim_waiting_watch_rewards_by_deadline). Taken before the
@@ -3611,6 +3616,34 @@ class Twitch(object):
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
+            if is_reward_campaign is True and is_watch_reward_listing(campaign):
+                # A reward campaign that asks for watch time but was not
+                # converted above: its reward groups found nothing watching
+                # a category can earn, or have not been loaded. Either says
+                # more than the checks below, which would read Twitch's
+                # completed flag (set once any one reward is claimed) or its
+                # missing game.
+                unwatchable = (
+                    getattr(self, "watch_reward_unwatchable", None) or {}
+                ).get(campaign_id)
+                evaluation = {
+                    "campaign": campaign.get("name"),
+                    "campaign_id": campaign_id,
+                    "game": game_name,
+                    "game_slug": game_slug,
+                    "matches_configured_category": _slug_requested(game_slug),
+                    "drops": [],
+                    "active_incomplete": None,
+                    "skip_reason": (
+                        "reward_groups_not_loaded"
+                        if unwatchable is None
+                        else "reward_campaign_not_watchable"
+                    ),
+                }
+                if unwatchable is not None:
+                    evaluation["excluded_reward_groups"] = copy.deepcopy(unwatchable)
+                campaign_evaluations.append(evaluation)
+                continue
             if campaign_id in completed_campaign_ids:
                 # A purchase-gated reward campaign's completion status says
                 # nothing about a separate, still-incomplete drop campaign
@@ -3659,11 +3692,14 @@ class Twitch(object):
             }
             if not _slug_requested(game_slug):
                 evaluation["active_incomplete"] = None
-                evaluation["skip_reason"] = (
-                    "missing_game_metadata"
-                    if game_slug == ""
-                    else "category_not_configured"
-                )
+                if game_slug != "":
+                    evaluation["skip_reason"] = "category_not_configured"
+                elif is_reward_campaign is True:
+                    # A reward campaign has no game of its own; one that
+                    # watching does not earn is skipped for that instead.
+                    evaluation["skip_reason"] = "requires_subscription_or_purchase"
+                else:
+                    evaluation["skip_reason"] = "missing_game_metadata"
                 campaign_evaluations.append(evaluation)
                 continue
 
@@ -10830,8 +10866,10 @@ class Twitch(object):
 
     def __request_watch_reward_groups(self, campaign_id):
         """A reward campaign converted from Twitch's answer about its reward
-        groups, which carries no progress. None when Twitch does not answer
-        or watching earns nothing in it."""
+        groups, which carries no progress, and why watching earns nothing in
+        it (see unwatchable_reward_groups): (campaign, {}) when it does,
+        (None, reasons) when it does not, and (None, None) when Twitch does
+        not answer with the campaign."""
         request = copy.deepcopy(GQLOperations.RewardCampaignDetails)
         request["variables"] = {"id": campaign_id}
         try:
@@ -10844,11 +10882,15 @@ class Twitch(object):
                 f"{error}",
                 level=logging.DEBUG,
             )
-            return None
+            return None, None
         data = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(data, dict):
-            return None
-        return campaign_from_reward_groups(data.get("dropsCampaign"))
+        details = data.get("dropsCampaign") if isinstance(data, dict) else None
+        if not isinstance(details, dict):
+            return None, None
+        campaign = campaign_from_reward_groups(details)
+        if campaign is not None:
+            return campaign, {}
+        return None, unwatchable_reward_groups(details)
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
@@ -10866,7 +10908,7 @@ class Twitch(object):
         if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
             return
         details["categories_checked_at"] = time.time()
-        campaign = self.__request_watch_reward_groups(str(stored["id"]))
+        campaign, _ = self.__request_watch_reward_groups(str(stored["id"]))
         if campaign is None:
             return
         known_ids = {category["id"] for category in details.get("categories") or []}
@@ -10896,17 +10938,36 @@ class Twitch(object):
             and (time.time() - failed_at) < WATCH_REWARD_LOOKUP_RETRY_SECONDS
         ):
             return None
-        campaign = self.__request_watch_reward_groups(campaign_id)
+        campaign, unwatchable = self.__request_watch_reward_groups(campaign_id)
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
         if campaign is None:
             failures[campaign_id] = time.time()
+            name = listing.get("name") or campaign_id
+            if unwatchable is None:
+                # What an earlier answer said still stands for the log.
+                self.__log_drop_check(
+                    f"reward campaign '{name}' asks for watch time, but "
+                    "Twitch did not answer with its reward groups; trying "
+                    "again later",
+                    level=logging.DEBUG,
+                )
+                return None
+            unwatchable_by_id[campaign_id] = unwatchable
+            reasons = ", ".join(
+                f"{reason} ({len(groups)})" if groups else reason
+                for reason, groups in unwatchable.items()
+            )
             self.__log_drop_check(
-                f"reward campaign '{listing.get('name') or campaign_id}' asks "
-                "for watch time, but Twitch reported no reward group that "
-                "watching a category can earn; skipping it",
+                f"reward campaign '{name}' asks for watch time, but Twitch "
+                "reported no reward group that watching a category can "
+                f"earn ({reasons}); skipping it",
                 level=logging.DEBUG,
             )
             return None
         failures.pop(campaign_id, None)
+        unwatchable_by_id.pop(campaign_id, None)
         return self.__remember_watch_reward_campaign(campaign)
 
     def __watch_reward_windows_opened(self, campaign) -> list:
