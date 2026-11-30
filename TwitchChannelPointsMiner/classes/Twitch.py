@@ -669,7 +669,9 @@ class Twitch(object):
         # What the reward-group lookup last said of a campaign that asks for
         # watch time, when it found nothing to store, by campaign ID:
         # {"order": request order, "groups": why each group was left out, or
-        # None when Twitch did not answer}, or a marker once a listing says
+        # None when Twitch did not answer, "floor" and "asked": see
+        # __watch_reward_lookup_replaces and __forget_watch_reward_lookup},
+        # or a marker once a listing says
         # it asks for no watch time (see __forget_watch_reward_lookup). Read
         # only for the campaign evaluation log of a campaign that has no
         # record, so one stored later leaves it be: it still says why an
@@ -3663,12 +3665,13 @@ class Twitch(object):
                 elif (
                     is_watch_reward_campaign(campaign)
                     and str(campaign_id) not in stored_at_conversion
-                    and self.__is_open_drop_campaign(campaign) is True
                 ):
-                    # Stored meanwhile: its record, not Twitch's completed
-                    # flag, says what is left to watch for, as for the stored
-                    # campaigns converted above.
-                    completed_campaign_ids.discard(str(campaign_id))
+                    # Stored meanwhile: Twitch's completed flag does not say
+                    # what is left to watch for, and this record was not
+                    # checked against the listings and the configured
+                    # categories as the stored campaigns above were. The
+                    # next evaluation converts it as one of them.
+                    continue
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {
@@ -11096,13 +11099,28 @@ class Twitch(object):
                     # The newest no-watch-time marker's order stays with
                     # what replaces it, for a lookup still on its way.
                     said["floor"] = (current or {}).get("floor") or 0
+                    if (
+                        current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
+                        # A newer lookup it replaces still counts as asked.
+                        said["asked"] = max(current.get("asked") or 0, current["order"])
                     unwatchable_by_id[campaign_id] = said
                 elif (
-                    unwatchable is None
+                    known is None
                     and current is not None
                     and current.get("asks_for_no_watch_time") is not True
                 ):
-                    said = current
+                    if request_order >= (current.get("floor") or 0):
+                        # Asked again after any listing that said it asks
+                        # for no watch time: as new as this lookup for a
+                        # listing requested before it, which leaves it be.
+                        current = unwatchable_by_id[campaign_id] = {
+                            **current,
+                            "asked": max(current.get("asked") or 0, request_order),
+                        }
+                    if unwatchable is None:
+                        said = current
             if known is not None:
                 return known, None
             name = listing.get("name") or campaign_id
@@ -11173,7 +11191,10 @@ class Twitch(object):
             if listing_order is None:
                 listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
             current = unwatchable_by_id.get(campaign_id)
-            if current is not None and current["order"] > listing_order:
+            if (
+                current is not None
+                and max(current["order"], current.get("asked") or 0) > listing_order
+            ):
                 # Still, nothing sent before the listing comes back.
                 unwatchable_by_id[campaign_id] = {
                     **current,

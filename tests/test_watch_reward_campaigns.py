@@ -1596,11 +1596,14 @@ def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     ]
 
 
-def test_resolved_details_of_a_quest_stored_meanwhile_are_watched_for(monkeypatch):
-    # An earlier lookup failed. Neither listing source names the quest this
-    # pass, and the inventory gives only its ID; a channel listing on another
-    # thread stores the quest before its details are looked up, which then
-    # answer from that record.
+@pytest.mark.parametrize("closed", [False, True])
+def test_quest_stored_while_its_details_resolve_waits_for_the_next_evaluation(
+    monkeypatch, closed
+):
+    # An earlier lookup failed. Neither listing source names the quest as
+    # open this pass, and the inventory gives only its ID; a channel listing
+    # on another thread stores the quest before its details are looked up,
+    # which then answer from that record.
     twitch, _, _ = evaluation_twitch()
 
     def post_gql_request_raw(operation_name, payload):
@@ -1620,15 +1623,57 @@ def test_resolved_details_of_a_quest_stored_meanwhile_are_watched_for(monkeypatc
         return real(self, campaigns, *args, **kwargs)
 
     monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
-
-    (deadlines, _), entries = evaluation_entries(
-        monkeypatch, twitch, [], COMPLETED_QUEST
+    # The listing query names it as ended, or not at all.
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_reward_campaigns_raw_query",
+        lambda self: ([listing(status="EXPIRED")] if closed else [], []),
     )
 
-    # Its record has minutes left: not completed, and watched for.
-    assert [entry.get("skip_reason") for entry in entries] == [None]
-    assert set(deadlines) == {"example-game"}
+    (deadlines, _), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST, raw_query_patched=True
+    )
+
+    # Not read as completed, nor watched for from a record this pass did not
+    # check against the listings.
+    assert entries == [] and deadlines == {}
     assert "quest-1" not in twitch.reward_campaign_ids
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", real)
+    (deadlines, _), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST, raw_query_patched=True
+    )
+    assert set(deadlines) == (set() if closed else {"example-game"})
+
+
+def test_failed_lookup_after_a_known_reason_outranks_an_older_no_watch_listing(
+    monkeypatch,
+):
+    # A lookup found every group on a lane. Later, while this evaluation's
+    # listing (which says the quest asks for no watch time) is on its way,
+    # another evaluation's lookup is sent and fails.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    twitch.watch_reward_lookup_failures.clear()
+
+    def post_gql_request_raw(operation_name, payload):
+        raise RetryError("RewardCampaignDetails", [])
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    def dashboard(self):
+        assert self._Twitch__load_watch_reward_campaign(listing())[0] is None
+        return [listing(unlockRequirements=SUB_ONLY)]
+
+    evaluation_entries(monkeypatch, twitch, dashboard)
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)]
+    )
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
 
 
 def test_newer_failed_lookup_outranks_a_no_watch_time_listing_sent_before_it(
