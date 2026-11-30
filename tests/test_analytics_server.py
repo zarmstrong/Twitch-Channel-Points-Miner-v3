@@ -16,6 +16,7 @@ from TwitchChannelPointsMiner.classes.AnalyticsServer import (
     AnalyticsServer,
     BUILD_COMMIT_ENV_VAR,
     MAX_LOG_TAIL_BYTES,
+    MINER_INSTANCE_HEADER,
     SHELL_BYPASS_COOKIE,
     SHELL_BYPASS_TOKEN_ENV_VAR,
     TTLResponseCache,
@@ -1260,6 +1261,9 @@ def test_config_restart_route_requests_miner_restart():
     )
 
     assert response.status_code == 202
+    # The page waits for a process other than the one named here, so the 202
+    # itself must carry it.
+    assert response.headers[MINER_INSTANCE_HEADER] == server.instance_id
     # The request lands on a timer so the response flushes before the process
     # is exec'd; wait out the grace period.
     deadline = time.time() + 3
