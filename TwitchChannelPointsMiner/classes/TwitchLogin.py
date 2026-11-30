@@ -141,6 +141,7 @@ class TwitchLogin(object):
         "email",
         "cookies",
         "stop_event",
+        "user_lookup_unauthorized",
     ]
 
     def __init__(self, client_id, device_id, username, user_agent):
@@ -164,6 +165,8 @@ class TwitchLogin(object):
         # Set by Twitch to its restart_requested Event: a restart requested
         # while the TV flow waits for the user ends the flow.
         self.stop_event = None
+        # Whether Twitch rejected the token on the last account lookup.
+        self.user_lookup_unauthorized = False
 
     def __stop_requested(self, timeout=0):
         """Wait up to timeout seconds; True as soon as a restart is requested."""
@@ -529,15 +532,57 @@ class TwitchLogin(object):
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
 
-        if response.status_code == 200:
+        self.user_lookup_unauthorized = response.status_code == 401
+        if response.status_code != 200:
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                f"Twitch answered with HTTP {response.status_code}"
+            )
+            return False
+        try:
             json_response = response.json()
-            if (
-                "data" in json_response
-                and "user" in json_response["data"]
-                and json_response["data"]["user"]["id"] is not None
-            ):
-                self.user_id = json_response["data"]["user"]["id"]
-                return True
+        except ValueError:
+            json_response = None
+        if isinstance(json_response, dict) and json_response.get("status") == 401:
+            # Twitch also rejects a token with a 200 that carries the status.
+            self.user_lookup_unauthorized = True
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch rejected the login token"
+            )
+            return False
+        if not isinstance(json_response, dict):
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch sent an unexpected response"
+            )
+            return False
+        # Twitch answers {"data": {"user": null}} when no account has this
+        # login name, so every level may be missing or null.
+        data = json_response.get("data")
+        user = data.get("user") if isinstance(data, dict) else None
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if user_id is not None:
+            self.user_id = user_id
+            return True
+        if json_response.get("errors"):
+            # A failed lookup also leaves the user null; that says nothing
+            # about whether the account exists.
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch returned an error. Try again later."
+            )
+        elif isinstance(data, dict) and "user" in data and user is None:
+            logger.error(
+                f"Twitch has no account with the username {self.username!r}. "
+                "Set username to your Twitch login name (the one in your "
+                "channel's URL, not your display name) and try again."
+            )
+        else:
+            logger.error(
+                f"Couldn't look up the Twitch account {self.username!r}: "
+                "Twitch sent an unexpected response"
+            )
         return False
 
     def get_auth_token(self):

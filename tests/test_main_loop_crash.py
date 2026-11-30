@@ -6,7 +6,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
-from TwitchChannelPointsMiner.classes.Exceptions import StreamerDoesNotExistException
+from TwitchChannelPointsMiner.classes.Exceptions import (
+    StreamerDoesNotExistException,
+    WrongCookiesException,
+)
 from TwitchChannelPointsMiner.classes.Settings import Events
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
@@ -190,6 +193,33 @@ def test_mine_stops_workers_and_exits_non_zero_when_run_crashes():
     assert extra["force_alert"] is True
     assert extra["event"] is Events.CONFIGURATION
     assert logger.error.call_args.kwargs["exc_info"] is True
+
+
+def test_mine_reports_a_failed_login_without_calling_it_unexpected():
+    miner = _miner()
+    miner.streamers = []
+    miner.ws_pool = None
+
+    with (
+        patch.object(
+            TwitchChannelPointsMiner,
+            "run",
+            side_effect=WrongCookiesException(
+                "TV login failed; see the messages above"
+            ),
+        ),
+        patch(f"{MODULE}.logger") as logger,
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            miner.mine([])
+    assert exit_info.value.code == 1
+
+    logger.error.assert_called_once()
+    message = logger.error.call_args.args[0]
+    assert "couldn't log in: TV login failed" in message
+    assert "unexpected" not in message
+    assert logger.error.call_args.kwargs["exc_info"] is False
+    assert logger.error.call_args.kwargs["extra"]["force_alert"] is True
 
 
 def test_mine_does_not_stop_workers_when_a_restart_was_requested():
