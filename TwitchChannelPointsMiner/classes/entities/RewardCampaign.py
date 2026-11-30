@@ -66,6 +66,18 @@ def is_watch_reward_listing(listing) -> bool:
     return _count(requirements.get("minuteWatchedGoal")) > 0
 
 
+def asks_for_no_watch_time(listing) -> bool:
+    """Whether a rewardCampaignsAvailableToUser entry says what it asks for,
+    and that is no watch time (subscriptions, say). False when it does not
+    say."""
+    if not isinstance(listing, dict):
+        return False
+    requirements = listing.get("unlockRequirements")
+    if not isinstance(requirements, dict):
+        return False
+    return _count(requirements.get("minuteWatchedGoal")) <= 0
+
+
 def reward_drop_instance_id(user_id, campaign_id, group_id) -> str:
     """The ID DropsPage_ClaimDropRewards takes to claim a reward group."""
     return f"{user_id}#{campaign_id}#{group_id}"

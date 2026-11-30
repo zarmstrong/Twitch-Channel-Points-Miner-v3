@@ -55,6 +55,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    asks_for_no_watch_time,
     campaign_from_reward_groups,
     is_watch_reward_campaign,
     is_watch_reward_listing,
@@ -3694,9 +3695,9 @@ class Twitch(object):
                 evaluation["active_incomplete"] = None
                 if game_slug != "":
                     evaluation["skip_reason"] = "category_not_configured"
-                elif is_reward_campaign is True:
+                elif is_reward_campaign is True and asks_for_no_watch_time(campaign):
                     # A reward campaign has no game of its own; one that
-                    # watching does not earn is skipped for that instead.
+                    # says it asks for no watch time is skipped for that.
                     evaluation["skip_reason"] = "requires_subscription_or_purchase"
                 else:
                     evaluation["skip_reason"] = "missing_game_metadata"
@@ -10335,6 +10336,11 @@ class Twitch(object):
             self.__note_read_for_locked_reward_group(stored, read_at)
             counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
+            # What the reward-group lookup found nothing to watch for in no
+            # longer holds for a campaign with a record.
+            (getattr(self, "watch_reward_unwatchable", None) or {}).pop(
+                campaign_id, None
+            )
         # The inventory lists a reward campaign as completed once any of its
         # groups is (a claimed subscription reward, say), and the account-wide
         # evaluation files every reward campaign as purchase-gated. Neither
@@ -10890,6 +10896,10 @@ class Twitch(object):
         campaign = campaign_from_reward_groups(details)
         if campaign is not None:
             return campaign, {}
+        if response.get("errors"):
+            # A field that failed comes back null: a group missing, or its
+            # criteria, is no answer about what watching can earn.
+            return None, None
         return None, unwatchable_reward_groups(details)
 
     def __recheck_watch_reward_categories(self, stored):
@@ -10954,7 +10964,14 @@ class Twitch(object):
                     level=logging.DEBUG,
                 )
                 return None
-            unwatchable_by_id[campaign_id] = unwatchable
+            with _watch_reward_lock(self):
+                # A channel listing on another thread may have stored the
+                # campaign meanwhile; its record is the newer word.
+                known = self.__watch_reward_campaigns().get(campaign_id)
+                if known is None:
+                    unwatchable_by_id[campaign_id] = unwatchable
+            if known is not None:
+                return known
             reasons = ", ".join(
                 f"{reason} ({len(groups)})" if groups else reason
                 for reason, groups in unwatchable.items()

@@ -1095,6 +1095,19 @@ def test_evaluation_says_why_a_watch_quest_cannot_be_watched_for(
         RetryError("RewardCampaignDetails", []),
         {"data": {"dropsCampaign": None}},
         {"errors": [{"message": "service error"}]},
+        # A field that failed comes back null beside the error.
+        {
+            "data": {"dropsCampaign": reward_campaign() | {"rewardGroups": None}},
+            "errors": [{"message": "service error", "path": ["dropsCampaign"]}],
+        },
+        {
+            "data": {
+                "dropsCampaign": reward_campaign(
+                    lane_group() | {"progressCriteria": None}
+                )
+            },
+            "errors": [{"message": "service error"}],
+        },
     ],
 )
 def test_evaluation_says_when_a_watch_quests_groups_were_not_loaded(
@@ -1163,21 +1176,71 @@ def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
     assert answers == []
 
 
+def test_lookup_finding_nothing_does_not_outlive_a_listing_stored_meanwhile(
+    monkeypatch,
+):
+    # A channel listing on another thread stores the campaign while the
+    # reward-group lookup, sent before, is on its way back.
+    twitch, lookups, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+
+    def post_gql_request_raw(operation_name, payload):
+        lookups.append(operation_name)
+        twitch._Twitch__remember_watch_reward_campaign(
+            campaign_from_channel_progress(
+                reward_campaign(watch_group(progress(minutes=5)))
+            )
+        )
+        return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert lookups == ["RewardCampaignDetails"]
+    assert set(deadlines) == {"example-game"}
+    assert [entry.get("skip_reason") for entry in entries] == [None]
+    assert twitch.watch_reward_unwatchable == {}
+
+
+def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
+    twitch, _, _ = evaluation_twitch(
+        watch_group(progress(minutes=5)), structure=reward_campaign(lane_group())
+    )
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert entries[0]["skip_reason"] == "reward_campaign_not_watchable"
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        campaign_from_channel_progress(
+            reward_campaign(watch_group(progress(minutes=5)))
+        )
+    )
+
+    assert twitch.watch_reward_unwatchable == {}
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert set(deadlines) == {"example-game"}
+
+
+COMPLETED_QUEST = {
+    "completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]
+}
+SUB_ONLY = {"subsGoal": 1, "minuteWatchedGoal": 0}
+
+
 @pytest.mark.parametrize(
-    "inventory,expected",
+    "overrides,inventory,expected",
     [
-        ({}, "requires_subscription_or_purchase"),
-        (
-            {"completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]},
-            "completed_campaign",
-        ),
+        ({"unlockRequirements": SUB_ONLY}, {}, "requires_subscription_or_purchase"),
+        ({"unlockRequirements": SUB_ONLY}, COMPLETED_QUEST, "completed_campaign"),
+        # Nothing says what it asks for: no ground to call it purchase-gated.
+        ({"unlockRequirements": None}, {}, "missing_game_metadata"),
+        ({"isSitewide": False}, {}, "missing_game_metadata"),
     ],
 )
-def test_evaluation_says_a_subscription_only_quest_is_not_minable(
-    monkeypatch, inventory, expected
+def test_evaluation_says_a_quest_that_watching_does_not_earn_is_not_minable(
+    monkeypatch, overrides, inventory, expected
 ):
     twitch, lookups, _ = evaluation_twitch()
-    sub_only = listing(unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0})
+    sub_only = listing(**overrides)
 
     _, entries = evaluation_entries(monkeypatch, twitch, [sub_only], inventory)
 
