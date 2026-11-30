@@ -1698,6 +1698,16 @@ function minerInstanceOf(xhr, data) {
 // reload the page before the restart lands.
 var PROXY_UPSTREAM_DOWN_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524];
 
+// Whether an error that names no process still shows a server handling the
+// request: a 4xx (the miner refusing it, perhaps behind a proxy's own error
+// page, e.g. a 403 once a restart changed allowed_hosts). Not 408 or 429,
+// which a proxy sends on its own, and not a 5xx, which may be the proxy
+// failing to reach a miner that is still down.
+function probeReachedServer(xhr) {
+    var status = xhr ? xhr.status : 0;
+    return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 function probeSawServerDown(xhr, textStatus) {
     var status = xhr ? xhr.status : 0;
     if (!status) {
@@ -1735,9 +1745,10 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     // restart having landed. An answer from the old process shows it is
     // still up, so any earlier sign of the server going away was something
     // else, and a later answer that names no process must not count as the
-    // new one because of it. Without both names to compare, only an answer
-    // that succeeded after the server went away counts as it coming back.
-    function answeredBy(instance, succeeded) {
+    // new one because of it. Without both names to compare, an answer from
+    // a server that handled the request (answered) after the server went
+    // away counts as it coming back.
+    function answeredBy(instance, answered) {
         if (instance && previousInstance) {
             if (instance === previousInstance) {
                 sawServerDown = false;
@@ -1745,7 +1756,7 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             }
             return true;
         }
-        return succeeded && sawServerDown;
+        return answered && sawServerDown;
     }
     function poll() {
         $.ajax({
@@ -1771,7 +1782,7 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             // say) came from one that is running, so the server hasn't gone
             // away; one that names no process may show it gone.
             var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
-            if (answeredBy(instance, false)) {
+            if (answeredBy(instance, Boolean(instance) || probeReachedServer(xhr))) {
                 onBack();
                 return;
             }

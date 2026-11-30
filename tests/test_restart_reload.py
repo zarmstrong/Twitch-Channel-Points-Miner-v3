@@ -398,6 +398,43 @@ def test_a_proxys_json_naming_an_instance_of_its_own_is_not_a_process(status):
 
 
 @needs_node
+@pytest.mark.parametrize("previous", ["old", None])
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_after_downtime_an_unidentified_refusal_is_the_server_back(previous, status):
+    # The restarted miner refuses the probe (allowed_hosts changed) and a
+    # proxy replaced its answer with an error page of its own.
+    refused = {"status": status, "text": "<html>Forbidden</html>"}
+    outcome = _wait_for_restart(previous, [{"text": ""}, "down", refused])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
+@pytest.mark.parametrize("status", [408, 429, 500, 502])
+def test_after_downtime_a_proxys_own_error_is_not_the_server_back(status):
+    outcome = _wait_for_restart("old", [{"text": ""}, "down"], rest={"status": status})
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+def test_without_downtime_an_unidentified_refusal_is_not_the_restart():
+    outcome = _wait_for_restart("old", [], rest={"status": 403})
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
+def test_after_downtime_an_error_naming_a_process_is_the_server_back():
+    # The page doesn't know the old process, but a miner answered again.
+    outcome = _wait_for_restart(None, ["some", "down", {"status": 403, "body": "x"}])
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 3
+
+
+@needs_node
 def test_a_body_that_is_not_json_under_the_new_header_is_the_restart():
     outcome = _wait_for_restart(
         "old", ["old", {"text": "<html>proxy page</html>", "instance": "new"}]
