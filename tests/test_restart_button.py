@@ -10,9 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # Runs restartMiner() from script.js against stubs: the confirm dialog is
 # accepted at once, $.ajax answers with input.xhr (through its success
 # callback when it is "success", its error callback otherwise), and
-# waitForMinerRestart ends as input.probe says ("back", "gave_up",
-# "gave_up_answering" when the last probe was answered without naming a
-# process, or left waiting). Every message, probe, reload and button change is recorded.
+# waitForMinerRestart ends as input.probe says ("back", "gave_up", or left
+# waiting). Every message, probe, reload and button change is recorded.
 HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const record = { messages: [], probes: [], reloads: 0, disabled: [] };
@@ -24,8 +23,7 @@ global.showConfigMessage = (message, isError) =>
 global.waitForMinerRestart = (previousInstance, onBack, onGiveUp) => {
   record.probes.push(previousInstance);
   if (input.probe === "back") onBack();
-  else if (input.probe === "gave_up") onGiveUp(false);
-  else if (input.probe === "gave_up_answering") onGiveUp(true);
+  else if (input.probe === "gave_up") onGiveUp();
 };
 const button = {
   prop(name, value) { record.disabled.push(value); return button; },
@@ -140,27 +138,14 @@ def test_accepted_restart_waits_for_an_instance_other_than_the_one_that_accepted
 
 
 @needs_node
-def test_accepted_restart_that_was_never_confirmed_says_why():
+def test_accepted_restart_that_was_never_confirmed_claims_neither_way():
+    # Giving up can mean the miner is still down, or that it is back behind a
+    # proxy that hides which process answers: the message must not say which.
     record = _click_restart("success", probe="gave_up")
 
     assert record["disabled"][-1] is False
     assert record["messages"][-1] == {
-        "message": "The miner has not come back after 3 minutes. Check its logs, "
-        "then reload this page.",
-        "isError": True,
-    }
-
-
-@needs_node
-def test_accepted_restart_answered_unidentified_says_it_is_unconfirmed():
-    # Something answered the last probe, but nothing in the answer named a
-    # process: the page can't tell whether the miner restarted, so it must
-    # claim neither that it's gone nor that the dashboard is up.
-    record = _click_restart("success", probe="gave_up_answering")
-
-    assert record["disabled"][-1] is False
-    assert record["messages"][-1] == {
-        "message": "Could not confirm that the miner restarted. Reload this page "
-        "to check.",
+        "message": "Could not confirm within 3 minutes that the miner restarted. "
+        "Check its logs, then reload this page.",
         "isError": True,
     }

@@ -1720,14 +1720,9 @@ function probeSawServerDown(xhr, textStatus) {
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
     var sawServerDown = false;
-    // Whether the last probe got an answer that names no process. Whatever
-    // sent it (the miner, or a proxy in front of it), this page can't tell
-    // whether the restart landed, so giving up then must not claim the miner
-    // hasn't come back, nor that it has.
-    var lastAnswerUnnamed = false;
     function schedule() {
         if (Date.now() - started >= RESTART_GIVE_UP_MS) {
-            onGiveUp(lastAnswerUnnamed);
+            onGiveUp();
             return;
         }
         setTimeout(poll, RESTART_POLL_INTERVAL_MS);
@@ -1760,9 +1755,7 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
-            var instance = minerInstanceOf(xhr, data);
-            lastAnswerUnnamed = !instance || !previousInstance;
-            if (answeredBy(instance, true)) {
+            if (answeredBy(minerInstanceOf(xhr, data), true)) {
                 onBack();
                 return;
             }
@@ -1776,17 +1769,9 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
                 onBack();
                 return;
             }
-            var down = !instance && probeSawServerDown(xhr, textStatus);
-            if (down) {
+            if (!instance && probeSawServerDown(xhr, textStatus)) {
                 sawServerDown = true;
             }
-            // An HTTP error that names no process (a proxy's own error page
-            // in place of the miner's answer, say) is still a server
-            // answering; only a failure that shows it gone, or a timeout,
-            // says nothing is.
-            lastAnswerUnnamed = instance
-                ? !previousInstance
-                : Boolean(xhr && xhr.status) && !down;
             schedule();
         });
     }
@@ -1801,11 +1786,11 @@ function restartMiner() {
         var servedBy = acceptedBy || (typeof minerInstance === 'undefined' ? null : minerInstance);
         waitForMinerRestart(servedBy, function () {
             location.reload();
-        }, function (answeringUnnamed) {
+        }, function () {
+            // Giving up proves nothing either way: the miner may still be
+            // down, or back behind a proxy that hides which process answers.
             $('#restart-miner').prop('disabled', false);
-            showConfigMessage(answeringUnnamed
-                ? 'Could not confirm that the miner restarted. Reload this page to check.'
-                : 'The miner has not come back after 3 minutes. Check its logs, then reload this page.', true);
+            showConfigMessage('Could not confirm within 3 minutes that the miner restarted. Check its logs, then reload this page.', true);
         });
     }
     showConfirmDialog({

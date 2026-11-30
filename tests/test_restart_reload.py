@@ -168,11 +168,10 @@ global.$ = {
 };
 eval(input.source);
 let result = null;
-let givenUpAnswering = null;
 waitForMinerRestart(
   input.previous,
   () => { result = "back"; },
-  (answering) => { result = "gave up"; givenUpAnswering = answering; },
+  () => { result = "gave up"; },
 );
 while (result === null && timers.length) {
   timers.sort((a, b) => a.at - b.at);
@@ -180,9 +179,7 @@ while (result === null && timers.length) {
   now = timer.at;
   timer.fn();
 }
-console.log(JSON.stringify({
-  result, polls, seconds: now / 1000, answering: givenUpAnswering,
-}));
+console.log(JSON.stringify({ result, polls, seconds: now / 1000 }));
 """
 
 
@@ -268,43 +265,6 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
     outcome = _wait_for_restart("old", [], rest=None)
 
     assert outcome["result"] == "gave up"
-
-
-@needs_node
-@pytest.mark.parametrize(
-    "rest, answering",
-    [
-        # Answers that name no process: something answered, unidentified.
-        (None, True),
-        ({"text": "<html>proxy page</html>"}, True),
-        # The old process still answering, or no answer at all.
-        # An HTTP error that names no process: e.g. nginx replacing the new
-        # miner's 403 (allowed_hosts changed) with its own page.
-        ({"status": 500}, True),
-        ({"status": 403, "text": "<html>403 Forbidden</html>"}, True),
-        # The old process still answering, no answer at all, a timeout, or a
-        # proxy saying the miner is gone.
-        ("old", False),
-        ({"body": "old"}, False),
-        ({"status": 500, "instance": "old"}, False),
-        ("down", False),
-        ("timeout", False),
-        ({"status": 502}, False),
-    ],
-)
-def test_giving_up_says_whether_the_server_was_answering_unnamed(rest, answering):
-    outcome = _wait_for_restart("old", [], rest=rest)
-
-    assert outcome["result"] == "gave up"
-    assert outcome["answering"] is answering
-
-
-@needs_node
-def test_giving_up_without_a_page_instance_counts_named_answers_as_unconfirmed():
-    outcome = _wait_for_restart(None, [], rest="some")
-
-    assert outcome["result"] == "gave up"
-    assert outcome["answering"] is True
 
 
 @needs_node
