@@ -2444,6 +2444,30 @@ def test_drop_pick_log_only_slotted_candidate_ties_unslotted(monkeypatch):
     assert "soonest-expiring" not in selection[0]
 
 
+def test_drop_pick_log_only_slotted_candidate_no_known_deadlines(monkeypatch):
+    # Neither the pick nor the unslotted stream has a known deadline: that is
+    # not "the same deadline", and the unslotted one is not "soonest-expiring".
+    unslotted = _category_streamers(("unslotted", "Fortnite"))
+    favorite = _category_streamers(("fav-unknown", "Other Game"), favorite=True)
+
+    selection = _drop_pick_selection(
+        monkeypatch,
+        [*unslotted, *favorite],
+        {},
+        streams_watched=1,
+        priority=[Priority.FAVORITE, Priority.DROPS],
+    )
+
+    assert len(selection) == 1
+    assert "only slotted category candidate (fav-unknown)" in selection[0]
+    assert (
+        "; eligible stream (unslotted (Fortnite: no known deadline)) got no "
+        "watch slot" in selection[0]
+    )
+    assert "same deadline" not in selection[0]
+    assert "soonest-expiring" not in selection[0]
+
+
 def test_drop_pick_stickiness_hold_logs_stickiness_reason(monkeypatch):
     # Within the stickiness margin the previous pick keeps its slot over the
     # more urgent challenger - the log must attribute that to stickiness.

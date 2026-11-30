@@ -5637,14 +5637,20 @@ class Twitch(object):
                         if unslotted_index is not None
                         else "none"
                     )
-                    # A stream that only ties with the pick is not "sooner".
-                    unslotted_word = (
-                        "eligible stream with the same deadline"
+                    # A stream that only ties with the pick is not "sooner", and
+                    # two unknown deadlines are not "the same deadline".
+                    unslotted_deadline = (
+                        category_expiration(unslotted_index)
                         if unslotted_index is not None
-                        and category_expiration(unslotted_index)
-                        == category_expiration(chosen_index)
-                        else "soonest-expiring eligible stream"
+                        else None
                     )
+                    if unslotted_deadline != category_expiration(chosen_index):
+                        unslotted_word = "soonest-expiring eligible stream"
+                    elif unslotted_deadline == datetime.max:
+                        # Its label already reads "no known deadline".
+                        unslotted_word = "eligible stream"
+                    else:
+                        unslotted_word = "eligible stream with the same deadline"
                     reason_text = (
                         f"only slotted {label} candidate ({chosen_username}); "
                         f"{unslotted_word} "
