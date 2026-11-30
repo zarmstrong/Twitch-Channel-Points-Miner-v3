@@ -9,6 +9,7 @@ import contextlib
 import errno
 import functools
 import json
+import logging
 import os
 import re
 import stat
@@ -27,6 +28,8 @@ from TwitchChannelPointsMiner.history import (
     RETENTION_ENV_VAR,
     parse_retention_days,
 )
+
+logger = logging.getLogger(__name__)
 
 # Held by every public writer of config.py for its whole read-modify-write,
 # so one can't write over another's change with an older copy. Reentrant:
@@ -74,6 +77,35 @@ SOURCE_ENUM_BY_NAME = {
     "categories": "CATEGORIES",
     "badges": "BADGES",
     "wildcard_categories": "WILDCARD_CATEGORIES",
+}
+# Sources the miner runs whatever the priority list says: it adds a source the
+# list leaves out back to the end, and has no other switch for these two. The
+# dashboard shows them on and keeps them in the list it writes.
+ALWAYS_ON_SOURCES = ("streamers", "categories")
+# The MINE_CONFIG keys a stream source save writes: the Followers, Badges and
+# Wildcard switches, then the Category Drops override.
+SOURCE_FLAG_KEYS = (
+    "followers",
+    "auto_mine_badge_drops",
+    "wildcard_categories",
+    "category_drops_override_streamers",
+)
+# Sources that find nothing while another MINE_CONFIG setting is off: the
+# setting, its default, and what the dashboard says about it. Badge campaigns
+# are found only by the badge catalog's worker, and wildcard categories only
+# by the Drops-only channels pass.
+SOURCE_PREREQUISITES = {
+    "badges": (
+        "drop_badge_catalog",
+        True,
+        "Badge campaigns need MINE_CONFIG['drop_badge_catalog'] set to True.",
+    ),
+    "wildcard_categories": (
+        "category_drops_enabled",
+        True,
+        "Wildcard categories need MINE_CONFIG['category_drops_enabled'] "
+        "set to True.",
+    ),
 }
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
 NOTIFICATION_SCHEMAS = {
@@ -256,6 +288,139 @@ def _streamer_value(node):
     return None
 
 
+def _source_flag_unreadable(mine_node, key):
+    """Whether a MINE_CONFIG setting is set to something other than True/False.
+
+    The miner turns these on only when the value is True itself, which an
+    expression such as 1 or bool(x) can't be read for.
+    """
+    value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+    return value is not None and not (
+        isinstance(value, ast.Constant) and isinstance(value.value, bool)
+    )
+
+
+def _source_flag_true(mine_node, key, default=False):
+    """Whether a MINE_CONFIG entry is True, read from its own node.
+
+    Read per entry, not from the whole dict: one key the reader can't
+    represent, such as str("x"), would hide every setting.
+    """
+    value = _dict_item(mine_node, key) if isinstance(mine_node, ast.Dict) else None
+    if value is None:
+        return default
+    return isinstance(value, ast.Constant) and value.value is True
+
+
+# Calls that can set a module name from a string, which no binding check sees.
+_NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
+
+
+def _bound_names(node):
+    """The names a statement or expression node binds without an ast.Name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias) and node.name != "*":
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    return []
+
+
+def _require_config_dicts_unchanged(tree, names=("MINER_CONFIG", "MINE_CONFIG")):
+    """Refuse when config.py may change a settings dict after building it.
+
+    The dashboard reads and edits the dict's literal entries, but the miner
+    gets the dict as the whole file leaves it: a later MINE_CONFIG["x"] = ...,
+    MINE_CONFIG.update(...), an alias, an import or a function that changes
+    or replaces it wins. Any mention or binding of the name besides the one
+    assignment counts, as do a wildcard import after it and calls such as
+    exec() or globals() that can set it from a string.
+    """
+    nodes = list(ast.walk(tree))
+    dynamic = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _NAMESPACE_CALLS
+        for node in nodes
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
+    )
+    for name in names:
+        assigned = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in node.targets
+                )
+            ),
+            None,
+        )
+        mentions = sum(
+            isinstance(node, ast.Name) and node.id == name for node in nodes
+        ) + sum(_bound_names(node).count(name) for node in nodes)
+        # A = MINE_CONFIG = {...} binds A to the same dict.
+        aliased = assigned is not None and len(assigned.targets) > 1
+        wildcard = assigned is not None and any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "*" for alias in node.names)
+            and node.lineno > assigned.lineno
+            for node in nodes
+        )
+        if mentions > 1 or aliased or wildcard or dynamic:
+            raise ConfigEditError(
+                f"config.py uses or replaces {name} after setting it, so the "
+                "dashboard can't tell which stream source settings the miner "
+                "gets. Edit them in config.py instead."
+            )
+
+
+def _followers_unlisted(priority_node, mine_node):
+    """Whether Followers runs while a non-empty list leaves it out.
+
+    The miner then still mines followed channels but gives those not in
+    STREAMERS no watch streaks, so a save must not add it to the list.
+    """
+    return (
+        isinstance(priority_node, (ast.List, ast.Tuple))
+        and bool(priority_node.elts)
+        and "FOLLOWERS" not in _listed_source_members(priority_node)
+        and _source_flag_true(mine_node, "followers")
+    )
+
+
+def _locked_sources(mine_node):
+    """The sources whose prerequisite setting is off, in SOURCE_PREREQUISITES."""
+    return [
+        name
+        for name, (key, default, _message) in SOURCE_PREREQUISITES.items()
+        if not _source_flag_true(mine_node, key, default)
+    ]
+
+
+def _listed_source_members(node):
+    """The StreamerSource member names in a literal priority list, in order.
+
+    The miner skips anything in the list that isn't a StreamerSource, such as
+    the string "CATEGORIES", so the dashboard does too.
+    """
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return []
+    members = set(SOURCE_ENUM_BY_NAME.values())
+    return [
+        item.attr
+        for item in node.elts
+        if isinstance(item, ast.Attribute) and item.attr in members
+    ]
+
+
 def _simple_value(node):
     if isinstance(node, ast.Constant):
         return node.value
@@ -357,25 +522,55 @@ def _base_web_config(config_path):
         for node in category_nodes.elts
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     ]
-    source_priority = miner.get("streamer_source_priority") or list(
-        ("STREAMERS", "FOLLOWERS", "CATEGORIES", "BADGES", "WILDCARD_CATEGORIES")
-    )
+    miner_node = _assignment(tree, "MINER_CONFIG")
+    priority_node = _dict_item(miner_node, "streamer_source_priority")
+    mine_node = _assignment(tree, "MINE_CONFIG")
+    # The checks the dashboard's save makes, which writes the priority and
+    # every key in SOURCE_FLAG_KEYS: when they refuse, the switches may not
+    # show what the miner uses either (a ** mapping can set any of them).
+    try:
+        for node, name in ((miner_node, "MINER_CONFIG"), (mine_node, "MINE_CONFIG")):
+            if not isinstance(node, ast.Dict):
+                raise ConfigEditError(f"{name} must be a literal dictionary.")
+        _require_config_dicts_unchanged(tree)
+        _require_dict_edit_allowed(
+            miner_node, "MINER_CONFIG", "streamer_source_priority"
+        )
+        _require_readable_source_priority(priority_node)
+        prerequisites = [key for key, _, _ in SOURCE_PREREQUISITES.values()]
+        for key in (*SOURCE_FLAG_KEYS, *prerequisites):
+            _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(f"MINE_CONFIG[{key!r}] isn't True or False.")
+        sources_editable = True
+    except ConfigEditError:
+        sources_editable = False
+    locked_sources = _locked_sources(mine_node)
+    # A missing, None or empty list is the default order. Any other list is
+    # read as the miner reads it, so one with no StreamerSource in it leaves
+    # Followers out.
+    if isinstance(priority_node, (ast.List, ast.Tuple)) and priority_node.elts:
+        source_priority = _listed_source_members(priority_node)
+    else:
+        source_priority = list(SOURCE_ENUM_BY_NAME.values())
     sources = {
-        "streamers": "STREAMERS" in source_priority,
-        "followers": "FOLLOWERS" in source_priority
-        and bool(mine.get("followers", False)),
-        "categories": "CATEGORIES" in source_priority and bool(categories),
-        "badges": "BADGES" in source_priority
-        and bool(mine.get("auto_mine_badge_drops", False)),
-        "wildcard_categories": "WILDCARD_CATEGORIES" in source_priority
-        and bool(mine.get("wildcard_categories", False)),
+        # ALWAYS_ON_SOURCES: the miner runs them whatever the list says.
+        "streamers": True,
+        "categories": True,
+        # The miner runs these on their own setting, listed or not, and only
+        # when it is True itself.
+        "followers": _source_flag_true(mine_node, "followers"),
+        "badges": _source_flag_true(mine_node, "auto_mine_badge_drops")
+        and "badges" not in locked_sources,
+        "wildcard_categories": _source_flag_true(mine_node, "wildcard_categories")
+        and "wildcard_categories" not in locked_sources,
     }
     ui_name_by_enum = {enum: name for name, enum in SOURCE_ENUM_BY_NAME.items()}
-    source_order = [
-        ui_name_by_enum[member]
-        for member in source_priority
-        if member in ui_name_by_enum
-    ]
+    source_order = []
+    for member in source_priority:
+        # Once each: a repeated member would make two rows of one source.
+        if member in ui_name_by_enum and ui_name_by_enum[member] not in source_order:
+            source_order.append(ui_name_by_enum[member])
     source_order += [name for name in DEFAULT_SOURCE_ORDER if name not in source_order]
     notifications = {}
     for provider, schema in NOTIFICATION_SCHEMAS.items():
@@ -425,10 +620,16 @@ def _base_web_config(config_path):
         },
         "sources": sources,
         "source_order": source_order,
-        "category_drops_override_streamers": mine.get(
-            "category_drops_override_streamers", False
-        )
-        is True,
+        "sources_editable": sources_editable,
+        "always_on_sources": list(ALWAYS_ON_SOURCES),
+        # Switches that can't be turned on until config.py changes.
+        "locked_sources": locked_sources,
+        "followers_without_watch_streaks": _followers_unlisted(
+            priority_node, mine_node
+        ),
+        "category_drops_override_streamers": _source_flag_true(
+            mine_node, "category_drops_override_streamers"
+        ),
         "logging": {
             "console_level": logger_settings.get("console_level", "INFO"),
             "file_level": logger_settings.get("file_level", "DEBUG"),
@@ -635,7 +836,9 @@ def migrate_web_config(config_path):
                     }
                     raise ConfigEditError(messages[name])
                 _update_managed_web_config(
-                    config_path, {"action": action, "values": overrides[name]}
+                    config_path,
+                    {"action": action, "values": overrides[name]},
+                    migrating=True,
                 )
         notifications = overrides.get("notifications", {})
         if not isinstance(notifications, dict):
@@ -2444,7 +2647,7 @@ def update_managed_web_config(config_path, payload):
             return _update_managed_web_config(config_path, payload)
 
 
-def _update_managed_web_config(config_path, payload):
+def _update_managed_web_config(config_path, payload, migrating=False):
     if not isinstance(payload, dict):
         raise ConfigEditError("The configuration update must be a JSON object.")
     action = payload.get("action")
@@ -2575,11 +2778,33 @@ def _update_managed_web_config(config_path, payload):
             or any(not isinstance(value, bool) for value in values.values())
         ):
             raise ConfigEditError("Invalid stream source controls.")
+        turned_off = [name for name in ALWAYS_ON_SOURCES if values.get(name) is False]
+        if turned_off and not migrating:
+            raise ConfigEditError(
+                "The Explicit streamers and Categories sources can't be turned "
+                "off. To stop mining them, empty STREAMERS or "
+                "MINE_CONFIG['categories'] in config.py."
+            )
+        for name in turned_off:
+            # It is still taken out of the list, as it always was, which moves
+            # it after the sources the list names.
+            logger.warning(
+                "web-config.json turned the %s stream source off, but the miner "
+                "can't turn it off: it still mines it, after the sources "
+                "streamer_source_priority lists. To stop mining it, empty %s in "
+                "config.py.",
+                name,
+                "STREAMERS" if name == "streamers" else "MINE_CONFIG['categories']",
+            )
         order = payload.get("order")
         if order is not None and (
             not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
         ):
             raise ConfigEditError("Invalid stream source order.")
+        if order is not None:
+            # Written where they were dragged: left out, the miner would move
+            # them after the others.
+            values = {**values, **{name: True for name in ALWAYS_ON_SOURCES}}
         override_streamer_drops = payload.get("category_drops_override_streamers")
         if override_streamer_drops is not None and not isinstance(
             override_streamer_drops, bool
@@ -2587,9 +2812,49 @@ def _update_managed_web_config(config_path, payload):
             raise ConfigEditError("Category Drops override must be true or false.")
         source_names = SOURCE_ENUM_BY_NAME
         source = _read_config_source(config_path)
-        miner_node = _assignment(ast.parse(source), "MINER_CONFIG")
+        tree = ast.parse(source)
+        miner_node = _assignment(tree, "MINER_CONFIG")
         if not isinstance(miner_node, ast.Dict):
             raise ConfigEditError("MINER_CONFIG must be a literal dictionary.")
+        mine_node = _assignment(tree, "MINE_CONFIG")
+        if not migrating:
+            # The switches show read-only; a save couldn't change what the
+            # miner gets.
+            _require_config_dicts_unchanged(tree)
+        flag_keys = {
+            "followers": "followers",
+            "badges": "auto_mine_badge_drops",
+            "wildcard_categories": "wildcard_categories",
+        }
+        written = [flag_keys[name] for name in values if name in flag_keys]
+        if override_streamer_drops is not None:
+            written.append("category_drops_override_streamers")
+        for key in written if not migrating else ():
+            # The dashboard shows these switches read-only; a save must not
+            # replace a value it couldn't show.
+            if _source_flag_unreadable(mine_node, key):
+                raise ConfigEditError(
+                    f"MINE_CONFIG[{key!r}] in config.py isn't True or False, so "
+                    "the dashboard can't tell whether it is on. Edit it in "
+                    "config.py instead."
+                )
+        for name, (key, _, _) in SOURCE_PREREQUISITES.items() if not migrating else ():
+            # Turning a source on needs its prerequisite read as the miner
+            # reads it: a later ** mapping or computed key can turn it off.
+            if values.get(name) is True and isinstance(mine_node, ast.Dict):
+                _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+                if _source_flag_unreadable(mine_node, key):
+                    raise ConfigEditError(
+                        f"MINE_CONFIG[{key!r}] in config.py isn't True or False, "
+                        "so the dashboard can't tell whether it is on. Edit it "
+                        "in config.py instead."
+                    )
+        for name in _locked_sources(mine_node) if not migrating else ():
+            # Shown locked off: turning it on would change nothing.
+            if values.get(name) is True:
+                raise ConfigEditError(
+                    SOURCE_PREREQUISITES[name][2] + " Turn it on first."
+                )
         # Before anything is read from the entry: a later ** mapping or
         # computed key may set the priority the miner uses, even when the
         # save would leave the literal entry as it is.
@@ -2632,6 +2897,33 @@ def _update_managed_web_config(config_path, payload):
                 for name in order
                 if values.get(name, currently_enabled[name]) is True
             ]
+            if (
+                _followers_unlisted(priority_node, mine_node)
+                and values.get("followers", True) is True
+            ):
+                # Kept out, so followed channels keep their watch streaks off.
+                # The miner then adds it after the listed sources, followed by
+                # the rest in the default order, so only the sources before it
+                # are written, and an order that can't come out is refused.
+                # In the posted order, with Followers where it was dragged.
+                wanted = [
+                    source_names[name]
+                    for name in order
+                    if name == "followers" or source_names[name] in priority
+                ]
+                priority = wanted[: wanted.index("FOLLOWERS")]
+                runs = priority + [
+                    item for item in default_priority if item not in priority
+                ]
+                if not priority or [item for item in runs if item in wanted] != wanted:
+                    raise ConfigEditError(
+                        "streamer_source_priority in config.py leaves "
+                        "StreamerSource.FOLLOWERS out, so followed channels "
+                        "come after the listed sources and the rest follow in "
+                        "the default order. Keep that order, or add "
+                        "StreamerSource.FOLLOWERS to the list in config.py "
+                        "(which also gives followed channels watch streaks)."
+                    )
         else:
             for name, enabled in values.items():
                 member = source_names[name]
