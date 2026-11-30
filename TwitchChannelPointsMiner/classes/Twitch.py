@@ -3617,16 +3617,21 @@ class Twitch(object):
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
-            if is_reward_campaign is True and is_watch_reward_listing(campaign):
+            unwatchable = (getattr(self, "watch_reward_unwatchable", None) or {}).get(
+                campaign_id
+            )
+            if is_reward_campaign is True and (
+                is_watch_reward_listing(campaign)
+                # An earlier listing said so: one without its requirements
+                # (the source that sends them can fail) changes nothing.
+                or unwatchable is not None
+            ):
                 # A reward campaign that asks for watch time but was not
                 # converted above: its reward groups found nothing watching
                 # a category can earn, or have not been loaded. Either says
                 # more than the checks below, which would read Twitch's
                 # completed flag (set once any one reward is claimed) or its
                 # missing game.
-                unwatchable = (
-                    getattr(self, "watch_reward_unwatchable", None) or {}
-                ).get(campaign_id)
                 evaluation = {
                     "campaign": campaign.get("name"),
                     "campaign_id": campaign_id,
@@ -10954,6 +10959,14 @@ class Twitch(object):
             unwatchable_by_id = self.watch_reward_unwatchable = {}
         if campaign is None:
             failures[campaign_id] = time.time()
+            with _watch_reward_lock(self):
+                # A channel listing on another thread may have stored the
+                # campaign meanwhile; its record is the newer word.
+                known = self.__watch_reward_campaigns().get(campaign_id)
+                if known is None and unwatchable is not None:
+                    unwatchable_by_id[campaign_id] = unwatchable
+            if known is not None:
+                return known
             name = listing.get("name") or campaign_id
             if unwatchable is None:
                 # What an earlier answer said still stands for the log.
@@ -10964,14 +10977,6 @@ class Twitch(object):
                     level=logging.DEBUG,
                 )
                 return None
-            with _watch_reward_lock(self):
-                # A channel listing on another thread may have stored the
-                # campaign meanwhile; its record is the newer word.
-                known = self.__watch_reward_campaigns().get(campaign_id)
-                if known is None:
-                    unwatchable_by_id[campaign_id] = unwatchable
-            if known is not None:
-                return known
             reasons = ", ".join(
                 f"{reason} ({len(groups)})" if groups else reason
                 for reason, groups in unwatchable.items()

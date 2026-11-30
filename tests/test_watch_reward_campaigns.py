@@ -973,6 +973,12 @@ def test_evaluation_does_not_probe_a_category_that_is_not_configured(monkeypatch
     assert len(lookups) == 1 and listing_calls == []
 
 
+COMPLETED_QUEST = {
+    "completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]
+}
+SUB_ONLY = {"subsGoal": 1, "minuteWatchedGoal": 0}
+
+
 def lane_group(name="Pick a Pokemon"):
     group = watch_group(progress()) | {"track": "track-1", "lane": "lane-1"}
     group["id"] = f"group-{name}"
@@ -1176,8 +1182,15 @@ def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
     assert answers == []
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"data": {"dropsCampaign": reward_campaign(lane_group())}},
+        RetryError("RewardCampaignDetails", []),
+    ],
+)
 def test_lookup_finding_nothing_does_not_outlive_a_listing_stored_meanwhile(
-    monkeypatch,
+    monkeypatch, answer
 ):
     # A channel listing on another thread stores the campaign while the
     # reward-group lookup, sent before, is on its way back.
@@ -1190,7 +1203,9 @@ def test_lookup_finding_nothing_does_not_outlive_a_listing_stored_meanwhile(
                 reward_campaign(watch_group(progress(minutes=5)))
             )
         )
-        return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        if isinstance(answer, Exception):
+            raise answer
+        return copy.deepcopy(answer)
 
     twitch.gql.post_gql_request_raw = post_gql_request_raw
 
@@ -1200,6 +1215,24 @@ def test_lookup_finding_nothing_does_not_outlive_a_listing_stored_meanwhile(
     assert set(deadlines) == {"example-game"}
     assert [entry.get("skip_reason") for entry in entries] == [None]
     assert twitch.watch_reward_unwatchable == {}
+
+
+@pytest.mark.parametrize("inventory", [COMPLETED_QUEST, {}])
+def test_reason_stands_when_a_later_listing_leaves_out_the_requirements(
+    monkeypatch, inventory
+):
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+
+    _, entries = evaluation_entries(
+        monkeypatch, twitch, [listing(unlockRequirements=None)], inventory
+    )
+
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert len(lookups) == 1
 
 
 def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
@@ -1220,12 +1253,6 @@ def test_listing_stored_later_forgets_what_the_lookup_found(monkeypatch):
     assert set(deadlines) == {"example-game"}
 
 
-COMPLETED_QUEST = {
-    "completedRewardCampaigns": [{"id": "quest-1", "status": "COMPLETED"}]
-}
-SUB_ONLY = {"subsGoal": 1, "minuteWatchedGoal": 0}
-
-
 @pytest.mark.parametrize(
     "overrides,inventory,expected",
     [
@@ -1233,6 +1260,13 @@ SUB_ONLY = {"subsGoal": 1, "minuteWatchedGoal": 0}
         ({"unlockRequirements": SUB_ONLY}, COMPLETED_QUEST, "completed_campaign"),
         # Nothing says what it asks for: no ground to call it purchase-gated.
         ({"unlockRequirements": None}, {}, "missing_game_metadata"),
+        ({"unlockRequirements": {}}, {}, "missing_game_metadata"),
+        ({"unlockRequirements": {"subsGoal": 0}}, {}, "missing_game_metadata"),
+        (
+            {"unlockRequirements": {"subsGoal": None, "minuteWatchedGoal": None}},
+            {},
+            "missing_game_metadata",
+        ),
         ({"isSitewide": False}, {}, "missing_game_metadata"),
     ],
 )

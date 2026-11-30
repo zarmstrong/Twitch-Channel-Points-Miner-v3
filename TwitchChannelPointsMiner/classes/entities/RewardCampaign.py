@@ -67,15 +67,17 @@ def is_watch_reward_listing(listing) -> bool:
 
 
 def asks_for_no_watch_time(listing) -> bool:
-    """Whether a rewardCampaignsAvailableToUser entry says what it asks for,
-    and that is no watch time (subscriptions, say). False when it does not
-    say."""
+    """Whether a rewardCampaignsAvailableToUser entry says it asks for no
+    watch time (subscriptions, say). False when it does not say: no
+    requirements, or no watch-time goal, which a field that failed to load
+    comes back as."""
     if not isinstance(listing, dict):
         return False
     requirements = listing.get("unlockRequirements")
     if not isinstance(requirements, dict):
         return False
-    return _count(requirements.get("minuteWatchedGoal")) <= 0
+    goal = requirements.get("minuteWatchedGoal")
+    return isinstance(goal, int) and not isinstance(goal, bool) and goal <= 0
 
 
 def reward_drop_instance_id(user_id, campaign_id, group_id) -> str:
