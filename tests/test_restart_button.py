@@ -49,8 +49,13 @@ needs_node = pytest.mark.skipif(
 
 def _click_restart(xhr, probe=None):
     script = (ROOT / "assets" / "script.js").read_text(encoding="utf-8")
+    # restartMiner() and the helper it reads the accepting instance with.
     source = (
-        "function restartMiner()"
+        "function minerInstanceOf("
+        + script.split("function minerInstanceOf(", 1)[1].split(
+            "// Whether a failed probe", 1
+        )[0]
+        + "function restartMiner()"
         + script.split("function restartMiner()", 1)[1].split(
             "function saveSourceSettings", 1
         )[0]

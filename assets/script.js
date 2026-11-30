@@ -1659,33 +1659,34 @@ function saveCategorySettings(event) {
 var RESTART_POLL_INTERVAL_MS = 2000;
 var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 
-// Calls onBack once a new miner process answers, or onGiveUp after
-// RESTART_GIVE_UP_MS. Each process sends its own X-Miner-Instance header;
-// polling a static file (served without authentication) until that header
-// differs from the one this page was served with tells the new process from
-// the old one, which keeps answering until the restart lands. If the header
-// is missing (a proxy that drops it), the server going away and answering
-// again is taken as the restart instead. A restart that falls entirely between
-// two probes then goes unnoticed and the page gives up with a message, which is
-// safer than reloading while the old process is still running. Only a probe
-// that shows the server gone counts as it going away (see probeSawServerDown).
-// Whether a failed probe shows the miner gone, rather than an error from a
-// server that is still up or a probe that proves nothing either way. It is
-// gone when the connection failed outright (refused or reset: jQuery reports
-// status 0 with "error"), or when a proxy says it couldn't reach its upstream
-// (502, 503, 504, or Cloudflare's 520 to 524). A timeout or an aborted probe
-// doesn't count: the old process may just be slow while it shuts down. An
-// answer that carries X-Miner-Instance came from a miner process, so it never
-// counts, whatever its status. Any other error (a 404 or 500, a proxy's 401)
-// leaves the old process possibly still running, and taking it as the
-// restart would reload the page before the restart lands.
+// The miner process that sent this answer: its X-Miner-Instance header, or,
+// when a proxy dropped the header, the instance in its JSON body (from the
+// /miner-instance probe or the restart request). Null when neither is there.
+function minerInstanceOf(xhr, data) {
+    var instance = xhr && typeof xhr.getResponseHeader === 'function'
+        ? xhr.getResponseHeader('X-Miner-Instance')
+        : null;
+    if (instance) {
+        return instance;
+    }
+    if (data && typeof data === 'object' && typeof data.instance === 'string' && data.instance) {
+        return data.instance;
+    }
+    return null;
+}
+
+// Whether a failed probe that named no miner process shows the miner gone,
+// rather than an error from a server that is still up or a probe that proves
+// nothing either way. It is gone when the connection failed outright (refused
+// or reset: jQuery reports status 0 with "error"), or when a proxy says it
+// couldn't reach its upstream (502, 503, 504, or Cloudflare's 520 to 524). A
+// timeout or an aborted probe doesn't count: the old process may just be slow
+// while it shuts down. Any other error (a 404 or 500, a proxy's 401) leaves
+// the old process possibly still running, and taking it as the restart would
+// reload the page before the restart lands.
 var PROXY_UPSTREAM_DOWN_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524];
 
 function probeSawServerDown(xhr, textStatus) {
-    if (xhr && typeof xhr.getResponseHeader === 'function'
-        && xhr.getResponseHeader('X-Miner-Instance')) {
-        return false;
-    }
     var status = xhr ? xhr.status : 0;
     if (!status) {
         return textStatus === 'error';
@@ -1693,6 +1694,17 @@ function probeSawServerDown(xhr, textStatus) {
     return PROXY_UPSTREAM_DOWN_STATUSES.indexOf(status) !== -1;
 }
 
+// Calls onBack once a new miner process answers, or onGiveUp after
+// RESTART_GIVE_UP_MS. Each process has its own instance ID, which it sends in
+// the X-Miner-Instance header of every response and in the body of
+// /miner-instance (served without authentication). Polling that until it names
+// a process other than previousInstance tells the new process from the old
+// one, which keeps answering until the restart lands. Only when an answer
+// names no process at all (neither header nor a readable body), or the page
+// doesn't know the old process, does the server going away and answering again
+// count as the restart instead. A restart that falls entirely between two
+// probes then goes unnoticed and the page gives up with a message, which is
+// safer than reloading while the old process is still running.
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
     var sawServerDown = false;
@@ -1705,12 +1717,13 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     }
     function poll() {
         $.ajax({
-            url: typeof minerProbeUrl === 'undefined' ? './assets/style.css' : minerProbeUrl,
-            method: 'HEAD',
+            url: typeof minerProbeUrl === 'undefined' ? './miner-instance' : minerProbeUrl,
+            method: 'GET',
+            dataType: 'json',
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
-            var instance = xhr.getResponseHeader('X-Miner-Instance');
+            var instance = minerInstanceOf(xhr, data);
             var back = instance && previousInstance
                 ? instance !== previousInstance
                 : sawServerDown;
@@ -1720,7 +1733,10 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
             }
             schedule();
         }).fail(function (xhr, textStatus) {
-            if (probeSawServerDown(xhr, textStatus)) {
+            // An error that names a miner process came from one that is
+            // running, so the server hasn't gone away.
+            if (!minerInstanceOf(xhr, xhr && xhr.responseJSON)
+                && probeSawServerDown(xhr, textStatus)) {
                 sawServerDown = true;
             }
             schedule();
@@ -1752,7 +1768,7 @@ function restartMiner() {
                 url: '/config/restart',
                 method: 'POST',
                 success: function (data, status, xhr) {
-                    restartRequested(xhr.getResponseHeader('X-Miner-Instance'));
+                    restartRequested(minerInstanceOf(xhr, data));
                 },
                 error: function (xhr) {
                     if (xhr.status === 0) {

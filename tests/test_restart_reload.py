@@ -44,7 +44,7 @@ def test_dashboard_page_embeds_the_instance_that_served_it(monkeypatch):
     assert f'var minerInstance = "{server.instance_id}";' in page
 
 
-def test_dashboard_page_probes_a_static_file_that_exists(monkeypatch):
+def test_dashboard_page_probes_the_instance_route(monkeypatch):
     monkeypatch.setattr(Settings, "logger", SimpleNamespace(date_format="dd/mm/yy"))
     server = AnalyticsServer(password=None)
     client = server.app.test_client()
@@ -53,15 +53,59 @@ def test_dashboard_page_probes_a_static_file_that_exists(monkeypatch):
     match = re.search(r'var minerProbeUrl = "([^"]+)";', page)
 
     assert match
-    probe = client.head(match.group(1))
+    probe = client.get(match.group(1))
     assert probe.status_code == 200
     assert probe.headers[MINER_INSTANCE_HEADER] == server.instance_id
+    assert probe.get_json() == {"instance": server.instance_id}
+
+
+def test_instance_route_names_the_process_in_its_body_without_authentication():
+    # The body is what survives a proxy that drops the header; the route is
+    # open like the assets, whose responses already carry the same ID.
+    server = AnalyticsServer(username="user", password="secret")
+    client = server.app.test_client()
+
+    probe = client.get("/miner-instance?_=123")
+
+    assert probe.status_code == 200
+    assert probe.get_json() == {"instance": server.instance_id}
+    assert "no-store" in probe.headers["Cache-Control"]
+    assert client.get("/").status_code == 401
+    assert client.get("/json_all").status_code == 401
+
+
+def test_instance_route_keeps_the_dns_rebinding_guard():
+    server = AnalyticsServer(password=None)
+
+    probe = server.app.test_client().get(
+        "/miner-instance", headers={"Host": "attacker.example"}
+    )
+
+    assert probe.status_code == 403
+
+
+def test_restart_response_names_the_process_in_its_body():
+    server = AnalyticsServer(
+        username="user", password="secret", on_restart=lambda: None
+    )
+
+    response = server.app.test_client().post(
+        "/config/restart",
+        headers={"Authorization": "Basic dXNlcjpzZWNyZXQ="},
+    )
+
+    assert response.status_code == 202
+    assert response.get_json() == {"ok": True, "instance": server.instance_id}
 
 
 # Runs waitForMinerRestart() from script.js with a fake clock, setTimeout and
-# $.ajax. Each scripted poll answer is an instance id, null (no header),
-# "down" (connection refused), "timeout", or {"status": ..., "instance": ...,
-# "textStatus": ...} (an error response).
+# $.ajax. Each scripted poll answer is one of:
+#   an instance id: the header and the JSON body both name it;
+#   null: an answer that names no process (no header, no readable body);
+#   {"body": id}: a proxy dropped the header, the body still names it;
+#   "down": connection refused; "timeout": the probe timed out;
+#   {"status": ..., "instance": ..., "body": ..., "textStatus": ...}: an error
+#   response, its header naming "instance" and its JSON body naming "body".
 HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let now = 0;
@@ -70,9 +114,16 @@ global.Date = { now: () => now };
 global.setTimeout = (fn, ms) => timers.push({ at: now + ms, fn });
 const answers = input.answers.slice();
 let polls = 0;
+const headers = (instance) => ({
+  getResponseHeader: (name) =>
+    name === "X-Miner-Instance" ? (instance || null) : null,
+});
 global.$ = {
   ajax(options) {
     polls += 1;
+    if (options.method !== "GET" || options.dataType !== "json") {
+      throw new Error("probe must GET JSON: " + JSON.stringify(options));
+    }
     const answer = answers.length ? answers.shift() : input.rest;
     const handlers = {};
     const request = {
@@ -84,17 +135,19 @@ global.$ = {
       // timeout has status 0 and no readable headers.
       if (answer === "down") return handlers.fail({ status: 0 }, "error");
       if (answer === "timeout") return handlers.fail({ status: 0 }, "timeout");
-      if (answer !== null && typeof answer === "object") {
-        return handlers.fail({
-          status: answer.status,
-          getResponseHeader: (name) =>
-            name === "X-Miner-Instance" ? answer.instance : null,
-        }, answer.textStatus || "error");
+      if (answer !== null && typeof answer === "object" && "status" in answer) {
+        const xhr = { status: answer.status, ...headers(answer.instance) };
+        if (answer.body) xhr.responseJSON = { instance: answer.body };
+        return handlers.fail(xhr, answer.textStatus || "error");
       }
-      handlers.done("", "success", {
-        getResponseHeader: (name) =>
-          name === "X-Miner-Instance" ? answer : null,
-      });
+      if (answer !== null && typeof answer === "object") {
+        return handlers.done({ instance: answer.body }, "success", headers(null));
+      }
+      handlers.done(
+        answer === null ? undefined : { instance: answer },
+        "success",
+        headers(answer),
+      );
     }});
     return request;
   },
@@ -201,6 +254,30 @@ def test_without_the_header_an_old_process_still_answering_is_not_a_restart():
 
 
 @needs_node
+def test_without_the_header_the_body_still_tells_the_processes_apart():
+    # The old process keeps answering, and a refused connection in between
+    # must not make its next answer count as the new process.
+    outcome = _wait_for_restart(
+        "old", [{"body": "old"}, "down", {"body": "old"}, {"body": "new"}]
+    )
+
+    assert outcome["result"] == "back"
+    assert outcome["polls"] == 4
+
+
+@needs_node
+@pytest.mark.parametrize("status", [401, 404, 500, 503])
+def test_without_the_header_an_error_naming_a_process_in_its_body_is_not_down(
+    status,
+):
+    outcome = _wait_for_restart(
+        None, [{"status": status, "body": "old"}, None], rest=None
+    )
+
+    assert outcome["result"] == "gave up"
+
+
+@needs_node
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 429, 500])
 def test_without_the_header_an_error_from_a_running_server_is_not_a_restart(status):
     # A transient error while the old process is still up: the next answer
@@ -287,7 +364,7 @@ const element = { prop() { return element; } };
 global.$ = (selector) => element;
 global.$.ajax = (options) => {
   if (options.method === "POST") {
-    options.success("", "success", {
+    options.success({ ok: true, instance: input.acceptedBody }, "success", {
       getResponseHeader: (name) =>
         name === "X-Miner-Instance" ? input.acceptedBy : null,
     });
@@ -300,9 +377,11 @@ global.$.ajax = (options) => {
     done(fn) { handlers.done = fn; return request; },
     fail(fn) { handlers.fail = fn; return request; },
   };
-  timers.push({ at: now, fn: () => handlers.done("", "success", {
-    getResponseHeader: () => answer,
-  })});
+  timers.push({ at: now, fn: () => handlers.done(
+    input.bodyOnly ? { instance: answer } : undefined,
+    "success",
+    { getResponseHeader: () => (input.bodyOnly ? null : answer) },
+  )});
   return request;
 };
 eval(input.source);
@@ -317,11 +396,7 @@ console.log(JSON.stringify({ reloaded, polls }));
 """
 
 
-@needs_node
-def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
-    # The page was served by "page", but "accepted" took the restart request
-    # (an earlier restart already replaced "page"): "accepted" still answering
-    # is not the new process.
+def _restart(accepted_by, accepted_body, answers, rest, body_only=False):
     script = (ROOT / "assets" / "script.js").read_text(encoding="utf-8")
     source = (
         "var RESTART_POLL_INTERVAL_MS"
@@ -334,9 +409,11 @@ def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
         input=json.dumps(
             {
                 "source": source,
-                "acceptedBy": "accepted",
-                "answers": ["accepted", "accepted", "next"],
-                "rest": "accepted",
+                "acceptedBy": accepted_by,
+                "acceptedBody": accepted_body,
+                "answers": answers,
+                "rest": rest,
+                "bodyOnly": body_only,
             }
         ),
         capture_output=True,
@@ -344,6 +421,32 @@ def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
         timeout=30,
         check=True,
     )
+    return json.loads(completed.stdout)
 
-    outcome = json.loads(completed.stdout)
+
+@needs_node
+def test_restart_waits_for_a_process_other_than_the_one_that_took_the_request():
+    # The page was served by "page", but "accepted" took the restart request
+    # (an earlier restart already replaced "page"): "accepted" still answering
+    # is not the new process.
+    outcome = _restart(
+        "accepted", "accepted", ["accepted", "accepted", "next"], "accepted"
+    )
+
+    assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_without_the_header_the_restart_response_body_names_the_old_process():
+    # A proxy dropped every header: the restart response's body still says
+    # "accepted" took it, so "accepted" answering is not mistaken for a new
+    # process just because it differs from the page's own "page".
+    outcome = _restart(
+        None,
+        "accepted",
+        ["accepted", "accepted", "next"],
+        "accepted",
+        body_only=True,
+    )
+
     assert outcome == {"reloaded": True, "polls": 3}
