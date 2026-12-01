@@ -435,6 +435,176 @@ def test_a_confirmed_streak_shows_on_the_live_stream(writer, importer, store):
         ]
         == "watch_streak_confirmed"
     )
+    # The streamer drill-down lists the same events as Recent events.
+    detail = store.streamer_detail("alice", days=30, now=T0 + 4200)
+    assert detail["events"] == store.events(streamer="alice", now=T0 + 4200)["events"]
+    assert [event["type"] for event in detail["events"]] == ["watch_streak"]
+
+
+def test_streak_confirmations_take_no_drill_down_event_slots(writer, importer, store):
+    writer.add("run_start")
+    writer.add(
+        "points",
+        at=T0,
+        streamer="alice",
+        broadcast_id="b0",
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0,
+    )
+    # Newer than the award, and more of them than the drill-down lists.
+    for index in range(1, 151):
+        writer.add(
+            "watch_streak_confirmed",
+            at=T0 + index,
+            streamer="alice",
+            broadcast_id=f"b{index}",
+            upstream_at=T0 + index,
+        )
+    importer.poll()
+    detail = store.streamer_detail("alice", days=30, now=T0 + 1000)
+    assert [event["type"] for event in detail["events"]] == ["watch_streak"]
+    # The badge still reads every confirmation.
+    assert (
+        store.events(event_type="watch_streak_confirmed", now=T0 + 1000, limit=500)[
+            "total"
+        ]
+        == 150
+    )
+
+
+def confirmed_rows(store, streamer="alice"):
+    return rows(
+        store,
+        """
+        SELECT ts, metadata FROM events
+        WHERE type = 'watch_streak_confirmed' AND streamer = ? ORDER BY ts
+        """,
+        streamer,
+    )
+
+
+def confirm(writer, broadcast_id, at, upstream_at=None, run=1):
+    writer.add(
+        "watch_streak_confirmed",
+        run=run,
+        at=at,
+        streamer="alice",
+        broadcast_id=broadcast_id,
+        upstream_at=upstream_at,
+    )
+
+
+def test_a_broadcast_confirmed_again_keeps_one_row(writer, importer, store):
+    """Each restart or brief drop confirms the broadcast again: it keeps one
+    row, with the newest time, and another broadcast gets its own."""
+
+    writer.add("run_start", run=1)
+    writer.add("live", run=1, at=T0, streamer="alice", broadcast_id="b1")
+    confirm(writer, "b1", T0 + 100, upstream_at=T0 + 90, run=1)
+    confirm(writer, "b1", T0 + 200, upstream_at=T0 + 150, run=1)
+    importer.poll()
+    writer.add("run_start", run=2)
+    confirm(writer, "b1", T0 + 300, run=2)
+    # An older time reported later does not move it back.
+    confirm(writer, "b1", T0 + 400, upstream_at=T0 + 50, run=2)
+    confirm(writer, "b2", T0 + 500, upstream_at=T0 + 480, run=2)
+    importer.poll()
+    assert [
+        (row["ts"], json.loads(row["metadata"])["broadcast_id"])
+        for row in confirmed_rows(store)
+    ] == [(T0 + 300, "b1"), (T0 + 480, "b2")]
+
+
+def test_confirmations_stored_per_record_are_merged_per_broadcast(
+    writer, importer, store
+):
+    """Rows an earlier build stored per confirmation are folded into one per
+    broadcast when the database opens, and later confirmations join it."""
+
+    old = [
+        ("alice", T0 + 100, "b1", "j:1:3"),
+        ("alice", T0 + 300, "b1", "j:1:4"),
+        ("alice", T0 + 200, "b1", "j:2:2"),
+        ("alice", T0 + 500, "b2", "j:2:3"),
+        # Written by this build before an older one ran again.
+        ("alice", T0 + 400, "b2", "wsc:alice:b2"),
+        ("bob", T0 + 50, "b1", "j:2:4"),
+    ]
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.executemany(
+            """
+            INSERT INTO events (streamer, ts, type, label, metadata, dedupe_key)
+            VALUES (?, ?, 'watch_streak_confirmed', 'Watch streak confirmed', ?, ?)
+            """,
+            [
+                (streamer, ts, json.dumps({"broadcast_id": broadcast}), key)
+                for streamer, ts, broadcast, key in old
+            ],
+        )
+    reopened = HistoryStore(store.path)
+    reopened.initialize()
+
+    def stored():
+        return sorted(
+            (row["streamer"], row["dedupe_key"], row["ts"])
+            for row in rows(
+                store,
+                "SELECT streamer, dedupe_key, ts FROM events "
+                "WHERE type = 'watch_streak_confirmed'",
+            )
+        )
+
+    assert stored() == [
+        ("alice", "wsc:alice:b1", T0 + 300),
+        ("alice", "wsc:alice:b2", T0 + 500),
+        ("bob", "wsc:bob:b1", T0 + 50),
+    ]
+    writer.add("run_start", run=3)
+    confirm(writer, "b1", T0 + 600, upstream_at=T0 + 250, run=3)
+    confirm(writer, "b2", T0 + 700, upstream_at=T0 + 650, run=3)
+    JournalImporter(reopened, importer.folder).poll()
+    assert stored() == [
+        ("alice", "wsc:alice:b1", T0 + 300),
+        ("alice", "wsc:alice:b2", T0 + 650),
+        ("bob", "wsc:bob:b1", T0 + 50),
+    ]
+
+
+def test_a_confirmation_after_a_delete_is_kept_once(writer, importer, store):
+    """A delete removes the broadcast's row; a confirmation journalled
+    after it brings the row back, one written before it does not."""
+
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    confirm(writer, "b1", T0 + 100)
+    importer.poll()
+    confirm(writer, "b1", T0 + 200)  # written but not imported yet
+    HistoryRecorder(store, importer.folder).delete_streamer("alice")
+    assert confirmed_rows(store) == []
+    importer.poll()
+    assert confirmed_rows(store) == []
+    confirm(writer, "b1", T0 + 300)
+    confirm(writer, "b1", T0 + 400)
+    importer.poll()
+    assert [row["ts"] for row in confirmed_rows(store)] == [T0 + 400]
+
+
+def test_a_rebuilt_database_keeps_one_confirmation_after_a_delete(
+    writer, importer, store, tmp_path
+):
+    writer.add("run_start")
+    confirm(writer, "b1", T0 + 100)
+    importer.poll()
+    HistoryRecorder(store, importer.folder).delete_streamer("alice")
+    confirm(writer, "b1", T0 + 300)
+    confirm(writer, "b1", T0 + 200)
+    rebuilt = HistoryStore(str(tmp_path / "rebuilt.sqlite3"))
+    rebuilt.initialize()
+    JournalImporter(rebuilt, importer.folder).poll()
+    assert [row["ts"] for row in confirmed_rows(rebuilt)] == [T0 + 300]
 
 
 def _streak_then_next_broadcast(writer, streak_kind, offline_at, next_live_at):

@@ -4,6 +4,7 @@
 
 import ast
 import builtins
+import contextlib
 import errno
 import hashlib
 import logging
@@ -156,6 +157,14 @@ ANALYTICS_CONFIG_DEFAULTS = (
 
 class ConfigMigrationError(ValueError):
     pass
+
+
+class ConfigDamagedError(ConfigMigrationError):
+    """A failed in-place write left config.py partly written."""
+
+
+class ConfigChangedError(ConfigMigrationError):
+    """config.py changed on disk while it was being saved."""
 
 
 class GeneratedConfigError(ConfigMigrationError):
@@ -1094,16 +1103,109 @@ def migrate_config(config_path):
     # so neither create a backup nor check an existing one from an earlier run.
     bom_only = recovery_backup is None and migrated == current_source
 
-    backup = path.with_name(f"{path.name}.v{old_version}.bak")
+    backup = (
+        None
+        if recovery_backup is not None or bom_only
+        else path.with_name(f"{path.name}.v{old_version}.bak")
+    )
+    write_config(path, current_source, migrated, backup)
+    return True
+
+
+def reads_text(path, text):
+    """Whether the file at path holds exactly text. False when it can't be
+    read, for example because it's gone."""
+    try:
+        return path.read_text(encoding="utf-8") == text
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def update_current_version_backup(path, old_text, new_text):
+    """Replace the text of config.py.v<CONFIG_VERSION>.bak with new_text (the
+    miner password removed) when it holds exactly old_text.
+
+    Removing the miner password from a config already at CONFIG_VERSION keeps
+    the result under that name. Once config.py changes from that text to
+    new_text some other way, the next schema upgrade, which keeps config.py
+    under the same name, would refuse a backup that differs. Bringing it up to
+    date keeps it for recovering a config.py that no longer parses; when that
+    fails it is removed, and the upgrade keeps its own. Call this only when
+    old_text is kept elsewhere too. Returns the backup's path when it still
+    holds old_text, otherwise None.
+    """
+    backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
+    if backup.is_symlink() or not reads_text(backup, old_text):
+        return None
+    data = _without_miner_password(new_text, path.name).replace("\n", os.linesep)
+    temporary = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{backup.name}.", suffix=".updating", dir=backup.parent
+        )
+        temporary = Path(temporary_name)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data.encode("utf-8"))
+        shutil.copystat(backup, temporary)
+        os.replace(temporary, backup)
+    except OSError:
+        if temporary is not None:
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        try:
+            # Possible on a full disk too, where the update above fails.
+            backup.unlink()
+        except OSError:
+            return backup
+    return None
+
+
+def _partly_written(data, new, old):
+    """Whether data, a file's bytes, is a failed in-place write of new over
+    old: the start of new, followed by the rest of old or by nothing."""
+    written = len(os.path.commonprefix([data, new]))
+    return data != old and written > 0 and data[written:] in (b"", old[written:])
+
+
+def _write_in_place(path, data):
+    with path.open("r+b") as handle:
+        handle.write(data)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_config(
+    path, current_source, new_source, backup=None, expected=None, in_place=True
+):
+    """Replace config.py at path, whose text is current_source, with new_source.
+
+    With a backup path, current_source (without the miner password) is kept
+    there first. An existing backup is reused when it already holds that
+    text; any other one is refused rather than overwritten. With expected,
+    the file is replaced only while it still reads exactly that, checked
+    right before the replacement; otherwise ConfigChangedError is raised.
+    Without in_place, a file that can't be replaced (EBUSY) isn't written to
+    in place either: the OSError is raised. Raises ConfigMigrationError for a refused backup and OSError when writing
+    fails, leaving config.py as it was. When an in-place write fails and
+    putting the old bytes back fails too, it raises ConfigDamagedError and
+    keeps the backup. Returns the bytes written.
+    """
+    path = Path(path)
     reuse_backup = False
-    if recovery_backup is None and not bom_only:
+    if backup is not None:
         if backup.is_symlink():
             raise ConfigMigrationError(f"Refusing to use symlinked backup {backup}")
         if backup.exists():
             if not backup.is_file():
                 raise ConfigMigrationError(f"Backup path is not a file: {backup}")
             sanitized_source = _without_miner_password(current_source, path.name)
-            backup_source = backup.read_text(encoding="utf-8")
+            try:
+                backup_source = backup.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise ConfigMigrationError(
+                    f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
+                ) from error
             if backup_source == current_source and backup_source != sanitized_source:
                 backup.write_text(sanitized_source, encoding="utf-8")
             elif backup_source != sanitized_source:
@@ -1114,23 +1216,30 @@ def migrate_config(config_path):
             reuse_backup = True
 
     backup_created = False
-    if recovery_backup is None and not reuse_backup and not bom_only:
+    if backup is not None and not reuse_backup:
         sanitized_source = _without_miner_password(current_source, path.name)
         backup.write_text(sanitized_source, encoding="utf-8")
         shutil.copystat(path, backup)
         backup_created = True
     mode = stat.S_IMODE(path.stat().st_mode)
+    # Written as a text-mode file would: with the platform's line endings.
+    data = new_source.replace("\n", os.linesep).encode("utf-8")
     descriptor = None
     temporary = None
+    keep_backup = False
     try:
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".migrating", dir=path.parent
         )
         temporary = Path(temporary_name)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             descriptor = None
-            handle.write(migrated)
+            handle.write(data)
         os.chmod(temporary, mode)
+        # Checked as late as possible: an editor that doesn't take
+        # CONFIG_FILE_MUTEX can still save between this and the replacement.
+        if expected is not None and not reads_text(path, expected):
+            raise ConfigChangedError(f"{path} changed while it was being saved")
         try:
             os.replace(temporary, path)
         except OSError as error:
@@ -1138,25 +1247,48 @@ def migrate_config(config_path):
             # with EBUSY. The file itself can still be writable, so fall back
             # to updating that mount in place. Directory mounts continue to
             # use the atomic replacement above.
-            if error.errno != errno.EBUSY:
+            if error.errno != errno.EBUSY or not in_place:
                 raise
-            with path.open("r+", encoding="utf-8") as handle:
-                handle.seek(0)
-                handle.write(migrated)
-                handle.truncate()
-                handle.flush()
-                os.fsync(handle.fileno())
+            if expected is not None and not reads_text(path, expected):
+                raise ConfigChangedError(f"{path} changed while it was being saved")
+            before = path.read_bytes()
+            try:
+                _write_in_place(path, data)
+            except Exception as write_error:
+                # Part of data may be on disk already. Put the old bytes back,
+                # unless the file holds something else by now.
+                try:
+                    after = path.read_bytes()
+                    restored = not _partly_written(after, data, before)
+                    if not restored:
+                        _write_in_place(path, before)
+                        restored = True
+                    elif after != before:
+                        keep_backup = True
+                except Exception:
+                    restored = False
+                if not restored:
+                    keep_backup = True
+                    kept = f"; its earlier text is in {backup}" if backup else ""
+                    raise ConfigDamagedError(
+                        f"{path} was left partly written ({write_error}){kept}"
+                    ) from write_error
+                raise
             temporary.unlink()
             temporary = None
     except Exception:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        if backup_created:
-            backup.unlink(missing_ok=True)
+        # Best effort: a failure here must not hide the error being raised.
+        with contextlib.suppress(OSError):
+            if descriptor is not None:
+                os.close(descriptor)
+        with contextlib.suppress(OSError):
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if backup_created and not keep_backup:
+                backup.unlink(missing_ok=True)
         raise
-    return True
+    return data
 
 
 def _call_name(node):
@@ -1482,6 +1614,200 @@ def rebound_names(tree, expected=None, module_scope=False):
             if getattr(node, "name", None):
                 names.add(node.name)
     return names
+
+
+def _position(node):
+    return (node.lineno, node.col_offset)
+
+
+def _end_position(node):
+    return (node.end_lineno, node.end_col_offset)
+
+
+def _class_binding_events(nodes, parents):
+    """(position, name, bound, node) for each binding (bound is True) and
+    deletion (False) among a class body's nodes, at the point it takes effect:
+    when its statement ends (`x = f(x)` reads x first), but a loop or `with`
+    target before the body, a walrus as it's evaluated, and an `except` name
+    only for its handler. The position is None when it can't be placed."""
+
+    def takes_effect(node):
+        child, parent = node, parents.get(node)
+        while parent is not None:
+            if isinstance(parent, (ast.For, ast.AsyncFor)) and child is parent.target:
+                return _end_position(parent.iter)
+            if isinstance(parent, ast.withitem):
+                return _end_position(child)
+            if isinstance(parent, ast.NamedExpr) and child is parent.target:
+                return _end_position(parent)
+            if isinstance(parent, ast.stmt):
+                return _end_position(parent)
+            child, parent = parent, parents.get(parent)
+        return None
+
+    # `x: int` without a value binds nothing.
+    declared_only = _annotation_only_targets(nodes)
+    for node in nodes:
+        if not hasattr(node, "lineno"):
+            # A name a method declares global: a module binding.
+            continue
+        if id(node) in declared_only:
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            yield takes_effect(node), node.id, True, node
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+            yield takes_effect(node), node.id, False, node
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    name = import_binding(node, alias)[3]
+                    yield _end_position(node), name, True, node
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            yield _end_position(node.type), node.name, True, node
+            yield _end_position(node), node.name, False, node
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield _end_position(node), node.name, True, node
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            yield _end_position(node), node.name, True, node
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            yield _end_position(node), node.rest, True, node
+
+
+def _loops_around(node, parents):
+    """The loops whose every iteration runs node: all of a while loop, a for
+    loop but its iterable."""
+    loops = set()
+    child, parent = node, parents.get(node)
+    while parent is not None:
+        if isinstance(parent, ast.While) or (
+            isinstance(parent, (ast.For, ast.AsyncFor)) and child is not parent.iter
+        ):
+            loops.add(parent)
+        child, parent = parent, parents.get(parent)
+    return loops
+
+
+def _class_rebinds_after_reading(tree):
+    """Names a class body may read in its own namespace while it doesn't hold
+    them, though it binds them there itself (other than with the import the
+    migration adds): before its first binding, after a `del`, or in a loop
+    that deletes them. That read means the class's own binding, which a module
+    import above would only supply wrongly. Source order stands in for the
+    order they run in."""
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        body = ast.Module(body=node.body, type_ignores=[])
+        nodes = list(_module_scope_nodes(body))
+        parents = {}
+        for parent in nodes:
+            for child in ast.iter_child_nodes(parent):
+                parents.setdefault(child, parent)
+        # Type alias values and type parameter bounds get their own scope,
+        # but it reads the class namespace first too.
+        reading = list(nodes)
+        for child in nodes:
+            if type(child).__name__ == "TypeAlias":
+                reading.extend(ast.walk(child.value))
+            for parameter in getattr(child, "type_params", None) or ():
+                reading.extend(ast.walk(parameter))
+        reads = {}
+        for child in reading:
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                reads.setdefault(child.id, []).append(child)
+        changes = {}
+        for position, name, bound, child in _class_binding_events(nodes, parents):
+            if name in reads:
+                changes.setdefault(name, []).append((position, bound, child))
+        for name in reads.keys() & rebound_names(body, module_scope=True):
+            events = changes.get(name, [])
+            if any(position is None for position, _, _ in events):
+                names.add(name)
+                continue
+            # A deletion in a loop leaves the name unbound for any read in
+            # that loop's next iteration.
+            deleting = set()
+            for _, bound, child in events:
+                if not bound:
+                    deleting |= _loops_around(child, parents)
+            timeline = sorted(
+                [(_position(read), 0, read) for read in reads[name]]
+                + [(position, 1, bound) for position, bound, _ in events],
+                key=lambda event: event[:2],
+            )
+            held = False
+            for _, is_change, value in timeline:
+                if is_change:
+                    held = value
+                elif not held or deleting & _loops_around(value, parents):
+                    names.add(name)
+                    break
+    return names
+
+
+def late_import_repair(source, names, source_name="config.py"):
+    """Repair a config an earlier migration left with imports below their use.
+
+    Before #327 the migration could add an import below the statement it had
+    just written a reference into, so loading such a config raises NameError
+    for that name. Pass only names loading source actually raised NameError
+    for: whether code runs while a module loads can't be told from its source.
+
+    Returns source with the import of each name added below the module
+    header, in the order given, where no other code runs before them. Returns
+    None when a name isn't one the migration imports, the config has no
+    top-level import of exactly that binding, or it binds the name in the
+    module some other way, or a class reads the name in its own body and binds
+    it there too. The imports further down stay: they bind the
+    same objects again.
+    """
+    tree = ast.parse(source, filename=source_name)
+    # Each top-level statement binding exactly what the migration imports, as
+    # it is written: `import logging.config` binds logging too, but code above
+    # it may also read logging.config, so that's the statement to repeat.
+    imports = {}
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                binding = import_binding(node, alias)
+                statement = (
+                    f"import {alias.name}"
+                    if isinstance(node, ast.Import)
+                    else f"from {'.' * node.level}{node.module or ''} import "
+                    f"{alias.name}"
+                )
+                statements = imports.setdefault(binding, [])
+                if statement not in statements:
+                    statements.append(statement)
+    rebound = rebound_names(tree, module_scope=True) | _class_rebinds_after_reading(
+        tree
+    )
+    # rebound_names lets an exact import below a wildcard rebind the name, as
+    # the dashboard needs; here the wildcard may have bound it for the use
+    # above that import, so any wildcard from another module counts.
+    for node in _module_scope_nodes(tree):
+        if isinstance(node, ast.ImportFrom) and any(
+            alias.name == "*" for alias in node.names
+        ):
+            rebound |= {
+                bound
+                for bound, binding in _MIGRATION_IMPORTS.items()
+                if binding[:2] != (node.level, node.module)
+            }
+    statements = []
+    for name in names:
+        binding = _MIGRATION_IMPORTS.get(name)
+        if binding is None or binding not in imports or name in rebound:
+            return None
+        statements.extend(imports[binding])
+    edit = _import_edit(source, _line_start_offsets(source), tree, 0, statements)
+    try:
+        return _checked_output(_apply_edits(source, [edit]), source_name)
+    except GeneratedConfigError:
+        return None
 
 
 def _uses_any(value, names):

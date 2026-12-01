@@ -394,7 +394,7 @@ before it, so `days=1` is today only.
 | --- | --- |
 | `GET /history/overview?days=30` | Window and lifetime totals, including `drops`; `imported_before` is when the imported analytics data ends, if any was imported; `games_since` is when the game totals start, for a database that gained them later or imported analytics data |
 | `GET /history/streamers?days=30` | Streamer list and live streak state |
-| `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it |
+| `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it. Its events are the ones Recent events lists, without the internal `watch_streak_confirmed` rows |
 | `GET /history/daily?days=30&streamer=<name>` | Daily chart series |
 | `GET /history/sessions?kind=watch\|stream\|run` | Recent sessions |
 | `GET /history/events?type=<type>` | Recent events |

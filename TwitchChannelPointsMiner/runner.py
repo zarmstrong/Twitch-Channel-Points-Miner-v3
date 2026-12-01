@@ -3,6 +3,8 @@
 """Stable application runner and Docker configuration compatibility layer."""
 
 import argparse
+import dis
+import gc
 import hashlib
 import logging
 import math
@@ -15,14 +17,20 @@ import types
 from pathlib import Path
 
 from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
     WEB_CONFIG_FILENAME,
     ConfigEditError,
     migrate_web_config,
 )
 from TwitchChannelPointsMiner.config_migration import (
+    ConfigChangedError,
     ConfigMigrationError,
     convert_runner,
+    late_import_repair,
     migrate_config,
+    reads_text,
+    update_current_version_backup,
+    write_config,
 )
 
 DEFAULT_CONFIG_DIR = Path("/usr/src/app/config")
@@ -31,7 +39,15 @@ DEFAULT_CONFIG_TEMPLATE = Path("/usr/src/app/config.example.py")
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path):
+def _load_config(path, attempts=3):
+    # The dashboard writes config.py under this lock, and so does a repair
+    # below: migrate and read it under it too, so neither a migration nor
+    # this read sees a write in progress.
+    with CONFIG_FILE_MUTEX:
+        return _load_config_locked(path, attempts)
+
+
+def _load_config_locked(path, attempts):
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:
@@ -53,7 +69,100 @@ def _load_config(path):
         ) from error
     if migrated_dashboard:
         logger.info("Migrated dashboard configuration into %s", path)
-    source = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
+    # Decoded as read_text() would, with universal newlines.
+    original_source = source = (
+        raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    )
+    # Each repair moves one import the config's own load showed is read
+    # before it runs, so there is at most one per name the migration imports.
+    moved = []
+    while True:
+        if moved:
+            # Free the failed run's module and frames first (its functions
+            # and globals reference each other), so what it holds, such as an
+            # open file or a lock, is released before the config runs again.
+            gc.collect()
+        try:
+            module = _exec_config(path, source)
+            break
+        except NameError as error:
+            traceback = error.__traceback__
+            while traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if traceback.tb_frame.f_code.co_filename != str(path):
+                raise
+            name = getattr(error, "name", None)
+            # UnboundLocalError and an unset free variable come from a
+            # function's own binding, which a module import can't supply.
+            repaired = (
+                late_import_repair(original_source, [*moved, name], path.name)
+                if type(error) is NameError
+                and name
+                and name not in moved
+                and _reads_a_global(traceback, name)
+                else None
+            )
+            if repaired is None:
+                raise RuntimeError(
+                    f"Configuration error in {path}: {name or 'A name'} is used "
+                    "but not defined. Add or correct the required import."
+                ) from error
+            moved.append(name)
+            source = repaired
+            traceback = None
+    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
+    # The bytes this module ran, so the watcher takes neither them nor the
+    # repair saved below for an edit, and still sees one saved meanwhile.
+    loaded_digest = hashlib.sha256(raw).digest()
+    if moved:
+        loaded_digest = _save_late_import_repair(
+            path, original_source, source, moved, loaded_digest
+        )
+        if loaded_digest is None:
+            # The file changed while it loaded: load the newer one instead,
+            # so the miner doesn't start with settings the file no longer has.
+            if attempts > 1:
+                # Release what the discarded run holds before the newer runs.
+                del module
+                gc.collect()
+                return _load_config_locked(path, attempts - 1)
+            raise RuntimeError(
+                f"{path} kept changing while it loaded. Start again once it is "
+                "saved."
+            )
+    module.__loaded_digest__ = loaded_digest
+    # Schema migration removes conventional password entries from disk. Keep
+    # the runtime guard for dynamically assembled dictionaries that cannot be
+    # rewritten safely without executing user configuration first.
+    if module.MINER_CONFIG.pop("password", None) is not None:
+        logger.warning(
+            "Removed obsolete Twitch password from MINER_CONFIG; "
+            "authentication uses the TV activation flow."
+        )
+    return module
+
+
+# The instructions that look a name up in the module (or a class body, then
+# the module); a module import supplies the name for these only.
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
+def _reads_a_global(traceback, name):
+    """Whether the NameError at traceback came from a module-level lookup
+    (in a function, a class body or the module), rather than an enclosing
+    function's variable that isn't set yet."""
+    code = traceback.tb_frame.f_code
+    for instruction in dis.get_instructions(code):
+        if instruction.offset == traceback.tb_lasti:
+            return instruction.opname in _GLOBAL_LOADS
+    return name not in code.co_freevars
+
+
+def _exec_config(path, source):
     module = types.ModuleType("twitch_miner_user_config")
     module.__file__ = str(path)
     # Configs generated before StreamerSource was added to the migration output
@@ -64,32 +173,79 @@ def _load_config(path):
         from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 
         module.StreamerSource = StreamerSource
-    try:
-        exec(compile(source, str(path), "exec"), module.__dict__)
-    except NameError as error:
-        traceback = error.__traceback__
-        while traceback.tb_next is not None:
-            traceback = traceback.tb_next
-        if traceback.tb_frame.f_code.co_filename != str(path):
-            raise
-        name = getattr(error, "name", None) or "A name"
-        raise RuntimeError(
-            f"Configuration error in {path}: {name} is used but not defined. "
-            "Add or correct the required import."
-        ) from error
-    required = ("MINER_CONFIG", "STREAMERS", "MINE_CONFIG", "ANALYTICS_CONFIG")
-    missing = [name for name in required if not hasattr(module, name)]
-    if missing:
-        raise RuntimeError(f"Configuration is missing: {', '.join(missing)}")
-    # Schema migration removes conventional password entries from disk. Keep
-    # the runtime guard for dynamically assembled dictionaries that cannot be
-    # rewritten safely without executing user configuration first.
-    if module.MINER_CONFIG.pop("password", None) is not None:
-        logger.warning(
-            "Removed obsolete Twitch password from MINER_CONFIG; "
-            "authentication uses the TV activation flow."
-        )
+    exec(compile(source, str(path), "exec"), module.__dict__)
     return module
+
+
+def _save_late_import_repair(path, original_source, source, moved, loaded_digest):
+    """Save the imports _load_config moved to the top of config.py.
+
+    Returns the digest of what config.py holds for the loaded module: the
+    saved repair, or loaded_digest when it wasn't saved. Returns None when
+    config.py no longer holds original_source, and leaves it as it is.
+    """
+    imports = "imports" if len(moved) > 1 else "import"
+    loaded = (
+        f"{path} used {', '.join(moved)} above the {imports} an earlier "
+        f"migration placed below that use, so loading it added the {imports} "
+        "at the top of the file. Its top-level code ran "
+        f"{len(moved) + 1} times while loading."
+    )
+    # Not config.py.v<N>.bak: the next schema upgrade keeps the repaired file
+    # under that name, and would refuse to replace a backup that differs.
+    backup = path.with_name(f"{path.name}.late-imports.bak")
+    changed = (
+        "%s The file changed while it loaded, so the repair wasn't saved and "
+        "the newer file is loaded instead."
+    )
+    try:
+        # The dashboard writes config.py under this lock. Hold it and save
+        # only over the text that was loaded, so a newer edit isn't lost.
+        with CONFIG_FILE_MUTEX:
+            if not reads_text(path, original_source):
+                logger.warning(changed, loaded)
+                return None
+            # Not in place when the file can't be replaced, as on a Docker
+            # bind mount of the file itself: a write that fails part way
+            # there could leave it damaged, while the repair runs anyway.
+            written = write_config(
+                path,
+                original_source,
+                source,
+                backup,
+                expected=original_source,
+                in_place=False,
+            )
+            # The late-imports backup holds the replaced text now. A copy of
+            # it a password removal kept would block the next schema upgrade,
+            # so it gets the repair too and stays usable for recovery.
+            stale = update_current_version_backup(path, original_source, source)
+    except ConfigChangedError:
+        logger.warning(changed, loaded)
+        return None
+    except (ConfigMigrationError, OSError, ValueError) as error:
+        if not reads_text(path, original_source):
+            logger.warning(changed, loaded)
+            return None
+        logger.warning(
+            "%s This start uses the repaired copy, but it couldn't be saved "
+            "(%s): add the import near the top of %s yourself.",
+            loaded,
+            error,
+            path.name,
+        )
+        return loaded_digest
+    logger.warning("%s The original is kept as %s.", loaded, backup.name)
+    if stale is not None:
+        logger.warning(
+            "%s still holds the text before the repair and couldn't be updated "
+            "or removed. Remove it before the next update, whose schema "
+            "upgrade would otherwise refuse to replace it.",
+            stale.name,
+        )
+    # What was saved, not what the file holds by now: an edit saved since
+    # hasn't been loaded.
+    return hashlib.sha256(written).digest()
 
 
 def _streamer_username(streamer):
@@ -130,7 +286,8 @@ def _streamer_settings_snapshot(streamer):
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
-    digest = _config_digest(path)
+    # What the initial load ran: an edit saved since then is still new.
+    digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
     known_streamers = {
         _streamer_username(streamer) for streamer in initial_config.STREAMERS
     }
@@ -240,7 +397,7 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
-            digest = current_digest
+            digest = getattr(updated, "__loaded_digest__", None) or current_digest
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )
