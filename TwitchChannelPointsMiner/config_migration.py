@@ -1108,8 +1108,30 @@ def migrate_config(config_path):
         if recovery_backup is not None or bom_only
         else path.with_name(f"{path.name}.v{old_version}.bak")
     )
-    write_config(path, current_source, migrated, backup)
+    write_config(
+        path,
+        current_source,
+        migrated,
+        backup,
+        replaceable=_late_imports_backup_text(path) if backup else None,
+    )
     return True
+
+
+def late_imports_backup(path):
+    """Where the runner's late-import repair keeps the text it replaced."""
+    path = Path(path)
+    return path.with_name(f"{path.name}.late-imports.bak")
+
+
+def _late_imports_backup_text(path):
+    backup = late_imports_backup(path)
+    if backup.is_symlink():
+        return None
+    try:
+        return backup.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def reads_text(path, text):
@@ -1129,10 +1151,12 @@ def update_current_version_backup(path, old_text, new_text):
     the result under that name. Once config.py changes from that text to
     new_text some other way, the next schema upgrade, which keeps config.py
     under the same name, would refuse a backup that differs. Bringing it up to
-    date keeps it for recovering a config.py that no longer parses; when that
-    fails it is removed, and the upgrade keeps its own. Call this only when
-    old_text is kept elsewhere too. Returns the backup's path when it still
-    holds old_text, otherwise None.
+    date keeps it for recovering a config.py that no longer parses. When that
+    fails, the backup is left as it is: it still parses, so recovery can use
+    it, and migrate_config replaces it at the next schema upgrade as long as
+    config.py.late-imports.bak holds the same text. Call this only when
+    old_text is kept there. Returns the backup's path when it still holds
+    old_text, otherwise None.
     """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
     if backup.is_symlink() or not reads_text(backup, old_text):
@@ -1152,11 +1176,7 @@ def update_current_version_backup(path, old_text, new_text):
         if temporary is not None:
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        try:
-            # Possible on a full disk too, where the update above fails.
-            backup.unlink()
-        except OSError:
-            return backup
+        return backup
     return None
 
 
@@ -1176,15 +1196,23 @@ def _write_in_place(path, data):
 
 
 def write_config(
-    path, current_source, new_source, backup=None, expected=None, in_place=True
+    path,
+    current_source,
+    new_source,
+    backup=None,
+    expected=None,
+    in_place=True,
+    replaceable=None,
 ):
     """Replace config.py at path, whose text is current_source, with new_source.
 
     With a backup path, current_source (without the miner password) is kept
     there first. An existing backup is reused when it already holds that
-    text; any other one is refused rather than overwritten. With expected,
-    the file is replaced only while it still reads exactly that, checked
-    right before the replacement; otherwise ConfigChangedError is raised.
+    text, and replaced when it holds exactly replaceable, a text kept
+    elsewhere; any other one is refused rather than overwritten. With
+    expected, the file is replaced only while it still reads exactly that,
+    checked right before the replacement; otherwise ConfigChangedError is
+    raised.
     Without in_place, a file that can't be replaced (EBUSY) isn't written to
     in place either: the OSError is raised. Raises ConfigMigrationError for a
     refused backup and OSError when writing fails, leaving config.py as it
@@ -1207,20 +1235,31 @@ def write_config(
                 raise ConfigMigrationError(
                     f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
                 ) from error
-            if backup_source == current_source and backup_source != sanitized_source:
+            if backup_source == sanitized_source:
+                reuse_backup = True
+            elif backup_source == current_source:
                 backup.write_text(sanitized_source, encoding="utf-8")
-            elif backup_source != sanitized_source:
+                reuse_backup = True
+            elif replaceable is not None and backup_source == replaceable:
+                # Its text is kept elsewhere: a new backup takes its place.
+                backup.unlink()
+            else:
                 raise ConfigMigrationError(
                     f"Refusing to overwrite existing {backup}: its contents do "
                     "not match the current configuration"
                 )
-            reuse_backup = True
 
     backup_created = False
     if backup is not None and not reuse_backup:
         sanitized_source = _without_miner_password(current_source, path.name)
-        backup.write_text(sanitized_source, encoding="utf-8")
-        shutil.copystat(path, backup)
+        try:
+            backup.write_text(sanitized_source, encoding="utf-8")
+            shutil.copystat(path, backup)
+        except BaseException:
+            # A partly written backup would be refused by the next attempt.
+            with contextlib.suppress(OSError):
+                backup.unlink(missing_ok=True)
+            raise
         backup_created = True
     mode = stat.S_IMODE(path.stat().st_mode)
     # Written as a text-mode file would: with the platform's line endings.

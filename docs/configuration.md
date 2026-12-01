@@ -193,7 +193,11 @@ once more. A config that loads is never changed this way. If the migration had
 just removed the obsolete `password` and kept the result as
 `config.py.v<N>.bak`, that backup gets the added import too, so the next schema
 upgrade and the recovery of a config that no longer parses can still use it.
-When that update fails, the backup is removed, or the warning says to remove it.
+When that update fails, the backup keeps the text from before the repair, which
+recovery can still use, and the warning says so. The next schema upgrade then
+replaces that backup, because `config.py.late-imports.bak` holds the same text.
+Keep `config.py.late-imports.bak` until then: without it the upgrade refuses to
+replace a backup that differs from `config.py`.
 
 If the repaired file can't be saved, for example on a read-only mount, this
 start uses the repaired copy and the warning says which import to move

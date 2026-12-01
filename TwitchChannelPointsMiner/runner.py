@@ -27,6 +27,7 @@ from TwitchChannelPointsMiner.config_migration import (
     ConfigMigrationError,
     convert_runner,
     late_import_repair,
+    late_imports_backup,
     migrate_config,
     reads_text,
     update_current_version_backup,
@@ -193,7 +194,7 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
     )
     # Not config.py.v<N>.bak: the next schema upgrade keeps the repaired file
     # under that name, and would refuse to replace a backup that differs.
-    backup = path.with_name(f"{path.name}.late-imports.bak")
+    backup = late_imports_backup(path)
     changed = (
         "%s The file changed while it loaded, so the repair wasn't saved and "
         "the newer file is loaded instead."
@@ -217,8 +218,9 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
                 in_place=False,
             )
             # The late-imports backup holds the replaced text now. A copy of
-            # it a password removal kept would block the next schema upgrade,
-            # so it gets the repair too and stays usable for recovery.
+            # it a password removal kept gets the repair too, so the next
+            # schema upgrade can reuse it. When that fails, the copy stays:
+            # recovery can still use it, and the upgrade replaces it.
             stale = update_current_version_backup(path, original_source, source)
     except ConfigChangedError:
         logger.warning(changed, loaded)
@@ -238,10 +240,12 @@ def _save_late_import_repair(path, original_source, source, moved, loaded_digest
     logger.warning("%s The original is kept as %s.", loaded, backup.name)
     if stale is not None:
         logger.warning(
-            "%s still holds the text before the repair and couldn't be updated "
-            "or removed. Remove it before the next update, whose schema "
-            "upgrade would otherwise refuse to replace it.",
+            "%s couldn't be updated with the repair, so it still holds the "
+            "text from before it, like %s. The next schema upgrade replaces "
+            "it while %s is kept.",
             stale.name,
+            backup.name,
+            backup.name,
         )
     # What was saved, not what the file holds by now: an edit saved since
     # hasn't been loaded.
