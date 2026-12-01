@@ -1186,10 +1186,11 @@ def write_config(
     the file is replaced only while it still reads exactly that, checked
     right before the replacement; otherwise ConfigChangedError is raised.
     Without in_place, a file that can't be replaced (EBUSY) isn't written to
-    in place either: the OSError is raised. Raises ConfigMigrationError for a refused backup and OSError when writing
-    fails, leaving config.py as it was. When an in-place write fails and
-    putting the old bytes back fails too, it raises ConfigDamagedError and
-    keeps the backup. Returns the bytes written.
+    in place either: the OSError is raised. Raises ConfigMigrationError for a
+    refused backup and OSError when writing fails, leaving config.py as it
+    was. When an in-place write fails and putting the old bytes back fails
+    too, it raises ConfigDamagedError, and the backup, if one was given, is
+    kept. Returns the bytes written.
     """
     path = Path(path)
     reuse_backup = False
