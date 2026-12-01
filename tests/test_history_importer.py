@@ -21,6 +21,7 @@ from TwitchChannelPointsMiner.history.store import (
     HistoryStore,
     utc_day,
 )
+from TwitchChannelPointsMiner.WatchStreakCache import WatchStreakCache
 
 T0 = 1_800_000_000.0
 
@@ -424,13 +425,78 @@ def test_a_late_offline_does_not_carry_a_streak_into_the_next_broadcast(
 def test_a_broadcast_soon_after_the_last_live_time_keeps_the_streak(
     writer, importer, store, streak_kind
 ):
-    """Started 28 minutes after b1 was last seen live: one stream."""
+    """Started 25 minutes after b1 was last seen live: one stream."""
 
-    _streak_then_next_broadcast(writer, streak_kind, T0 + 900, T0 + 2280)
+    _streak_then_next_broadcast(writer, streak_kind, T0 + 900, T0 + 2100)
     importer.poll()
     store.active_run = 1
     (item,) = store.streamers(now=T0 + 2400)
     assert item["live_streak_at"] == T0 + 300
+
+
+def test_history_and_the_watch_streak_cache_agree_on_a_continuation(
+    writer, importer, store, tmp_path
+):
+    """27 minutes: within Twitch's 30, but the cache allows for the clocks
+    and farms the streak again, so the badge must not show it as claimed."""
+
+    _streak_then_next_broadcast(writer, "watch_streak", T0 + 900, T0 + 2220)
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 2400)
+    cache = WatchStreakCache(tmp_path / "cache.json", "account")
+    cache.ensure("alice", "b1", started_at=T0)
+    cache.mark_claimed("alice", "b1", claimed_at=T0 + 300)
+    cache.mark_ended("alice", "b1", ended_at=T0 + 600, seen_live=True)
+    assert (
+        cache.claimed_at_for_logical_stream("alice", "b2", started_at=T0 + 2220) is None
+    )
+    assert item["live_streak_at"] is None
+
+
+def test_a_missed_offline_written_after_the_next_live_ends_the_stream(
+    writer, importer, store
+):
+    """A broadcast change the miner missed journals the new ``live`` before
+    the old broadcast's ``offline`` (Twitch._apply_stream_update_and_transition)."""
+
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "points",
+        at=T0 + 300,
+        streamer="alice",
+        broadcast_id="b1",
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0 + 300,
+    )
+    writer.add("live", at=T0 + 1800, streamer="alice", broadcast_id="b2")
+    writer.add(
+        "offline", at=T0 + 1801, streamer="alice", broadcast_id="b1", ended_at=T0 + 600
+    )
+    writer.add("live", at=T0 + 1802, streamer="alice", broadcast_id="b2")
+    importer.poll()
+    first, second = rows(store, "SELECT * FROM streams ORDER BY id")
+    assert (first["ended_at"], first["end_reason"]) == (T0 + 600, "offline")
+    assert second["ended_at"] is None
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 1900)
+    assert item["live_streak_at"] == T0 + 300
+
+
+def test_a_missed_offline_without_an_end_time_keeps_the_replaced_end(
+    writer, importer, store
+):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add("live", at=T0 + 1800, streamer="alice", broadcast_id="b2")
+    writer.add("offline", at=T0 + 1801, streamer="alice", broadcast_id="b1")
+    importer.poll()
+    first, _second = rows(store, "SELECT * FROM streams ORDER BY id")
+    assert (first["ended_at"], first["end_reason"]) == (T0 + 1800, "replaced")
 
 
 def test_a_streak_without_broadcast_metadata_shows_on_the_live_stream(

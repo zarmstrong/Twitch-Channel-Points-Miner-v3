@@ -38,7 +38,7 @@ def journal(tmp_path, monkeypatch):
     writer.stop()
 
 
-def written(journal, kind=None):
+def written(journal, kind=None, records=False):
     found = []
     for name in list_segments(journal.folder):
         with open(os.path.join(journal.folder, name), "rb") as handle:
@@ -46,6 +46,8 @@ def written(journal, kind=None):
                 if raw:
                     found.append(json.loads(raw))
     found = [record for record in found if record["kind"] != "run_start"]
+    if records:
+        return found
     if kind is None:
         return [record["kind"] for record in found]
     return [record for record in found if record["kind"] == kind]
@@ -747,6 +749,46 @@ def test_offline_without_a_known_live_time_has_no_end_time(journal, seen_offset)
     streamer.set_offline()
     (offline,) = written(journal, "offline")
     assert "ended_at" not in offline
+
+
+def test_a_missed_offline_is_journalled_after_the_next_live_with_its_end(
+    journal, monkeypatch
+):
+    """The order the importer must handle (#455): ``live`` for the new
+    broadcast, then the previous one's ``offline`` with its last live time."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 1800
+    streamer.stream.live_seen_at = seen
+    twitch = Twitch.__new__(Twitch)
+    twitch.twitch_login = SimpleNamespace(get_user_id=lambda: "2002")
+    monkeypatch.setattr(
+        Twitch, "_Twitch__streamer_drops_description", lambda self, s: None
+    )
+    twitch._apply_stream_update_and_transition(
+        streamer,
+        (
+            0.0,
+            {
+                "stream": {"id": "b2", "tags": [], "viewersCount": 1},
+                "broadcastSettings": {
+                    "title": "Title",
+                    "game": {"id": "1", "name": "game", "displayName": "Game"},
+                },
+            },
+        ),
+    )
+    lifecycle = [
+        (record["kind"], record["broadcast_id"], record.get("ended_at"))
+        for record in written(journal, None, records=True)
+    ]
+    assert lifecycle == [
+        ("live", "b1", None),
+        ("live", "b2", None),
+        ("offline", "b1", seen),
+        ("live", "b2", None),
+    ]
 
 
 def test_a_stream_update_with_a_new_title_is_journalled(journal):

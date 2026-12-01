@@ -576,6 +576,50 @@ def test_points_earned_while_a_stream_was_offline_between_lives_have_no_game(
     assert game_totals(store) == {("Game A", "alice"): (0, 101)}
 
 
+def test_points_earned_before_the_offline_was_noticed_keep_their_game(
+    folder, importer, store
+):
+    """The stream ends when it was last seen live, but may have been live
+    until the miner noticed: points earned until then keep the game (#455)."""
+
+    folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
+    folder.add(
+        "offline", at=T0 + 600, streamer="alice", broadcast_id="b1", ended_at=T0 + 10
+    )
+    for earned, delta in ((T0 + 590, 7), (T0 + 1200, 5)):
+        folder.add(
+            "points",
+            at=T0 + 1300,
+            streamer="alice",
+            broadcast_id="b1",
+            delta=delta,
+            upstream_at=earned,
+        )
+    importer.poll()
+    assert game_totals(store) == {("Game A", "alice"): (0, 7)}
+
+
+def test_a_stream_back_live_is_offline_from_when_the_offline_was_noticed(
+    folder, importer, store
+):
+    folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
+    folder.add(
+        "offline", at=T0 + 600, streamer="alice", broadcast_id="b1", ended_at=T0 + 10
+    )
+    folder.add("live", at=T0 + 1800, streamer="alice", broadcast_id="b1", game="Game A")
+    for earned, delta in ((T0 + 590, 1), (T0 + 1200, 10), (T0 + 2400, 100)):
+        folder.add(
+            "points",
+            at=T0 + 3000,
+            streamer="alice",
+            broadcast_id="b1",
+            delta=delta,
+            upstream_at=earned,
+        )
+    importer.poll()
+    assert game_totals(store) == {("Game A", "alice"): (0, 101)}
+
+
 def test_a_claim_recorded_without_its_game_learns_it(folder, importer, store):
     folder.drop(at=T0, game=None)
     importer.poll()

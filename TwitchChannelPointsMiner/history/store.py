@@ -26,7 +26,10 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from TwitchChannelPointsMiner.constants import WATCH_STREAK_STREAM_GAP_SECONDS
+from TwitchChannelPointsMiner.constants import (
+    WATCH_STREAK_CLOCK_SKEW_SECONDS,
+    WATCH_STREAK_STREAM_GAP_SECONDS,
+)
 from TwitchChannelPointsMiner.history import DEFAULT_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
@@ -140,7 +143,12 @@ def _logical_stream_window(live_stream, streams):
         if previous.get("ended_at") is None or previous.get("end_reason") != "offline":
             break
         gap = current_started_at - float(previous["ended_at"])
-        if gap <= 0 or gap >= WATCH_STREAK_STREAM_GAP_SECONDS:
+        # The watch-streak cache's limit (WatchStreakCache.
+        # claimed_at_for_logical_stream), so the badge agrees with whether
+        # the miner farms the streak again.
+        if gap <= 0 or gap >= (
+            WATCH_STREAK_STREAM_GAP_SECONDS - 2 * WATCH_STREAK_CLOCK_SKEW_SECONDS
+        ):
             break
         broadcast_ids.add(previous_id)
         current_started_at = previous_started_at
