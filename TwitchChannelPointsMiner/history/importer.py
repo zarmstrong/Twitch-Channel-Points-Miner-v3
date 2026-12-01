@@ -38,6 +38,7 @@ from TwitchChannelPointsMiner.history.store import (
     clean_streamer,
     earliest_held,
     utc_day,
+    watch_streak_confirmed_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -1039,7 +1040,7 @@ class JournalImporter(object):
                 upstream_at if upstream_at is not None else at,
                 "Watch streak confirmed",
                 json.dumps({"broadcast_id": broadcast_id}),
-                f"wsc:{streamer}:{broadcast_id}",
+                watch_streak_confirmed_key(streamer, broadcast_id),
             ),
         )
 

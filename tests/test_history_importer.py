@@ -364,6 +364,61 @@ def test_a_broadcast_confirmed_again_keeps_one_row(writer, importer, store):
     ] == [(T0 + 300, "b1"), (T0 + 480, "b2")]
 
 
+def test_confirmations_stored_per_record_are_merged_per_broadcast(
+    writer, importer, store
+):
+    """Rows an earlier build stored per confirmation are folded into one per
+    broadcast when the database opens, and later confirmations join it."""
+
+    old = [
+        ("alice", T0 + 100, "b1", "j:1:3"),
+        ("alice", T0 + 300, "b1", "j:1:4"),
+        ("alice", T0 + 200, "b1", "j:2:2"),
+        ("alice", T0 + 500, "b2", "j:2:3"),
+        # Written by this build before an older one ran again.
+        ("alice", T0 + 400, "b2", "wsc:alice:b2"),
+        ("bob", T0 + 50, "b1", "j:2:4"),
+    ]
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.executemany(
+            """
+            INSERT INTO events (streamer, ts, type, label, metadata, dedupe_key)
+            VALUES (?, ?, 'watch_streak_confirmed', 'Watch streak confirmed', ?, ?)
+            """,
+            [
+                (streamer, ts, json.dumps({"broadcast_id": broadcast}), key)
+                for streamer, ts, broadcast, key in old
+            ],
+        )
+    reopened = HistoryStore(store.path)
+    reopened.initialize()
+
+    def stored():
+        return sorted(
+            (row["streamer"], row["dedupe_key"], row["ts"])
+            for row in rows(
+                store,
+                "SELECT streamer, dedupe_key, ts FROM events "
+                "WHERE type = 'watch_streak_confirmed'",
+            )
+        )
+
+    assert stored() == [
+        ("alice", "wsc:alice:b1", T0 + 300),
+        ("alice", "wsc:alice:b2", T0 + 500),
+        ("bob", "wsc:bob:b1", T0 + 50),
+    ]
+    writer.add("run_start", run=3)
+    confirm(writer, "b1", T0 + 600, upstream_at=T0 + 250, run=3)
+    confirm(writer, "b2", T0 + 700, upstream_at=T0 + 650, run=3)
+    JournalImporter(reopened, importer.folder).poll()
+    assert stored() == [
+        ("alice", "wsc:alice:b1", T0 + 300),
+        ("alice", "wsc:alice:b2", T0 + 650),
+        ("bob", "wsc:bob:b1", T0 + 50),
+    ]
+
+
 def test_a_confirmation_after_a_delete_is_kept_once(writer, importer, store):
     """A delete removes the broadcast's row; a confirmation journalled
     after it brings the row back, one written before it does not."""
