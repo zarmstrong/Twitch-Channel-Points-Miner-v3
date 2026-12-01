@@ -738,7 +738,9 @@ def test_a_missed_offline_records_the_previous_broadcasts_last_live_time(journal
 
 
 @pytest.mark.parametrize("seen_offset", [None, 600])
-def test_offline_without_a_known_live_time_has_no_end_time(journal, seen_offset):
+def test_offline_without_a_known_live_time_has_an_unknown_end_time(
+    journal, seen_offset
+):
     """Never seen live, or a time after the offline (a clock change): the
     importer falls back to when the offline was recorded."""
 
@@ -748,7 +750,8 @@ def test_offline_without_a_known_live_time_has_no_end_time(journal, seen_offset)
         streamer.stream.live_seen_at = time.time() + seen_offset
     streamer.set_offline()
     (offline,) = written(journal, "offline")
-    assert "ended_at" not in offline
+    # Written as unknown, unlike a record from an older version.
+    assert "ended_at" in offline and offline["ended_at"] is None
 
 
 def test_a_missed_offline_is_journalled_after_the_next_live_with_its_end(

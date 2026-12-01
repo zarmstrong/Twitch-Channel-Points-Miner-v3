@@ -126,7 +126,8 @@ def _logical_stream_window(live_stream, streams):
 
     Twitch treats a broadcast that starts less than 30 minutes after the
     previous one ended as the same stream for watch-streak purposes.  Only an
-    end the miner observed (an ``offline`` record) proves such a gap.
+    end the miner observed (an ``offline`` record) proves such a gap, and
+    not one without a time it was last seen live (``offline_unverified``).
     """
 
     broadcast_id = str(live_stream.get("broadcast_id") or "").strip()

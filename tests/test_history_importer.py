@@ -227,21 +227,64 @@ def test_an_offline_without_a_broadcast_ends_streams_when_last_seen_live(
     assert stream["ended_at"] == T0 + 600
 
 
+def test_an_offline_from_an_older_version_ends_when_recorded(writer, importer, store):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add("offline", at=T0 + 3300, streamer="alice", broadcast_id="b1")
+    importer.poll()
+    (stream,) = rows(store, "SELECT * FROM streams")
+    assert (stream["ended_at"], stream["end_reason"]) == (T0 + 3300, "offline")
+
+
 @pytest.mark.parametrize(
     "ended_at", [None, "T0", True, 0, -5, T0 + 3301, float("inf"), [T0 + 600]]
 )
-def test_an_offline_without_a_usable_end_time_ends_when_recorded(
+def test_an_offline_without_a_usable_end_time_is_unverified(
     writer, importer, store, ended_at
 ):
-    """Older records have no end time; a damaged one is ignored."""
+    """No live time was known, or the record is damaged: it ends when
+    recorded, but proves no gap."""
 
-    fields = {} if ended_at is None else {"ended_at": ended_at}
     writer.add("run_start")
     writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
-    writer.add("offline", at=T0 + 3300, streamer="alice", broadcast_id="b1", **fields)
+    writer.add(
+        "offline", at=T0 + 3300, streamer="alice", broadcast_id="b1", ended_at=ended_at
+    )
     importer.poll()
     (stream,) = rows(store, "SELECT * FROM streams")
-    assert stream["ended_at"] == T0 + 3300
+    assert (stream["ended_at"], stream["end_reason"]) == (
+        T0 + 3300,
+        "offline_unverified",
+    )
+
+
+@pytest.mark.parametrize(
+    "fields, claimed",
+    [({}, T0 + 300), ({"ended_at": None}, None)],
+    ids=["older-version", "no-live-time"],
+)
+def test_only_an_offline_with_an_end_time_or_an_older_one_proves_a_gap(
+    writer, importer, store, fields, claimed
+):
+    """#455 with no live time known (WatchStreakCache.mark_ended's
+    seen_live=False): the cache farms the next broadcast's streak again, so
+    History must not show it claimed.  Older records keep their behaviour."""
+
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "watch_streak_confirmed",
+        at=T0 + 300,
+        streamer="alice",
+        broadcast_id="b1",
+        upstream_at=T0 + 300,
+    )
+    writer.add("offline", at=T0 + 3300, streamer="alice", broadcast_id="b1", **fields)
+    writer.add("live", at=T0 + 3420, streamer="alice", broadcast_id="b2")
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 3500)
+    assert item["live_streak_at"] == claimed
 
 
 def test_an_end_time_before_the_stream_started_is_kept(writer, importer, store):

@@ -487,7 +487,7 @@ def test_offline_keeps_when_the_broadcast_was_last_seen_live(journal):
     journal.record_offline(streamer())
     first, second = kinds(journal.folder, "offline")
     assert first["ended_at"] == 1234.0
-    assert "ended_at" not in second
+    assert "ended_at" in second and second["ended_at"] is None
 
 
 def test_a_request_answered_after_offline_credits_nothing(journal, clock):

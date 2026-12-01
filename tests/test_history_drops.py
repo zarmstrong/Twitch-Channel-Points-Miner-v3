@@ -599,6 +599,61 @@ def test_points_earned_before_the_offline_was_noticed_keep_their_game(
     assert game_totals(store) == {("Game A", "alice"): (0, 7)}
 
 
+def test_an_unverified_offline_still_ends_the_streams_game(folder, importer, store):
+    folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
+    folder.add(
+        "offline", at=T0 + 600, streamer="alice", broadcast_id="b1", ended_at=None
+    )
+    folder.add("live", at=T0 + 1800, streamer="alice", broadcast_id="b1", game="Game A")
+    for earned, delta in ((T0 + 590, 1), (T0 + 1200, 10)):
+        folder.add(
+            "points",
+            at=T0 + 3000,
+            streamer="alice",
+            broadcast_id="b1",
+            delta=delta,
+            upstream_at=earned,
+        )
+    importer.poll()
+    assert game_totals(store) == {("Game A", "alice"): (0, 1)}
+
+
+@pytest.mark.parametrize("live_again", [False, True])
+def test_the_offline_starts_when_noticed_after_the_clock_went_back(
+    folder, importer, store, live_again
+):
+    """A title change recorded while the clock was fast leaves the stream's
+    newest record in the future; the offline noticed after the clock was
+    corrected still starts then."""
+
+    folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
+    folder.add(
+        "live",
+        at=T0 + 4200,
+        streamer="alice",
+        broadcast_id="b1",
+        game="Game A",
+        title="T",
+    )
+    folder.add(
+        "offline", at=T0 + 900, streamer="alice", broadcast_id="b1", ended_at=T0 + 600
+    )
+    if live_again:
+        folder.add(
+            "live", at=T0 + 2100, streamer="alice", broadcast_id="b1", game="Game A"
+        )
+    folder.add(
+        "points",
+        at=T0 + 2200,
+        streamer="alice",
+        broadcast_id="b1",
+        delta=10,
+        upstream_at=T0 + 1500,
+    )
+    importer.poll()
+    assert game_totals(store) == {}
+
+
 def test_retention_keeps_a_stream_until_it_was_noticed_offline(folder, importer, store):
     """Last seen live a day before the miner noticed: points earned just
     before then, arriving after retention ran, still get the game."""

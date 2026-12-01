@@ -70,6 +70,9 @@ BATCH_SIZE = 500
 JOURNAL_STALL_SECONDS = 60 * 60
 
 
+# A stream's end_reason when an ``offline`` record closed it (_apply_offline).
+OFFLINE_END_REASONS = ("offline", "offline_unverified")
+
 # Larger numbers in a journal line are damage, not data.
 _MAX_NUMBER = 1e15
 _MAX_INT = 2**53
@@ -683,7 +686,7 @@ class JournalImporter(object):
             # _apply_offline): it may have been live until then.
             if (
                 row["ended_at"] is not None
-                and row["end_reason"] == "offline"
+                and row["end_reason"] in OFFLINE_END_REASONS
                 and earned_at > row["offline_from"] + skew
             ):
                 return None
@@ -908,7 +911,7 @@ class JournalImporter(object):
         ).fetchone()
         if (
             previous is not None
-            and previous["end_reason"] == "offline"
+            and previous["end_reason"] in OFFLINE_END_REASONS
             and previous["ended_at"] is not None
             and at > previous["offline_from"]
         ):
@@ -983,16 +986,25 @@ class JournalImporter(object):
         # when the miner noticed it was offline, which can be long after (an
         # outage, a suspended machine), and would shorten the gap to the next
         # broadcast that decides whether both are one stream
-        # (store._logical_stream_window).  Older records have no end time.
-        # ``at`` is kept as the stream's ``last_seen_at``, the latest it can
+        # (store._logical_stream_window).  The end is kept even when it is
+        # before the stream's start, which is when the miner recorded it
+        # live, possibly after a delayed refresh (lengths count such a stream
+        # as 0): moving it later would shorten that gap.
+        #
+        # ``at`` becomes the stream's ``last_seen_at``, the latest it can
         # have ended, which decides whether points earned meanwhile were
-        # earned while it was live (_stream_game).  The end is kept even
-        # when it is before the stream's start, which is when the miner
-        # recorded it live, possibly after a delayed refresh (lengths count
-        # such a stream as 0): moving it later would shorten that gap.
-        ended_at = _number(record.get("ended_at"))
-        if ended_at is None or not 0 < ended_at <= at:
-            ended_at = at
+        # earned while it was live (_stream_game).
+        #
+        # Records from older versions have no ``ended_at`` and end at ``at``
+        # as before.  A newer record without a usable one (no live time was
+        # known, as for WatchStreakCache.mark_ended's seen_live=False) ends
+        # at ``at`` too, but as ``offline_unverified``, which proves no gap.
+        reason = "offline"
+        ended_at = at
+        if "ended_at" in record:
+            ended_at = _number(record.get("ended_at"))
+            if ended_at is None or not 0 < ended_at <= at:
+                ended_at, reason = at, "offline_unverified"
         broadcast_id = _text(record.get("broadcast_id"))
         if broadcast_id is None:
             where, params = "streamer = ?", (streamer,)
@@ -1001,14 +1013,14 @@ class JournalImporter(object):
                 streamer,
                 broadcast_id,
             )
+        if broadcast_id is not None and ended_at < at:
             # An offline the miner missed is written after the next
             # broadcast's ``live``, which already closed this one at its own
             # start (``replaced``): this is when it really ended.
             connection.execute(
                 """
-                UPDATE streams SET ended_at = ?,
-                    end_reason = 'offline',
-                    last_seen_at = MAX(last_seen_at, ?)
+                UPDATE streams SET ended_at = ?, end_reason = 'offline',
+                    last_seen_at = ?
                 WHERE end_reason = 'replaced' AND ended_at > ?
                   AND streamer = ? AND broadcast_id = ?
                 """,
@@ -1016,12 +1028,10 @@ class JournalImporter(object):
             )
         connection.execute(
             f"""
-            UPDATE streams SET ended_at = ?,
-                end_reason = 'offline',
-                last_seen_at = MAX(last_seen_at, ?)
+            UPDATE streams SET ended_at = ?, end_reason = ?, last_seen_at = ?
             WHERE ended_at IS NULL AND {where}
             """,
-            (ended_at, at, *params),
+            (ended_at, reason, at, *params),
         )
         self._close_watches(connection, "streamer = ?", (streamer,))
 
