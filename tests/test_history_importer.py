@@ -203,6 +203,59 @@ def test_a_broadcast_seen_live_again_is_one_stream_session(writer, importer, sto
     assert totals(store)["stream_sessions"] == 1
 
 
+def test_a_stream_ends_when_it_was_last_seen_live(writer, importer, store):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "offline", at=T0 + 3300, streamer="alice", broadcast_id="b1", ended_at=T0 + 600
+    )
+    importer.poll()
+    (stream,) = rows(store, "SELECT * FROM streams")
+    assert stream["ended_at"] == T0 + 600
+    assert stream["end_reason"] == "offline"
+
+
+def test_an_offline_without_a_broadcast_ends_streams_when_last_seen_live(
+    writer, importer, store
+):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add("offline", at=T0 + 3300, streamer="alice", ended_at=T0 + 600)
+    importer.poll()
+    (stream,) = rows(store, "SELECT * FROM streams")
+    assert stream["ended_at"] == T0 + 600
+
+
+@pytest.mark.parametrize(
+    "ended_at", [None, "T0", True, 0, -5, T0 + 3301, float("inf"), [T0 + 600]]
+)
+def test_an_offline_without_a_usable_end_time_ends_when_recorded(
+    writer, importer, store, ended_at
+):
+    """Older records have no end time; a damaged one is ignored."""
+
+    fields = {} if ended_at is None else {"ended_at": ended_at}
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add("offline", at=T0 + 3300, streamer="alice", broadcast_id="b1", **fields)
+    importer.poll()
+    (stream,) = rows(store, "SELECT * FROM streams")
+    assert stream["ended_at"] == T0 + 3300
+
+
+def test_an_end_time_before_the_stream_started_ends_it_at_its_start(
+    writer, importer, store
+):
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    writer.add(
+        "offline", at=T0 + 60, streamer="alice", broadcast_id="b1", ended_at=T0 - 30
+    )
+    importer.poll()
+    (stream,) = rows(store, "SELECT * FROM streams")
+    assert stream["ended_at"] == T0
+
+
 def test_a_new_broadcast_closes_the_previous_one(writer, importer, store):
     writer.add("run_start")
     writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
@@ -319,6 +372,65 @@ def test_a_confirmed_streak_shows_on_the_live_stream(writer, importer, store):
         ]
         == "watch_streak_confirmed"
     )
+
+
+def _streak_then_next_broadcast(writer, streak_kind, offline_at, next_live_at):
+    """Broadcast b1 got its streak at minute 5 and was last seen live at
+    minute 10; the miner noticed it offline at ``offline_at``."""
+
+    writer.add("run_start")
+    writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
+    if streak_kind == "watch_streak":
+        writer.add(
+            "points",
+            at=T0 + 300,
+            streamer="alice",
+            broadcast_id="b1",
+            balance=500,
+            delta=350,
+            reason_code="WATCH_STREAK",
+            msg_key="k1",
+            upstream_at=T0 + 300,
+        )
+    else:
+        writer.add(
+            "watch_streak_confirmed",
+            at=T0 + 300,
+            streamer="alice",
+            broadcast_id="b1",
+            upstream_at=T0 + 300,
+        )
+    writer.add(
+        "offline", at=offline_at, streamer="alice", broadcast_id="b1", ended_at=T0 + 600
+    )
+    writer.add("live", at=next_live_at, streamer="alice", broadcast_id="b2")
+
+
+@pytest.mark.parametrize("streak_kind", ["watch_streak", "watch_streak_confirmed"])
+def test_a_late_offline_does_not_carry_a_streak_into_the_next_broadcast(
+    writer, importer, store, streak_kind
+):
+    """#455: noticed at minute 55, the next broadcast started at minute 57,
+    47 minutes after b1 was last seen live."""
+
+    _streak_then_next_broadcast(writer, streak_kind, T0 + 3300, T0 + 3420)
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 3500)
+    assert item["live_streak_at"] is None
+
+
+@pytest.mark.parametrize("streak_kind", ["watch_streak", "watch_streak_confirmed"])
+def test_a_broadcast_soon_after_the_last_live_time_keeps_the_streak(
+    writer, importer, store, streak_kind
+):
+    """Started 28 minutes after b1 was last seen live: one stream."""
+
+    _streak_then_next_broadcast(writer, streak_kind, T0 + 900, T0 + 2280)
+    importer.poll()
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 2400)
+    assert item["live_streak_at"] == T0 + 300
 
 
 def test_a_streak_without_broadcast_metadata_shows_on_the_live_stream(

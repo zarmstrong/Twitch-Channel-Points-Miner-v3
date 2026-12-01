@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 import os
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -708,6 +709,44 @@ def test_going_online_and_offline_is_journalled(journal):
     streamer.set_offline()
     streamer.set_online()
     assert written(journal) == ["live", "offline", "live"]
+
+
+def test_offline_records_when_the_broadcast_was_last_seen_live(journal):
+    """History measures the watch-streak gap from the same time as the
+    watch-streak cache (#455), not from when the miner noticed."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 2700
+    streamer.stream.live_seen_at = seen
+    streamer.set_offline()
+    (offline,) = written(journal, "offline")
+    assert offline["ended_at"] == seen
+    assert offline["at"] >= seen + 2700
+
+
+def test_a_missed_offline_records_the_previous_broadcasts_last_live_time(journal):
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 900
+    streamer.set_offline(broadcast_id="b0", seen_live_at=seen)
+    (offline,) = written(journal, "offline")
+    assert offline["broadcast_id"] == "b0"
+    assert offline["ended_at"] == seen
+
+
+@pytest.mark.parametrize("seen_offset", [None, 600])
+def test_offline_without_a_known_live_time_has_no_end_time(journal, seen_offset):
+    """Never seen live, or a time after the offline (a clock change): the
+    importer falls back to when the offline was recorded."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    if seen_offset is not None:
+        streamer.stream.live_seen_at = time.time() + seen_offset
+    streamer.set_offline()
+    (offline,) = written(journal, "offline")
+    assert "ended_at" not in offline
 
 
 def test_a_stream_update_with_a_new_title_is_journalled(journal):

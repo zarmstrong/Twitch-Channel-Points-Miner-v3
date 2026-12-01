@@ -866,7 +866,12 @@ class Journal(object):
             ):
                 self._lifecycle[username] = state
 
-    def record_offline(self, streamer, broadcast_id=None):
+    def record_offline(self, streamer, broadcast_id=None, ended_at=None):
+        """Write ``offline``.  ``ended_at`` is when the broadcast was last
+        seen live (``Streamer._last_seen_live_at``), the earliest it can have
+        ended; the record's ``at`` is when the miner noticed, which can be
+        much later.  None when no live refresh is known."""
+
         username = _clean(getattr(streamer, "username", None))
         if not self.running or not username:
             return
@@ -885,10 +890,14 @@ class Journal(object):
                     self._watch[username] = _WatchState(
                         self.monotonic(), None, state.reason, state.streamer, live=False
                     )
+            fields = {}
+            if ended_at is not None:
+                fields["ended_at"] = float(ended_at)
             self.append(
                 "offline",
                 streamer=username,
                 broadcast_id=str(broadcast_id) if broadcast_id else None,
+                **fields,
             )
             self._lifecycle[username] = ("offline",)
 

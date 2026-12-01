@@ -481,6 +481,15 @@ def test_a_request_for_an_ended_broadcast_changes_nothing(journal, clock):
     ] == [("b2", 10.0)]
 
 
+def test_offline_keeps_when_the_broadcast_was_last_seen_live(journal):
+    journal.record_offline(streamer(), ended_at=1234)
+    journal.record_live(streamer())
+    journal.record_offline(streamer())
+    first, second = kinds(journal.folder, "offline")
+    assert first["ended_at"] == 1234.0
+    assert "ended_at" not in second
+
+
 def test_a_request_answered_after_offline_credits_nothing(journal, clock):
     alice = streamer()
     journal.watch_selection({"alice": (alice, "points")})

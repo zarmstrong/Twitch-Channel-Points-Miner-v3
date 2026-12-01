@@ -974,13 +974,23 @@ class JournalImporter(object):
     def _apply_offline(self, connection, record, run, seq, at, streamer):
         if not streamer:
             return
+        # When the broadcast was last seen live: ``at`` is when the miner
+        # noticed it was offline, which can be long after (an outage, a
+        # suspended machine), and would shorten the gap to the next
+        # broadcast that decides whether both are one stream
+        # (store._logical_stream_window).  Older records have none.
+        ended_at = _number(record.get("ended_at"))
+        if ended_at is None or not 0 < ended_at <= at:
+            ended_at = at
         broadcast_id = _text(record.get("broadcast_id"))
         if broadcast_id is None:
-            self._close_streams(connection, at, "offline", "streamer = ?", (streamer,))
+            self._close_streams(
+                connection, ended_at, "offline", "streamer = ?", (streamer,)
+            )
         else:
             self._close_streams(
                 connection,
-                at,
+                ended_at,
                 "offline",
                 "streamer = ? AND broadcast_id = ?",
                 (streamer, broadcast_id),
