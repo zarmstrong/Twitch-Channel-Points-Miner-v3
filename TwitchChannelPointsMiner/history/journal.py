@@ -866,7 +866,14 @@ class Journal(object):
             ):
                 self._lifecycle[username] = state
 
-    def record_offline(self, streamer, broadcast_id=None):
+    def record_offline(self, streamer, broadcast_id=None, ended_at=None):
+        """Write ``offline``.  ``ended_at`` is when the broadcast was last
+        seen live (``Streamer._last_seen_live_at``), the earliest it can have
+        ended; the record's ``at`` is when the miner noticed, which can be
+        much later.  None when no live refresh is known: still written, so
+        History tells it from a record by an older version, which has none
+        (see JournalImporter._apply_offline)."""
+
         username = _clean(getattr(streamer, "username", None))
         if not self.running or not username:
             return
@@ -889,6 +896,7 @@ class Journal(object):
                 "offline",
                 streamer=username,
                 broadcast_id=str(broadcast_id) if broadcast_id else None,
+                ended_at=None if ended_at is None else float(ended_at),
             )
             self._lifecycle[username] = ("offline",)
 
