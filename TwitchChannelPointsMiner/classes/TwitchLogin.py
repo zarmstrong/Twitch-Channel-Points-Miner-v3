@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 OAUTH_VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 ANDROID_LOGIN_ATTEMPTS = 3
+# The account lookup at login is tried this many times when Twitch can't be
+# reached, waiting this many seconds before each retry.
+USER_LOOKUP_ATTEMPTS = 3
+USER_LOOKUP_RETRY_DELAYS = (5, 15)
 # Twitch access tokens are short runs of letters and digits.
 BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9]{20,64}")
 
@@ -44,6 +48,22 @@ BARE_TOKEN_RE = re.compile(r"[A-Za-z0-9]{20,64}")
 def _running_in_container():
     """Docker and Podman; there, nobody sees a prompt unless they attach."""
     return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+class _LookupUnavailable(Exception):
+    """Twitch answered the account lookup with a server error: HTTP 5xx, or
+    GraphQL errors and no user."""
+
+
+def _describe_unavailable(error):
+    """Say why the lookup got no usable answer, without the URL."""
+    if isinstance(error, _LookupUnavailable):
+        return str(error)
+    if isinstance(error, requests.Timeout):
+        return "the request to Twitch timed out"
+    if isinstance(error, requests.ConnectionError):
+        return "couldn't connect to Twitch"
+    return f"the request to Twitch failed ({type(error).__name__})"
 
 
 def _wait_for_queued_logs(timeout=2.0):
@@ -142,6 +162,7 @@ class TwitchLogin(object):
         "cookies",
         "stop_event",
         "user_lookup_unauthorized",
+        "user_lookup_unavailable",
     ]
 
     def __init__(self, client_id, device_id, username, user_agent):
@@ -167,6 +188,9 @@ class TwitchLogin(object):
         self.stop_event = None
         # Whether Twitch rejected the token on the last account lookup.
         self.user_lookup_unauthorized = False
+        # Whether the last account lookup failed because Twitch couldn't be
+        # reached or had a server error, so the token may still be good.
+        self.user_lookup_unavailable = False
 
     def __stop_requested(self, timeout=0):
         """Wait up to timeout seconds; True as soon as a restart is requested."""
@@ -305,6 +329,16 @@ class TwitchLogin(object):
         if supplied and supplied.strip():
             if self.__accept_android_token(parse_android_login(supplied)):
                 return True
+            if self.__android_login_stopped():
+                return False
+            if self.user_lookup_unavailable:
+                # The token may be fine; asking for another one won't help.
+                _android_error(
+                    f"Couldn't check the {ANDROID_LOGIN_ENV_VAR} login: Twitch "
+                    "was unavailable to look up the account. Start the miner "
+                    "again later."
+                )
+                return False
             _android_error(
                 f"{ANDROID_LOGIN_ENV_VAR} does not hold a valid Android login "
                 "for this account"
@@ -334,6 +368,10 @@ class TwitchLogin(object):
                 "don't share it."
             )
         for _ in range(ANDROID_LOGIN_ATTEMPTS):
+            # A restart requested during the last token's account lookup
+            # must not wait on a prompt nobody may answer.
+            if self.__android_login_stopped():
+                return False
             # Log lines go through a background queue, but input() writes its
             # prompt straight away; let the steps above print first.
             _wait_for_queued_logs()
@@ -361,9 +399,16 @@ class TwitchLogin(object):
                 return True
         return False
 
+    def __android_login_stopped(self):
+        if not self.__stop_requested():
+            return False
+        _android_info("Stopping the Android login: the miner is restarting")
+        return True
+
     def __accept_android_token(self, token):
         """Use the token only if Twitch confirms it belongs to the Android
         client and to this account."""
+        self.user_lookup_unavailable = False
         if not token:
             return False
         try:
@@ -445,8 +490,49 @@ class TwitchLogin(object):
         if self.token is None:
             return False
 
-        self.login_check_result = self.__set_user_id()
+        self.login_check_result = self.__look_up_user_id()
         return self.login_check_result
+
+    def __look_up_user_id(self):
+        """Run the account lookup, retrying when Twitch can't be reached or
+        answers with a server error.
+
+        Such a failure that outlasts the retries fails the lookup like any
+        other failed lookup, and sets user_lookup_unavailable. A restart
+        requested while waiting to retry ends the wait and fails the lookup,
+        so the caller can restart."""
+        self.user_lookup_unavailable = False
+        for attempt in range(USER_LOOKUP_ATTEMPTS):
+            try:
+                return self.__set_user_id(raise_unavailable=True)
+            except (requests.RequestException, _LookupUnavailable) as error:
+                # No answer, or a server error, says nothing about the token.
+                self.user_lookup_unauthorized = False
+                reason = _describe_unavailable(error)
+                if attempt + 1 >= USER_LOOKUP_ATTEMPTS:
+                    self.user_lookup_unavailable = True
+                    advice = (
+                        "Check your connection and try again later."
+                        if isinstance(error, requests.RequestException)
+                        else "Try again later."
+                    )
+                    logger.error(
+                        f"Couldn't look up the Twitch account {self.username!r}: "
+                        f"{reason}. {advice}"
+                    )
+                    return False
+                delay = USER_LOOKUP_RETRY_DELAYS[
+                    min(attempt, len(USER_LOOKUP_RETRY_DELAYS) - 1)
+                ]
+                logger.warning(
+                    f"Couldn't look up the Twitch account {self.username!r}: "
+                    f"{reason}. Retrying in {delay} seconds "
+                    f"(attempt {attempt + 2} of {USER_LOOKUP_ATTEMPTS})"
+                )
+                if self.__stop_requested(delay):
+                    logger.info("Stopping the account lookup: the miner is restarting")
+                    return False
+        return False
 
     def save_cookies(self, cookies_file):
         logger.info("Saving cookies to your computer..")
@@ -462,6 +548,19 @@ class TwitchLogin(object):
         for cookie_name, value in cookies_dict.items():
             self.cookies.append({"name": cookie_name, "value": value})
         # print(f"cookies2pickle: {self.cookies}")
+        self._write_cookies(cookies_file)
+
+    def save_user_id(self, cookies_file):
+        """Record the looked-up account id as the saved login's "persistent"
+        cookie, so later starts don't need the lookup."""
+        if self.user_id is None:
+            return
+        for cookie in self.cookies:
+            if cookie["name"] == "persistent":
+                cookie["value"] = str(self.user_id)
+                break
+        else:
+            self.cookies.append({"name": "persistent", "value": str(self.user_id)})
         self._write_cookies(cookies_file)
 
     def _write_cookies(self, cookies_file):
@@ -527,12 +626,19 @@ class TwitchLogin(object):
                 return self.user_id
         return user_id
 
-    def __set_user_id(self):
+    def __set_user_id(self, raise_unavailable=False):
+        """Look the account up. With raise_unavailable, a server error
+        (HTTP 5xx, or GraphQL errors and no user) raises _LookupUnavailable
+        so the caller can retry."""
         json_data = copy.deepcopy(GQLOperations.GetIDFromLogin)
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
 
         self.user_lookup_unauthorized = response.status_code == 401
+        if raise_unavailable and response.status_code >= 500:
+            raise _LookupUnavailable(
+                f"Twitch answered with HTTP {response.status_code}"
+            )
         if response.status_code != 200:
             logger.error(
                 f"Couldn't look up the Twitch account {self.username!r}: "
@@ -568,6 +674,8 @@ class TwitchLogin(object):
         if json_response.get("errors"):
             # A failed lookup also leaves the user null; that says nothing
             # about whether the account exists.
+            if raise_unavailable:
+                raise _LookupUnavailable("Twitch returned an error")
             logger.error(
                 f"Couldn't look up the Twitch account {self.username!r}: "
                 "Twitch returned an error. Try again later."

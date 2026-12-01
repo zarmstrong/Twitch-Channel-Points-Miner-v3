@@ -1219,6 +1219,34 @@ class Journal(object):
                 points_delta=_int_or_none(points_delta),
             )
 
+    def record_watch_streak_confirmed(self, streamer, broadcast_id, achieved_at=None):
+        """A milestone confirmed the broadcast's streak without a points
+        message the miner could credit to it.
+
+        History uses it for the live streamer list's streak badge, so a
+        confirmation Twitch only reported through the milestone still shows.
+        It is not a streak award: daily totals and the streak count stay with
+        the WATCH_STREAK points message (when there was one).
+        """
+
+        username = _clean(getattr(streamer, "username", None))
+        broadcast_id = str(broadcast_id or "").strip()
+        if not self.running or not username or not broadcast_id:
+            return
+        if isinstance(achieved_at, bool) or not isinstance(achieved_at, (int, float)):
+            achieved_at = None
+        elif not math.isfinite(float(achieved_at)):
+            achieved_at = None
+        with lifecycle_lock(username):
+            if not self._eligible(streamer):
+                return
+            self.append(
+                "watch_streak_confirmed",
+                streamer=username,
+                broadcast_id=broadcast_id,
+                upstream_at=float(achieved_at) if achieved_at is not None else None,
+            )
+
     # -- drops -------------------------------------------------------------
     def note_drop_channel(self, streamer, drop_id):
         """Twitch reported progress on ``drop_id`` for this channel (a

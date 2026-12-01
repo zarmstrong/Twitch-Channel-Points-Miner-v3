@@ -315,6 +315,20 @@ def test_position_is_the_end_of_the_current_segment(journal):
     assert size == os.path.getsize(os.path.join(journal.folder, name))
 
 
+def test_a_confirmed_streak_keeps_the_broadcast_and_twitch_time(journal):
+    journal.record_watch_streak_confirmed(
+        streamer(broadcast="b2"), "b2", achieved_at=1_800_000_060.5
+    )
+    (record,) = kinds(journal.folder, "watch_streak_confirmed")
+    assert record["broadcast_id"] == "b2"
+    assert record["upstream_at"] == 1_800_000_060.5
+
+
+def test_a_confirmed_streak_without_a_broadcast_is_not_written(journal):
+    journal.record_watch_streak_confirmed(streamer(), "")
+    assert kinds(journal.folder, "watch_streak_confirmed") == []
+
+
 def test_a_delete_cutoff_covers_what_a_failed_write_left(journal):
     """A write that failed after all but its newline leaves a whole record;
     the cutoff must lie past it, not at its start."""
