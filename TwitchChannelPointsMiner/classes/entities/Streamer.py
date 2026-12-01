@@ -394,8 +394,13 @@ class Streamer(object):
             if went_offline:
                 self.offline_at = time.time()
                 self.is_online = False
+                ended_at, seen_live = self._last_seen_live_at(seen_live_at)
                 bump_streamer_state(self.username)
-                history_journal.JOURNAL.record_offline(self, broadcast_id)
+                # History measures the watch-streak gap from the same time as
+                # the cache below: when the broadcast was last seen live.
+                history_journal.JOURNAL.record_offline(
+                    self, broadcast_id, ended_at=ended_at if seen_live else None
+                )
         if went_offline:
             # Stop the watch timers now rather than at the watcher's next
             # cycle, and keep them stopped until the stream is back online:
@@ -406,7 +411,6 @@ class Streamer(object):
                 stop()
 
             if self.watch_streak_cache is not None:
-                ended_at, seen_live = self._last_seen_live_at(seen_live_at)
                 self.watch_streak_cache.mark_ended(
                     self.username,
                     broadcast_id,

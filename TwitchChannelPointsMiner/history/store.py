@@ -26,7 +26,10 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from TwitchChannelPointsMiner.constants import WATCH_STREAK_STREAM_GAP_SECONDS
+from TwitchChannelPointsMiner.constants import (
+    WATCH_STREAK_CLOCK_SKEW_SECONDS,
+    WATCH_STREAK_STREAM_GAP_SECONDS,
+)
 from TwitchChannelPointsMiner.history import DEFAULT_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
@@ -122,8 +125,12 @@ def _logical_stream_window(live_stream, streams):
     """Return the broadcast ids and start of the current logical stream.
 
     Twitch treats a broadcast that starts less than 30 minutes after the
-    previous one ended as the same stream for watch-streak purposes.  Only an
-    end the miner observed (an ``offline`` record) proves such a gap.
+    previous one ended as the same stream for watch-streak purposes.  Like
+    the watch-streak cache, History allows for the two clocks and counts only
+    a gap under 30 minutes minus twice WATCH_STREAK_CLOCK_SKEW_SECONDS (26
+    minutes), so the badge agrees with whether the miner farms it.  Only an
+    end the miner observed (an ``offline`` record) proves such a gap, and
+    not one without a time it was last seen live (``offline_unverified``).
     """
 
     broadcast_id = str(live_stream.get("broadcast_id") or "").strip()
@@ -140,7 +147,12 @@ def _logical_stream_window(live_stream, streams):
         if previous.get("ended_at") is None or previous.get("end_reason") != "offline":
             break
         gap = current_started_at - float(previous["ended_at"])
-        if gap <= 0 or gap >= WATCH_STREAK_STREAM_GAP_SECONDS:
+        # The watch-streak cache's limit (WatchStreakCache.
+        # claimed_at_for_logical_stream), so the badge agrees with whether
+        # the miner farms the streak again.
+        if gap <= 0 or gap >= (
+            WATCH_STREAK_STREAM_GAP_SECONDS - 2 * WATCH_STREAK_CLOCK_SKEW_SECONDS
+        ):
             break
         broadcast_ids.add(previous_id)
         current_started_at = previous_started_at
@@ -837,7 +849,11 @@ class HistoryStore(object):
                 ),
                 (
                     "streams",
-                    "DELETE FROM streams WHERE ended_at IS NOT NULL AND ended_at < ?",
+                    # Kept until it was noticed offline too (last_seen_at, see
+                    # JournalImporter._apply_offline): points earned until
+                    # then still get its game.
+                    "DELETE FROM streams WHERE ended_at IS NOT NULL "
+                    "AND MAX(ended_at, last_seen_at) < ?",
                 ),
                 (
                     "runs",
