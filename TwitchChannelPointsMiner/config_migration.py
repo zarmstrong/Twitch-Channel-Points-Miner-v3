@@ -1126,13 +1126,27 @@ def late_imports_backup(path):
 
 def _late_imports_backup_text(path):
     backup = late_imports_backup(path)
-    # Not a FIFO or device either: opening one can block.
-    if backup.is_symlink() or not backup.is_file():
-        return None
     try:
+        # Not a FIFO or device either: opening one can block.
+        if backup.is_symlink() or not backup.is_file():
+            return None
         return backup.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _kept_as(text, replaceable):
+    """Whether text, a backup's, is kept as replaceable: the same, or the
+    same once its miner password is removed (a config can name it twice, and
+    each removal takes one)."""
+    if replaceable is None:
+        return False
+    if text == replaceable:
+        return True
+    try:
+        return _without_miner_password(text) == replaceable
+    except (SyntaxError, ValueError):
+        return False
 
 
 def reads_text(path, text):
@@ -1185,6 +1199,9 @@ def _replace_text(path, text):
         os.replace(temporary, path)
     except BaseException:
         if temporary is not None:
+            # copystat may have made it read-only, which Windows won't delete.
+            with contextlib.suppress(OSError):
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
         raise
@@ -1218,8 +1235,8 @@ def write_config(
 
     With a backup path, current_source (without the miner password) is kept
     there first. An existing backup is reused when it already holds that
-    text, and replaced when it holds exactly replaceable, a text kept
-    elsewhere; any other one is refused rather than overwritten. With
+    text, and replaced when it holds replaceable, a text kept elsewhere
+    (see _kept_as); any other one is refused rather than overwritten. With
     expected, the file is replaced only while it still reads exactly that,
     checked right before the replacement; otherwise ConfigChangedError is
     raised.
@@ -1246,8 +1263,8 @@ def write_config(
                     f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
                 ) from error
             if backup_source != sanitized_source:
-                if backup_source != current_source and (
-                    replaceable is None or backup_source != replaceable
+                if backup_source != current_source and not _kept_as(
+                    backup_source, replaceable
                 ):
                     raise ConfigMigrationError(
                         f"Refusing to overwrite existing {backup}: its contents "

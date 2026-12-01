@@ -972,6 +972,78 @@ def test_backups_that_arent_regular_files_arent_opened(tmp_path, monkeypatch):
     assert not blocked and result == [None]
 
 
+def test_a_stale_backup_of_a_config_naming_its_password_twice_is_replaced(
+    tmp_path, monkeypatch, caplog
+):
+    # Each password removal takes one entry, so the versioned backup keeps the
+    # second one while the late-imports backup, removed once more, doesn't.
+    twice = _WITH_PASSWORD.replace(
+        '"password": "secret"', '"password": "secret", "password": "again"'
+    )
+    config = _config(tmp_path, twice)
+    _fill_disk_on_backup_update(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+    monkeypatch.undo()
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert "again" in upgrade_backup.read_text(encoding="utf-8")
+
+    # The next start removes the second password, and the next upgrade runs.
+    _load_config(config)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+    assert config_migration.migrate_config(config) is True
+
+    assert "password" not in config.read_text(encoding="utf-8")
+    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
+
+
+def test_an_unreadable_late_imports_backup_doesnt_stop_a_migration(
+    tmp_path, monkeypatch
+):
+    # Python before 3.14 raises from is_file() and is_symlink() on EACCES.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    kept = _backup(tmp_path)
+    is_symlink = config_migration.Path.is_symlink
+
+    def denied(self):
+        if self == kept:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return is_symlink(self)
+
+    monkeypatch.setattr(config_migration.Path, "is_symlink", denied)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+
+def test_a_failed_backup_update_leaves_no_read_only_temporary_file(
+    tmp_path, monkeypatch
+):
+    # Windows won't delete a read-only file, and copystat copies the backup's
+    # read-only flag onto the temporary file.
+    backup = tmp_path / "config.py.v1.bak"
+    backup.write_text("old\n", encoding="utf-8")
+    backup.chmod(0o444)
+    unlink = config_migration.Path.unlink
+
+    def windows_unlink(self, *args, **kwargs):
+        if self.exists() and not self.stat().st_mode & 0o200:
+            raise PermissionError(errno.EACCES, "Access is denied")
+        return unlink(self, *args, **kwargs)
+
+    def replace_denied(source, target):
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    monkeypatch.setattr(config_migration.Path, "unlink", windows_unlink)
+    monkeypatch.setattr(config_migration.os, "replace", replace_denied)
+
+    with pytest.raises(PermissionError):
+        config_migration._replace_text(backup, "new\n")
+
+    assert [path.name for path in tmp_path.iterdir()] == [backup.name]
+    assert backup.read_text(encoding="utf-8") == "old\n"
+
+
 def test_write_config_removes_a_backup_it_couldnt_finish(tmp_path, monkeypatch):
     # A partly written backup would make every later attempt refuse it.
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
