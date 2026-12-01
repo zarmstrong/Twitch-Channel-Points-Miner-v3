@@ -61,10 +61,14 @@ miner_module = importlib.import_module(
 # that run the thread inline replace (see claims_run_inline).
 REAL_CLAIM_RETRY_WAIT = Twitch._Twitch__wait_for_reward_claim_retry
 
-# The real clock: the Twitch-level tests convert through the channel listing,
-# which reads it. Windows and waits below are hours away, so a test taking a
-# few seconds changes nothing.
-NOW = utc_now().replace(microsecond=0)
+# The real clock when the running test started (see clock_at_test_start):
+# the Twitch-level tests convert through the channel listing, which reads
+# it. Windows and waits below are minutes to hours away from NOW, so a test
+# taking a few seconds changes nothing, however long after this module was
+# imported it runs. None outside a test, so that a value worked out from it
+# at import, such as a parametrize argument, fails at collection instead of
+# going stale.
+NOW = None
 START_AT = "2020-01-01T00:00:00Z"
 END_AT = "2099-01-01T00:00:00Z"
 CATEGORY = {"id": "777", "displayName": "Example Game", "__typename": "Game"}
@@ -96,6 +100,11 @@ class HeldThread(InlineThread):
 
     def is_alive(self):
         return True
+
+
+@pytest.fixture(autouse=True)
+def clock_at_test_start(monkeypatch):
+    monkeypatch.setitem(globals(), "NOW", utc_now().replace(microsecond=0))
 
 
 @pytest.fixture(autouse=True)
@@ -316,25 +325,26 @@ def test_only_claimable_drops_get_a_claim_id():
 
 
 @pytest.mark.parametrize(
-    "group_self,starts",
+    "group_self,starts_in",
     [
         # Twitch names the next window.
         (
-            progress(grants=1, next_at=stamp(NOW + timedelta(hours=5))),
-            NOW + timedelta(hours=5),
+            lambda: progress(grants=1, next_at=stamp(NOW + timedelta(hours=5))),
+            timedelta(hours=5),
         ),
         # This window's minutes are in; nothing counts until it ends.
         (
-            progress(minutes=60, grants=1, window=open_window()),
-            NOW + timedelta(hours=23),
+            lambda: progress(minutes=60, grants=1, window=open_window()),
+            timedelta(hours=23),
         ),
     ],
+    ids=["next window named", "window minutes in"],
 )
-def test_earned_repeat_waits_for_the_next_window(group_self, starts):
-    [drop] = convert(watch_group(group_self))["timeBasedDrops"]
+def test_earned_repeat_waits_for_the_next_window(group_self, starts_in):
+    [drop] = convert(watch_group(group_self()))["timeBasedDrops"]
 
     assert drop["id"] == "group-watch#1"
-    assert drop["startAt"] == stamp(starts)
+    assert drop["startAt"] == stamp(NOW + starts_in)
     assert drop["self"]["currentMinutesWatched"] == 0
     assert drop["self"]["isClaimed"] is False
     assert Drop(drop).dt_match is False
@@ -1368,18 +1378,19 @@ def test_group_that_unlocks_after_the_others_finish_is_read_for_within_the_hour(
     "groups",
     [
         # Nothing left out: Twitch reports on every group.
-        [watch_group(progress(status="CLAIMED", grants=6))],
+        lambda: [watch_group(progress(status="CLAIMED", grants=6))],
         # A repeat still to watch: its listings are read while it is.
-        [
+        lambda: [
             watch_group(progress(minutes=10, window=open_window())),
             final_group(),
         ],
     ],
+    ids=["every group reported", "repeat still to watch"],
 )
 def test_campaign_without_a_locked_group_to_wait_for_is_not_read_for(
     monkeypatch, groups
 ):
-    twitch, _ = locked_group_twitch(monkeypatch, *groups)
+    twitch, _ = locked_group_twitch(monkeypatch, *groups())
 
     assert not [
         moment
@@ -2642,10 +2653,28 @@ def test_main_loop_wait_reports_a_requested_restart(monkeypatch):
     assert miner._TwitchChannelPointsMiner__wait_for_next_pass() is True
 
 
+def stop_the_clocks_at_now(monkeypatch):
+    """Hold both clocks the quest code reads (utc_now and time.time) at NOW,
+    for a test whose windows are only minutes away from it: however slowly
+    the test runs, none of them opens or closes in real time."""
+    for module in (
+        twitch_module,
+        campaign_module,
+        drop_module,
+        importlib.import_module(
+            "TwitchChannelPointsMiner.classes.entities.RewardCampaign"
+        ),
+    ):
+        monkeypatch.setattr(module, "utc_now", lambda: NOW)
+    now_epoch = NOW.replace(tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now_epoch)
+
+
 def test_record_that_predates_an_opened_window_is_read_again(monkeypatch):
     # Listed and claimed minutes before the next window: when the refresh
     # scheduled for that window comes, the record is recent, and still shows
     # the claimed repeat with its minutes in.
+    stop_the_clocks_at_now(monkeypatch)
     twitch, _, listing_calls = evaluation_twitch(
         watch_group(progress(minutes=5, grants=1, window=open_window()))
     )
@@ -2766,6 +2795,7 @@ def test_repeat_whose_wait_ended_is_looked_for_again_when_nobody_is_live(
 ):
     # Earned for this window and waiting for the next: the wait is the
     # drop's own start. When it comes, no channel is live in the category.
+    stop_the_clocks_at_now(monkeypatch)
     twitch, _, listing_calls = evaluation_twitch(watch_group(progress(grants=1)))
     twitch._Twitch__remember_watch_reward_campaign(
         convert(
@@ -2782,7 +2812,7 @@ def test_repeat_whose_wait_ended_is_looked_for_again_when_nobody_is_live(
     evaluate(monkeypatch, twitch, [listing()], channels=())
 
     [retry_at] = twitch.watch_reward_pending_starts
-    assert (retry_at - utc_now()).total_seconds() == pytest.approx(
+    assert (retry_at - NOW).total_seconds() == pytest.approx(
         WATCH_REWARD_PROGRESS_REFRESH_SECONDS, abs=5
     )
     assert listing_calls == []
@@ -2799,21 +2829,9 @@ def record_whose_window_just_closed(twitch, monkeypatch):
     """Store a repeat one minute short with two minutes of its window left,
     then let the window close: the record is three minutes old.
 
-    Both clocks the code reads (utc_now and time.time) stay at NOW. NOW is
-    when this file was imported, and on a slow run more than two minutes can
-    pass before this test starts, which would close the window in real time
-    before the record is stored."""
-    for module in (
-        twitch_module,
-        campaign_module,
-        drop_module,
-        importlib.import_module(
-            "TwitchChannelPointsMiner.classes.entities.RewardCampaign"
-        ),
-    ):
-        monkeypatch.setattr(module, "utc_now", lambda: NOW)
-    now_epoch = NOW.replace(tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr(time, "time", lambda: now_epoch)
+    The clocks stay at NOW (see stop_the_clocks_at_now), so the window
+    cannot close in real time before the record is stored."""
+    stop_the_clocks_at_now(monkeypatch)
     twitch._Twitch__remember_watch_reward_campaign(
         convert(watch_group(progress(minutes=59, window=window_ending_in(2))))
     )
@@ -5359,14 +5377,20 @@ def test_copy_from_before_a_window_started_over_stays_out_until_a_full_sync():
     [
         # A single reward, and the last repeat of one: no later repeat
         # follows whose record would show this one earned.
-        (1, progress(minutes=50), progress("CLAIMED", 60, grants=1), "group-watch"),
+        (
+            1,
+            lambda: progress(minutes=50),
+            lambda: progress("CLAIMED", 60, grants=1),
+            "group-watch",
+        ),
         (
             6,
-            progress(minutes=50, grants=5, window=open_window()),
-            progress("CLAIMED", 60, grants=6, window=open_window()),
+            lambda: progress(minutes=50, grants=5, window=open_window()),
+            lambda: progress("CLAIMED", 60, grants=6, window=open_window()),
             "group-watch#5",
         ),
     ],
+    ids=["single reward", "last repeat"],
 )
 def test_row_of_the_last_reward_twitch_counted_is_finished_without_a_sync(
     monkeypatch, tmp_path, times, before, earned, drop_id
@@ -5375,13 +5399,13 @@ def test_row_of_the_last_reward_twitch_counted_is_finished_without_a_sync(
     # campaign that has ended by the time it runs.
     twitch = report_twitch(monkeypatch, tmp_path)
     twitch._Twitch__remember_watch_reward_campaign(
-        convert(watch_group(before, times=times))
+        convert(watch_group(before(), times=times))
     )
     save_synced_rows(twitch)
     assert report_rows(twitch, tmp_path)[drop_id]["status"] == "in_progress"
 
     twitch._Twitch__remember_watch_reward_campaign(
-        convert(watch_group(earned, times=times))
+        convert(watch_group(earned(), times=times))
     )
 
     row = report_rows(twitch, tmp_path)[drop_id]
@@ -6473,8 +6497,17 @@ def list_on_a_channel(twitch, campaign_id="quest-1"):
     )
 
 
-OPENS_AT = NOW + timedelta(hours=1)
-OPENED = OPENS_AT + timedelta(minutes=1)
+# When the repeat's next window opens, and a minute after: set for each
+# test from NOW by window_opens_at, and None outside a test as NOW is.
+OPENS_AT = None
+OPENED = None
+
+
+@pytest.fixture(autouse=True)
+def window_opens_at(clock_at_test_start, monkeypatch):
+    opens_at = NOW + timedelta(hours=1)
+    monkeypatch.setitem(globals(), "OPENS_AT", opens_at)
+    monkeypatch.setitem(globals(), "OPENED", opens_at + timedelta(minutes=1))
 
 
 def waiting_repeat_twitch(monkeypatch, listed=True):
