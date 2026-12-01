@@ -159,6 +159,51 @@ def _metadata_broadcast_id(raw):
     return str(value) if value not in (None, "") else None
 
 
+def watch_streak_confirmed_key(streamer, broadcast_id):
+    """The dedupe key of a broadcast's ``watch_streak_confirmed`` event: one
+    row per broadcast, however often the miner confirms it."""
+
+    return f"wsc:{streamer}:{broadcast_id}"
+
+
+def _merge_watch_streak_confirmations(connection):
+    """Fold the ``watch_streak_confirmed`` rows that earlier builds stored per
+    confirmation (keyed by journal position) into one row per broadcast,
+    keeping the newest time, as the importer now stores them."""
+
+    merged = {}
+    for row in connection.execute("""
+            SELECT id, streamer, ts, metadata FROM events
+            WHERE type = 'watch_streak_confirmed' AND dedupe_key NOT LIKE 'wsc:%'
+            """).fetchall():
+        broadcast_id = _metadata_broadcast_id(row["metadata"])
+        if broadcast_id is None:
+            continue
+        key = watch_streak_confirmed_key(row["streamer"], broadcast_id)
+        ids, ts = merged.get(key, ([], None))
+        ids.append(row["id"])
+        merged[key] = (ids, row["ts"] if ts is None else max(ts, row["ts"]))
+    for key, (ids, ts) in merged.items():
+        keep = ids[0]
+        connection.executemany(
+            "DELETE FROM events WHERE id = ?", [(other,) for other in ids[1:]]
+        )
+        existing = connection.execute(
+            "SELECT id, ts FROM events WHERE dedupe_key = ?", (key,)
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                "UPDATE events SET ts = ?, dedupe_key = ? WHERE id = ?",
+                (ts, key, keep),
+            )
+        else:
+            connection.execute("DELETE FROM events WHERE id = ?", (keep,))
+            connection.execute(
+                "UPDATE events SET ts = MAX(ts, ?) WHERE id = ?",
+                (ts, existing["id"]),
+            )
+
+
 _SCHEMA = (
     """
     CREATE TABLE streams (
@@ -456,6 +501,12 @@ _OVERLAPS_WINDOW = (
 )
 
 
+# Milestone confirmations only feed the live streak badge.  The WATCH_STREAK
+# points event already says the streak happened, so event lists that read
+# every type leave them out rather than list the streak twice.
+_LISTED_EVENT_TYPES = "type <> 'watch_streak_confirmed'"
+
+
 def _window_end(now):
     """End of today: rows dated later (the clock went back) are left out,
     as the daily chart leaves out their days."""
@@ -678,6 +729,7 @@ class HistoryStore(object):
                 _no_checkpoint_on_close(connection)
                 raise HistorySchemaTooNewError(self.path, version)
             if version == HISTORY_SCHEMA_VERSION:
+                _merge_watch_streak_confirmations(connection)
                 return
             if version == 4:
                 # The journal segments History imported are gone, so a
@@ -1257,8 +1309,9 @@ class HistoryStore(object):
                 (streamer, end, cutoff, cutoff),
             ).fetchall()
             event_rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM events WHERE streamer = ? AND ts >= ? AND ts < ?
+                  AND {_LISTED_EVENT_TYPES}
                 ORDER BY ts DESC LIMIT 100
                 """,
                 (streamer, cutoff, end),
@@ -1506,10 +1559,7 @@ class HistoryStore(object):
         )
         params = (cutoff, _window_end(now), streamer, streamer, event_type, event_type)
         if event_type is None:
-            # Milestone confirmations only feed the live streak badge. The
-            # WATCH_STREAK points event already says the streak happened, so
-            # showing both would duplicate the entry in Recent events.
-            where += " AND type <> 'watch_streak_confirmed'"
+            where += f" AND {_LISTED_EVENT_TYPES}"
         with self._read_connection() as connection:
             total = connection.execute(
                 f"SELECT COUNT(*) FROM events WHERE {where}", params
