@@ -793,7 +793,11 @@ class HistoryStore(object):
                 ),
                 (
                     "streams",
-                    "DELETE FROM streams WHERE ended_at IS NOT NULL AND ended_at < ?",
+                    # Kept until it was noticed offline too (last_seen_at, see
+                    # JournalImporter._apply_offline): points earned until
+                    # then still get its game.
+                    "DELETE FROM streams WHERE ended_at IS NOT NULL "
+                    "AND MAX(ended_at, last_seen_at) < ?",
                 ),
                 (
                     "runs",

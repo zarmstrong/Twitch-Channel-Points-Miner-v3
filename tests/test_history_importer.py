@@ -244,17 +244,36 @@ def test_an_offline_without_a_usable_end_time_ends_when_recorded(
     assert stream["ended_at"] == T0 + 3300
 
 
-def test_an_end_time_before_the_stream_started_ends_it_at_its_start(
-    writer, importer, store
-):
+def test_an_end_time_before_the_stream_started_is_kept(writer, importer, store):
+    """History starts a stream when it recorded it live, which can be after
+    the refresh that last saw it live (a delayed response): moving the end
+    to the start would shorten the gap to the next broadcast."""
+
     writer.add("run_start")
     writer.add("live", at=T0, streamer="alice", broadcast_id="b1")
     writer.add(
-        "offline", at=T0 + 60, streamer="alice", broadcast_id="b1", ended_at=T0 - 30
+        "watch_streak_confirmed",
+        at=T0 + 30,
+        streamer="alice",
+        broadcast_id="b1",
+        upstream_at=T0 + 30,
     )
+    writer.add(
+        "offline", at=T0 + 60, streamer="alice", broadcast_id="b1", ended_at=T0 - 3600
+    )
+    writer.add("live", at=T0 + 1500, streamer="alice", broadcast_id="b2")
     importer.poll()
-    (stream,) = rows(store, "SELECT * FROM streams")
-    assert stream["ended_at"] == T0
+    first, _second = rows(store, "SELECT * FROM streams ORDER BY id")
+    assert first["ended_at"] == T0 - 3600
+    store.active_run = 1
+    (item,) = store.streamers(now=T0 + 1600)
+    assert item["live_streak_at"] is None
+    (listed,) = [
+        stream
+        for stream in store.streamer_detail("alice", now=T0 + 1600)["streams"]
+        if stream["broadcast_id"] == "b1"
+    ]
+    assert listed["duration_seconds"] == 0
 
 
 def test_a_new_broadcast_closes_the_previous_one(writer, importer, store):

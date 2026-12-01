@@ -986,7 +986,10 @@ class JournalImporter(object):
         # (store._logical_stream_window).  Older records have no end time.
         # ``at`` is kept as the stream's ``last_seen_at``, the latest it can
         # have ended, which decides whether points earned meanwhile were
-        # earned while it was live (_stream_game).
+        # earned while it was live (_stream_game).  The end is kept even
+        # when it is before the stream's start, which is when the miner
+        # recorded it live, possibly after a delayed refresh (lengths count
+        # such a stream as 0): moving it later would shorten that gap.
         ended_at = _number(record.get("ended_at"))
         if ended_at is None or not 0 < ended_at <= at:
             ended_at = at
@@ -1003,7 +1006,7 @@ class JournalImporter(object):
             # start (``replaced``): this is when it really ended.
             connection.execute(
                 """
-                UPDATE streams SET ended_at = MAX(started_at, ?),
+                UPDATE streams SET ended_at = ?,
                     end_reason = 'offline',
                     last_seen_at = MAX(last_seen_at, ?)
                 WHERE end_reason = 'replaced' AND ended_at > ?
@@ -1013,7 +1016,7 @@ class JournalImporter(object):
             )
         connection.execute(
             f"""
-            UPDATE streams SET ended_at = MAX(started_at, ?),
+            UPDATE streams SET ended_at = ?,
                 end_reason = 'offline',
                 last_seen_at = MAX(last_seen_at, ?)
             WHERE ended_at IS NULL AND {where}

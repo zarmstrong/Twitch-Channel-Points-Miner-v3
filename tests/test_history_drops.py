@@ -599,6 +599,35 @@ def test_points_earned_before_the_offline_was_noticed_keep_their_game(
     assert game_totals(store) == {("Game A", "alice"): (0, 7)}
 
 
+def test_retention_keeps_a_stream_until_it_was_noticed_offline(folder, importer, store):
+    """Last seen live a day before the miner noticed: points earned just
+    before then, arriving after retention ran, still get the game."""
+
+    folder.add("live", at=T0, streamer="alice", broadcast_id="b1", game="Game A")
+    folder.add(
+        "offline",
+        at=T0 + 26 * 3600,
+        streamer="alice",
+        broadcast_id="b1",
+        ended_at=T0 + 60,
+    )
+    importer.poll()
+    store.apply_retention(now=T0 + 26 * 3600 + 10, retention_days=1)
+    assert len(rows(store, "SELECT * FROM streams")) == 1
+    folder.add(
+        "points",
+        at=T0 + 26 * 3600 + 20,
+        streamer="alice",
+        broadcast_id="b1",
+        delta=7,
+        upstream_at=T0 + 26 * 3600 - 60,
+    )
+    importer.poll()
+    assert game_totals(store) == {("Game A", "alice"): (0, 7)}
+    store.apply_retention(now=T0 + 52 * 3600, retention_days=1)
+    assert rows(store, "SELECT * FROM streams") == []
+
+
 def test_a_stream_back_live_is_offline_from_when_the_offline_was_noticed(
     folder, importer, store
 ):
