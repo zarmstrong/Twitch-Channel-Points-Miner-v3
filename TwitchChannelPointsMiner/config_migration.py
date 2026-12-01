@@ -1188,16 +1188,21 @@ def update_current_version_backup(path, old_text, new_text):
     if backup.is_symlink() or not backup.is_file() or not reads_text(backup, old_text):
         return None
     try:
-        _replace_text(backup, _without_miner_password(new_text, path.name))
+        _replace_text(
+            backup, _without_miner_password(new_text, path.name), expected=old_text
+        )
+    except ConfigChangedError:
+        return None
     except OSError:
         return backup
     return None
 
 
-def _replace_text(path, text):
-    """Replace the file at path with text, written as a text-mode file would
-    be, keeping its mode. Either it holds text afterwards, or, when this
-    raises, it's left as it was."""
+def _replace_text(path, text, expected):
+    """Replace the file at path, which holds expected, with text, written as
+    a text-mode file would be, keeping its mode. Either it holds text
+    afterwards, or, when this raises, it's left as it was: ConfigChangedError
+    when it no longer held expected right before the replacement."""
     temporary = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(
@@ -1207,6 +1212,8 @@ def _replace_text(path, text):
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(text.replace("\n", os.linesep).encode("utf-8"))
         shutil.copystat(path, temporary)
+        if not reads_text(path, expected):
+            raise ConfigChangedError(f"{path} changed while it was being replaced")
         os.replace(temporary, path)
     except BaseException:
         if temporary is not None:
@@ -1284,21 +1291,24 @@ def write_config(
                 # It holds current_source with the password, or a text kept
                 # elsewhere. Replaced in one step, and kept even if writing
                 # config.py fails below: it then matches config.py.
-                _replace_text(backup, sanitized_source)
+                _replace_text(backup, sanitized_source, expected=backup_source)
             reuse_backup = True
 
     backup_created = False
     if backup is not None and not reuse_backup:
         sanitized_source = _without_miner_password(current_source, path.name)
         try:
-            backup.write_text(sanitized_source, encoding="utf-8")
+            # Created here, never over a file another writer just made.
+            with backup.open("x", encoding="utf-8") as handle:
+                backup_created = True
+                handle.write(sanitized_source)
             shutil.copystat(path, backup)
         except BaseException:
             # A partly written backup would be refused by the next attempt.
-            with contextlib.suppress(OSError):
-                backup.unlink(missing_ok=True)
+            if backup_created:
+                with contextlib.suppress(OSError):
+                    backup.unlink(missing_ok=True)
             raise
-        backup_created = True
     mode = stat.S_IMODE(path.stat().st_mode)
     # Written as a text-mode file would: with the platform's line endings.
     data = new_source.replace("\n", os.linesep).encode("utf-8")

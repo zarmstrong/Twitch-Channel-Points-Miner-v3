@@ -1066,10 +1066,58 @@ def test_a_failed_backup_update_leaves_no_read_only_temporary_file(
     monkeypatch.setattr(config_migration.os, "replace", replace_denied)
 
     with pytest.raises(PermissionError):
-        config_migration._replace_text(backup, "new\n")
+        config_migration._replace_text(backup, "new\n", expected="old\n")
 
     assert [path.name for path in tmp_path.iterdir()] == [backup.name]
     assert backup.read_text(encoding="utf-8") == "old\n"
+
+
+def test_the_schema_upgrade_keeps_a_stale_backup_saved_while_it_replaces_it(
+    tmp_path, monkeypatch, caplog
+):
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    copystat = config_migration.shutil.copystat
+
+    def save_during_replacement(source, target):
+        copystat(source, target)
+        if str(target).endswith(".updating"):
+            upgrade_backup.write_text("# saved meanwhile\n", encoding="utf-8")
+
+    monkeypatch.setattr(config_migration.shutil, "copystat", save_during_replacement)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    with pytest.raises(config_migration.ConfigChangedError):
+        config_migration.migrate_config(config)
+
+    assert upgrade_backup.read_text(encoding="utf-8") == "# saved meanwhile\n"
+    assert config.read_text(encoding="utf-8") == repaired
+    assert list(tmp_path.glob(".config.py*")) == []
+
+
+def test_write_config_leaves_a_backup_another_writer_made_meanwhile(
+    tmp_path, monkeypatch
+):
+    # The backup appears after write_config saw no file there.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    backup = tmp_path / "config.py.v1.bak"
+    backup.write_text("# someone else's\n", encoding="utf-8")
+    exists = config_migration.Path.exists
+
+    def not_yet(self, *args, **kwargs):
+        return False if self == backup else exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(config_migration.Path, "exists", not_yet)
+
+    with pytest.raises(FileExistsError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", backup
+        )
+
+    monkeypatch.undo()
+    assert backup.read_text(encoding="utf-8") == "# someone else's\n"
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
 
 
 def test_write_config_removes_a_backup_it_couldnt_finish(tmp_path, monkeypatch):
