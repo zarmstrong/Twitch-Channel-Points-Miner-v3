@@ -19,6 +19,7 @@ from TwitchChannelPointsMiner.classes.Twitch import (
     Twitch,
 )
 from TwitchChannelPointsMiner.constants import WATCH_STREAK_STREAM_GAP_SECONDS
+from TwitchChannelPointsMiner.history import journal as history_journal
 
 # The real check, kept before tests replace it.
 RECONCILE = Twitch.reconcile_watch_streak
@@ -194,6 +195,66 @@ def test_short_restart_after_a_claim_does_not_rearm_the_streamer(tmp_path, monke
 
     assert streamer.stream.watch_streak_missing is False
     assert cache.get("channel", "broadcast-2").claimed is False
+
+
+def test_a_restart_restores_the_claimed_broadcast_badge(tmp_path, monkeypatch):
+    start = 2_000_000_000.0
+    cache = WatchStreakCache.load(tmp_path / "watch-streak.json", "viewer")
+    cache.ensure("channel", "broadcast-1", started_at=start)
+    cache.mark_claimed("channel", "broadcast-1", claimed_at=start + 60)
+    streamer = make_streamer("channel")
+    streamer.watch_streak_cache = cache
+    streamer.stream.broadcast_id = "broadcast-1"
+    calls = []
+    monkeypatch.setattr(
+        history_journal,
+        "JOURNAL",
+        SimpleNamespace(
+            record_live=lambda streamer: None,
+            record_watch_streak_confirmed=(
+                lambda streamer, broadcast_id, achieved_at=None: calls.append(
+                    (streamer.username, broadcast_id, achieved_at)
+                )
+            ),
+        ),
+    )
+
+    streamer.set_online()
+
+    assert streamer.stream.watch_streak_missing is False
+    assert calls == [("channel", "broadcast-1", start + 60)]
+
+
+def test_a_restart_restores_an_inherited_claim_badge(tmp_path, monkeypatch):
+    start = 2_000_000_000.0
+    clock = [start + 1200]
+    _pin_clock(monkeypatch, clock)
+    cache = WatchStreakCache.load(tmp_path / "watch-streak.json", "viewer")
+    cache.ensure("channel", "broadcast-1", started_at=start)
+    cache.mark_claimed("channel", "broadcast-1", claimed_at=start + 60)
+    cache.mark_ended("channel", "broadcast-1", ended_at=start + 1000)
+    cache.ensure("channel", "broadcast-2", started_at=start + 1100)
+    streamer = make_streamer("channel")
+    streamer.watch_streak_cache = cache
+    streamer.stream.broadcast_id = "broadcast-2"
+    calls = []
+    monkeypatch.setattr(
+        history_journal,
+        "JOURNAL",
+        SimpleNamespace(
+            record_live=lambda streamer: None,
+            record_watch_streak_confirmed=(
+                lambda streamer, broadcast_id, achieved_at=None: calls.append(
+                    (streamer.username, broadcast_id, achieved_at)
+                )
+            ),
+        ),
+    )
+
+    streamer.set_online()
+
+    assert streamer.stream.watch_streak_missing is False
+    assert calls == [("channel", "broadcast-2", start + 60)]
 
 
 def test_award_before_online_transition_waits_for_the_milestone_check(
@@ -434,6 +495,41 @@ def test_streak_awarded_before_miner_connected_is_treated_as_claimed(tmp_path):
 
     assert reconciled is True
     assert streamer.stream.watch_streak_missing is False
+    assert cache.get("channel", "broadcast-1").claimed is True
+
+
+def test_a_milestone_confirmation_is_recorded_for_history(tmp_path, monkeypatch):
+    streamer, cache = make_streak_streamer(tmp_path)
+    live_stream = SimpleNamespace(
+        id="broadcast-1",
+        created_at=datetime(2026, 10, 26, 17, 45, 7),
+    )
+    milestone = SimpleNamespace(
+        achievement_timestamp=datetime(2026, 10, 26, 17, 50, 0),
+        expires_at=datetime(2099, 1, 1, 0, 0, 0),
+    )
+    twitch = twitch_with_streak_responses(live_stream, milestone)
+    calls = []
+    monkeypatch.setattr(
+        history_journal,
+        "JOURNAL",
+        SimpleNamespace(
+            record_watch_streak_confirmed=(
+                lambda streamer, broadcast_id, achieved_at=None: calls.append(
+                    (streamer, broadcast_id, achieved_at)
+                )
+            )
+        ),
+    )
+
+    assert twitch.reconcile_watch_streak(streamer) is True
+    assert calls == [
+        (
+            streamer,
+            "broadcast-1",
+            datetime(2026, 10, 26, 17, 50, 0, tzinfo=timezone.utc).timestamp(),
+        )
+    ]
     assert cache.get("channel", "broadcast-1").claimed is True
 
 
@@ -835,6 +931,34 @@ def test_late_noticed_continuation_uses_twitch_start_time(tmp_path):
     assert streamer.stream.watch_streak_missing is False
     assert cache.get("channel", "broadcast-2").started_at == created_at
     assert cache.claimed_at_for_logical_stream("channel", "broadcast-2") == start + 60
+
+
+def test_a_claimed_stream_continuation_is_recorded_for_history(tmp_path, monkeypatch):
+    start = 2_000_000_000.0
+    streamer, cache = make_streak_streamer(tmp_path, broadcast_id="broadcast-2")
+    cache.ensure("channel", "broadcast-1", started_at=start)
+    cache.mark_claimed("channel", "broadcast-1", claimed_at=start + 60)
+    cache.mark_ended("channel", "broadcast-1", ended_at=start + 1000)
+    cache.ensure("channel", "broadcast-2", started_at=start + 1000 + 3600)
+    live_stream = SimpleNamespace(
+        id="broadcast-2", created_at=_utc_datetime(start + 1000 + 120)
+    )
+    twitch = twitch_with_streak_responses(live_stream, None)
+    calls = []
+    monkeypatch.setattr(
+        history_journal,
+        "JOURNAL",
+        SimpleNamespace(
+            record_watch_streak_confirmed=(
+                lambda streamer, broadcast_id, achieved_at=None: calls.append(
+                    (streamer, broadcast_id, achieved_at)
+                )
+            )
+        ),
+    )
+
+    assert twitch.reconcile_watch_streak(streamer) is True
+    assert calls == [(streamer, "broadcast-2", start + 60)]
 
 
 def test_twitch_start_time_does_not_invent_a_continuation(tmp_path):

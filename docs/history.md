@@ -325,7 +325,11 @@ when the delete finishes.
 The streamer list shows the last streak award and, for a live streamer,
 whether the current stream's streak was awarded. A broadcast that starts less
 than 30 minutes after the previous one went offline is treated as the same
-stream, matching Twitch's watch-streak rules.
+stream, matching Twitch's watch-streak rules. A streak Twitch confirmed through
+its milestone without a points message, or credited to an earlier broadcast,
+still counts as claimed for the current stream. After a restart, a claim the
+watch-streak cache already knows is recorded again, so a badge missed by an
+earlier process still appears while the stream is live.
 
 ## Limitations
 

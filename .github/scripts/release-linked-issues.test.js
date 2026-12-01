@@ -38,14 +38,14 @@ test('issue selection is open-only and deduplicated', () => {
 const BOT = { login: 'github-actions[bot]', type: 'Bot' };
 // Releases 1 and 2; the current cycle starts when 2 was tagged.
 const RELEASES = [
-  { tag_name: '2', draft: false, published_at: '2026-02-01T00:00:00Z' },
-  { tag_name: '1', draft: false, published_at: '2026-01-01T00:00:00Z' },
+  { tag_name: '2.0.0', draft: false, published_at: '2026-02-01T00:00:00Z' },
+  { tag_name: '1.0.0', draft: false, published_at: '2026-01-01T00:00:00Z' },
 ];
 // Each tag is committed a day before its release is published.
 const TAG_DATES = {
-  1: '2025-12-31T00:00:00Z',
-  2: '2026-01-31T00:00:00Z',
-  3: '2026-02-28T00:00:00Z',
+  '1.0.0': '2025-12-31T00:00:00Z',
+  '2.0.0': '2026-01-31T00:00:00Z',
+  '3.0.0': '2026-02-28T00:00:00Z',
 };
 
 async function getTagCommit({ ref }) {
@@ -162,6 +162,30 @@ test('marking finds the merged PR from the pushed merge commit', async () => {
   assert.equal(mutations.length, 1);
   assert.equal(mutations[0][0], 'comment');
   assert.match(mutations[0][1].body, /The fix in #9 was merged/);
+  // A retried comment could be posted twice; a re-run skips it instead.
+  assert.deepEqual(mutations[0][1].request, { retries: 0 });
+});
+
+test('marking never retries its writes', async () => {
+  const mutations = [];
+  const github = markingGithub({
+    pulls: [{ number: 9, merged_at: '2026-01-01', merge_commit_sha: 'abc', labels: [] }],
+    mutations,
+  });
+  // Unlabelled, so marking both labels and comments.
+  github.graphql = issueGraphql({ number: 1, state: 'OPEN', labels: { nodes: [] } });
+  await markIssuesAwaitingRelease({
+    github,
+    context: {
+      repo: { owner: 'o', repo: 'r' },
+      payload: { after: 'abc', commits: [{ id: 'abc' }] },
+    },
+    core: { info() {} },
+  });
+  assert.deepEqual(mutations.map(([kind]) => kind), ['label', 'comment']);
+  for (const [kind, input] of mutations) {
+    assert.deepEqual(input.request, { retries: 0 }, kind);
+  }
 });
 
 test('marking includes the pushed head when the commit list is truncated', async () => {
@@ -236,7 +260,7 @@ test('tag comparison collects every page', async () => {
       } };
     } } },
   };
-  assert.deepEqual(await commitsBetween(github, 'o', 'r', '1', '2'), ['a', 'b', 'c']);
+  assert.deepEqual(await commitsBetween(github, 'o', 'r', '1.0.0', '2.0.0'), ['a', 'b', 'c']);
   assert.deepEqual(calls, [1, 2]);
 });
 
@@ -247,40 +271,40 @@ test('tag comparison fails safely when results are truncated', async () => {
     } }) } },
   };
   await assert.rejects(
-    commitsBetween(github, 'o', 'r', '1', '2'),
+    commitsBetween(github, 'o', 'r', '1.0.0', '2.0.0'),
     /refusing partial processing/,
   );
 });
 
 test('previous release selection uses publication time and fails safely', async () => {
   const releases = [
-    { tag_name: '2', draft: false, published_at: '2026-03-03T00:00:00Z' },
+    { tag_name: '2.0.0', draft: false, published_at: '2026-03-03T00:00:00Z' },
     { tag_name: 'old', draft: false, published_at: '2026-01-01T00:00:00Z' },
-    { tag_name: '1', draft: false, published_at: '2026-02-02T00:00:00Z' },
+    { tag_name: '1.0.0', draft: false, published_at: '2026-02-02T00:00:00Z' },
     { tag_name: 'draft', draft: true, published_at: '2026-02-03T00:00:00Z' },
   ];
   const github = {
     paginate: async () => releases,
     rest: { repos: { listReleases() {} } },
   };
-  assert.equal((await previousPublishedRelease(github, 'o', 'r', '2')).tag_name, '1');
+  assert.equal((await previousPublishedRelease(github, 'o', 'r', '2.0.0')).tag_name, '1.0.0');
   assert.equal(await previousPublishedRelease(github, 'o', 'r', 'missing'), null);
 });
 
 test('previous release selection skips prereleases', async () => {
   const releases = [
-    { tag_name: '3-rc', draft: false, prerelease: true, published_at: '2026-03-04T00:00:00Z' },
-    { tag_name: '2', draft: false, published_at: '2026-03-03T00:00:00Z' },
+    { tag_name: '3.0.0-rc.1', draft: false, prerelease: true, published_at: '2026-03-04T00:00:00Z' },
+    { tag_name: '2.0.0', draft: false, published_at: '2026-03-03T00:00:00Z' },
     // The rolling nightly build, published between releases 1 and 2.
     { tag_name: 'nightly', draft: false, prerelease: true, published_at: '2026-03-01T00:00:00Z' },
-    { tag_name: '1', draft: false, published_at: '2026-02-02T00:00:00Z' },
+    { tag_name: '1.0.0', draft: false, published_at: '2026-02-02T00:00:00Z' },
   ];
   const github = {
     paginate: async () => releases,
     rest: { repos: { listReleases() {} } },
   };
-  assert.equal((await previousPublishedRelease(github, 'o', 'r', '2')).tag_name, '1');
-  assert.equal((await previousPublishedRelease(github, 'o', 'r', '3-rc')).tag_name, '2');
+  assert.equal((await previousPublishedRelease(github, 'o', 'r', '2.0.0')).tag_name, '1.0.0');
+  assert.equal((await previousPublishedRelease(github, 'o', 'r', '3.0.0-rc.1')).tag_name, '2.0.0');
 });
 
 test('release orchestration comments, closes, and tolerates an already removed label', async () => {
@@ -303,8 +327,8 @@ test('release orchestration comments, closes, and tolerates an already removed l
     paginate: async (method) => {
       if (method === listReleases) {
         return [
-          { tag_name: '2', draft: false, published_at: '2026-02-01T00:00:00Z' },
-          { tag_name: '1', draft: false, published_at: '2026-01-01T00:00:00Z' },
+          { tag_name: '2.0.0', draft: false, published_at: '2026-02-01T00:00:00Z' },
+          { tag_name: '1.0.0', draft: false, published_at: '2026-01-01T00:00:00Z' },
         ];
       }
       if (method === listPullRequestsAssociatedWithCommit) {
@@ -345,11 +369,15 @@ test('release orchestration comments, closes, and tolerates an already removed l
     github,
     context: { repo: { owner: 'o', repo: 'r' } },
     core: { info: (message) => info.push(message) },
-    tag: '2',
+    tag: '2.0.0',
   });
 
   assert.equal(calls[0][0], 'comment');
-  assert.equal(calls[0][1].body, 'Released in 2.');
+  assert.equal(calls[0][1].body, 'Released in 2.0.0.');
+  // A retry resends a write without the checks before it, so none are retried.
+  for (const [kind, input] of calls) {
+    assert.deepEqual(input.request, { retries: 0 }, kind);
+  }
   assert.deepEqual(
     { state: calls[1][1].state, reason: calls[1][1].state_reason },
     { state: 'closed', reason: 'completed' },
@@ -429,7 +457,7 @@ function closingGithub({
   issue, issues, comments = [], events = [], calls, released = SHIPPED,
   prereleases = [], compared = [],
 }) {
-  const tags = new Set(['1', '2', '3']);
+  const tags = new Set(['1.0.0', '2.0.0', '3.0.0']);
   const listEvents = () => {};
   const listReleases = () => {};
   const listPullRequestsAssociatedWithCommit = () => {};
@@ -444,7 +472,7 @@ function closingGithub({
     paginate: async (method) => {
       if (method === listReleases) {
         return [
-          { tag_name: '3', draft: false, published_at: '2026-03-01T00:00:00Z' },
+          { tag_name: '3.0.0', draft: false, published_at: '2026-03-01T00:00:00Z' },
           ...prereleases,
           ...RELEASES,
         ];
@@ -485,7 +513,7 @@ function closingGithub({
   };
 }
 
-async function closeWith({ tag = '2', ...options }) {
+async function closeWith({ tag = '2.0.0', ...options }) {
   const calls = [];
   await closeReleasedIssues({
     github: closingGithub({ ...options, calls }),
@@ -502,7 +530,7 @@ test('release closes an issue whose marking run never happened', async () => {
     issue: { number: 42, state: 'OPEN', labels: { nodes: [] } },
   });
   assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
-  assert.equal(calls[0][1].body, 'Released in 2.');
+  assert.equal(calls[0][1].body, 'Released in 2.0.0.');
   assert.equal(calls[1][1].state, 'closed');
 });
 
@@ -588,7 +616,7 @@ test('a marking rerun keeps the opt-out of a maintainer who removed the label', 
   const calls = await closeWith({
     issue: { number: 42, state: 'OPEN', labels: { nodes: [] } },
     comments: [current],
-    tag: '3',
+    tag: '3.0.0',
   });
   assert.deepEqual(calls, []);
 });
@@ -645,7 +673,7 @@ test('a reopened issue is marked and closed again for its next fix', async () =>
   const shipped = marker('2026-01-20T00:00:00Z', BOT, 5);
   assert.deepEqual(await markWith({ comments: [shipped] }, UNLABELLED), ['label', 'comment']);
   // If that marking run was skipped, release 3 still closes it.
-  const calls = await closeWith({ issue: UNLABELLED, comments: [shipped], tag: '3' });
+  const calls = await closeWith({ issue: UNLABELLED, comments: [shipped], tag: '3.0.0' });
   assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
 });
 
@@ -715,7 +743,7 @@ test('a fix merged between a release tag and its publication keeps its opt-out',
   // and marked in between, so it belongs to release 3's cycle.
   const between = marker('2026-01-31T12:00:00Z');
   assert.deepEqual(await markWith({ comments: [between] }, UNLABELLED), []);
-  const calls = await closeWith({ issue: UNLABELLED, comments: [between], tag: '3' });
+  const calls = await closeWith({ issue: UNLABELLED, comments: [between], tag: '3.0.0' });
   assert.deepEqual(calls, []);
 });
 
@@ -753,7 +781,7 @@ test('marking checks whether the latest release contains the merge commit', asyn
     context: { repo: { owner: 'o', repo: 'r' }, payload: { after: 'abc', commits: [{ id: 'abc' }] } },
     core: { info: (message) => info.push(message) },
   });
-  assert.deepEqual(compared, ['abc...2']);
+  assert.deepEqual(compared, ['abc...2.0.0']);
   assert.deepEqual(mutations, []);
   assert.match(info.at(-1), /PR #9 already shipped in 2/);
 });
@@ -764,7 +792,7 @@ test('a marker posted after a tag for a fix that release shipped is not current'
   // issue; it was reopened and #9 fixes it again.
   const late = marker('2026-01-31T12:00:00Z', BOT, 5);
   assert.deepEqual(await markWith({ comments: [late] }, UNLABELLED), ['label', 'comment']);
-  const calls = await closeWith({ issue: UNLABELLED, comments: [late], tag: '3' });
+  const calls = await closeWith({ issue: UNLABELLED, comments: [late], tag: '3.0.0' });
   assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
 });
 
@@ -785,7 +813,7 @@ test('a rerun of release closing leaves open an issue reopened after it was clos
   // Release 2 closed the never-marked issue, then a maintainer reopened it.
   const calls = await closeWith({
     issue: UNLABELLED,
-    comments: [released('2', '2026-02-01T00:05:00Z')],
+    comments: [released('2.0.0', '2026-02-01T00:05:00Z')],
     events: [
       { event: 'closed', created_at: '2026-02-01T00:05:01Z' },
       { event: 'reopened', created_at: '2026-02-03T00:00:00Z' },
@@ -795,7 +823,7 @@ test('a rerun of release closing leaves open an issue reopened after it was clos
 });
 
 test('a rerun of release closing retries a close that failed after its comment', async () => {
-  const comments = [released('2', '2026-02-01T00:05:00Z')];
+  const comments = [released('2.0.0', '2026-02-01T00:05:00Z')];
   // An earlier reopen, before this release's comment, doesn't count.
   const events = [{ event: 'reopened', created_at: '2026-01-10T00:00:00Z' }];
   const calls = await closeWith({ issue: UNLABELLED, comments, events });
@@ -805,21 +833,21 @@ test('a rerun of release closing retries a close that failed after its comment',
 test('only automation\'s own release comment counts', async () => {
   // A user quoting the release text neither stands in for automation's
   // comment nor marks the issue as closed by this release.
-  const quoted = released('2', '2026-02-01T00:05:00Z', { login: 'someone', type: 'User' });
+  const quoted = released('2.0.0', '2026-02-01T00:05:00Z', { login: 'someone', type: 'User' });
   const calls = await closeWith({
     issue: UNLABELLED,
     comments: [quoted],
     events: [{ event: 'reopened', created_at: '2026-02-03T00:00:00Z' }],
   });
   assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
-  assert.equal(calls[0][1].body, 'Released in 2.');
+  assert.equal(calls[0][1].body, 'Released in 2.0.0.');
 });
 
 test('a rerun of an earlier release keeps a reopened issue marked for a later fix', async () => {
   // Release 2 closed the issue; it was reopened and a later fix labelled it.
   const calls = await closeWith({
     issue: { number: 42, state: 'OPEN', labels: { nodes: [{ name: 'awaiting-release' }] } },
-    comments: [released('2', '2026-02-01T00:05:00Z')],
+    comments: [released('2.0.0', '2026-02-01T00:05:00Z')],
     events: [{ event: 'reopened', created_at: '2026-02-03T00:00:00Z' }],
   });
   assert.deepEqual(calls, []);
@@ -834,16 +862,16 @@ const NIGHTLY = {
 test('a release closes the fixes since the last full release, not since a prerelease', async () => {
   const compared = [];
   const calls = await closeWith({
-    tag: '3',
+    tag: '3.0.0',
     issue: { number: 42, state: 'OPEN', labels: { nodes: [{ name: 'awaiting-release' }] } },
     comments: [marker('2026-02-10T00:00:00Z')],
     prereleases: [NIGHTLY],
     compared,
   });
-  assert.equal(compared[0], '2...3');
+  assert.equal(compared[0], '2.0.0...3.0.0');
   assert.ok(!compared.some((basehead) => basehead.includes('nightly')));
   assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
-  assert.equal(calls[0][1].body, 'Released in 3.');
+  assert.equal(calls[0][1].body, 'Released in 3.0.0.');
 });
 
 test('a prerelease that contains the fix does not stop it being marked', async () => {
@@ -869,20 +897,18 @@ test('a prerelease that contains the fix does not stop it being marked', async (
     context: { repo: { owner: 'o', repo: 'r' }, payload: { after: 'abc' } },
     core: { info() {} },
   });
-  assert.deepEqual(compared, ['abc...2']);
+  assert.deepEqual(compared, ['abc...2.0.0']);
   assert.deepEqual(mutations.map(([kind]) => kind), ['comment']);
   assert.match(mutations[0][1].body, /The fix in #9 was merged/);
 });
 
-test('publishing a prerelease closes nothing', async () => {
+async function closeAsPartial(tag, prereleases) {
   const info = [];
   const calls = [];
   const github = closingGithub({
     issue: { number: 42, state: 'OPEN', labels: { nodes: [{ name: 'awaiting-release' }] } },
     comments: [marker('2026-02-10T00:00:00Z')],
-    prereleases: [
-      { tag_name: '3-rc', draft: false, prerelease: true, published_at: '2026-02-25T00:00:00Z' },
-    ],
+    prereleases,
     calls,
   });
   github.graphql = async () => { throw new Error('A prerelease must not look up issues'); };
@@ -890,8 +916,74 @@ test('publishing a prerelease closes nothing', async () => {
     github,
     context: { repo: { owner: 'o', repo: 'r' } },
     core: { info: (message) => info.push(message) },
-    tag: '3-rc',
+    tag,
   });
   assert.deepEqual(calls, []);
-  assert.match(info[0], /3-rc is a prerelease/);
+  return info;
+}
+
+test('publishing a prerelease closes nothing', async () => {
+  const info = await closeAsPartial('3.0.0-rc.1', [
+    { tag_name: '3.0.0-rc.1', draft: false, prerelease: true, published_at: '2026-02-25T00:00:00Z' },
+  ]);
+  assert.match(info[0], /3\.0\.0-rc\.1 is not a plain MAJOR\.MINOR\.PATCH release/);
+  // A plain version ticked as a prerelease is one too.
+  const ticked = await closeAsPartial('4.0.0', [
+    { tag_name: '4.0.0', draft: false, prerelease: true, published_at: '2026-02-25T00:00:00Z' },
+  ]);
+  assert.match(ticked[0], /4\.0\.0 is a prerelease/);
+});
+
+test('a nightly release with its prerelease box unticked closes nothing', async () => {
+  const info = await closeAsPartial('nightly', [{ ...NIGHTLY, prerelease: false }]);
+  assert.match(info[0], /nightly is not a plain MAJOR\.MINOR\.PATCH release/);
+});
+
+test('a nightly release with its prerelease box unticked does not end a release cycle', async () => {
+  // Published between releases 2 and 3: the cycle 3 closes still starts at 2.
+  const compared = [];
+  const calls = await closeWith({
+    tag: '3.0.0',
+    issue: { number: 42, state: 'OPEN', labels: { nodes: [{ name: 'awaiting-release' }] } },
+    comments: [marker('2026-02-10T00:00:00Z')],
+    prereleases: [{ ...NIGHTLY, prerelease: false }],
+    compared,
+  });
+  assert.equal(compared[0], '2.0.0...3.0.0');
+  assert.deepEqual(calls.map(([kind]) => kind), ['comment', 'update', 'remove']);
+});
+
+test('previous release selection skips releases whose tag is not a plain version', async () => {
+  const releases = [
+    { tag_name: '2.0.0', draft: false, published_at: '2026-03-03T00:00:00Z' },
+    { tag_name: 'nightly', draft: false, prerelease: false, published_at: '2026-03-01T00:00:00Z' },
+    { tag_name: 'v1.5.0', draft: false, published_at: '2026-02-20T00:00:00Z' },
+    { tag_name: '1.0.0', draft: false, published_at: '2026-02-02T00:00:00Z' },
+  ];
+  const github = {
+    paginate: async () => releases,
+    rest: { repos: { listReleases() {} } },
+  };
+  assert.equal((await previousPublishedRelease(github, 'o', 'r', '2.0.0')).tag_name, '1.0.0');
+});
+
+test('a nightly release with its prerelease box unticked is not the latest release when marking', async () => {
+  const mutations = [];
+  const compared = [];
+  const github = markingGithub({
+    pulls: [{ number: 9, merged_at: '2026-02-10T00:00:00Z', merge_commit_sha: 'abc', labels: [] }],
+    mutations,
+    releases: [{ ...NIGHTLY, prerelease: false }, ...RELEASES],
+  });
+  github.rest.repos.compareCommitsWithBasehead = async ({ basehead }) => {
+    compared.push(basehead);
+    return { data: { status: basehead === 'abc...nightly' ? 'ahead' : 'behind' } };
+  };
+  await markIssuesAwaitingRelease({
+    github,
+    context: { repo: { owner: 'o', repo: 'r' }, payload: { after: 'abc' } },
+    core: { info() {} },
+  });
+  assert.deepEqual(compared, ['abc...2.0.0']);
+  assert.deepEqual(mutations.map(([kind]) => kind), ['comment']);
 });

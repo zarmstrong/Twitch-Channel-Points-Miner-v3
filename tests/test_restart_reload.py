@@ -461,6 +461,11 @@ def test_after_an_error_from_the_old_process_the_new_one_is_still_recognised():
     assert outcome["polls"] == 3
 
 
+# Runs restartMiner() from script.js: the confirm dialog accepts, the POST
+# either succeeds naming input.acceptedBy in its X-Miner-Instance header and
+# input.acceptedBody in its JSON body (null for none) or gets no answer at all
+# (input.postDown), and each probe after it answers with the next scripted
+# instance id (in the header, or only in the body when input.bodyOnly).
 RESTART_HARNESS = r"""
 const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
 let now = 0;
@@ -479,6 +484,10 @@ const element = { prop() { return element; } };
 global.$ = (selector) => element;
 global.$.ajax = (options) => {
   if (options.method === "POST") {
+    if (input.postDown) {
+      options.error({ status: 0 });
+      return;
+    }
     options.success({ ok: true, miner_instance: input.acceptedBody }, "success", {
       getResponseHeader: (name) =>
         name === "X-Miner-Instance" ? input.acceptedBy : null,
@@ -511,7 +520,9 @@ console.log(JSON.stringify({ reloaded, polls }));
 """
 
 
-def _restart(accepted_by, accepted_body, answers, rest, body_only=False):
+def _restart(
+    accepted_by, accepted_body, answers, rest, body_only=False, post_down=False
+):
     script = (ROOT / "assets" / "script.js").read_text(encoding="utf-8")
     source = (
         "var RESTART_POLL_INTERVAL_MS"
@@ -529,6 +540,7 @@ def _restart(accepted_by, accepted_body, answers, rest, body_only=False):
                 "answers": answers,
                 "rest": rest,
                 "bodyOnly": body_only,
+                "postDown": post_down,
             }
         ),
         capture_output=True,
@@ -565,3 +577,32 @@ def test_without_the_header_the_restart_response_body_names_the_old_process():
     )
 
     assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_without_an_accepting_instance_waits_against_the_page_instance():
+    # The 202 reached the page naming no process (a proxy dropped the header
+    # and replaced the body): the page's own instance is the one to wait out,
+    # so "page" still answering is not the restart and "next" is.
+    outcome = _restart(None, None, ["page", "page", "next"], rest="next")
+
+    assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_with_no_answer_waits_against_the_page_instance():
+    # No response reached the page at all, so the restart may or may not have
+    # been accepted: a process other than the page's own one answering shows
+    # that it was.
+    outcome = _restart(
+        None, None, ["page", "page", "next"], rest="next", post_down=True
+    )
+
+    assert outcome == {"reloaded": True, "polls": 3}
+
+
+@needs_node
+def test_restart_with_no_answer_does_not_reload_while_the_page_instance_answers():
+    outcome = _restart(None, None, [], rest="page", post_down=True)
+
+    assert outcome["reloaded"] is False

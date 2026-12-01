@@ -3152,12 +3152,13 @@ class TwitchChannelPointsMiner:
             self.original_streamers[:] = retained_baselines
 
     def _followers_source_enabled(self):
-        # The Followed channels source is enabled when the option is not
-        # configured at all (the default order includes FOLLOWERS) or when the
-        # user's configured streamer_source_priority still lists it - matching
-        # the config editor's followers toggle. The normalized
-        # streamer_source_priority always contains every source, so it cannot
-        # be used to detect a removal.
+        # Decides only watch streaks for followed channels not in STREAMERS:
+        # MINE_CONFIG["followers"] decides whether followed channels load at
+        # all (and is what the Config tab's Followed channels switch shows).
+        # Streaks stay on when streamer_source_priority isn't configured (the
+        # default order includes FOLLOWERS) or when the configured list still
+        # names FOLLOWERS. The normalized streamer_source_priority always
+        # contains every source, so it can't be used to detect a removal.
         if not self.configured_source_priority:
             return True
         return StreamerSource.FOLLOWERS in self.configured_source_priority

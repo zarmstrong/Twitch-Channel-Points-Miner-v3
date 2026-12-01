@@ -5725,37 +5725,38 @@ def test_category_sort_save_adds_an_import_a_later_one_would_bind_too_late(tmp_p
     assert _load_config(config).MINE_CONFIG["category_sort"].name == "VIEWERS_ASC"
 
 
-_REPEATED_CATEGORIES = (
+_REPEATED_FOLLOWERS = (
     "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]",
-    "[StreamerSource.CATEGORIES, StreamerSource.STREAMERS, "
-    "StreamerSource.CATEGORIES]",
+    "[StreamerSource.FOLLOWERS, StreamerSource.STREAMERS, "
+    "StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES]",
 )
 
 
 def test_source_disable_removes_every_copy_of_a_repeated_source(tmp_path):
     config = tmp_path / "config.py"
-    _edited_config(config, _REPEATED_CATEGORIES)
+    _edited_config(config, _REPEATED_FOLLOWERS)
 
     result = update_managed_web_config(
-        config, {"action": "update_sources", "values": {"categories": False}}
+        config, {"action": "update_sources", "values": {"followers": False}}
     )
 
-    assert result["sources"]["categories"] is False
-    assert '"streamer_source_priority": [StreamerSource.STREAMERS]' in config.read_text(
-        encoding="utf-8"
-    )
+    assert result["sources"]["followers"] is False
+    assert (
+        '"streamer_source_priority": '
+        "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]"
+    ) in config.read_text(encoding="utf-8")
 
 
 def test_source_migration_removes_every_copy_of_a_repeated_source(tmp_path):
     config = tmp_path / "config.py"
-    _edited_config(config, _REPEATED_CATEGORIES)
+    _edited_config(config, _REPEATED_FOLLOWERS)
     (tmp_path / "web-config.json").write_text(
-        json.dumps({"sources": {"categories": False}}), encoding="utf-8"
+        json.dumps({"sources": {"followers": False}}), encoding="utf-8"
     )
 
     migrate_web_config(config)
 
-    assert read_managed_web_config(config)["sources"]["categories"] is False
+    assert read_managed_web_config(config)["sources"]["followers"] is False
 
 
 @pytest.mark.parametrize("migrate", [False, True], ids=["save", "migration"])
@@ -5865,21 +5866,242 @@ def test_source_disable_starts_an_empty_priority_from_the_default_order(
 
     if migrate:
         (tmp_path / "web-config.json").write_text(
-            json.dumps({"sources": {"streamers": False}}), encoding="utf-8"
+            json.dumps({"sources": {"followers": False}}), encoding="utf-8"
         )
         migrate_web_config(config)
     else:
         update_managed_web_config(
-            config, {"action": "update_sources", "values": {"streamers": False}}
+            config, {"action": "update_sources", "values": {"followers": False}}
         )
 
     priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
     assert priority == [
-        StreamerSource.FOLLOWERS,
+        StreamerSource.STREAMERS,
         StreamerSource.CATEGORIES,
         StreamerSource.BADGES,
         StreamerSource.WILDCARD_CATEGORIES,
     ]
+
+
+_FILLED_PRIORITY = (
+    '"streamer_source_priority": '
+    "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES],\n"
+)
+
+
+def _empty_priority_source(path, layout):
+    """Return an LF config.py whose MINER_CONFIG has an empty priority.
+
+    MINE_CONFIG has followers on, so a save can turn them off.
+    """
+    write_config(path)
+    source = path.read_text(encoding="utf-8")
+    assert _FILLED_PRIORITY in source
+    assert '    "followers": False,\n' in source
+    source = source.replace('    "followers": False,\n', '    "followers": True,\n')
+    if layout == "inline":
+        return source.replace(_FILLED_PRIORITY, '"streamer_source_priority": [],\n')
+    if layout == "multiline":
+        return source.replace(
+            _FILLED_PRIORITY,
+            '"streamer_source_priority": [\n        # the default order\n    ],\n',
+        )
+    # The entry is on line 1, where a BOM sits before its column: either
+    # alone, so the StreamerSource import has to go above it, or after that
+    # import on the same line, so the [] itself is replaced on line 1.
+    start = source.index("MINER_CONFIG = {")
+    end = source.index("\n}\n", start) + 3
+    source = source[:start] + source[end:]
+    source = source.replace("CategorySort, StreamerSource", "CategorySort")
+    first_line = (
+        'MINER_CONFIG = {"streamer_source_priority": [], "username": "example"}\n'
+    )
+    if layout == "after-import":
+        first_line = (
+            "from TwitchChannelPointsMiner.classes.Settings import StreamerSource; "
+            + first_line
+        )
+    return first_line + source
+
+
+_LAYOUTS = ["inline", "multiline", "first-line", "after-import"]
+
+
+_NO_CHANGE_SOURCE_PAYLOADS = [
+    {"values": {"streamers": True}},
+    {"values": {"categories": True}},
+    # MINE_CONFIG already has followers on.
+    {"values": {"followers": True}},
+    # The default order, with each source's on/off state left as it is.
+    {"values": {}, "order": list(config_editor.DEFAULT_SOURCE_ORDER)},
+]
+
+
+def _encoded_like(lf_bytes, variant):
+    if variant == "lf":
+        return lf_bytes
+    if variant == "bom":
+        return codecs.BOM_UTF8 + lf_bytes
+    return lf_bytes.replace(b"\n", b"\r\n" if variant == "crlf" else b"\r")
+
+
+def _write_variant(path, source, variant):
+    # Bytes, not write_text(), which writes CRLF on Windows.
+    path.write_bytes(_encoded_like(source.encode("utf-8"), variant))
+    return path.read_bytes()
+
+
+def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
+    """Save the same sources on an LF file and its variant copy.
+
+    Returns each file's bytes and executed namespace after the save.
+    """
+    results = {}
+    for name in ("lf", variant):
+        folder = tmp_path / name
+        folder.mkdir()
+        config = folder / "config.py"
+        _write_variant(config, _empty_priority_source(config, layout), name)
+
+        update_managed_web_config(
+            config, {"action": "update_sources", **json.loads(json.dumps(payload))}
+        )
+
+        results[name] = (config.read_bytes(), _executed_config(config))
+    # The LF result has only LF line breaks, so comparing the two also
+    # checks that every line break in the variant is the file's own.
+    assert b"\r" not in results["lf"][0]
+    assert results[variant][0] == _encoded_like(results["lf"][0], variant)
+    return results
+
+
+@pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    "payload, expected, expected_mine",
+    [
+        (
+            {"values": {"badges": False}},
+            [
+                StreamerSource.STREAMERS,
+                StreamerSource.FOLLOWERS,
+                StreamerSource.CATEGORIES,
+                StreamerSource.WILDCARD_CATEGORIES,
+            ],
+            {"followers": True, "auto_mine_badge_drops": False},
+        ),
+        (
+            # Also replaces MINE_CONFIG's followers on its line.
+            {"values": {"followers": False}},
+            [
+                StreamerSource.STREAMERS,
+                StreamerSource.CATEGORIES,
+                StreamerSource.BADGES,
+                StreamerSource.WILDCARD_CATEGORIES,
+            ],
+            {"followers": False},
+        ),
+        (
+            # Also adds wildcard_categories to MINE_CONFIG on a new line.
+            {"values": {"badges": False, "wildcard_categories": True}},
+            [
+                StreamerSource.STREAMERS,
+                StreamerSource.FOLLOWERS,
+                StreamerSource.CATEGORIES,
+                StreamerSource.WILDCARD_CATEGORIES,
+            ],
+            {
+                "followers": True,
+                "auto_mine_badge_drops": False,
+                "wildcard_categories": True,
+            },
+        ),
+        (
+            {
+                "values": {name: True for name in config_editor.DEFAULT_SOURCE_ORDER},
+                "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER)),
+            },
+            [
+                StreamerSource.WILDCARD_CATEGORIES,
+                StreamerSource.BADGES,
+                StreamerSource.CATEGORIES,
+                StreamerSource.FOLLOWERS,
+                StreamerSource.STREAMERS,
+            ],
+            {
+                "followers": True,
+                "auto_mine_badge_drops": True,
+                "wildcard_categories": True,
+            },
+        ),
+    ],
+    ids=["disable", "disable-followers", "disable-and-insert", "reorder"],
+)
+def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
+    tmp_path, variant, layout, payload, expected, expected_mine
+):
+    # Filling [] from the default order replaces it with a new list. A CRLF
+    # or CR-only file gets the LF file's result with its own line breaks,
+    # and a file with a BOM keeps it.
+    results = _save_sources_in_lf_and(tmp_path, variant, layout, payload)
+
+    for written, executed in results.values():
+        assert executed["MINER_CONFIG"]["streamer_source_priority"] == expected
+        assert b'"streamer_source_priority": []' not in written
+        mine = executed["MINE_CONFIG"]
+        assert {name: mine.get(name) for name in expected_mine} == expected_mine
+
+
+@pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    "payload",
+    _NO_CHANGE_SOURCE_PAYLOADS,
+    ids=["streamers", "categories", "followers", "order"],
+)
+def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
+    tmp_path, variant, layout, payload
+):
+    # A save that keeps the default order leaves [] in place. Turning
+    # followers on rewrites their value with the same bytes, so the file,
+    # with its line breaks and BOM, stays byte for byte the same.
+    config = tmp_path / "config.py"
+    before = _write_variant(config, _empty_priority_source(config, layout), variant)
+
+    update_managed_web_config(
+        config, {"action": "update_sources", **json.loads(json.dumps(payload))}
+    )
+
+    assert config.read_bytes() == before
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert priority == []
+
+
+@pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
+@pytest.mark.parametrize("layout", _LAYOUTS)
+@pytest.mark.parametrize(
+    "source, key",
+    # MINE_CONFIG has auto_mine_badge_drops (off), so its value is replaced
+    # on its line, but not wildcard_categories, so that entry is added on a
+    # new line.
+    [
+        ("badges", "auto_mine_badge_drops"),
+        ("wildcard_categories", "wildcard_categories"),
+    ],
+    ids=["replace", "insert"],
+)
+def test_source_update_keeps_an_empty_priority_while_saving_mine_config_in_cr_crlf_and_bom_files(
+    tmp_path, variant, layout, source, key
+):
+    # Turning on a source in the default order keeps [] but writes
+    # MINE_CONFIG, which must get the file's line breaks too.
+    results = _save_sources_in_lf_and(
+        tmp_path, variant, layout, {"values": {source: True}}
+    )
+
+    for written, executed in results.values():
+        assert executed["MINER_CONFIG"]["streamer_source_priority"] == []
+        assert executed["MINE_CONFIG"][key] is True
 
 
 @pytest.mark.parametrize(
