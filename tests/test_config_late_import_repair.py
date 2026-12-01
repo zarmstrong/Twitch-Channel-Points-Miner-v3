@@ -997,6 +997,34 @@ def test_a_stale_backup_of_a_config_naming_its_password_twice_is_replaced(
     assert "password" not in upgrade_backup.read_text(encoding="utf-8")
 
 
+def test_a_recovered_config_naming_its_password_three_times_still_starts(
+    tmp_path, monkeypatch, caplog
+):
+    # Recovery repairs the versioned backup's text again, and that save takes
+    # one more password out of the late-imports backup, so the two backups end
+    # up two removals apart.
+    three = _WITH_PASSWORD.replace(
+        '"password": "secret"',
+        '"password": "secret", "password": "again", "password": "more"',
+    )
+    config = _config(tmp_path, three)
+    _fill_disk_on_backup_update(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+    monkeypatch.undo()
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+    _load_config(config)
+
+    _load_config(config)
+    _load_config(config)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+    assert config_migration.migrate_config(config) is True
+
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert "password" not in config.read_text(encoding="utf-8")
+    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
+
+
 def test_an_unreadable_late_imports_backup_doesnt_stop_a_migration(
     tmp_path, monkeypatch
 ):

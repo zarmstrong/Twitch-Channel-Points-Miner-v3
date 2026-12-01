@@ -1136,17 +1136,28 @@ def _late_imports_backup_text(path):
 
 
 def _kept_as(text, replaceable):
-    """Whether text, a backup's, is kept as replaceable: the same, or the
-    same once its miner password is removed (a config can name it twice, and
-    each removal takes one)."""
+    """Whether text, a backup's, is kept as replaceable: the same, or the same
+    once every miner password is removed from both. A config can name it more
+    than once, and each removal takes one, so the two can be left holding
+    different numbers of them."""
     if replaceable is None:
         return False
     if text == replaceable:
         return True
     try:
-        return _without_miner_password(text) == replaceable
+        return _without_any_miner_password(text) == _without_any_miner_password(
+            replaceable
+        )
     except (SyntaxError, ValueError):
         return False
+
+
+def _without_any_miner_password(source):
+    while True:
+        removed = _without_miner_password(source)
+        if removed == source:
+            return source
+        source = removed
 
 
 def reads_text(path, text):
