@@ -319,6 +319,44 @@ def test_a_confirmed_streak_shows_on_the_live_stream(writer, importer, store):
         ]
         == "watch_streak_confirmed"
     )
+    # The streamer drill-down lists the same events as Recent events.
+    detail = store.streamer_detail("alice", days=30, now=T0 + 4200)
+    assert detail["events"] == store.events(streamer="alice", now=T0 + 4200)["events"]
+    assert [event["type"] for event in detail["events"]] == ["watch_streak"]
+
+
+def test_streak_confirmations_take_no_drill_down_event_slots(writer, importer, store):
+    writer.add("run_start")
+    writer.add(
+        "points",
+        at=T0,
+        streamer="alice",
+        broadcast_id="b0",
+        balance=500,
+        delta=350,
+        reason_code="WATCH_STREAK",
+        msg_key="k1",
+        upstream_at=T0,
+    )
+    # Newer than the award, and more of them than the drill-down lists.
+    for index in range(1, 151):
+        writer.add(
+            "watch_streak_confirmed",
+            at=T0 + index,
+            streamer="alice",
+            broadcast_id=f"b{index}",
+            upstream_at=T0 + index,
+        )
+    importer.poll()
+    detail = store.streamer_detail("alice", days=30, now=T0 + 1000)
+    assert [event["type"] for event in detail["events"]] == ["watch_streak"]
+    # The badge still reads every confirmation.
+    assert (
+        store.events(event_type="watch_streak_confirmed", now=T0 + 1000, limit=500)[
+            "total"
+        ]
+        == 150
+    )
 
 
 def test_a_streak_without_broadcast_metadata_shows_on_the_live_stream(
