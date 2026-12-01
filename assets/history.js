@@ -1554,7 +1554,8 @@
         var scroll = options.scroll;
         request.run([
             fetchJson('streamer/' + encodeURIComponent(streamer), { days: days }, request),
-            // The detail's own event list is the newest 100 of every type.
+            // The detail's own event list is the newest 100 of every type but
+            // the internal streak confirmations, so awards are fetched apart.
             fetchJson('events', {
                 streamer: streamer,
                 days: days,
