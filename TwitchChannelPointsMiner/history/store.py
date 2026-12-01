@@ -125,7 +125,10 @@ def _logical_stream_window(live_stream, streams):
     """Return the broadcast ids and start of the current logical stream.
 
     Twitch treats a broadcast that starts less than 30 minutes after the
-    previous one ended as the same stream for watch-streak purposes.  Only an
+    previous one ended as the same stream for watch-streak purposes.  Like
+    the watch-streak cache, History allows for the two clocks and counts only
+    a gap under 30 minutes minus twice WATCH_STREAK_CLOCK_SKEW_SECONDS (26
+    minutes), so the badge agrees with whether the miner farms it.  Only an
     end the miner observed (an ``offline`` record) proves such a gap, and
     not one without a time it was last seen live (``offline_unverified``).
     """
