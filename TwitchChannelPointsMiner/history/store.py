@@ -501,6 +501,12 @@ _OVERLAPS_WINDOW = (
 )
 
 
+# Milestone confirmations only feed the live streak badge.  The WATCH_STREAK
+# points event already says the streak happened, so event lists that read
+# every type leave them out rather than list the streak twice.
+_LISTED_EVENT_TYPES = "type <> 'watch_streak_confirmed'"
+
+
 def _window_end(now):
     """End of today: rows dated later (the clock went back) are left out,
     as the daily chart leaves out their days."""
@@ -1303,8 +1309,9 @@ class HistoryStore(object):
                 (streamer, end, cutoff, cutoff),
             ).fetchall()
             event_rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM events WHERE streamer = ? AND ts >= ? AND ts < ?
+                  AND {_LISTED_EVENT_TYPES}
                 ORDER BY ts DESC LIMIT 100
                 """,
                 (streamer, cutoff, end),
@@ -1552,10 +1559,7 @@ class HistoryStore(object):
         )
         params = (cutoff, _window_end(now), streamer, streamer, event_type, event_type)
         if event_type is None:
-            # Milestone confirmations only feed the live streak badge. The
-            # WATCH_STREAK points event already says the streak happened, so
-            # showing both would duplicate the entry in Recent events.
-            where += " AND type <> 'watch_streak_confirmed'"
+            where += f" AND {_LISTED_EVENT_TYPES}"
         with self._read_connection() as connection:
             total = connection.execute(
                 f"SELECT COUNT(*) FROM events WHERE {where}", params

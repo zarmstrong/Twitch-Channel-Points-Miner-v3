@@ -1914,6 +1914,16 @@ class Twitch(object):
                 # the account lookup after activation fails (for example a
                 # username Twitch doesn't know). Running on would start
                 # mining without an account id or a saved login.
+                saved = self.__save_tv_login_after_unavailable_lookup()
+                if self.__restart_pending():
+                    # Requested while the login was saved; run() returns next.
+                    return
+                if saved:
+                    raise WrongCookiesException(
+                        "Twitch was unavailable to look up the account after "
+                        "the TV login; the login was saved, so the next start "
+                        "won't ask for a new activation"
+                    )
                 raise WrongCookiesException("TV login failed; see the messages above")
         else:
             self.twitch_login.load_cookies(self.cookies_file)
@@ -1942,11 +1952,45 @@ class Twitch(object):
                 if not found:
                     self.__saved_login_lookup_failed()
                     return
+                self.__save_looked_up_user_id()
         # Keep the shared typed-GQL session in sync with Twitch's current web
         # client version. The legacy transport refreshed this before every
         # request; once per authenticated startup avoids stale headers without
         # adding a network request to every operation.
         self.update_client_version()
+
+    def __save_looked_up_user_id(self):
+        """Write the account id the lookup found into the saved login, so
+        later starts skip the lookup. A failed write is not fatal: the next
+        start looks the account up again."""
+        try:
+            self.twitch_login.save_user_id(self.cookies_file)
+        except OSError:
+            logger.warning(
+                "Could not save the account id to the saved login; the next "
+                "start looks it up again",
+                exc_info=True,
+            )
+
+    def __save_tv_login_after_unavailable_lookup(self):
+        """Save the token from a TV login whose account lookup failed only
+        because Twitch couldn't be reached or had a server error, so the next
+        start looks the account up again instead of asking for a new
+        activation. A refused login or an unknown account saves nothing.
+        True once saved."""
+        twitch_login = self.twitch_login
+        if not getattr(twitch_login, "user_lookup_unavailable", False):
+            return False
+        if not twitch_login.token:
+            return False
+        try:
+            # No account id yet: the saved login has no "persistent" value,
+            # and the next start looks the account up.
+            twitch_login.save_cookies(self.cookies_file)
+        except Exception:
+            logger.exception("Could not save the TV login")
+            return False
+        return True
 
     def __saved_login_lookup_failed(self):
         if self.__restart_pending():
