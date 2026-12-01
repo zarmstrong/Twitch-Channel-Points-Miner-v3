@@ -841,6 +841,32 @@ def test_the_repair_keeps_a_current_version_backup_it_cant_update(
     assert upgrade_backup.name in _warnings(caplog)[-1]
 
 
+def test_a_backup_that_cant_be_checked_isnt_updated(tmp_path, monkeypatch):
+    # Path.is_symlink() and is_file() raise on Python 3.11-3.13 when the
+    # folder can't be searched. The repair has saved config.py by then, so
+    # the runner mustn't report it as unsaved.
+    config = _config(tmp_path, "new\n")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    upgrade_backup.write_text("old\n", encoding="utf-8")
+    checks = {"is_symlink": Path.is_symlink, "is_file": Path.is_file}
+
+    for name, check in checks.items():
+
+        def unsearchable(self, check=check):
+            if self == upgrade_backup:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return check(self)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, name, unsearchable)
+            result = config_migration.update_current_version_backup(
+                config, "old\n", "new\n"
+            )
+
+        assert result is None
+        assert upgrade_backup.read_text(encoding="utf-8") == "old\n"
+
+
 def test_a_config_whose_backup_update_failed_can_be_recovered(
     tmp_path, monkeypatch, caplog
 ):

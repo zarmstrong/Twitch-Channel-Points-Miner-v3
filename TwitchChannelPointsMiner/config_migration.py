@@ -1188,7 +1188,14 @@ def update_current_version_backup(path, old_text, new_text):
     old_text, otherwise None.
     """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
-    if backup.is_symlink() or not backup.is_file() or not reads_text(backup, old_text):
+    try:
+        # Not a FIFO or device either: opening one can block. Both checks
+        # raise on Python 3.11-3.13 when the folder can't be searched.
+        if backup.is_symlink() or not backup.is_file():
+            return None
+    except OSError:
+        return None
+    if not reads_text(backup, old_text):
         return None
     try:
         _replace_text(
