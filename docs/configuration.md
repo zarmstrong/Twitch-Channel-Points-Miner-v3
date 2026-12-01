@@ -183,6 +183,26 @@ Generated Python is parsed before replacement. If an earlier migration left an
 invalid file and a versioned backup exists, startup rebuilds the config from that
 backup without overwriting it.
 
+Migrations before 3.25.0 could add an import, such as `import logging`, below
+the line that uses it, so loading the config stopped with "logging is used but
+not defined". When loading stops like that for a name the migration imports,
+and the config imports that name further down, the runner adds the import at
+the top of the file, keeps the original as `config.py.late-imports.bak`, logs a
+warning and loads the config again. Each retry runs the config's top-level code
+once more. A config that loads is never changed this way. If the migration had
+just removed the obsolete `password` and kept the result as
+`config.py.v<N>.bak`, that backup gets the added import too, so the next schema
+upgrade and the recovery of a config that no longer parses can still use it.
+When that update fails, the backup is removed, or the warning says to remove it.
+
+If the repaired file can't be saved, for example on a read-only mount, this
+start uses the repaired copy and the warning says which import to move
+yourself. That's also the case when `config.py` is bind-mounted into Docker on
+its own, rather than with its folder: the file can't be replaced there, and the
+repair isn't written into it in place. A read-only config that the migration
+also has to change, such as for a schema upgrade or to drop a UTF-8 byte order
+mark, still stops, because that change is saved first.
+
 ### Configuration reload limitations
 
 - New entries in `STREAMERS` are applied without a restart. Removing an
