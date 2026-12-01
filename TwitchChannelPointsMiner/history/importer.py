@@ -1017,6 +1017,11 @@ class JournalImporter(object):
         Stored as its own event type: it proves the live stream's streak badge
         but is not an award, so it must not count as one in daily totals or the
         streak history.
+
+        The miner confirms a broadcast again after each restart or brief
+        drop, so the row is keyed by the broadcast: each one keeps a single
+        row, holding the newest confirmation time (what the badge showed
+        when every confirmation had a row of its own).
         """
         broadcast_id = _text(record.get("broadcast_id"))
         if not streamer or broadcast_id is None:
@@ -1027,13 +1032,14 @@ class JournalImporter(object):
             INSERT INTO events (streamer, ts, type, label, points_delta,
                                 metadata, dedupe_key)
             VALUES (?, ?, 'watch_streak_confirmed', ?, NULL, ?, ?)
+            ON CONFLICT(dedupe_key) DO UPDATE SET ts = MAX(ts, excluded.ts)
             """,
             (
                 streamer,
                 upstream_at if upstream_at is not None else at,
                 "Watch streak confirmed",
                 json.dumps({"broadcast_id": broadcast_id}),
-                f"j:{run}:{seq}",
+                f"wsc:{streamer}:{broadcast_id}",
             ),
         )
 
