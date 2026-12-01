@@ -2455,6 +2455,21 @@ class Twitch(object):
             return False
         if cache is not None:
             cache.mark_claimed(streamer.username, broadcast_id)
+        achieved_at = None
+        achievement = getattr(milestone, "achievement_timestamp", None)
+        if achievement is not None:
+            if achievement.tzinfo is None:
+                achievement = achievement.replace(tzinfo=timezone.utc)
+            try:
+                achieved_at = achievement.timestamp()
+            except (OverflowError, OSError, ValueError):
+                achieved_at = None
+        # The points message may have been credited to an earlier broadcast
+        # (or never sent at all): tell History that this broadcast's streak is
+        # claimed, so its live streamer badge reflects Twitch's milestone.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=achieved_at
+        )
         logger.info(
             "[watch-streak] Twitch already confirmed streak for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
@@ -2490,15 +2505,20 @@ class Twitch(object):
             return False
         started_at = created_at.replace(tzinfo=timezone.utc).timestamp()
         cache.record_started_at(streamer.username, broadcast_id, started_at)
+        claimed_at = cache.claimed_at_for_logical_stream(
+            streamer.username, broadcast_id, started_at=started_at
+        )
         if (
-            cache.claimed_at_for_logical_stream(
-                streamer.username, broadcast_id, started_at=started_at
-            )
-            is None
+            claimed_at is None
             or self._clear_pending_watch_streak(streamer.stream, broadcast_id)
             is not True
         ):
             return False
+        # Twitch counts this broadcast as part of the claimed stream, even
+        # when the award was credited to an earlier one: show the badge here.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=claimed_at
+        )
         logger.info(
             "[watch-streak] broadcast continues an already-claimed stream for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
@@ -5575,6 +5595,36 @@ class Twitch(object):
                 labels.append(f"{len(candidate_indexes) - 5} more")
             return ", ".join(labels)
 
+        def counted(amount, singular, plural):
+            return f"{amount} {singular if amount == 1 else plural}"
+
+        def category_key(index):
+            # The same key the deadline is looked up by (see category_expiration
+            # in the watch loop): candidates are ranked per category, and every
+            # stream of one category shares that category's soonest deadline.
+            return self.__slugify(streamers[index].stream.game_name() or "")
+
+        def describe_pool(indexes, streams_word):
+            # "5 eligible streams in 1 category": the candidates are streams,
+            # not campaigns, and several of them can serve the same category.
+            categories = len({category_key(index) for index in indexes})
+            return (
+                f"{counted(len(indexes), streams_word, streams_word + 's')} in "
+                f"{counted(categories, 'category', 'categories')}"
+            )
+
+        def pick_lead(indexes):
+            # "soonest-expiring" only says something when the deadlines differ;
+            # with one shared deadline any of the streams would have done.
+            deadlines = {category_expiration(index) for index in indexes}
+            if len(deadlines) > 1:
+                return "soonest-expiring of", ""
+            if len({category_key(index) for index in indexes}) < 2:
+                return "one of", ""
+            if deadlines == {datetime.max}:
+                return "one of", ", none with a known deadline"
+            return "one of", ", all with the same deadline"
+
         if chosen_index is None:
             if candidate_indexes and covered_by is None:
                 # Eligible category streams exist but none of them were given
@@ -5602,13 +5652,14 @@ class Twitch(object):
             ):
                 # The picked stream really is the soonest-expiring of the whole
                 # eligible tier (or slot-allocation details are unknown).
-                reason_text = (
-                    f"soonest-expiring of {len(candidate_indexes)} eligible "
-                    "campaigns "
-                    f"({describe_candidates()})"
-                    if len(candidate_indexes) > 1
-                    else f"only eligible {label} drops stream currently live"
-                )
+                if len(candidate_indexes) > 1:
+                    lead, same_deadline = pick_lead(candidate_indexes)
+                    reason_text = (
+                        f"{lead} {describe_pool(candidate_indexes, 'eligible stream')}"
+                        f"{same_deadline} ({describe_candidates()})"
+                    )
+                else:
+                    reason_text = f"only eligible {label} drops stream currently live"
             else:
                 slotted = [
                     index for index in candidate_indexes if index in slotted_candidates
@@ -5628,23 +5679,45 @@ class Twitch(object):
                         if unslotted
                         else "none"
                     )
+                    lead, same_deadline = pick_lead(slotted)
+                    slotted_pool = describe_pool(slotted, f"slotted {label} stream")
+                    unslotted_count = counted(
+                        len(unslotted), "eligible stream", "eligible streams"
+                    )
                     reason_text = (
-                        f"soonest-expiring of {len(slotted)} slotted {label} "
-                        f"campaigns ({', '.join(slotted_labels)}); "
-                        f"{len(unslotted)} eligible campaigns not slotted this "
+                        f"{lead} {slotted_pool}{same_deadline} "
+                        f"({', '.join(slotted_labels)}); "
+                        f"{unslotted_count} not slotted this "
                         f"cycle (soonest: {unslotted_best})"
                     )
                 else:
                     # Only one discovered stream received a watch slot - the
                     # remaining tier never competed for it this cycle.
+                    unslotted_index = (
+                        min(unslotted, key=category_expiration) if unslotted else None
+                    )
                     unslotted_best = (
-                        describe(min(unslotted, key=category_expiration))
-                        if unslotted
+                        describe(unslotted_index)
+                        if unslotted_index is not None
                         else "none"
                     )
+                    # A stream that only ties with the pick is not "sooner", and
+                    # two unknown deadlines are not "the same deadline".
+                    unslotted_deadline = (
+                        category_expiration(unslotted_index)
+                        if unslotted_index is not None
+                        else None
+                    )
+                    if unslotted_deadline != category_expiration(chosen_index):
+                        unslotted_word = "soonest-expiring eligible stream"
+                    elif unslotted_deadline == datetime.max:
+                        # Its label already reads "no known deadline".
+                        unslotted_word = "eligible stream"
+                    else:
+                        unslotted_word = "eligible stream with the same deadline"
                     reason_text = (
                         f"only slotted {label} candidate ({chosen_username}); "
-                        "soonest-expiring eligible campaign "
+                        f"{unslotted_word} "
                         f"({unslotted_best}) got no watch slot this cycle "
                         "(slot allocated by higher priority)"
                     )
@@ -10536,8 +10609,9 @@ class Twitch(object):
                 f"unable to mark earned reward rows in the report: {error}",
                 level=logging.DEBUG,
             )
-        # Outside the report's lock: a row is saved under the report-order
-        # and watch-reward locks, which are taken before that one. The rows
+        # Outside the report's lock: a row is decided and recorded under the
+        # watch-reward lock and written under the report-order lock, both
+        # taken before that one (see __save_drop_snapshot_if_new). The rows
         # an earlier record could not write come first: its repeat is in no
         # later record.
         with _watch_reward_lock(self):
@@ -11616,10 +11690,14 @@ class Twitch(object):
         for whatever that is busy with: a report written to a stalled disk,
         or a category refresh, can take longer than the reward has left.
 
-        One wait the thread shares with every other: it takes the
-        watch-reward lock to read these moments, and a row of the report is
-        written under that lock (see __save_drop_snapshot_if_new). A write
-        stalled there holds the claim up for as long."""
+        The thread takes the watch-reward lock to read these moments. A row
+        of the report is decided and recorded under that lock and written
+        under the report-order lock (see __save_drop_snapshot_if_new), so a
+        write stalled on disk does not hold up reading them. Sending the
+        claim still waits for the claim lock, which an accepted claim holds
+        while its rows are written, and for the claim pass lock, when a
+        claim pass sent that claim (see
+        __claim_waiting_watch_rewards_by_deadline; #377)."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -12733,10 +12811,13 @@ class Twitch(object):
             # Under the report-order lock as well: this can note rewards as
             # earned, like a listing (see __remember_watch_reward_campaign).
             # The claim lock is held here, as it is for the rows the caller
-            # writes next: a write stalled on disk holds up whatever takes
-            # the claim lock meanwhile (the claim after this one, and the
-            # inventory sync in __reconcile_unlinked_claims), though no
-            # longer a claim that is only due (#377).
+            # writes next, and so is the claim pass lock when a claim pass
+            # sent this claim (see __claim_waiting_watch_rewards_by_deadline):
+            # a write stalled on disk holds up whatever takes either
+            # meanwhile. That is every other claim, a due one the claim
+            # thread sends again included, and the inventory sync in
+            # __reconcile_unlinked_claims (#377). The main loop's checks of
+            # what is due take neither.
             with _drop_report_order_lock(self), _watch_reward_lock(self):
                 for campaign in list(
                     (getattr(self, "watch_reward_campaigns", None) or {}).values()
@@ -12747,9 +12828,11 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.  The claim is
-            # accepted whatever the Drops data does: its caller still
-            # records and reports it.
+            # Outside those locks: a row is decided and recorded under the
+            # watch-reward lock and written under the report-order lock alone
+            # (see __save_drop_snapshot_if_new). The claim is accepted
+            # whatever the Drops data does: its caller still records and
+            # reports it.
             for campaign in claimed_in:
                 try:
                     self.__finish_earned_reward_rows(campaign, {})

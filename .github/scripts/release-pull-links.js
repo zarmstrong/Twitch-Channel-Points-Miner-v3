@@ -4,6 +4,11 @@
 // /pull/N on a full page load, but its in-page navigation shows "Unable to
 // load page" for a PR, so PR references are rewritten to /pull/N.
 const PENDING_LABEL = 'autorelease: pending';
+// The workflow retries failed API calls (github-script's `retries`), but a
+// retry resends the body this run built. A write that succeeded but was
+// answered with a 5xx would then overwrite an edit made in between, so the
+// writes are never retried; the next run relinks a body this one missed.
+const NO_RETRY = { retries: 0 };
 
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -78,7 +83,9 @@ async function linkReleasePullRequests({ github, context, core, tag }) {
       (await github.rest.repos.getRelease({ owner, repo, release_id: listed.id })).data.body
     ), cache);
     if (body) {
-      await github.rest.repos.updateRelease({ owner, repo, release_id: listed.id, body });
+      await github.rest.repos.updateRelease({
+        owner, repo, release_id: listed.id, body, request: NO_RETRY,
+      });
       core.info(`Linked PR references in release ${tag}`);
     }
   }
@@ -94,7 +101,7 @@ async function linkReleasePullRequests({ github, context, core, tag }) {
       (await github.rest.pulls.get({ owner, repo, pull_number: number })).data.body
     ), cache);
     if (body) {
-      await github.rest.pulls.update({ owner, repo, pull_number: number, body });
+      await github.rest.pulls.update({ owner, repo, pull_number: number, body, request: NO_RETRY });
       core.info(`Linked PR references in release PR #${number}`);
     }
   }

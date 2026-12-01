@@ -1011,6 +1011,32 @@ class JournalImporter(object):
             ),
         )
 
+    def _apply_watch_streak_confirmed(self, connection, record, run, seq, at, streamer):
+        """A milestone confirmed a broadcast's streak.
+
+        Stored as its own event type: it proves the live stream's streak badge
+        but is not an award, so it must not count as one in daily totals or the
+        streak history.
+        """
+        broadcast_id = _text(record.get("broadcast_id"))
+        if not streamer or broadcast_id is None:
+            return
+        upstream_at = _number(record.get("upstream_at"))
+        connection.execute(
+            """
+            INSERT INTO events (streamer, ts, type, label, points_delta,
+                                metadata, dedupe_key)
+            VALUES (?, ?, 'watch_streak_confirmed', ?, NULL, ?, ?)
+            """,
+            (
+                streamer,
+                upstream_at if upstream_at is not None else at,
+                "Watch streak confirmed",
+                json.dumps({"broadcast_id": broadcast_id}),
+                f"j:{run}:{seq}",
+            ),
+        )
+
     def _apply_drop(self, connection, record, run, seq, at, streamer):
         """A claimed drop: counted once per claim, whatever run reports it."""
 

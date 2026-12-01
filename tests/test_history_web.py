@@ -10,8 +10,6 @@ from TwitchChannelPointsMiner.history.importer import JournalImporter
 from TwitchChannelPointsMiner.history.journal import Journal
 from TwitchChannelPointsMiner.history.store import HistoryStore
 
-NOW = time.time()
-
 
 def _alice():
     return SimpleNamespace(
@@ -27,9 +25,17 @@ def _alice():
 
 
 @pytest.fixture
-def store(tmp_path):
+def now():
+    # Taken when the test starts, not when the module is collected: the
+    # endpoints judge what is still active against the real clock, and a
+    # slow run can reach a test minutes after collection.
+    return time.time()
+
+
+@pytest.fixture
+def store(tmp_path, now):
     folder = str(tmp_path / "history")
-    clock = {"wall": NOW, "mono": 0.0}
+    clock = {"wall": now, "mono": 0.0}
     journal = Journal(clock=lambda: clock["wall"], monotonic=lambda: clock["mono"])
     journal.start(folder)
     alice = _alice()
@@ -140,10 +146,10 @@ def test_history_returns_503_when_the_database_fails(client, monkeypatch, store)
     assert "temporarily unavailable" in response.get_json()["error"]
 
 
-def test_streamer_detail_keeps_lifetime_totals_outside_the_window(store):
+def test_streamer_detail_keeps_lifetime_totals_outside_the_window(store, now):
     # A month later alice has no activity in a one-day window, but her
     # lifetime totals and last streak still describe her.
-    later = NOW + 30 * 86400
+    later = now + 30 * 86400
     store.active_run = None
     detail = store.streamer_detail("alice", days=1, now=later)
 
@@ -156,10 +162,10 @@ def test_streamer_detail_keeps_lifetime_totals_outside_the_window(store):
     assert summary["active_watch"] is None
 
 
-def test_streamer_detail_measures_live_streams_on_the_server_clock(store):
+def test_streamer_detail_measures_live_streams_on_the_server_clock(store, now):
     # The drill-down's live duration uses the same clock as the sessions
     # list, not the browser's.
-    later = NOW + 100
+    later = now + 100
     detail = store.streamer_detail("alice", days=30, now=later)
     listed = store.sessions(kind="stream", days=30, now=later)["sessions"]
 
