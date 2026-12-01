@@ -1126,7 +1126,8 @@ def late_imports_backup(path):
 
 def _late_imports_backup_text(path):
     backup = late_imports_backup(path)
-    if backup.is_symlink():
+    # Not a FIFO or device either: opening one can block.
+    if backup.is_symlink() or not backup.is_file():
         return None
     try:
         return backup.read_text(encoding="utf-8")
@@ -1159,25 +1160,34 @@ def update_current_version_backup(path, old_text, new_text):
     old_text, otherwise None.
     """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
-    if backup.is_symlink() or not reads_text(backup, old_text):
+    if backup.is_symlink() or not backup.is_file() or not reads_text(backup, old_text):
         return None
-    data = _without_miner_password(new_text, path.name).replace("\n", os.linesep)
+    try:
+        _replace_text(backup, _without_miner_password(new_text, path.name))
+    except OSError:
+        return backup
+    return None
+
+
+def _replace_text(path, text):
+    """Replace the file at path with text, written as a text-mode file would
+    be, keeping its mode. Either it holds text afterwards, or, when this
+    raises, it's left as it was."""
     temporary = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{backup.name}.", suffix=".updating", dir=backup.parent
+            prefix=f".{path.name}.", suffix=".updating", dir=path.parent
         )
         temporary = Path(temporary_name)
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data.encode("utf-8"))
-        shutil.copystat(backup, temporary)
-        os.replace(temporary, backup)
-    except OSError:
+            handle.write(text.replace("\n", os.linesep).encode("utf-8"))
+        shutil.copystat(path, temporary)
+        os.replace(temporary, path)
+    except BaseException:
         if temporary is not None:
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        return backup
-    return None
+        raise
 
 
 def _partly_written(data, new, old):
@@ -1235,19 +1245,19 @@ def write_config(
                 raise ConfigMigrationError(
                     f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
                 ) from error
-            if backup_source == sanitized_source:
-                reuse_backup = True
-            elif backup_source == current_source:
-                backup.write_text(sanitized_source, encoding="utf-8")
-                reuse_backup = True
-            elif replaceable is not None and backup_source == replaceable:
-                # Its text is kept elsewhere: a new backup takes its place.
-                backup.unlink()
-            else:
-                raise ConfigMigrationError(
-                    f"Refusing to overwrite existing {backup}: its contents do "
-                    "not match the current configuration"
-                )
+            if backup_source != sanitized_source:
+                if backup_source != current_source and (
+                    replaceable is None or backup_source != replaceable
+                ):
+                    raise ConfigMigrationError(
+                        f"Refusing to overwrite existing {backup}: its contents "
+                        "do not match the current configuration"
+                    )
+                # It holds current_source with the password, or a text kept
+                # elsewhere. Replaced in one step, and kept even if writing
+                # config.py fails below: it then matches config.py.
+                _replace_text(backup, sanitized_source)
+            reuse_backup = True
 
     backup_created = False
     if backup is not None and not reuse_backup:

@@ -901,6 +901,77 @@ def test_the_schema_upgrade_refuses_a_stale_backup_kept_nowhere_else(
     assert upgrade_backup.read_text(encoding="utf-8") == stale
 
 
+@pytest.mark.parametrize("failing", [".updating", ".migrating"])
+def test_a_failed_schema_upgrade_keeps_the_backup_recovery_needs(
+    tmp_path, monkeypatch, caplog, failing
+):
+    # The disk is full during the upgrade: either replacing the stale backup
+    # or saving the upgraded config.py fails.
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    stale = upgrade_backup.read_text(encoding="utf-8")
+    replace = config_migration.os.replace
+
+    def full_disk(source, target):
+        if str(source).endswith(failing):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return replace(source, target)
+
+    monkeypatch.setattr(config_migration.os, "replace", full_disk)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    with pytest.raises(OSError):
+        config_migration.migrate_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+    assert list(tmp_path.glob(".config.py*")) == []
+    # Either still the text before the repair, or already config.py's.
+    expected = stale if failing == ".updating" else repaired
+    assert upgrade_backup.read_text(encoding="utf-8") == expected
+    monkeypatch.undo()
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+
+
+def _blocks(call):
+    finished = threading.Event()
+    result = []
+
+    def run():
+        result.append(call())
+        finished.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    return not finished.wait(5), result
+
+
+@pytest.mark.skipif(not hasattr(config_migration.os, "mkfifo"), reason="no FIFOs")
+def test_backups_that_arent_regular_files_arent_opened(tmp_path, monkeypatch):
+    # Opening a FIFO with no writer blocks: the upgrade would hang holding the
+    # config lock.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    config_migration.os.mkfifo(_backup(tmp_path))
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    blocked, result = _blocks(lambda: config_migration.migrate_config(config))
+
+    assert not blocked and result == [True]
+    monkeypatch.undo()
+    current = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    current.unlink()
+    config_migration.os.mkfifo(current)
+
+    blocked, result = _blocks(
+        lambda: config_migration.update_current_version_backup(config, "old", "new")
+    )
+
+    assert not blocked and result == [None]
+
+
 def test_write_config_removes_a_backup_it_couldnt_finish(tmp_path, monkeypatch):
     # A partly written backup would make every later attempt refuse it.
     config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
