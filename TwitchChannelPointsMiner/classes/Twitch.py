@@ -62,7 +62,9 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     repeat_drop_id,
     repeat_drop_name,
     reward_category_views,
+    reward_group_errors_matter,
     unwatchable_reward_groups,
+    watch_reward_categories,
     with_claim_instance_ids,
     with_reward_category,
 )
@@ -449,6 +451,7 @@ class Twitch(object):
         "drop_report_order_lock",
         "watch_reward_lookup_failures",
         "watch_reward_unwatchable",
+        "watch_reward_groups_word",
         "watch_reward_claim_thread",
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
@@ -678,6 +681,10 @@ class Twitch(object):
         # record, so one stored later leaves it be: it still says why an
         # evaluation that started before did not watch for it.
         self.watch_reward_unwatchable = {}
+        # Of each quest: the request order of the newest answer about its
+        # reward groups, and whether some of them failed in it (see
+        # __note_groups_word).
+        self.watch_reward_groups_word = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
         # (see __claim_waiting_watch_rewards_by_deadline). Taken before the
@@ -3601,7 +3608,11 @@ class Twitch(object):
                 continue
             if stored is None:
                 continue
-            self.__recheck_watch_reward_categories(stored)
+            # The record stored once the recheck is done: a channel listing
+            # may have replaced it meanwhile.
+            stored = self.__recheck_watch_reward_categories(stored)
+            if stored is None:
+                continue
             views = reward_category_views(
                 stored, requested_category_slugs, self.__slugify
             )
@@ -3875,7 +3886,13 @@ class Twitch(object):
             }
             if not _slug_requested(game_slug):
                 evaluation["active_incomplete"] = None
-                if game_slug != "":
+                if game_slug != "" and self.__reward_groups_may_count_here(
+                    campaign, _slug_requested
+                ):
+                    # Its record holds only the groups that loaded: one that
+                    # did not may count in a configured category.
+                    evaluation["skip_reason"] = "reward_groups_not_loaded"
+                elif game_slug != "":
                     evaluation["skip_reason"] = "category_not_configured"
                 elif is_reward_campaign is True and asks_for_no_watch_time(campaign):
                     # A reward campaign has no game of its own; one that
@@ -10488,6 +10505,13 @@ class Twitch(object):
                 "unread_retries": 0,
                 "named_closed": False,
                 "categories_checked_at": None,
+                "groups_incomplete": (
+                    stored["_watch_reward"].get("groups_incomplete") is True
+                ),
+                # The request order of the answer groups_incomplete and the
+                # categories come from (a recheck's can be newer than the
+                # listing's).
+                "groups_order": request_order,
                 "restarted_at": {},
                 "earlier_drops": {},
             }
@@ -10502,6 +10526,11 @@ class Twitch(object):
         # claim thread and the main loop's checks of what is due do not.
         with _drop_report_order_lock(self), _watch_reward_lock(self):
             previous = known.get(campaign_id)
+            _, groups_incomplete = self.__note_groups_word(
+                campaign_id,
+                request_order,
+                stored["_watch_reward"].get("groups_incomplete") is True,
+            )
             if (
                 previous is not None
                 and previous["_watch_reward"].get("progress_known") is True
@@ -10514,6 +10543,11 @@ class Twitch(object):
                     > request_order
                 )
             ):
+                if request_order > (previous["_watch_reward"].get("groups_order") or 0):
+                    # The progress stays, but this answer's word on the
+                    # groups is the newer one.
+                    self.__take_groups_word(stored, previous)
+                self.__set_groups_incomplete(previous, groups_incomplete)
                 return previous
             if previous is not None:
                 self.__keep_earned_repeats_listed_as_waiting(previous, stored)
@@ -10521,6 +10555,17 @@ class Twitch(object):
                 stored["_watch_reward"]["named_closed"] = (
                     previous["_watch_reward"].get("named_closed") is True
                 )
+                previous_details = previous["_watch_reward"]
+                if (previous_details.get("groups_order") or 0) > request_order:
+                    # An answer requested after this one (a recheck, or
+                    # another lookup) said what the groups are: it stays.
+                    self.__take_groups_word(previous, stored)
+                    stored["_watch_reward"]["categories_checked_at"] = (
+                        previous_details.get("categories_checked_at")
+                    )
+            # The newest answer's word on the groups, whichever record
+            # carried it.
+            self.__set_groups_incomplete(stored, groups_incomplete)
             self.__keep_repeat_drop_ids(previous, stored)
             self.__forget_snapshots_of_restarted_drops(previous, stored)
             news = self.__watch_reward_progress_news(previous, stored)
@@ -11105,10 +11150,15 @@ class Twitch(object):
 
     def __request_watch_reward_groups(self, campaign_id):
         """A reward campaign converted from Twitch's answer about its reward
-        groups, which carries no progress, and why watching earns nothing in
-        it (see unwatchable_reward_groups): (campaign, {}) when it does,
-        (None, reasons) when it does not, and (None, None) when Twitch does
-        not answer with the campaign."""
+        groups, which carries no progress, why watching earns nothing in it
+        (see unwatchable_reward_groups), and whether some of its groups
+        failed: (campaign, {}, failed) when watching earns something,
+        (None, reasons, False) when it does not, and (None, None, None)
+        when Twitch does not answer with the campaign. When part of what
+        converting a group reads failed (see __failed_reward_groups), the
+        other groups are converted all the same, marked
+        "groups_incomplete", and with none of them to watch for the answer
+        is (None, None, True)."""
         request = copy.deepcopy(GQLOperations.RewardCampaignDetails)
         request["variables"] = {"id": campaign_id}
         try:
@@ -11121,55 +11171,85 @@ class Twitch(object):
                 f"{error}",
                 level=logging.DEBUG,
             )
-            return None, None
+            return None, None, None
         data = response.get("data") if isinstance(response, dict) else None
         details = data.get("dropsCampaign") if isinstance(data, dict) else None
         if not isinstance(details, dict):
-            return None, None
+            return None, None, None
+        # A field that failed comes back null: a group missing, or its
+        # criteria, is no answer about what watching can earn.
+        groups = details.get("rewardGroups")
+        failed = self.__failed_reward_groups(response.get("errors"), details)
+        if failed is None or not isinstance(groups, list):
+            return None, None, None
+        incomplete = bool(failed)
+        if incomplete:
+            # Converted without the groups that failed, rather than from
+            # what of them came back (a group limited to channels by ID
+            # whose channels failed would read as open to every channel).
+            details = {
+                **details,
+                "rewardGroups": [
+                    None if index in failed else group
+                    for index, group in enumerate(groups)
+                ],
+            }
         campaign = campaign_from_reward_groups(details)
         if campaign is not None:
-            # Stored as before, whatever errors came with the answer.
-            return campaign, {}
-        if not isinstance(details.get("rewardGroups"), list) or any(
-            self.__reward_groups_error(error, details)
-            for error in response.get("errors") or []
-        ):
-            # A field that failed comes back null: a group missing, or its
-            # criteria, is no answer about what watching can earn.
-            return None, None
-        return None, unwatchable_reward_groups(details)
+            # The groups that loaded are watched for as before. One that
+            # failed may count in other categories: the record says so
+            # until an answer has them all (see
+            # __recheck_watch_reward_categories).
+            campaign["_watch_reward"]["groups_incomplete"] = incomplete
+            return campaign, {}, incomplete
+        if incomplete:
+            return None, None, True
+        return None, unwatchable_reward_groups(details), False
 
     @staticmethod
-    def __reward_groups_error(error, details) -> bool:
-        """Whether an error of a RewardCampaignDetails answer (whose
-        dropsCampaign is details) can have left out part of what converting
-        the campaign reads (its ID, dates and each reward group's ID, lane
-        and criteria): one that names no field, or names the campaign itself
-        or one of those, or a field of a group that came back null (a field
-        that cannot be null takes the group with it), rather than another
-        field (its game, or a reward's image, say)."""
-        path = error.get("path") if isinstance(error, dict) else None
-        if not isinstance(path, list) or len(path) < 2:
-            return True
-        if path[0] != "dropsCampaign":
-            return True
-        if path[1] != "rewardGroups":
-            return path[1] in ("id", "startAt", "endAt")
-        if len(path) < 4:
-            return True
+    def __failed_reward_groups(errors, details):
+        """The indexes of the reward groups whose part of a
+        RewardCampaignDetails answer (whose dropsCampaign is details) can
+        have lost what converting them reads (see
+        reward_group_errors_matter), or None when an error can have lost
+        part of the campaign itself (its ID or dates) or names no field it
+        can be traced to. A group that came back null is failed whatever
+        field its error names (a field that cannot be null takes the group
+        with it). Errors on other fields (its game, a reward's image, a
+        field of a group that a rule reading none of the failed fields
+        leaves out anyway) fail nothing."""
         groups = details.get("rewardGroups")
-        index = path[2]
-        if (
-            not isinstance(groups, list)
-            or not isinstance(index, int)
-            or isinstance(index, bool)
-            or not 0 <= index < len(groups)
-            or not isinstance(groups[index], dict)
-        ):
-            return True
-        # Within a group, what says whether watching can earn it; a reward's
-        # own fields (its image, say) do not.
-        return path[3] in ("id", "lane", "progressCriteria")
+        failed_fields = {}
+        for error in errors if isinstance(errors, list) else []:
+            path = error.get("path") if isinstance(error, dict) else None
+            if not isinstance(path, list) or len(path) < 2:
+                return None
+            if path[0] != "dropsCampaign":
+                return None
+            if path[1] != "rewardGroups":
+                if path[1] in ("id", "startAt", "endAt"):
+                    return None
+                continue
+            if len(path) < 3 or not isinstance(groups, list):
+                return None
+            index = path[2]
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or not 0 <= index < len(groups)
+            ):
+                return None
+            # A group that came back null failed as a whole.
+            failed_fields.setdefault(index, []).append(
+                path[3:] if isinstance(groups[index], dict) else []
+            )
+        # All of a group's failed fields at once: two of them can each look
+        # like what leaves the group out while the other is ignored.
+        return {
+            index
+            for index, paths in failed_fields.items()
+            if [] in paths or reward_group_errors_matter(groups[index], paths)
+        }
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
@@ -11181,23 +11261,101 @@ class Twitch(object):
         else would notice a configured category being added. (A channel's
         listing brings the categories with it.) With the category known,
         the evaluation reads the campaign from a channel there, which brings
-        the rest."""
-        details = stored["_watch_reward"]
-        checked_at = details.get("categories_checked_at") or details.get("read_at")
-        if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
-            return
-        details["categories_checked_at"] = time.time()
-        campaign, _ = self.__request_watch_reward_groups(str(stored["id"]))
-        if campaign is None:
-            return
+        the rest.
+
+        Returns the record stored now, which a channel listing may have
+        replaced while the lookup was on its way, or None when there is
+        none any more."""
+        campaign_id = str(stored["id"])
+        with _watch_reward_lock(self):
+            # The record stored now: a channel listing may have replaced the
+            # one this evaluation read.
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            if stored is None:
+                return None
+            details = stored["_watch_reward"]
+            # Taken here, so that two evaluations don't both ask and the
+            # older answer can't land after the newer one.
+            checked_at = details.get("categories_checked_at") or details.get("read_at")
+            if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
+                return stored
+            details["categories_checked_at"] = time.time()
+            request_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        campaign, _, incomplete = self.__request_watch_reward_groups(campaign_id)
+        with _watch_reward_lock(self):
+            current = self.__watch_reward_campaigns().get(campaign_id)
+            if incomplete is not None:
+                _, groups_incomplete = self.__note_groups_word(
+                    campaign_id, request_order, incomplete
+                )
+                if current is not None:
+                    self.__set_groups_incomplete(current, groups_incomplete)
+            if (
+                current is None
+                # No answer: nothing learnt about its groups.
+                or incomplete is None
+                # A listing requested after the lookup stored the record:
+                # its word on the groups is the newer one.
+                or (current["_watch_reward"].get("request_order") or 0) > request_order
+            ):
+                return current
+            details = current["_watch_reward"]
+            details["categories_checked_at"] = time.time()
+            if campaign is not None:
+                known_ids = {
+                    category["id"] for category in details.get("categories") or []
+                }
+                added = [
+                    category
+                    for category in campaign["_watch_reward"].get("categories") or []
+                    if category["id"] not in known_ids
+                ]
+                if added:
+                    details["categories"] = (
+                        list(details.get("categories") or []) + added
+                    )
+            # Whether every group answered this time, whatever was left to
+            # watch for: a group may have been added since that failed now,
+            # and one that failed before may have answered.
+            details["groups_order"] = request_order
+            return current
+
+    def __note_groups_word(self, campaign_id, request_order, incomplete):
+        """Record what an answer about a quest's reward groups, requested
+        as request_order, said: whether some of them failed. Return the
+        newest such word, (order, incomplete): an answer requested before
+        one already recorded changes nothing. The caller holds
+        watch_reward_lock."""
+        words = getattr(self, "watch_reward_groups_word", None)
+        if words is None:
+            words = self.watch_reward_groups_word = {}
+        current = words.get(campaign_id)
+        if current is None or current[0] < request_order:
+            words[campaign_id] = (request_order, incomplete is True)
+        return words[campaign_id]
+
+    @staticmethod
+    def __set_groups_incomplete(record, incomplete):
+        details = record["_watch_reward"]
+        if (details.get("groups_incomplete") is True) is not incomplete:
+            details["groups_incomplete"] = incomplete
+
+    @staticmethod
+    def __take_groups_word(source, target):
+        """Give the target record the source record's word on the reward
+        groups: whether some failed, as of which request, and the
+        categories it found (added to the target's). Values are replaced,
+        not changed in place (see __remember_watch_reward_campaign)."""
+        source_details = source["_watch_reward"]
+        details = target["_watch_reward"]
         known_ids = {category["id"] for category in details.get("categories") or []}
-        added = [
+        details["categories"] = list(details.get("categories") or []) + [
             category
-            for category in campaign["_watch_reward"].get("categories") or []
+            for category in source_details.get("categories") or []
             if category["id"] not in known_ids
         ]
-        if added:
-            details["categories"] = list(details.get("categories") or []) + added
+        details["groups_incomplete"] = source_details.get("groups_incomplete") is True
+        details["groups_order"] = source_details.get("groups_order") or 0
 
     def __load_watch_reward_campaign(self, listing, listing_order=None):
         """The stored record of a reward campaign the dashboard lists as
@@ -11231,7 +11389,9 @@ class Twitch(object):
         request_order = next(_WATCH_REWARD_REQUEST_ORDER)
         if listing_order is None:
             listing_order = request_order
-        campaign, unwatchable = self.__request_watch_reward_groups(campaign_id)
+        campaign, unwatchable, incomplete = self.__request_watch_reward_groups(
+            campaign_id
+        )
         unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
         if unwatchable_by_id is None:
             unwatchable_by_id = self.watch_reward_unwatchable = {}
@@ -11246,9 +11406,21 @@ class Twitch(object):
                 # A channel listing on another thread may have stored the
                 # campaign meanwhile; its record is the newer word.
                 known = self.__watch_reward_campaigns().get(campaign_id)
+                if incomplete is not None:
+                    # What it said of the groups counts all the same, for
+                    # that record or one stored from an older answer later.
+                    _, groups_incomplete = self.__note_groups_word(
+                        campaign_id, request_order, incomplete
+                    )
+                    if known is not None:
+                        self.__set_groups_incomplete(known, groups_incomplete)
                 current = unwatchable_by_id.get(campaign_id)
                 if known is None and self.__watch_reward_lookup_replaces(
-                    current, request_order, listing_order, unwatchable
+                    current,
+                    request_order,
+                    listing_order,
+                    unwatchable,
+                    answered=incomplete is True,
                 ):
                     # The newest no-watch-time marker's order stays with
                     # what replaces it, for a lookup still on its way.
@@ -11295,7 +11467,14 @@ class Twitch(object):
             )
             return None, said
         failures.pop(campaign_id, None)
-        return self.__remember_watch_reward_campaign(campaign), None
+        # As of when it was requested: an older answer that comes back late
+        # doesn't undo what a newer one said of the groups.
+        return (
+            self.__remember_watch_reward_campaign(
+                campaign, (time.time(), request_order)
+            ),
+            None,
+        )
 
     def __note_watch_time_listing(self, campaign_id, listing_order):
         """A listing requested as listing_order says the campaign asks for
@@ -11328,15 +11507,16 @@ class Twitch(object):
 
     @staticmethod
     def __watch_reward_lookup_replaces(
-        previous, request_order, listing_order, groups
+        previous, request_order, listing_order, groups, answered=False
     ) -> bool:
         """Whether a reward-group lookup sent as request_order, for a listing
         requested as listing_order that says the campaign asks for watch
         time, which found nothing to store (groups None: Twitch did not
-        answer), replaces what watch_reward_unwatchable holds for the
-        campaign. Two threads can ask at once, and the slower answer can be
-        the older one. Whether the campaign asks for watch time is as new as
-        the listing that says so; what its groups are, as the lookup."""
+        answer, or, with answered, answered with groups that failed),
+        replaces what watch_reward_unwatchable holds for the campaign. Two
+        threads can ask at once, and the slower answer can be the older
+        one. Whether the campaign asks for watch time is as new as the
+        listing that says so; what its groups are, as the lookup."""
         if previous is None:
             return True
         if listing_order < (previous.get("floor") or 0):
@@ -11347,11 +11527,30 @@ class Twitch(object):
             # A listing requested after that one says it asks for watch
             # time again.
             return previous.get("listing", previous["order"]) < listing_order
-        if groups is None:
+        if groups is None and not answered:
             # An answer that says nothing keeps what an earlier one said,
             # and takes the place of an older one that said nothing either.
+            # One whose groups failed says the earlier reasons may no longer
+            # hold: a group the earlier answer didn't have may be among them.
             return previous["groups"] is None and previous["order"] < request_order
         return previous["groups"] is None or previous["order"] < request_order
+
+    def __reward_groups_may_count_here(self, campaign, slug_requested) -> bool:
+        """Whether a stored reward campaign's view, in a category that is
+        not configured, is all the record has because some of its groups
+        did not load: none of the categories it knows is configured, so a
+        missing group is the only way one could be."""
+        if not is_watch_reward_campaign(campaign):
+            return False
+        if campaign["_watch_reward"].get("groups_incomplete") is not True:
+            return False
+        return not any(
+            slug_requested(
+                self.__slugify(category.get("displayName") or category.get("name"))
+            )
+            for category in watch_reward_categories(campaign)
+            if category.get("displayName") or category.get("name")
+        )
 
     def __watch_reward_lookup(self, campaign_id):
         """What the reward-group lookup last said of a campaign that asks

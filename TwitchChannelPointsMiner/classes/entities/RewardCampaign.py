@@ -131,6 +131,108 @@ def _watch_group_exclusion(group) -> Optional[str]:
     return None
 
 
+def _group_exclusion_fields(group) -> list:
+    """The fields of a reward group (as paths within it) each rule of
+    _watch_group_exclusion reads, for the rules that leave the group out.
+    Each of those rules alone is enough to leave it out."""
+    criteria = group.get("progressCriteria")
+    criteria = criteria if isinstance(criteria, dict) else {}
+    requirements = criteria.get("requirements")
+    excluded = []
+    if not group.get("id"):
+        excluded.append(("id",))
+    if group.get("lane") is not None:
+        excluded.append(("lane",))
+    if criteria.get("requirementType") != "WATCH":
+        excluded.append(("progressCriteria", "requirementType"))
+    if (
+        _count(
+            requirements.get("minutesWatched")
+            if isinstance(requirements, dict)
+            else None
+        )
+        <= 0
+    ):
+        excluded.append(("progressCriteria", "requirements", "minutesWatched"))
+    if criteria.get("channels"):
+        excluded.append(("progressCriteria", "channels"))
+    if not _group_categories(criteria):
+        excluded.append(("progressCriteria", "categories"))
+    return excluded
+
+
+# The fields of a reward group (as paths within it) that converting it
+# reads. A reward's own fields (its image, say) and a group's name are left
+# out: they don't change what is watched for or how often.
+_GROUP_FIELDS_READ = (
+    ("id",),
+    ("lane",),
+    ("progressCriteria", "requirementType"),
+    ("progressCriteria", "requirements"),
+    ("progressCriteria", "channels"),
+    ("progressCriteria", "categories"),
+    ("progressCriteria", "repeatableConfig", "repeatableTimes"),
+    ("progressCriteria", "repeatableConfig", "shouldCompleteAllRepeatsToEarn"),
+)
+
+
+# Fields converting a group reads only as empty or not: whatever failed
+# within one came back inside it, so it isn't empty.
+_READ_AS_EMPTY_OR_NOT = (("progressCriteria", "channels"),)
+
+
+def _paths_overlap(first, second) -> bool:
+    return first[: len(second)] == second or second[: len(first)] == first
+
+
+def _failed_field(group, path) -> tuple:
+    """The field of a group a failed field at path took with it: the
+    nearest of its parents that came back null (a field that cannot be
+    null nulls its parent), or path itself."""
+    node = group
+    for depth, key in enumerate(path[:-1]):
+        if isinstance(node, dict):
+            node = node.get(key)
+        elif (
+            isinstance(node, list)
+            and isinstance(key, int)
+            and not isinstance(key, bool)
+            and 0 <= key < len(node)
+        ):
+            node = node[key]
+        else:
+            return path[:depth]
+        if node is None:
+            return path[: depth + 1]
+    return path
+
+
+def reward_group_errors_matter(group, paths) -> bool:
+    """Whether fields of a reward group that failed to load (paths within
+    it, such as ["lane"] or ["progressCriteria", "channels"]) can change
+    what converting it gives: at least one is a field it reads, and no rule
+    of _watch_group_exclusion that reads none of them leaves the group out
+    anyway."""
+    if not isinstance(group, dict):
+        return True
+    paths = [_failed_field(group, tuple(path)) for path in paths if path]
+    failed = [
+        path
+        for path in paths
+        if any(_paths_overlap(path, fields) for fields in _GROUP_FIELDS_READ)
+        and not any(
+            len(path) > len(fields) and path[: len(fields)] == fields
+            for fields in _READ_AS_EMPTY_OR_NOT
+        )
+    ]
+    if not failed:
+        return False
+    return not any(
+        not any(_paths_overlap(path, fields) for path in failed)
+        for fields in _group_exclusion_fields(group)
+    )
+
+
 def _group_categories(criteria) -> list:
     return [
         {
