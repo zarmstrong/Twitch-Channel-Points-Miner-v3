@@ -697,17 +697,31 @@ def _apply_edits(source, edits):
 
 
 def _redact_miner_password(source, source_name="config.py"):
-    # Returns the source without the miner password. Keep "redact" in this
-    # name: CodeQL treats a call whose name says "password" as sensitive data
-    # unless the name also says it's redacted, and flags every backup write.
+    """Return source without any miner password entry: a dict can name a key
+    more than once, and the last one is the value Python keeps."""
+    # Keep "redact" in this name: CodeQL treats a call whose name says
+    # "password" as sensitive data unless the name also says it's redacted,
+    # and flags every backup write.
     tree = ast.parse(source, filename=source_name)
-    config = _config_dict(tree)
-    if config is None:
-        return source
-    edit = _dict_entry_removal(
-        source, _line_start_offsets(source), tree, config, "password"
-    )
-    return _apply_edits(source, [edit]) if edit else source
+    while True:
+        config = _config_dict(tree)
+        edit = (
+            None
+            if config is None
+            else _dict_entry_removal(
+                source, _line_start_offsets(source), tree, config, "password"
+            )
+        )
+        if not edit:
+            return source
+        # One entry at a time: removing the last entry also takes the comma
+        # before it, which would overlap removing the entry before that.
+        source = _apply_edits(source, [edit])
+        try:
+            tree = ast.parse(source, filename=source_name)
+        except SyntaxError:
+            # Left for the caller's own check of its output.
+            return source
 
 
 def _closing_line_insertion(source, line_offsets, node, lines):
@@ -804,13 +818,14 @@ def migrate_config_source(source, source_name="config.py"):
     if config is None:
         raise ConfigMigrationError("MINER_CONFIG must be a dictionary")
 
+    redacted = _redact_miner_password(source, source_name)
+    if redacted != source:
+        source = _checked_output(redacted, source_name)
+        tree = ast.parse(source, filename=source_name)
+        config = _config_dict(tree)
+
     line_offsets = _line_start_offsets(source)
     edits = []
-    password_removal = _dict_entry_removal(
-        source, line_offsets, tree, config, "password"
-    )
-    if password_removal:
-        edits.append(password_removal)
     # Edits from here on may use the names in required_imports.
     first_default_edit = len(edits)
     if version == CONFIG_VERSION:
@@ -1140,27 +1155,17 @@ def _late_imports_backup_text(path):
 
 def _kept_as(text, replaceable):
     """Whether text, a backup's, is kept as replaceable: the same, or the same
-    once every miner password is removed from both. A config can name it more
-    than once, and each removal takes one, so the two can be left holding
-    different numbers of them."""
+    once every miner password is removed from both. Earlier releases took out
+    one entry per removal, so for a config that named it more than once, the
+    two backups they left can hold different numbers of them."""
     if replaceable is None:
         return False
     if text == replaceable:
         return True
     try:
-        return _redact_every_miner_password(text) == _redact_every_miner_password(
-            replaceable
-        )
+        return _redact_miner_password(text) == _redact_miner_password(replaceable)
     except (SyntaxError, ValueError):
         return False
-
-
-def _redact_every_miner_password(source):
-    while True:
-        removed = _redact_miner_password(source)
-        if removed == source:
-            return source
-        source = removed
 
 
 def reads_text(path, text):

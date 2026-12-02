@@ -1702,6 +1702,13 @@ def test_closing_paren_scan_is_linear_on_a_run_of_hashes():
         ),
         ('{"password": "s", **EXTRA}', {"extra": True}),
         ('{"username": "a", "password": "s"  # a, b\n}', {"username": "a"}),
+        # A dict can name a key twice; every entry goes.
+        ('{"username": "a", "password": "s", "password": "t"}', {"username": "a"}),
+        (
+            '{"password": "s", "username": "a", "password": "t", "x": 1}',
+            {"username": "a", "x": 1},
+        ),
+        ('{"password": "s",\n "password": "t",\n}', {}),
     ],
 )
 def test_password_removal_keeps_neighbouring_entries_intact(entries, expected):
@@ -1716,6 +1723,17 @@ def test_password_removal_keeps_neighbouring_entries_intact(entries, expected):
     namespace = {}
     exec(compile(migrated, "config.py", "exec", dont_inherit=True), namespace)
     assert namespace["MINER_CONFIG"] == expected
+
+
+def test_a_schema_upgrade_removes_every_password_entry():
+    source = 'MINER_CONFIG = {"password": "s", "username": "a", "password": "t"}\n'
+
+    migrated, _, _ = migrate_config_source(source)
+
+    assert "password" not in migrated
+    namespace = {}
+    exec(compile(migrated, "config.py", "exec", dont_inherit=True), namespace)
+    assert namespace["MINER_CONFIG"]["username"] == "a"
 
 
 @pytest.mark.parametrize(

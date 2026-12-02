@@ -998,11 +998,9 @@ def test_backups_that_arent_regular_files_arent_opened(tmp_path, monkeypatch):
     assert not blocked and result == [None]
 
 
-def test_a_stale_backup_of_a_config_naming_its_password_twice_is_replaced(
-    tmp_path, monkeypatch, caplog
-):
-    # Each password removal takes one entry, so the versioned backup keeps the
-    # second one while the late-imports backup, removed once more, doesn't.
+def test_no_backup_keeps_a_password_a_config_names_twice(tmp_path, monkeypatch, caplog):
+    # A dict can name a key twice. Removing one entry left the other in
+    # config.py and in a versioned backup kept after a failed update.
     twice = _WITH_PASSWORD.replace(
         '"password": "secret"', '"password": "secret", "password": "again"'
     )
@@ -1012,42 +1010,38 @@ def test_a_stale_backup_of_a_config_naming_its_password_twice_is_replaced(
         _load_config(config)
     monkeypatch.undo()
     upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
-    assert "again" in upgrade_backup.read_text(encoding="utf-8")
 
-    # The next start removes the second password, and the next upgrade runs.
-    _load_config(config)
-    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
-    assert config_migration.migrate_config(config) is True
+    for path in (config, upgrade_backup, _backup(tmp_path)):
+        assert "password" not in path.read_text(encoding="utf-8"), path.name
 
-    assert "password" not in config.read_text(encoding="utf-8")
-    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
-
-
-def test_a_recovered_config_naming_its_password_three_times_still_starts(
-    tmp_path, monkeypatch, caplog
-):
-    # Recovery repairs the versioned backup's text again, and that save takes
-    # one more password out of the late-imports backup, so the two backups end
-    # up two removals apart.
-    three = _WITH_PASSWORD.replace(
-        '"password": "secret"',
-        '"password": "secret", "password": "again", "password": "more"',
-    )
-    config = _config(tmp_path, three)
-    _fill_disk_on_backup_update(monkeypatch)
-    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
-        _load_config(config)
-    monkeypatch.undo()
+    # Recovery and the next schema upgrade still find no password to keep.
     config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
     _load_config(config)
-
-    _load_config(config)
-    _load_config(config)
     monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
     assert config_migration.migrate_config(config) is True
 
+    for path in tmp_path.glob("config.py*"):
+        assert "password" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_a_stale_backup_an_earlier_release_left_a_password_in_is_replaced(
+    tmp_path, monkeypatch
+):
+    # Earlier releases took out one entry per removal, so the versioned
+    # backup can keep a second password the late-imports backup lost.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    _backup(tmp_path).write_text(EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8")
     upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
-    assert "password" not in config.read_text(encoding="utf-8")
+    upgrade_backup.write_text(
+        EARLIER_LATE_IMPORT_OUTPUT.replace(
+            '"username": "alice"', '"username": "alice", "password": "again"'
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
     assert "password" not in upgrade_backup.read_text(encoding="utf-8")
 
 
