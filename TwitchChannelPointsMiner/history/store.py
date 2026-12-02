@@ -26,7 +26,10 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from TwitchChannelPointsMiner.constants import WATCH_STREAK_STREAM_GAP_SECONDS
+from TwitchChannelPointsMiner.constants import (
+    WATCH_STREAK_CLOCK_SKEW_SECONDS,
+    WATCH_STREAK_STREAM_GAP_SECONDS,
+)
 from TwitchChannelPointsMiner.history import DEFAULT_RETENTION_DAYS
 
 logger = logging.getLogger(__name__)
@@ -122,8 +125,12 @@ def _logical_stream_window(live_stream, streams):
     """Return the broadcast ids and start of the current logical stream.
 
     Twitch treats a broadcast that starts less than 30 minutes after the
-    previous one ended as the same stream for watch-streak purposes.  Only an
-    end the miner observed (an ``offline`` record) proves such a gap.
+    previous one ended as the same stream for watch-streak purposes.  Like
+    the watch-streak cache, History allows for the two clocks and counts only
+    a gap under 30 minutes minus twice WATCH_STREAK_CLOCK_SKEW_SECONDS (26
+    minutes), so the badge agrees with whether the miner farms it.  Only an
+    end the miner observed (an ``offline`` record) proves such a gap, and
+    not one without a time it was last seen live (``offline_unverified``).
     """
 
     broadcast_id = str(live_stream.get("broadcast_id") or "").strip()
@@ -140,7 +147,12 @@ def _logical_stream_window(live_stream, streams):
         if previous.get("ended_at") is None or previous.get("end_reason") != "offline":
             break
         gap = current_started_at - float(previous["ended_at"])
-        if gap <= 0 or gap >= WATCH_STREAK_STREAM_GAP_SECONDS:
+        # The watch-streak cache's limit (WatchStreakCache.
+        # claimed_at_for_logical_stream), so the badge agrees with whether
+        # the miner farms the streak again.
+        if gap <= 0 or gap >= (
+            WATCH_STREAK_STREAM_GAP_SECONDS - 2 * WATCH_STREAK_CLOCK_SKEW_SECONDS
+        ):
             break
         broadcast_ids.add(previous_id)
         current_started_at = previous_started_at
@@ -157,6 +169,51 @@ def _metadata_broadcast_id(raw):
         return None
     value = metadata.get("broadcast_id")
     return str(value) if value not in (None, "") else None
+
+
+def watch_streak_confirmed_key(streamer, broadcast_id):
+    """The dedupe key of a broadcast's ``watch_streak_confirmed`` event: one
+    row per broadcast, however often the miner confirms it."""
+
+    return f"wsc:{streamer}:{broadcast_id}"
+
+
+def _merge_watch_streak_confirmations(connection):
+    """Fold the ``watch_streak_confirmed`` rows that earlier builds stored per
+    confirmation (keyed by journal position) into one row per broadcast,
+    keeping the newest time, as the importer now stores them."""
+
+    merged = {}
+    for row in connection.execute("""
+            SELECT id, streamer, ts, metadata FROM events
+            WHERE type = 'watch_streak_confirmed' AND dedupe_key NOT LIKE 'wsc:%'
+            """).fetchall():
+        broadcast_id = _metadata_broadcast_id(row["metadata"])
+        if broadcast_id is None:
+            continue
+        key = watch_streak_confirmed_key(row["streamer"], broadcast_id)
+        ids, ts = merged.get(key, ([], None))
+        ids.append(row["id"])
+        merged[key] = (ids, row["ts"] if ts is None else max(ts, row["ts"]))
+    for key, (ids, ts) in merged.items():
+        keep = ids[0]
+        connection.executemany(
+            "DELETE FROM events WHERE id = ?", [(other,) for other in ids[1:]]
+        )
+        existing = connection.execute(
+            "SELECT id, ts FROM events WHERE dedupe_key = ?", (key,)
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                "UPDATE events SET ts = ?, dedupe_key = ? WHERE id = ?",
+                (ts, key, keep),
+            )
+        else:
+            connection.execute("DELETE FROM events WHERE id = ?", (keep,))
+            connection.execute(
+                "UPDATE events SET ts = MAX(ts, ?) WHERE id = ?",
+                (ts, existing["id"]),
+            )
 
 
 _SCHEMA = (
@@ -456,6 +513,12 @@ _OVERLAPS_WINDOW = (
 )
 
 
+# Milestone confirmations only feed the live streak badge.  The WATCH_STREAK
+# points event already says the streak happened, so event lists that read
+# every type leave them out rather than list the streak twice.
+_LISTED_EVENT_TYPES = "type <> 'watch_streak_confirmed'"
+
+
 def _window_end(now):
     """End of today: rows dated later (the clock went back) are left out,
     as the daily chart leaves out their days."""
@@ -678,6 +741,7 @@ class HistoryStore(object):
                 _no_checkpoint_on_close(connection)
                 raise HistorySchemaTooNewError(self.path, version)
             if version == HISTORY_SCHEMA_VERSION:
+                _merge_watch_streak_confirmations(connection)
                 return
             if version == 4:
                 # The journal segments History imported are gone, so a
@@ -785,7 +849,11 @@ class HistoryStore(object):
                 ),
                 (
                     "streams",
-                    "DELETE FROM streams WHERE ended_at IS NOT NULL AND ended_at < ?",
+                    # Kept until it was noticed offline too (last_seen_at, see
+                    # JournalImporter._apply_offline): points earned until
+                    # then still get its game.
+                    "DELETE FROM streams WHERE ended_at IS NOT NULL "
+                    "AND MAX(ended_at, last_seen_at) < ?",
                 ),
                 (
                     "runs",
@@ -1257,8 +1325,9 @@ class HistoryStore(object):
                 (streamer, end, cutoff, cutoff),
             ).fetchall()
             event_rows = connection.execute(
-                """
+                f"""
                 SELECT * FROM events WHERE streamer = ? AND ts >= ? AND ts < ?
+                  AND {_LISTED_EVENT_TYPES}
                 ORDER BY ts DESC LIMIT 100
                 """,
                 (streamer, cutoff, end),
@@ -1506,10 +1575,7 @@ class HistoryStore(object):
         )
         params = (cutoff, _window_end(now), streamer, streamer, event_type, event_type)
         if event_type is None:
-            # Milestone confirmations only feed the live streak badge. The
-            # WATCH_STREAK points event already says the streak happened, so
-            # showing both would duplicate the entry in Recent events.
-            where += " AND type <> 'watch_streak_confirmed'"
+            where += f" AND {_LISTED_EVENT_TYPES}"
         with self._read_connection() as connection:
             total = connection.execute(
                 f"SELECT COUNT(*) FROM events WHERE {where}", params
