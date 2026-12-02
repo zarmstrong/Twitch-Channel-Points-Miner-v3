@@ -1,5 +1,38 @@
 # Changelog
 
+## [3.25.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.0...3.25.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **analytics:** count only a gone server as a restart when the header is missing ([#446](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/446)) ([9829dbd](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9829dbd79be17710e097909b2bed598bdd18658f)), closes [#391](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/391)
+* **analytics:** say a restart could not be confirmed instead of that the miner has not come back ([9829dbd](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9829dbd79be17710e097909b2bed598bdd18658f))
+* **config:** keep the versioned backup when the late-import repair can't update it ([#464](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/464)) ([977451d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/977451d4515d8aa3d4ccfe8d681faf3ab07eeef5)), closes [#463](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/463)
+* **config:** make the Config tab's stream source switches show what the miner runs ([#441](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/441)) ([2ea03f2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2ea03f2386a3f01aa11355c143d21ceec60e6e22))
+* **config:** repair a config an earlier migration left with an import below its use ([#440](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/440)) ([7322524](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/732252491a6e892260760d0eb9125186b639edc6)), closes [#363](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/363)
+* **drops:** count streams and categories in the drop pick log line ([#448](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/448)) ([0121c18](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0121c1857bfae65dfbe5c49c528bdb73fceb759a)), closes [#355](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/355)
+* **drops:** give a quest the miner can't watch for its own skip reason ([#449](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/449)) ([a8be5c8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a8be5c89d8d396cde1ae872968aaee5295fc306c)), closes [#354](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/354)
+* **drops:** store the reward groups that loaded and flag a quest whose other groups failed ([#460](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/460)) ([f18da4d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f18da4d5ce217ae1d94b196933ba78533acee3de)), closes [#459](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/459)
+* **history:** end a stream when it was last seen live, not when the miner noticed ([#458](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/458)) ([9c3e93e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9c3e93e912c76d17ae0071bcdd704994b11ae69c)), closes [#455](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/455)
+* **history:** hide internal streak confirmations from Recent events ([90d57fa](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/90d57fa3999c55ce34743909d52020ac4e04c38a))
+* **history:** keep one watch_streak_confirmed row per broadcast ([#457](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/457)) ([81efba6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/81efba6e5ae5dd0f2683bc55d9cb20d1ddb04786)), closes [#453](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/453)
+* **history:** keep the live streak badge current ([#452](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/452)) ([90d57fa](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/90d57fa3999c55ce34743909d52020ac4e04c38a))
+* **history:** leave streak confirmations out of the streamer detail events ([#456](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/456)) ([6ac05bc](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6ac05bc6a417fc4c734eb706700de088af482c4b)), closes [#454](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/454)
+* **history:** restore cached streak badges after a restart ([90d57fa](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/90d57fa3999c55ce34743909d52020ac4e04c38a))
+* **login:** keep a TV login whose account lookup can't reach Twitch ([371f412](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/371f412086a0ba4fdd1084490ae9c00b8556cc25))
+* **login:** retry a saved login's account lookup on network errors ([#438](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/438)) ([371f412](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/371f412086a0ba4fdd1084490ae9c00b8556cc25)), closes [#434](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/434)
+* **login:** save the account id that a saved login was missing ([371f412](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/371f412086a0ba4fdd1084490ae9c00b8556cc25))
+* **migration:** remove every miner password entry, not just the first ([977451d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/977451d4515d8aa3d4ccfe8d681faf3ab07eeef5))
+* **nightly:** never publish a commit the latest release already contains ([4ba513d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4ba513d13eca9375ec0514c5c742aa4894bb0d88))
+* **nightly:** publish a leftover draft nightly release instead of failing ([#439](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/439)) ([4ba513d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4ba513d13eca9375ec0514c5c742aa4894bb0d88))
+* **release:** count only plain MAJOR.MINOR.PATCH tags as full releases ([4ba513d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4ba513d13eca9375ec0514c5c742aa4894bb0d88))
+
+
+### Documentation
+
+* **drops:** say a report row is written under the report-order lock, not the watch-reward lock ([#445](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/445)) ([4de8f80](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4de8f80c9a1591d4cfd0df8bc50ed4cc1394e176)), closes [#389](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/389)
+* link the project's Discord server ([#465](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/465)) ([63fbe96](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/63fbe96cb8fd1b39514b3983ae1f797dfd01c52e))
+
 ## [3.25.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.24.0...3.25.0) (2026-11-29)
 
 
