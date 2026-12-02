@@ -315,6 +315,20 @@ def test_position_is_the_end_of_the_current_segment(journal):
     assert size == os.path.getsize(os.path.join(journal.folder, name))
 
 
+def test_a_confirmed_streak_keeps_the_broadcast_and_twitch_time(journal):
+    journal.record_watch_streak_confirmed(
+        streamer(broadcast="b2"), "b2", achieved_at=1_800_000_060.5
+    )
+    (record,) = kinds(journal.folder, "watch_streak_confirmed")
+    assert record["broadcast_id"] == "b2"
+    assert record["upstream_at"] == 1_800_000_060.5
+
+
+def test_a_confirmed_streak_without_a_broadcast_is_not_written(journal):
+    journal.record_watch_streak_confirmed(streamer(), "")
+    assert kinds(journal.folder, "watch_streak_confirmed") == []
+
+
 def test_a_delete_cutoff_covers_what_a_failed_write_left(journal):
     """A write that failed after all but its newline leaves a whole record;
     the cutoff must lie past it, not at its start."""
@@ -465,6 +479,15 @@ def test_a_request_for_an_ended_broadcast_changes_nothing(journal, clock):
         (record["broadcast_id"], record["seconds"])
         for record in kinds(journal.folder, "watch")
     ] == [("b2", 10.0)]
+
+
+def test_offline_keeps_when_the_broadcast_was_last_seen_live(journal):
+    journal.record_offline(streamer(), ended_at=1234)
+    journal.record_live(streamer())
+    journal.record_offline(streamer())
+    first, second = kinds(journal.folder, "offline")
+    assert first["ended_at"] == 1234.0
+    assert "ended_at" in second and second["ended_at"] is None
 
 
 def test_a_request_answered_after_offline_credits_nothing(journal, clock):

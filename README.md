@@ -4,6 +4,7 @@
 <a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/stargazers"><img alt="GitHub Repo stars" src="https://badgen.net/github/stars/zarmstrong/Twitch-Channel-Points-Miner-v3?icon=github&iconColor=fff&color=32CD32"></a>
 <a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/blob/master/LICENSE"><img alt="License" src="https://img.shields.io/github/license/zarmstrong/Twitch-Channel-Points-Miner-v3?style=flat&color=black&logo=unlicense&logoColor=white"></a>
 <a href="https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3"><img alt="GitHub last commit" src="https://badgen.net/github/last-commit/zarmstrong/Twitch-Channel-Points-Miner-v3?icon=github&iconColor=fff&color=FFFFE0"></a>
+<a href="https://discord.gg/wXKrbREK2q"><img alt="Discord" src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=flat&amp;logo=discord&amp;logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -41,6 +42,8 @@ Read more about the channel points [here](https://help.twitch.tv/s/article/chann
 
 ## Community
 If you want to help with this project, please leave a star 🌟 and share it with your friends! 😎
+
+Join the [Discord server](https://discord.gg/wXKrbREK2q) to ask questions, get help with your setup, and chat with other users. 💬
 
 If you want to support development, you can donate through Ko-fi or cryptocurrency:
 

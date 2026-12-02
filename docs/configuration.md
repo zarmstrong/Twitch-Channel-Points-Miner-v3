@@ -39,6 +39,30 @@ streamer_source_priority=[
 ```
 
 Move `StreamerSource.BADGES` to the front to prioritize earning badge Drops.
+
+The list sets the order, not which sources run. The miner adds any source
+the list leaves out to the end, in the default order above. Then:
+
+- Configured streamers run whenever `STREAMERS` has entries, and categories
+  whenever `MINE_CONFIG["categories"]` has entries. To stop either, empty
+  that list.
+- Followed channels, badge campaigns and wildcard categories follow their
+  own `MINE_CONFIG` settings, `followers`, `auto_mine_badge_drops` and
+  `wildcard_categories`, whether the list includes them or not. Each runs
+  only when its setting is `True`. Badge campaigns also need
+  `drop_badge_catalog`, and wildcard categories need
+  `category_drops_enabled`. Both are on by default.
+- A list that has entries but leaves out `StreamerSource.FOLLOWERS` turns
+  off watch streaks for followed channels that aren't in `STREAMERS`. The
+  channels are still mined, after the listed sources. Saving the
+  dashboard's sources with Followed channels still on keeps it out of the
+  list: the save writes the sources dragged above Followed channels and
+  lets the miner add the rest. It refuses an order with Followed channels
+  first, or with the sources below them out of the default order.
+
+Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
+tracks giving every source its own on/off setting.
+
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
 category campaign before `Priority.ORDER` fills remaining slots with configured
@@ -57,7 +81,18 @@ are eligible at once.
 The web config dashboard's "Stream sources" list mirrors this setting: each
 row is a source with an on/off checkbox, and rows can be dragged into the
 order you want `streamer_source_priority` to end up in. Saving writes both
-the enabled sources and their order back to `config.py` in one step.
+the enabled sources and their order back to `config.py` in one step. The
+Explicit streamers and Categories rows are always on, because nothing but
+an empty `STREAMERS` or `categories` list stops them; their rows set only
+their order. Turning Followed channels on there also adds
+`StreamerSource.FOLLOWERS` to the list. When `streamer_source_priority`
+isn't a plain list of `StreamerSource` values, or a source's `MINE_CONFIG`
+setting isn't a plain `True` or `False`, or `config.py` uses
+or replaces `MINER_CONFIG` or `MINE_CONFIG` after building it (even only to
+read it, such as `print(MINE_CONFIG)`), the checkboxes and the
+Save button are disabled: edit them in `config.py`. With `drop_badge_catalog` off, the
+Badge campaigns checkbox stays off and can't be ticked, and so does the
+Wildcard categories checkbox with `category_drops_enabled` off.
 
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet
 objects. Keep credentials and integration tokens only in your private
@@ -147,6 +182,26 @@ activation flow instead.
 Generated Python is parsed before replacement. If an earlier migration left an
 invalid file and a versioned backup exists, startup rebuilds the config from that
 backup without overwriting it.
+
+Migrations before 3.25.0 could add an import, such as `import logging`, below
+the line that uses it, so loading the config stopped with "logging is used but
+not defined". When loading stops like that for a name the migration imports,
+and the config imports that name further down, the runner adds the import at
+the top of the file, keeps the original as `config.py.late-imports.bak`, logs a
+warning and loads the config again. Each retry runs the config's top-level code
+once more. A config that loads is never changed this way. If the migration had
+just removed the obsolete `password` and kept the result as
+`config.py.v<N>.bak`, that backup gets the added import too, so the next schema
+upgrade and the recovery of a config that no longer parses can still use it.
+When that update fails, the backup is removed, or the warning says to remove it.
+
+If the repaired file can't be saved, for example on a read-only mount, this
+start uses the repaired copy and the warning says which import to move
+yourself. That's also the case when `config.py` is bind-mounted into Docker on
+its own, rather than with its folder: the file can't be replaced there, and the
+repair isn't written into it in place. A read-only config that the migration
+also has to change, such as for a schema upgrade or to drop a UTF-8 byte order
+mark, still stops, because that change is saved first.
 
 ### Configuration reload limitations
 

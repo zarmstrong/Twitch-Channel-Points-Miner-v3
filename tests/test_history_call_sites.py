@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 import os
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -37,7 +38,7 @@ def journal(tmp_path, monkeypatch):
     writer.stop()
 
 
-def written(journal, kind=None):
+def written(journal, kind=None, records=False):
     found = []
     for name in list_segments(journal.folder):
         with open(os.path.join(journal.folder, name), "rb") as handle:
@@ -45,6 +46,8 @@ def written(journal, kind=None):
                 if raw:
                     found.append(json.loads(raw))
     found = [record for record in found if record["kind"] != "run_start"]
+    if records:
+        return found
     if kind is None:
         return [record["kind"] for record in found]
     return [record for record in found if record["kind"] == kind]
@@ -708,6 +711,87 @@ def test_going_online_and_offline_is_journalled(journal):
     streamer.set_offline()
     streamer.set_online()
     assert written(journal) == ["live", "offline", "live"]
+
+
+def test_offline_records_when_the_broadcast_was_last_seen_live(journal):
+    """History measures the watch-streak gap from the same time as the
+    watch-streak cache (#455), not from when the miner noticed."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 2700
+    streamer.stream.live_seen_at = seen
+    streamer.set_offline()
+    (offline,) = written(journal, "offline")
+    assert offline["ended_at"] == seen
+    assert offline["at"] >= seen + 2700
+
+
+def test_a_missed_offline_records_the_previous_broadcasts_last_live_time(journal):
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 900
+    streamer.set_offline(broadcast_id="b0", seen_live_at=seen)
+    (offline,) = written(journal, "offline")
+    assert offline["broadcast_id"] == "b0"
+    assert offline["ended_at"] == seen
+
+
+@pytest.mark.parametrize("seen_offset", [None, 600])
+def test_offline_without_a_known_live_time_has_an_unknown_end_time(
+    journal, seen_offset
+):
+    """Never seen live, or a time after the offline (a clock change): the
+    importer falls back to when the offline was recorded."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    if seen_offset is not None:
+        streamer.stream.live_seen_at = time.time() + seen_offset
+    streamer.set_offline()
+    (offline,) = written(journal, "offline")
+    # Written as unknown, unlike a record from an older version.
+    assert "ended_at" in offline and offline["ended_at"] is None
+
+
+def test_a_missed_offline_is_journalled_after_the_next_live_with_its_end(
+    journal, monkeypatch
+):
+    """The order the importer must handle (#455): ``live`` for the new
+    broadcast, then the previous one's ``offline`` with its last live time."""
+
+    streamer = _online_streamer(explicitly_configured=True)
+    streamer.set_online()
+    seen = time.time() - 1800
+    streamer.stream.live_seen_at = seen
+    twitch = Twitch.__new__(Twitch)
+    twitch.twitch_login = SimpleNamespace(get_user_id=lambda: "2002")
+    monkeypatch.setattr(
+        Twitch, "_Twitch__streamer_drops_description", lambda self, s: None
+    )
+    twitch._apply_stream_update_and_transition(
+        streamer,
+        (
+            0.0,
+            {
+                "stream": {"id": "b2", "tags": [], "viewersCount": 1},
+                "broadcastSettings": {
+                    "title": "Title",
+                    "game": {"id": "1", "name": "game", "displayName": "Game"},
+                },
+            },
+        ),
+    )
+    lifecycle = [
+        (record["kind"], record["broadcast_id"], record.get("ended_at"))
+        for record in written(journal, None, records=True)
+    ]
+    assert lifecycle == [
+        ("live", "b1", None),
+        ("live", "b2", None),
+        ("offline", "b1", seen),
+        ("live", "b2", None),
+    ]
 
 
 def test_a_stream_update_with_a_new_title_is_journalled(journal):

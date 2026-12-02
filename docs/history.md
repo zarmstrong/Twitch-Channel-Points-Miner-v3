@@ -324,8 +324,17 @@ when the delete finishes.
 
 The streamer list shows the last streak award and, for a live streamer,
 whether the current stream's streak was awarded. A broadcast that starts less
-than 30 minutes after the previous one went offline is treated as the same
-stream, matching Twitch's watch-streak rules.
+than 26 minutes after the previous one ended is treated as the same stream,
+the same rule the miner uses before it farms a streak (see
+[Logical streams](watch-streak.md#logical-streams)). A broadcast ends when the miner last saw it
+live, not when it noticed the stream was offline, which after a network outage
+or a suspended machine can be much later. When the miner doesn't know when it
+last saw a broadcast live, the next broadcast is never treated as the same
+stream. Streams recorded by older versions end when the miner noticed. A streak Twitch confirmed through
+its milestone without a points message, or credited to an earlier broadcast,
+still counts as claimed for the current stream. After a restart, a claim the
+watch-streak cache already knows is recorded again, so a badge missed by an
+earlier process still appears while the stream is live.
 
 ## Limitations
 
@@ -385,7 +394,7 @@ before it, so `days=1` is today only.
 | --- | --- |
 | `GET /history/overview?days=30` | Window and lifetime totals, including `drops`; `imported_before` is when the imported analytics data ends, if any was imported; `games_since` is when the game totals start, for a database that gained them later or imported analytics data |
 | `GET /history/streamers?days=30` | Streamer list and live streak state |
-| `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it |
+| `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it. Its events are the ones Recent events lists, without the internal `watch_streak_confirmed` rows |
 | `GET /history/daily?days=30&streamer=<name>` | Daily chart series |
 | `GET /history/sessions?kind=watch\|stream\|run` | Recent sessions |
 | `GET /history/events?type=<type>` | Recent events |

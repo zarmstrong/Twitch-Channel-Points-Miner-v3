@@ -1929,6 +1929,16 @@ class Twitch(object):
                 # the account lookup after activation fails (for example a
                 # username Twitch doesn't know). Running on would start
                 # mining without an account id or a saved login.
+                saved = self.__save_tv_login_after_unavailable_lookup()
+                if self.__restart_pending():
+                    # Requested while the login was saved; run() returns next.
+                    return
+                if saved:
+                    raise WrongCookiesException(
+                        "Twitch was unavailable to look up the account after "
+                        "the TV login; the login was saved, so the next start "
+                        "won't ask for a new activation"
+                    )
                 raise WrongCookiesException("TV login failed; see the messages above")
         else:
             self.twitch_login.load_cookies(self.cookies_file)
@@ -1957,11 +1967,45 @@ class Twitch(object):
                 if not found:
                     self.__saved_login_lookup_failed()
                     return
+                self.__save_looked_up_user_id()
         # Keep the shared typed-GQL session in sync with Twitch's current web
         # client version. The legacy transport refreshed this before every
         # request; once per authenticated startup avoids stale headers without
         # adding a network request to every operation.
         self.update_client_version()
+
+    def __save_looked_up_user_id(self):
+        """Write the account id the lookup found into the saved login, so
+        later starts skip the lookup. A failed write is not fatal: the next
+        start looks the account up again."""
+        try:
+            self.twitch_login.save_user_id(self.cookies_file)
+        except OSError:
+            logger.warning(
+                "Could not save the account id to the saved login; the next "
+                "start looks it up again",
+                exc_info=True,
+            )
+
+    def __save_tv_login_after_unavailable_lookup(self):
+        """Save the token from a TV login whose account lookup failed only
+        because Twitch couldn't be reached or had a server error, so the next
+        start looks the account up again instead of asking for a new
+        activation. A refused login or an unknown account saves nothing.
+        True once saved."""
+        twitch_login = self.twitch_login
+        if not getattr(twitch_login, "user_lookup_unavailable", False):
+            return False
+        if not twitch_login.token:
+            return False
+        try:
+            # No account id yet: the saved login has no "persistent" value,
+            # and the next start looks the account up.
+            twitch_login.save_cookies(self.cookies_file)
+        except Exception:
+            logger.exception("Could not save the TV login")
+            return False
+        return True
 
     def __saved_login_lookup_failed(self):
         if self.__restart_pending():
@@ -2426,6 +2470,21 @@ class Twitch(object):
             return False
         if cache is not None:
             cache.mark_claimed(streamer.username, broadcast_id)
+        achieved_at = None
+        achievement = getattr(milestone, "achievement_timestamp", None)
+        if achievement is not None:
+            if achievement.tzinfo is None:
+                achievement = achievement.replace(tzinfo=timezone.utc)
+            try:
+                achieved_at = achievement.timestamp()
+            except (OverflowError, OSError, ValueError):
+                achieved_at = None
+        # The points message may have been credited to an earlier broadcast
+        # (or never sent at all): tell History that this broadcast's streak is
+        # claimed, so its live streamer badge reflects Twitch's milestone.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=achieved_at
+        )
         logger.info(
             "[watch-streak] Twitch already confirmed streak for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
@@ -2461,15 +2520,20 @@ class Twitch(object):
             return False
         started_at = created_at.replace(tzinfo=timezone.utc).timestamp()
         cache.record_started_at(streamer.username, broadcast_id, started_at)
+        claimed_at = cache.claimed_at_for_logical_stream(
+            streamer.username, broadcast_id, started_at=started_at
+        )
         if (
-            cache.claimed_at_for_logical_stream(
-                streamer.username, broadcast_id, started_at=started_at
-            )
-            is None
+            claimed_at is None
             or self._clear_pending_watch_streak(streamer.stream, broadcast_id)
             is not True
         ):
             return False
+        # Twitch counts this broadcast as part of the claimed stream, even
+        # when the award was credited to an earlier one: show the badge here.
+        history_journal.JOURNAL.record_watch_streak_confirmed(
+            streamer, broadcast_id, achieved_at=claimed_at
+        )
         logger.info(
             "[watch-streak] broadcast continues an already-claimed stream for "
             f"streamer={streamer.username}; broadcast={broadcast_id}"
@@ -10702,8 +10766,9 @@ class Twitch(object):
                 f"unable to mark earned reward rows in the report: {error}",
                 level=logging.DEBUG,
             )
-        # Outside the report's lock: a row is saved under the report-order
-        # and watch-reward locks, which are taken before that one. The rows
+        # Outside the report's lock: a row is decided and recorded under the
+        # watch-reward lock and written under the report-order lock, both
+        # taken before that one (see __save_drop_snapshot_if_new). The rows
         # an earlier record could not write come first: its repeat is in no
         # later record.
         with _watch_reward_lock(self):
@@ -11998,10 +12063,14 @@ class Twitch(object):
         for whatever that is busy with: a report written to a stalled disk,
         or a category refresh, can take longer than the reward has left.
 
-        One wait the thread shares with every other: it takes the
-        watch-reward lock to read these moments, and a row of the report is
-        written under that lock (see __save_drop_snapshot_if_new). A write
-        stalled there holds the claim up for as long."""
+        The thread takes the watch-reward lock to read these moments. A row
+        of the report is decided and recorded under that lock and written
+        under the report-order lock (see __save_drop_snapshot_if_new), so a
+        write stalled on disk does not hold up reading them. Sending the
+        claim still waits for the claim lock, which an accepted claim holds
+        while its rows are written, and for the claim pass lock, when a
+        claim pass sent that claim (see
+        __claim_waiting_watch_rewards_by_deadline; #377)."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -13115,10 +13184,13 @@ class Twitch(object):
             # Under the report-order lock as well: this can note rewards as
             # earned, like a listing (see __remember_watch_reward_campaign).
             # The claim lock is held here, as it is for the rows the caller
-            # writes next: a write stalled on disk holds up whatever takes
-            # the claim lock meanwhile (the claim after this one, and the
-            # inventory sync in __reconcile_unlinked_claims), though no
-            # longer a claim that is only due (#377).
+            # writes next, and so is the claim pass lock when a claim pass
+            # sent this claim (see __claim_waiting_watch_rewards_by_deadline):
+            # a write stalled on disk holds up whatever takes either
+            # meanwhile. That is every other claim, a due one the claim
+            # thread sends again included, and the inventory sync in
+            # __reconcile_unlinked_claims (#377). The main loop's checks of
+            # what is due take neither.
             with _drop_report_order_lock(self), _watch_reward_lock(self):
                 for campaign in list(
                     (getattr(self, "watch_reward_campaigns", None) or {}).values()
@@ -13129,9 +13201,11 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
-            # Outside those locks, which a row is saved under.  The claim is
-            # accepted whatever the Drops data does: its caller still
-            # records and reports it.
+            # Outside those locks: a row is decided and recorded under the
+            # watch-reward lock and written under the report-order lock alone
+            # (see __save_drop_snapshot_if_new). The claim is accepted
+            # whatever the Drops data does: its caller still records and
+            # reports it.
             for campaign in claimed_in:
                 try:
                     self.__finish_earned_reward_rows(campaign, {})

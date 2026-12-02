@@ -6,6 +6,7 @@ Before you begin:
 
 - Have you read the [code of conduct](CODE_OF_CONDUCT.md)?
 - Check out the [existing issues](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues) & see if there is already an opened issue.
+- Have a question or want to discuss an idea first? Ask on the [Discord server](https://discord.gg/wXKrbREK2q).
 - Use the [build guide](BUILD.md) when producing Windows or Docker artifacts.
 - Follow the [testing guide](tests/README.md) to set up the development environment,
   run the suite, and add regression coverage.

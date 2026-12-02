@@ -866,7 +866,14 @@ class Journal(object):
             ):
                 self._lifecycle[username] = state
 
-    def record_offline(self, streamer, broadcast_id=None):
+    def record_offline(self, streamer, broadcast_id=None, ended_at=None):
+        """Write ``offline``.  ``ended_at`` is when the broadcast was last
+        seen live (``Streamer._last_seen_live_at``), the earliest it can have
+        ended; the record's ``at`` is when the miner noticed, which can be
+        much later.  None when no live refresh is known: still written, so
+        History tells it from a record by an older version, which has none
+        (see JournalImporter._apply_offline)."""
+
         username = _clean(getattr(streamer, "username", None))
         if not self.running or not username:
             return
@@ -889,6 +896,7 @@ class Journal(object):
                 "offline",
                 streamer=username,
                 broadcast_id=str(broadcast_id) if broadcast_id else None,
+                ended_at=None if ended_at is None else float(ended_at),
             )
             self._lifecycle[username] = ("offline",)
 
@@ -1217,6 +1225,34 @@ class Journal(object):
                 type=str(event_type or "").strip().lower() or "event",
                 label=label if isinstance(label, str) else None,
                 points_delta=_int_or_none(points_delta),
+            )
+
+    def record_watch_streak_confirmed(self, streamer, broadcast_id, achieved_at=None):
+        """A milestone confirmed the broadcast's streak without a points
+        message the miner could credit to it.
+
+        History uses it for the live streamer list's streak badge, so a
+        confirmation Twitch only reported through the milestone still shows.
+        It is not a streak award: daily totals and the streak count stay with
+        the WATCH_STREAK points message (when there was one).
+        """
+
+        username = _clean(getattr(streamer, "username", None))
+        broadcast_id = str(broadcast_id or "").strip()
+        if not self.running or not username or not broadcast_id:
+            return
+        if isinstance(achieved_at, bool) or not isinstance(achieved_at, (int, float)):
+            achieved_at = None
+        elif not math.isfinite(float(achieved_at)):
+            achieved_at = None
+        with lifecycle_lock(username):
+            if not self._eligible(streamer):
+                return
+            self.append(
+                "watch_streak_confirmed",
+                streamer=username,
+                broadcast_id=broadcast_id,
+                upstream_at=float(achieved_at) if achieved_at is not None else None,
             )
 
     # -- drops -------------------------------------------------------------
