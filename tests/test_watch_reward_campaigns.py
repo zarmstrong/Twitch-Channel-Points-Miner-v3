@@ -1989,6 +1989,32 @@ def test_older_lookup_does_not_undo_a_newer_one_that_converted_nothing(
     assert details["groups_incomplete"] is True
 
 
+def test_older_unwatchable_answer_does_not_undo_a_newer_partly_failed_one(
+    monkeypatch,
+):
+    # Neither answer converts: the newer one (a lane group and a group that
+    # failed) is in first, then the older one (the lane group only).
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        return partly_failed_answer(lane_group())
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 2
+    assert "quest-1" not in twitch.watch_reward_campaigns
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert len(calls) == 2
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
 @pytest.mark.parametrize("survivors", [True, False])
 def test_lookup_answer_after_an_older_channel_listing_keeps_its_word(
     monkeypatch, survivors

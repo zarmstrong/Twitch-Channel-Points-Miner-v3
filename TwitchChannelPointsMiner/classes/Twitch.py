@@ -11402,6 +11402,10 @@ class Twitch(object):
                 "listing": listing_order,
                 "groups": unwatchable,
             }
+            if incomplete is True:
+                # Twitch answered, but some of the groups failed: as new as
+                # its request, unlike an answer that didn't come.
+                said["answered"] = True
             with _watch_reward_lock(self):
                 # A channel listing on another thread may have stored the
                 # campaign meanwhile; its record is the newer word.
@@ -11512,7 +11516,8 @@ class Twitch(object):
         """Whether a reward-group lookup sent as request_order, for a listing
         requested as listing_order that says the campaign asks for watch
         time, which found nothing to store (groups None: Twitch did not
-        answer, or, with answered, answered with groups that failed),
+        answer, or, with answered, answered with groups that failed, which
+        an older answer doesn't replace either),
         replaces what watch_reward_unwatchable holds for the campaign. Two
         threads can ask at once, and the slower answer can be the older
         one. Whether the campaign asks for watch time is as new as the
@@ -11533,7 +11538,10 @@ class Twitch(object):
             # One whose groups failed says the earlier reasons may no longer
             # hold: a group the earlier answer didn't have may be among them.
             return previous["groups"] is None and previous["order"] < request_order
-        return previous["groups"] is None or previous["order"] < request_order
+        if previous["groups"] is None and previous.get("answered") is not True:
+            # What it holds is no answer at all.
+            return True
+        return previous["order"] < request_order
 
     def __reward_groups_may_count_here(self, campaign, slug_requested) -> bool:
         """Whether a stored reward campaign's view, in a category that is
