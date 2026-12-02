@@ -1865,6 +1865,54 @@ def test_evaluation_uses_the_record_a_recheck_answered_for(monkeypatch):
     assert set(deadlines) == {"example-game"}
 
 
+def test_older_recheck_answering_last_does_not_date_back_a_newer_ones_word(
+    monkeypatch,
+):
+    # Recheck A is on its way past the retry interval; a channel listing is
+    # requested, then recheck B, which finds a group in the configured
+    # category; A answers after B, and the listing last.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert [c["id"] for c in stored["_watch_reward"]["categories"]] == ["888"]
+    older_listing = copy.deepcopy(stored)
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    listing_requested = []
+
+    def recheck_a(operation_name, payload):
+        listing_requested.append(
+            (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+        )
+        # The retry interval has passed since A was sent.
+        twitch.watch_reward_campaigns["quest-1"]["_watch_reward"][
+            "categories_checked_at"
+        ] = 0
+        twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+            "data": {"dropsCampaign": reward_campaign(other, watch_group())}
+        }
+        twitch._Twitch__recheck_watch_reward_categories(stored)
+        return {"data": {"dropsCampaign": reward_campaign(other)}}
+
+    twitch.gql.post_gql_request_raw = recheck_a
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+    assert {
+        c["id"]
+        for c in twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]["categories"]
+    } == {"777", "888"}
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        older_listing, requested=listing_requested[0]
+    )
+
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert {c["id"] for c in current["_watch_reward"]["categories"]} == {"777", "888"}
+
+
 def test_older_channel_listing_does_not_undo_a_newer_recheck(monkeypatch):
     # A channel listing is requested; a recheck requested after it finds a
     # group that failed; the listing's answer, every group whole, comes in

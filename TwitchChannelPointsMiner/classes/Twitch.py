@@ -11316,8 +11316,12 @@ class Twitch(object):
                     )
             # Whether every group answered this time, whatever was left to
             # watch for: a group may have been added since that failed now,
-            # and one that failed before may have answered.
-            details["groups_order"] = request_order
+            # and one that failed before may have answered. A newer recheck
+            # that answered first keeps its order (its categories are kept
+            # too), so an older listing doesn't count as newer than it.
+            details["groups_order"] = max(
+                details.get("groups_order") or 0, request_order
+            )
             return current
 
     def __note_groups_word(self, campaign_id, request_order, incomplete):
