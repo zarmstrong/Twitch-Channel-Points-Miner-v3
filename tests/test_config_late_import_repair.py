@@ -1045,6 +1045,26 @@ def test_a_stale_backup_an_earlier_release_left_a_password_in_is_replaced(
     assert "password" not in upgrade_backup.read_text(encoding="utf-8")
 
 
+def test_an_interrupted_earlier_release_backup_doesnt_block_the_migration(
+    tmp_path,
+):
+    # An earlier release wrote the backup with one of two passwords removed,
+    # then stopped before saving config.py. There's no late-imports backup.
+    twice = _WITH_PASSWORD.replace(
+        '"password": "secret"', '"password": "secret", "password": "again"'
+    )
+    config = _config(tmp_path, twice)
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    upgrade_backup.write_text(
+        _WITH_PASSWORD.replace('"secret"', '"again"'), encoding="utf-8"
+    )
+
+    assert config_migration.migrate_config(config) is True
+
+    assert "password" not in config.read_text(encoding="utf-8")
+    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
+
+
 def test_an_unreadable_late_imports_backup_doesnt_stop_a_migration(
     tmp_path, monkeypatch
 ):

@@ -1156,8 +1156,8 @@ def _late_imports_backup_text(path):
 def _kept_as(text, replaceable):
     """Whether text, a backup's, is kept as replaceable: the same, or the same
     once every miner password is removed from both. Earlier releases took out
-    one entry per removal, so for a config that named it more than once, the
-    two backups they left can hold different numbers of them."""
+    one entry per removal, so for a config that named it more than once, a
+    backup they wrote can hold more of them than the text it was made from."""
     if replaceable is None:
         return False
     if text == replaceable:
@@ -1268,8 +1268,9 @@ def write_config(
 
     With a backup path, current_source (without the miner password) is kept
     there first. An existing backup is reused when it already holds that
-    text, and replaced when it holds replaceable, a text kept elsewhere
-    (see _kept_as); any other one is refused rather than overwritten. With
+    text, and replaced when it holds current_source or replaceable, a text
+    kept elsewhere (see _kept_as); any other one is refused rather than
+    overwritten. With
     expected, the file is replaced only while it still reads exactly that,
     checked right before the replacement; otherwise ConfigChangedError is
     raised.
@@ -1296,15 +1297,15 @@ def write_config(
                     f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
                 ) from error
             if backup_source != sanitized_source:
-                if backup_source != current_source and not _kept_as(
+                if not _kept_as(backup_source, current_source) and not _kept_as(
                     backup_source, replaceable
                 ):
                     raise ConfigMigrationError(
                         f"Refusing to overwrite existing {backup}: its contents "
                         "do not match the current configuration"
                     )
-                # It holds current_source with the password, or a text kept
-                # elsewhere. Replaced in one step, and kept even if writing
+                # It holds current_source, with some or all of its passwords,
+                # or a text kept elsewhere. Replaced in one step, and kept even if writing
                 # config.py fails below: it then matches config.py.
                 _replace_text(backup, sanitized_source, expected=backup_source)
             reuse_backup = True
