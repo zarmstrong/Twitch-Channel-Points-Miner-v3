@@ -1668,14 +1668,63 @@ function saveCategorySettings(event) {
 var RESTART_POLL_INTERVAL_MS = 2000;
 var RESTART_GIVE_UP_MS = 3 * 60 * 1000;
 
+// The miner process that sent this answer: its X-Miner-Instance header, or,
+// when a proxy dropped the header, the miner_instance in its JSON body (from the
+// /miner-instance probe or the restart request). The body may be parsed
+// already or still be text; text that isn't JSON (an empty body, a proxy's
+// HTML page) names no process. Null when neither names one.
+function minerInstanceOf(xhr, data) {
+    var instance = xhr && typeof xhr.getResponseHeader === 'function'
+        ? xhr.getResponseHeader('X-Miner-Instance')
+        : null;
+    if (instance) {
+        return instance;
+    }
+    if (typeof data === 'string') {
+        try {
+            data = JSON.parse(data);
+        } catch (e) {
+            return null;
+        }
+    }
+    // A key of our own: a proxy's JSON error (an RFC 9457 problem, say) can
+    // carry an "instance" of its own that names no miner process.
+    if (data && typeof data === 'object'
+        && typeof data.miner_instance === 'string' && data.miner_instance) {
+        return data.miner_instance;
+    }
+    return null;
+}
+
+// Whether a failed probe that named no miner process shows the miner gone,
+// rather than an error from a server that is still up or a probe that proves
+// nothing either way. It is gone when the connection failed outright (refused
+// or reset: jQuery reports status 0 with "error"), or when a proxy says it
+// couldn't reach its upstream (502, 503, 504, or Cloudflare's 520 to 524). A
+// timeout or an aborted probe doesn't count: the old process may just be slow
+// while it shuts down. Any other error (a 404 or 500, a proxy's 401) leaves
+// the old process possibly still running, and taking it as the restart would
+// reload the page before the restart lands.
+var PROXY_UPSTREAM_DOWN_STATUSES = [502, 503, 504, 520, 521, 522, 523, 524];
+
+function probeSawServerDown(xhr, textStatus) {
+    var status = xhr ? xhr.status : 0;
+    if (!status) {
+        return textStatus === 'error';
+    }
+    return PROXY_UPSTREAM_DOWN_STATUSES.indexOf(status) !== -1;
+}
+
 // Calls onBack once a new miner process answers, or onGiveUp after
-// RESTART_GIVE_UP_MS. Each process sends its own X-Miner-Instance header;
-// polling a static file (served without authentication) until that header
-// differs from the one this page was served with tells the new process from
-// the old one, which keeps answering until the restart lands. If the header
-// is missing (a proxy that drops it), the server going away and answering
-// again is taken as the restart instead. A restart that falls entirely between
-// two probes then goes unnoticed and the page gives up with a message, which is
+// RESTART_GIVE_UP_MS. Each process has its own instance ID, which it sends in
+// the X-Miner-Instance header of every response and in the body of
+// /miner-instance (served without authentication). Polling that until it names
+// a process other than previousInstance tells the new process from the old
+// one, which keeps answering until the restart lands. Only when an answer
+// names no process at all (neither header nor a readable body), or the page
+// doesn't know the old process, does the server going away and answering again
+// count as the restart instead. A restart that falls entirely between two
+// probes then goes unnoticed and the page gives up with a message, which is
 // safer than reloading while the old process is still running.
 function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
     var started = Date.now();
@@ -1687,24 +1736,51 @@ function waitForMinerRestart(previousInstance, onBack, onGiveUp) {
         }
         setTimeout(poll, RESTART_POLL_INTERVAL_MS);
     }
+    // Whether an answer from instance (null when it named no process) is the
+    // restart having landed. An answer from the old process shows it is
+    // still up, so any earlier sign of the server going away was something
+    // else, and a later answer that names no process must not count as the
+    // new one because of it. Without both names to compare, only an answer
+    // that succeeded after the server went away counts as it coming back.
+    function answeredBy(instance, succeeded) {
+        if (instance && previousInstance) {
+            if (instance === previousInstance) {
+                sawServerDown = false;
+                return false;
+            }
+            return true;
+        }
+        return succeeded && sawServerDown;
+    }
     function poll() {
         $.ajax({
-            url: typeof minerProbeUrl === 'undefined' ? './assets/style.css' : minerProbeUrl,
-            method: 'HEAD',
+            url: typeof minerProbeUrl === 'undefined' ? './miner-instance' : minerProbeUrl,
+            method: 'GET',
+            // Read as text and parsed in minerInstanceOf: with 'json', a 2xx
+            // whose body isn't JSON (a proxy's page, an empty body) would
+            // land in fail() as a parse error, and a server that answers
+            // again after going away would never count as back.
+            dataType: 'text',
             cache: false,
             timeout: 5000
         }).done(function (data, status, xhr) {
-            var instance = xhr.getResponseHeader('X-Miner-Instance');
-            var back = instance && previousInstance
-                ? instance !== previousInstance
-                : sawServerDown;
-            if (back) {
+            if (answeredBy(minerInstanceOf(xhr, data), true)) {
                 onBack();
                 return;
             }
             schedule();
-        }).fail(function () {
-            sawServerDown = true;
+        }).fail(function (xhr, textStatus) {
+            // An error that names a miner process (a 403 from the new one,
+            // say) came from one that is running, so the server hasn't gone
+            // away; one that names no process may show it gone.
+            var instance = minerInstanceOf(xhr, xhr && xhr.responseText);
+            if (answeredBy(instance, false)) {
+                onBack();
+                return;
+            }
+            if (!instance && probeSawServerDown(xhr, textStatus)) {
+                sawServerDown = true;
+            }
             schedule();
         });
     }
@@ -1720,8 +1796,10 @@ function restartMiner() {
         waitForMinerRestart(servedBy, function () {
             location.reload();
         }, function () {
+            // Giving up proves nothing either way: the miner may still be
+            // down, or back behind a proxy that hides which process answers.
             $('#restart-miner').prop('disabled', false);
-            showConfigMessage('The miner has not come back after 3 minutes. Check its logs, then reload this page.', true);
+            showConfigMessage('Could not confirm within 3 minutes that the miner restarted. Check its logs, then reload this page.', true);
         });
     }
     showConfirmDialog({
@@ -1734,7 +1812,7 @@ function restartMiner() {
                 url: '/config/restart',
                 method: 'POST',
                 success: function (data, status, xhr) {
-                    restartRequested(xhr.getResponseHeader('X-Miner-Instance'));
+                    restartRequested(minerInstanceOf(xhr, data));
                 },
                 error: function (xhr) {
                     if (xhr.status === 0) {
