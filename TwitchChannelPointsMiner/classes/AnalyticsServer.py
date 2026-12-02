@@ -1143,7 +1143,13 @@ class AnalyticsServer(Thread):
                                 "ANALYTICS_CONFIG['allowed_hosts'], or set an "
                                 "analytics username and password to reach the "
                                 "dashboard under another host name."
-                            )
+                            ),
+                            # Already in this response's header; in the body
+                            # too so the restart probe behind a proxy that
+                            # drops the header still sees which process
+                            # refused it (allowed_hosts can change with a
+                            # restart).
+                            "miner_instance": self.instance_id,
                         }
                     ),
                     status=403,
@@ -1155,6 +1161,14 @@ class AnalyticsServer(Thread):
                     status=403,
                     mimetype="application/json",
                 )
+            if request.endpoint == "miner_instance":
+                # The dashboard polls this during a restart to tell the new
+                # process from the old one. It returns only the instance ID
+                # that every response, unauthenticated assets included,
+                # already carries in its header, so it gives nothing away;
+                # and the restarted process may not accept the cookie the
+                # Windows shell's page was authenticated with.
+                return None
             if request.endpoint == "static" and (
                 os.path.splitext(request.path)[1].lower() in _STATIC_BYPASS_EXTENSIONS
             ):
@@ -1251,8 +1265,23 @@ class AnalyticsServer(Thread):
                 "Miner restart requested from the dashboard",
                 extra={"emoji": ":repeat:"},
             )
+            # The instance is in the body as well as the header, since a
+            # proxy may drop the header: the page then still knows which
+            # process is about to go away.
             return Response(
-                json.dumps({"ok": True}), status=202, mimetype="application/json"
+                json.dumps({"ok": True, "miner_instance": self.instance_id}),
+                status=202,
+                mimetype="application/json",
+            )
+
+        def miner_instance():
+            # In the body as well as the header: a proxy may drop unknown
+            # headers, but it passes the body through.
+            return Response(
+                json.dumps({"miner_instance": self.instance_id}),
+                status=200,
+                mimetype="application/json",
+                headers={"Cache-Control": "no-store"},
             )
 
         self.app.add_url_rule(
@@ -1296,6 +1325,9 @@ class AnalyticsServer(Thread):
             "restart_miner",
             request_miner_restart,
             methods=["POST"],
+        )
+        self.app.add_url_rule(
+            "/miner-instance", "miner_instance", miner_instance, methods=["GET"]
         )
         self.app.add_url_rule(
             "/config/notifications/<string:provider>/test",

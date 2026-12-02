@@ -49,8 +49,13 @@ needs_node = pytest.mark.skipif(
 
 def _click_restart(xhr, probe=None):
     script = (ROOT / "assets" / "script.js").read_text(encoding="utf-8")
+    # restartMiner() and the helper it reads the accepting instance with.
     source = (
-        "function restartMiner()"
+        "function minerInstanceOf("
+        + script.split("function minerInstanceOf(", 1)[1].split(
+            "// Whether a failed probe", 1
+        )[0]
+        + "function restartMiner()"
         + script.split("function restartMiner()", 1)[1].split(
             "function saveSourceSettings", 1
         )[0]
@@ -130,3 +135,17 @@ def test_accepted_restart_waits_for_an_instance_other_than_the_one_that_accepted
     assert record["disabled"] == [True]
     assert record["reloads"] == 1
     assert record["messages"][0]["isError"] is False
+
+
+@needs_node
+def test_accepted_restart_that_was_never_confirmed_claims_neither_way():
+    # Giving up can mean the miner is still down, or that it is back behind a
+    # proxy that hides which process answers: the message must not say which.
+    record = _click_restart("success", probe="gave_up")
+
+    assert record["disabled"][-1] is False
+    assert record["messages"][-1] == {
+        "message": "Could not confirm within 3 minutes that the miner restarted. "
+        "Check its logs, then reload this page.",
+        "isError": True,
+    }
