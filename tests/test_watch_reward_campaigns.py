@@ -19,6 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.entities import (
+    RewardCampaign as reward_campaign_module,
+)
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     Campaign,
     CampaignChannelScope,
@@ -35,6 +38,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     is_watch_reward_campaign,
     is_watch_reward_listing,
     reward_category_views,
+    reward_group_errors_matter,
     unwatchable_reward_groups,
     with_claim_instance_ids,
     with_reward_category,
@@ -255,6 +259,140 @@ def listing(**overrides):
         "_is_reward_campaign": True,
         **overrides,
     }
+
+
+LANE_GROUP = watch_group() | {"track": "track-1", "lane": "lane-1"}
+CRITERIA = "progressCriteria"
+
+
+@pytest.mark.parametrize(
+    "group,paths,matters",
+    [
+        # The lane leaves the group out whatever its criteria or ID hold.
+        (LANE_GROUP, [[CRITERIA, "channels"]], False),
+        (LANE_GROUP, [[CRITERIA]], False),
+        (LANE_GROUP, [["id"]], False),
+        (LANE_GROUP, [["lane"]], True),
+        (watch_group(channels=["1"]), [[CRITERIA, "categories"]], False),
+        (watch_group(channels=["1"]), [[CRITERIA, "requirements"]], False),
+        (watch_group(channels=["1"]), [[CRITERIA, "channels"]], True),
+        # A subscription group's type and its minutes each leave it out.
+        (sub_group(), [["lane"]], False),
+        (sub_group(), [[CRITERIA, "channels"]], False),
+        (sub_group(), [[CRITERIA, "requirementType"]], False),
+        (sub_group(), [[CRITERIA, "requirements", "subs"]], False),
+        (
+            sub_group(),
+            [[CRITERIA, "requirementType"], [CRITERIA, "requirements"]],
+            True,
+        ),
+        (sub_group() | {CRITERIA: None}, [[CRITERIA]], True),
+        (watch_group(categories=[]), [[CRITERIA, "categories"]], True),
+        # Two failed fields can't each excuse the other.
+        (
+            watch_group(categories=[], requirements={"minutesWatched": None}),
+            [[CRITERIA, "requirements", "minutesWatched"], [CRITERIA, "categories"]],
+            True,
+        ),
+        (watch_group(), [[CRITERIA, "channels"]], True),
+        (watch_group(), [[CRITERIA, "repeatableConfig"]], True),
+        (watch_group(), [[CRITERIA, "repeatableConfig", "repeatableTimes"]], True),
+        # Fields converting a group doesn't read.
+        (watch_group(), [[CRITERIA, "isRepeatable"]], False),
+        (
+            watch_group(),
+            [[CRITERIA, "repeatableConfig", "resetIntervalSeconds"]],
+            False,
+        ),
+        (watch_group(), [["name"]], False),
+        (watch_group(), [["rewards", 0, "thumbnailURL"]], False),
+        (watch_group(categories=[]), [[CRITERIA, "isRepeatable"]], False),
+        (watch_group() | {"id": None}, [["lane"]], False),
+        # A failed field that nulled its parent took the parent with it.
+        (
+            watch_group() | {CRITERIA: None},
+            [[CRITERIA, "requirementType"]],
+            True,
+        ),
+        (
+            watch_group(requirements=None),
+            [[CRITERIA, "requirements", "minutesWatched"]],
+            True,
+        ),
+        (
+            LANE_GROUP | {CRITERIA: None},
+            [[CRITERIA, "requirementType"]],
+            False,
+        ),
+        # Only whether the channel list is empty is read: what failed within
+        # it came back inside it.
+        (
+            watch_group(channels=[{"id": None}, {"id": "4242"}]),
+            [[CRITERIA, "channels", 0, "id"]],
+            False,
+        ),
+        (watch_group(), [[CRITERIA, "channels", 0, "id"]], True),
+        # Zero minutes leaves it out whatever its other requirements say.
+        (
+            watch_group(requirements={"minutesWatched": 0, "subs": None}),
+            [[CRITERIA, "requirements", "subs"]],
+            False,
+        ),
+        (
+            watch_group(requirements=None),
+            [[CRITERIA, "requirements", "subs"]],
+            True,
+        ),
+    ],
+)
+def test_group_errors_matter_unless_something_else_decides(group, paths, matters):
+    assert reward_group_errors_matter(group, paths) is matters
+
+
+# For each rule of _GROUP_EXCLUSION_RULES, a group only that rule leaves out.
+ONE_RULE_GROUPS = {
+    ("id",): watch_group() | {"id": None},
+    ("lane",): LANE_GROUP,
+    (CRITERIA, "requirementType"): watch_group(requirementType="SUB"),
+    (CRITERIA, "requirements", "minutesWatched"): watch_group(
+        requirements={"minutesWatched": 0, "subs": None}
+    ),
+    (CRITERIA, "channels"): watch_group(channels=["1"]),
+    (CRITERIA, "categories"): watch_group(categories=[]),
+}
+
+
+def test_every_exclusion_rule_is_read_by_both_helpers():
+    # A rule added to the table needs a group here, and the field it reads
+    # must be one converting a group reads, or its errors would be ignored.
+    rules = reward_campaign_module._GROUP_EXCLUSION_RULES
+    assert {field for _reason, field, _applies in rules} == set(ONE_RULE_GROUPS)
+    for _reason, field, _applies in rules:
+        assert any(
+            reward_campaign_module._paths_overlap(field, read)
+            for read in reward_campaign_module._GROUP_FIELDS_READ
+        ), field
+    assert reward_campaign_module._watch_group_exclusion(watch_group()) is None
+    assert reward_campaign_module._group_exclusion_fields(watch_group()) == []
+
+
+@pytest.mark.parametrize(
+    "reason,field",
+    [
+        (reason, field)
+        for reason, field, _applies in reward_campaign_module._GROUP_EXCLUSION_RULES
+    ],
+)
+def test_exclusion_and_its_error_rule_agree(reason, field):
+    group = ONE_RULE_GROUPS[field]
+    assert reward_campaign_module._watch_group_exclusion(group) == reason
+    assert reward_campaign_module._group_exclusion_fields(group) == [field]
+    # The only rule leaving it out read the failed field, so the failure
+    # decides; a failure elsewhere doesn't, since that rule still applies.
+    assert reward_group_errors_matter(group, [list(field)]) is True
+    for other in ONE_RULE_GROUPS:
+        if not reward_campaign_module._paths_overlap(other, field):
+            assert reward_group_errors_matter(group, [list(other)]) is False, other
 
 
 @pytest.mark.parametrize(
@@ -1438,11 +1576,17 @@ def test_no_watch_time_listing_elsewhere_does_not_change_this_pass(
             ["dropsCampaign", "rewardGroups", 0, "rewards", 0, "thumbnailURL"],
             "reward_campaign_not_watchable",
         ),
+        # The group's lane leaves it out whatever its criteria say.
         (
             ["dropsCampaign", "rewardGroups", 0, "progressCriteria", "channels"],
-            "reward_groups_not_loaded",
+            "reward_campaign_not_watchable",
+        ),
+        (
+            ["dropsCampaign", "rewardGroups", 0, "progressCriteria"],
+            "reward_campaign_not_watchable",
         ),
         (["dropsCampaign", "rewardGroups", 0, "lane"], "reward_groups_not_loaded"),
+        (["dropsCampaign", "rewardGroups", 0, "id"], "reward_campaign_not_watchable"),
         (["dropsCampaign", "rewardGroups", 0], "reward_groups_not_loaded"),
         # Converting the campaign reads its dates.
         (["dropsCampaign", "startAt"], "reward_groups_not_loaded"),
@@ -1487,6 +1631,751 @@ def test_error_that_took_its_group_with_it_leaves_the_groups_unknown(monkeypatch
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
 
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_answer_with_one_failed_group_says_the_groups_did_not_all_load(monkeypatch):
+    # The group in the configured category lost its criteria; the other
+    # group, in a category that isn't configured, came back whole.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    failed = watch_group()
+    failed["progressCriteria"] = None
+    answers = [
+        {
+            "data": {
+                "dropsCampaign": reward_campaign(
+                    watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"},
+                    failed,
+                )
+            },
+            "errors": [
+                {
+                    "message": "service error",
+                    "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+                }
+            ],
+        }
+    ]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
+        answers[0]
+    )
+
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    # Stored for the group that loaded, as before; logged as not loaded
+    # rather than as in a category that isn't configured.
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+    assert deadlines == {}
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    assert details["groups_incomplete"] is True
+
+    # The next lookup has every group: the missing category is added.
+    answers[0] = {
+        "data": {
+            "dropsCampaign": reward_campaign(
+                watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"},
+                watch_group(),
+            )
+        }
+    }
+    details["categories_checked_at"] = 0
+    details["read_at"] = 0
+
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert (
+        twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]["groups_incomplete"]
+        is False
+    )
+    assert set(deadlines) == {"example-game"}
+
+
+def test_recheck_with_a_failed_group_says_the_groups_did_not_all_load(monkeypatch):
+    # Stored from a whole answer with a group in a category that isn't
+    # configured. Twitch then adds a group, whose criteria fail.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    answers = [{"data": {"dropsCampaign": reward_campaign(other)}}]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
+        answers[0]
+    )
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert [entry["skip_reason"] for entry in entries] == ["category_not_configured"]
+
+    added = watch_group()
+    added["progressCriteria"] = None
+    answers[0] = {
+        "data": {"dropsCampaign": reward_campaign(other, added)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+            }
+        ],
+    }
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    details["categories_checked_at"] = 0
+    details["read_at"] = 0
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_recheck_whose_watchable_groups_all_failed_says_they_did_not_load(
+    monkeypatch,
+):
+    # Stored from a whole answer, its only group in a category that isn't
+    # configured. A recheck then gets that group back with its criteria
+    # failed: nothing converts.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    answers = [{"data": {"dropsCampaign": reward_campaign(other)}}]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
+        answers[0]
+    )
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert [entry["skip_reason"] for entry in entries] == ["category_not_configured"]
+
+    failed = copy.deepcopy(other)
+    failed["progressCriteria"] = None
+    answers[0] = {
+        "data": {"dropsCampaign": reward_campaign(failed)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 0, "progressCriteria"],
+            }
+        ],
+    }
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    details["categories_checked_at"] = 0
+    details["read_at"] = 0
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_recheck_with_every_group_answered_clears_the_flag_without_a_group_to_watch(
+    monkeypatch,
+):
+    # Stored from an answer whose group in the configured category failed.
+    # A recheck answers every group, but none watching can earn now.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    failed = watch_group()
+    failed["progressCriteria"] = None
+    answers = [
+        {
+            "data": {"dropsCampaign": reward_campaign(other, failed)},
+            "errors": [
+                {
+                    "message": "service error",
+                    "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+                }
+            ],
+        }
+    ]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
+        answers[0]
+    )
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+    answers[0] = {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    details["categories_checked_at"] = 0
+    details["read_at"] = 0
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["category_not_configured"]
+
+
+def test_recheck_is_taken_under_the_lock(monkeypatch):
+    # Two evaluations can find the recheck due at once: the one that asks
+    # notes it under the lock, so the other sees it taken and doesn't ask
+    # (its answer could otherwise land after a newer one).
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    requests = []
+
+    def post_gql_request_raw(operation_name, payload):
+        requests.append(operation_name)
+        return {"data": {"dropsCampaign": reward_campaign(other)}}
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    requests.clear()
+    lock = twitch_module._watch_reward_lock(twitch)
+    free_while_checking = []
+
+    def probe():
+        if lock.acquire(blocking=False):
+            lock.release()
+            free_while_checking.append(True)
+        else:
+            free_while_checking.append(False)
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def time(self):
+            if not free_while_checking:
+                other_thread = threading.Thread(target=probe)
+                other_thread.start()
+                other_thread.join(timeout=5)
+            return time.time()
+
+    monkeypatch.setattr(twitch_module, "time", Clock())
+
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+
+    assert free_while_checking == [False]
+    assert requests == ["RewardCampaignDetails"]
+
+
+def test_recheck_answer_goes_to_the_record_stored_when_it_comes_back(monkeypatch):
+    # A channel listing replaces the stored record while the recheck's
+    # request is on its way; the answer has a group that failed.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    failed = watch_group()
+    failed["progressCriteria"] = None
+
+    def post_gql_request_raw(operation_name, payload):
+        twitch.watch_reward_campaigns["quest-1"] = copy.deepcopy(stored)
+        return {
+            "data": {"dropsCampaign": reward_campaign(other, failed)},
+            "errors": [
+                {
+                    "message": "service error",
+                    "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+                }
+            ],
+        }
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert current is not stored
+    assert current["_watch_reward"]["groups_incomplete"] is True
+
+
+def test_recheck_not_due_gives_the_record_stored_now(monkeypatch):
+    # A channel listing replaced the record this evaluation read.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    read = twitch.watch_reward_campaigns["quest-1"]
+    twitch._Twitch__remember_watch_reward_campaign(copy.deepcopy(read))
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert current is not read
+
+    assert twitch._Twitch__recheck_watch_reward_categories(read) is current
+
+
+def test_evaluation_uses_the_record_a_recheck_answered_for(monkeypatch):
+    # A channel listing, requested before the recheck, replaces the stored
+    # record while the recheck's request is on its way; the recheck finds
+    # a group in the configured category.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert [entry["skip_reason"] for entry in entries] == ["category_not_configured"]
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+
+    def post_gql_request_raw(operation_name, payload):
+        twitch.watch_reward_campaigns["quest-1"] = copy.deepcopy(stored)
+        return {"data": {"dropsCampaign": reward_campaign(other, watch_group())}}
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    (deadlines, _), _ = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert set(deadlines) == {"example-game"}
+
+
+def test_older_recheck_answering_last_does_not_date_back_a_newer_ones_word(
+    monkeypatch,
+):
+    # Recheck A is on its way past the retry interval; a channel listing is
+    # requested, then recheck B, which finds a group in the configured
+    # category; A answers after B, and the listing last.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert [c["id"] for c in stored["_watch_reward"]["categories"]] == ["888"]
+    older_listing = copy.deepcopy(stored)
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    listing_requested = []
+
+    def recheck_a(operation_name, payload):
+        listing_requested.append(
+            (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+        )
+        # The retry interval has passed since A was sent.
+        twitch.watch_reward_campaigns["quest-1"]["_watch_reward"][
+            "categories_checked_at"
+        ] = 0
+        twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+            "data": {"dropsCampaign": reward_campaign(other, watch_group())}
+        }
+        twitch._Twitch__recheck_watch_reward_categories(stored)
+        return {"data": {"dropsCampaign": reward_campaign(other)}}
+
+    twitch.gql.post_gql_request_raw = recheck_a
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+    assert {
+        c["id"]
+        for c in twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]["categories"]
+    } == {"777", "888"}
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        older_listing, requested=listing_requested[0]
+    )
+
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert {c["id"] for c in current["_watch_reward"]["categories"]} == {"777", "888"}
+
+
+def test_older_channel_listing_does_not_undo_a_newer_recheck(monkeypatch):
+    # A channel listing is requested; a recheck requested after it finds a
+    # group that failed; the listing's answer, every group whole, comes in
+    # last.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    older_listing = copy.deepcopy(stored)
+    listing_requested = (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    failed = watch_group()
+    failed["progressCriteria"] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other, failed)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+            }
+        ],
+    }
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+    assert stored["_watch_reward"]["groups_incomplete"] is True
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        older_listing, requested=listing_requested
+    )
+
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert current is not stored
+    assert current["_watch_reward"]["groups_incomplete"] is True
+
+
+def partly_failed_answer(*groups):
+    """A RewardCampaignDetails answer with the groups and one more, whose
+    criteria failed."""
+    failed = watch_group()
+    failed["progressCriteria"] = None
+    return {
+        "data": {"dropsCampaign": reward_campaign(*groups, failed)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": [
+                    "dropsCampaign",
+                    "rewardGroups",
+                    len(groups),
+                    "progressCriteria",
+                ],
+            }
+        ],
+    }
+
+
+def test_older_lookup_does_not_undo_a_newer_ones_word_on_the_groups(monkeypatch):
+    # Two evaluations look the quest up; the newer answer (a group failed)
+    # is stored first, then the older one (every group) comes in.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(other)}}
+        return partly_failed_answer(other)
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 2
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    assert details["groups_incomplete"] is True
+
+
+def test_partly_failed_answer_replaces_an_earlier_reason(monkeypatch):
+    # The first answer had only a lane group; the next adds a group that
+    # watching could earn, whose criteria failed.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert [entry["skip_reason"] for entry in entries] == [
+        "reward_campaign_not_watchable"
+    ]
+    twitch.watch_reward_lookup_failures.clear()
+    twitch.gql.post_gql_request_raw = (
+        lambda operation_name, payload: partly_failed_answer(lane_group())
+    )
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_older_lookup_does_not_undo_a_newer_one_that_converted_nothing(
+    monkeypatch,
+):
+    # The newer answer has only the group that failed: nothing converts.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(other)}}
+        return partly_failed_answer()
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 2
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    assert details["groups_incomplete"] is True
+
+
+def test_older_unwatchable_answer_does_not_undo_a_newer_partly_failed_one(
+    monkeypatch,
+):
+    # Neither answer converts: the newer one (a lane group and a group that
+    # failed) is in first, then the older one (the lane group only).
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        return partly_failed_answer(lane_group())
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 2
+    assert "quest-1" not in twitch.watch_reward_campaigns
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert len(calls) == 2
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_lookup_without_an_answer_keeps_a_partly_failed_answers_word(monkeypatch):
+    # Lookups A, B and C are requested in that order. B answers first (a
+    # lane group and a group that failed), then C gets no answer, then A
+    # comes in with the lane group only.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            # C was sent before B's answer was in.
+            twitch.watch_reward_lookup_failures.clear()
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        if len(calls) == 2:
+            return partly_failed_answer(lane_group())
+        return {}
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 3
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert len(calls) == 3
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+@pytest.mark.parametrize("survivors", [True, False])
+def test_lookup_answer_after_an_older_channel_listing_keeps_its_word(
+    monkeypatch, survivors
+):
+    # A channel listing is requested, then the lookup; the listing's record,
+    # with progress, is stored while the lookup (a group failed) is on its
+    # way.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other, watch_group())}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    channel_record = copy.deepcopy(twitch.watch_reward_campaigns.pop("quest-1"))
+    assert channel_record["_watch_reward"]["progress_known"] is True
+    listing_requested = (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+
+    def post_gql_request_raw(operation_name, payload):
+        twitch._Twitch__remember_watch_reward_campaign(
+            channel_record, requested=listing_requested
+        )
+        return partly_failed_answer(other) if survivors else partly_failed_answer()
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    assert details["progress_known"] is True
+    assert details["groups_incomplete"] is True
+
+
+def test_recheck_answer_does_not_undo_a_newer_listing(monkeypatch):
+    # A channel listing requested after the recheck stores the record, every
+    # group answered, before the recheck's answer (one group failed) is in.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    other = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other)}
+    }
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    stored["_watch_reward"]["categories_checked_at"] = 0
+    stored["_watch_reward"]["read_at"] = 0
+    failed = watch_group()
+    failed["progressCriteria"] = None
+
+    def post_gql_request_raw(operation_name, payload):
+        twitch._Twitch__remember_watch_reward_campaign(
+            copy.deepcopy(stored),
+            requested=(time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER)),
+        )
+        return {
+            "data": {"dropsCampaign": reward_campaign(other, failed)},
+            "errors": [
+                {
+                    "message": "service error",
+                    "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+                }
+            ],
+        }
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__recheck_watch_reward_categories(stored)
+
+    current = twitch.watch_reward_campaigns["quest-1"]
+    assert current["_watch_reward"]["groups_incomplete"] is False
+
+
+def test_failed_group_does_not_stop_mining_the_groups_that_loaded(monkeypatch):
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    failed = watch_group(categories=[OTHER_CATEGORY]) | {"id": "group-other"}
+    failed["progressCriteria"] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(watch_group(), failed)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 1, "progressCriteria"],
+            }
+        ],
+    }
+
+    (deadlines, _), _ = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert set(deadlines) == {"example-game"}
+
+
+def test_failed_criteria_of_a_group_watching_could_earn_leave_the_groups_unknown(
+    monkeypatch, caplog
+):
+    twitch, _, _ = evaluation_twitch()
+    twitch.log_drop_checks = True
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(watch_group())},
+        "errors": [
+            {
+                "message": "service error",
+                "path": [
+                    "dropsCampaign",
+                    "rewardGroups",
+                    0,
+                    "progressCriteria",
+                    "channels",
+                ],
+            }
+        ],
+    }
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+    # Twitch answered: the log says which groups failed, not that it didn't.
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("did not answer" in message for message in messages)
+    assert any("reward groups failed to load" in message for message in messages)
+
+
+def test_failed_criterion_that_nulled_its_criteria_leaves_the_groups_unknown(
+    monkeypatch,
+):
+    # requirementType cannot be null, so Twitch nulled the criteria with it.
+    twitch, _, _ = evaluation_twitch()
+    group = watch_group()
+    group["progressCriteria"] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(group)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": [
+                    "dropsCampaign",
+                    "rewardGroups",
+                    0,
+                    "progressCriteria",
+                    "requirementType",
+                ],
+            }
+        ],
+    }
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
+def test_two_failed_fields_of_a_group_leave_the_groups_unknown(monkeypatch):
+    # Its minutes and its categories both came back null: neither says the
+    # group can't be watched for while the other is unknown.
+    twitch, _, _ = evaluation_twitch()
+    group = watch_group(categories=None, requirements={"minutesWatched": None})
+    group["progressCriteria"]["categories"] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(group)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 0, *field],
+            }
+            for field in (
+                ["progressCriteria", "requirements", "minutesWatched"],
+                ["progressCriteria", "categories"],
+            )
+        ],
+    }
+
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+    assert twitch.watch_reward_unwatchable["quest-1"]["groups"] is None
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        ["progressCriteria", "isRepeatable"],
+        ["progressCriteria", "repeatableConfig", "resetIntervalSeconds"],
+    ],
+)
+def test_error_on_a_field_converting_does_not_read_keeps_the_quest(monkeypatch, field):
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    group = watch_group()
+    target = group
+    for key in field[:-1]:
+        target = target[key]
+    target[field[-1]] = None
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(group)},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 0, *field],
+            }
+        ],
+    }
+
+    (deadlines, _), _ = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert set(deadlines) == {"example-game"}
+    assert "quest-1" in twitch.watch_reward_campaigns
+
+
+@pytest.mark.parametrize(
+    "left_out,field",
+    [
+        # The lane leaves the group out whatever its channels are.
+        ("lane", ["progressCriteria", "channels"]),
+        # Its subscription requirement does, whatever its lane is.
+        ("sub", ["lane"]),
+    ],
+)
+def test_error_on_a_group_left_out_anyway_does_not_stop_the_others(
+    monkeypatch, left_out, field
+):
+    # The other group can be watched for.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    # The reward-group lookup carries no progress.
+    other = lane_group() if left_out == "lane" else sub_group()
+    del other["self"]
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"dropsCampaign": reward_campaign(other, watch_group())},
+        "errors": [
+            {
+                "message": "service error",
+                "path": ["dropsCampaign", "rewardGroups", 0, *field],
+            }
+        ],
+    }
+
+    (deadlines, _), _ = evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert set(deadlines) == {"example-game"}
+    assert "quest-1" in twitch.watch_reward_campaigns
 
 
 def test_null_reward_groups_leave_the_groups_unknown(monkeypatch):
