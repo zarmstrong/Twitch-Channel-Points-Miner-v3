@@ -11459,7 +11459,11 @@ class Twitch(object):
                 # What an earlier answer said still stands for the log.
                 self.__log_drop_check(
                     f"reward campaign '{name}' asks for watch time, but "
-                    "Twitch did not answer with its reward groups",
+                    + (
+                        "some of its reward groups failed to load"
+                        if incomplete is True
+                        else "Twitch did not answer with its reward groups"
+                    ),
                     level=logging.DEBUG,
                 )
                 return None, said

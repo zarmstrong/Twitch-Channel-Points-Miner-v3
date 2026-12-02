@@ -2231,9 +2231,10 @@ def test_failed_group_does_not_stop_mining_the_groups_that_loaded(monkeypatch):
 
 
 def test_failed_criteria_of_a_group_watching_could_earn_leave_the_groups_unknown(
-    monkeypatch,
+    monkeypatch, caplog
 ):
     twitch, _, _ = evaluation_twitch()
+    twitch.log_drop_checks = True
     twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
         "data": {"dropsCampaign": reward_campaign(watch_group())},
         "errors": [
@@ -2250,9 +2251,14 @@ def test_failed_criteria_of_a_group_watching_could_earn_leave_the_groups_unknown
         ],
     }
 
-    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
 
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+    # Twitch answered: the log says which groups failed, not that it didn't.
+    messages = [record.getMessage() for record in caplog.records]
+    assert not any("did not answer" in message for message in messages)
+    assert any("reward groups failed to load" in message for message in messages)
 
 
 def test_failed_criterion_that_nulled_its_criteria_leaves_the_groups_unknown(
