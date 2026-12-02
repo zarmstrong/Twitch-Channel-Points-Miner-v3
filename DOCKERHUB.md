@@ -51,6 +51,7 @@ If it is omitted, the container uses UTC.
 - [Docker image build guide](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/blob/master/BUILD.md#docker-images)
 - [Portainer deployment guide](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/wiki/Deploy-with-Portainer)
 - [Issue tracker](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues)
+- [Discord server](https://discord.gg/wXKrbREK2q) for questions and help
 
 ## Disclaimer
 
