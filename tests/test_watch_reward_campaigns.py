@@ -2063,6 +2063,35 @@ def test_older_unwatchable_answer_does_not_undo_a_newer_partly_failed_one(
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
 
 
+def test_lookup_without_an_answer_keeps_a_partly_failed_answers_word(monkeypatch):
+    # Lookups A, B and C are requested in that order. B answers first (a
+    # lane group and a group that failed), then C gets no answer, then A
+    # comes in with the lane group only.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    calls = []
+
+    def post_gql_request_raw(operation_name, payload):
+        calls.append(operation_name)
+        if len(calls) == 1:
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            # C was sent before B's answer was in.
+            twitch.watch_reward_lookup_failures.clear()
+            twitch._Twitch__load_watch_reward_campaign(listing())
+            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        if len(calls) == 2:
+            return partly_failed_answer(lane_group())
+        return {}
+
+    twitch.gql.post_gql_request_raw = post_gql_request_raw
+
+    twitch._Twitch__load_watch_reward_campaign(listing())
+
+    assert len(calls) == 3
+    _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert len(calls) == 3
+    assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
+
+
 @pytest.mark.parametrize("survivors", [True, False])
 def test_lookup_answer_after_an_older_channel_listing_keeps_its_word(
     monkeypatch, survivors

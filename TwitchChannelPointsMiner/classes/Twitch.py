@@ -11541,7 +11541,13 @@ class Twitch(object):
             # and takes the place of an older one that said nothing either.
             # One whose groups failed says the earlier reasons may no longer
             # hold: a group the earlier answer didn't have may be among them.
-            return previous["groups"] is None and previous["order"] < request_order
+            # Such an answer is kept, newer or not: in its place, an older
+            # answer's reasons would replace what it said.
+            return (
+                previous["groups"] is None
+                and previous.get("answered") is not True
+                and previous["order"] < request_order
+            )
         if previous["groups"] is None and previous.get("answered") is not True:
             # What it holds is no answer at all.
             return True
