@@ -19,6 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.entities import (
+    RewardCampaign as reward_campaign_module,
+)
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     Campaign,
     CampaignChannelScope,
@@ -344,6 +347,52 @@ CRITERIA = "progressCriteria"
 )
 def test_group_errors_matter_unless_something_else_decides(group, paths, matters):
     assert reward_group_errors_matter(group, paths) is matters
+
+
+# For each rule of _GROUP_EXCLUSION_RULES, a group only that rule leaves out.
+ONE_RULE_GROUPS = {
+    ("id",): watch_group() | {"id": None},
+    ("lane",): LANE_GROUP,
+    (CRITERIA, "requirementType"): watch_group(requirementType="SUB"),
+    (CRITERIA, "requirements", "minutesWatched"): watch_group(
+        requirements={"minutesWatched": 0, "subs": None}
+    ),
+    (CRITERIA, "channels"): watch_group(channels=["1"]),
+    (CRITERIA, "categories"): watch_group(categories=[]),
+}
+
+
+def test_every_exclusion_rule_is_read_by_both_helpers():
+    # A rule added to the table needs a group here, and the field it reads
+    # must be one converting a group reads, or its errors would be ignored.
+    rules = reward_campaign_module._GROUP_EXCLUSION_RULES
+    assert {field for _reason, field, _applies in rules} == set(ONE_RULE_GROUPS)
+    for _reason, field, _applies in rules:
+        assert any(
+            reward_campaign_module._paths_overlap(field, read)
+            for read in reward_campaign_module._GROUP_FIELDS_READ
+        ), field
+    assert reward_campaign_module._watch_group_exclusion(watch_group()) is None
+    assert reward_campaign_module._group_exclusion_fields(watch_group()) == []
+
+
+@pytest.mark.parametrize(
+    "reason,field",
+    [
+        (reason, field)
+        for reason, field, _applies in reward_campaign_module._GROUP_EXCLUSION_RULES
+    ],
+)
+def test_exclusion_and_its_error_rule_agree(reason, field):
+    group = ONE_RULE_GROUPS[field]
+    assert reward_campaign_module._watch_group_exclusion(group) == reason
+    assert reward_campaign_module._group_exclusion_fields(group) == [field]
+    # The only rule leaving it out read the failed field, so the failure
+    # decides; a failure elsewhere doesn't, since that rule still applies.
+    assert reward_group_errors_matter(group, [list(field)]) is True
+    for other in ONE_RULE_GROUPS:
+        if not reward_campaign_module._paths_overlap(other, field):
+            assert reward_group_errors_matter(group, [list(other)]) is False, other
 
 
 @pytest.mark.parametrize(

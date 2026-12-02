@@ -99,66 +99,77 @@ def watch_reward_categories(campaign) -> list:
     return list(campaign[WATCH_REWARD_KEY].get("categories") or [])
 
 
+def _group_minutes_watched(criteria) -> int:
+    requirements = criteria.get("requirements")
+    return _count(
+        requirements.get("minutesWatched") if isinstance(requirements, dict) else None
+    )
+
+
+# The rules that leave a reward group out of watching, in the order they are
+# checked: the reason the campaign evaluation log uses, the field of the
+# group (as a path within it) the rule reads, and whether it applies, given
+# the group and its progressCriteria ({} when that isn't a dict). Both
+# _watch_group_exclusion and reward_group_errors_matter read this table, so
+# a rule added here is known to both.
+_GROUP_EXCLUSION_RULES = (
+    ("malformed_group", ("id",), lambda group, criteria: not group.get("id")),
+    # Only the lane the account selected on a track earns progress, and the
+    # miner does not read selections. A group on a track without a lane is
+    # not a choice, and earns like any other.
+    ("lane", ("lane",), lambda group, criteria: group.get("lane") is not None),
+    (
+        "no_watch_requirement",
+        ("progressCriteria", "requirementType"),
+        lambda group, criteria: criteria.get("requirementType") != "WATCH",
+    ),
+    (
+        "no_watch_requirement",
+        ("progressCriteria", "requirements", "minutesWatched"),
+        lambda group, criteria: _group_minutes_watched(criteria) <= 0,
+    ),
+    # A group limited to channels by ID cannot be matched to a category.
+    (
+        "channel_limited",
+        ("progressCriteria", "channels"),
+        lambda group, criteria: bool(criteria.get("channels")),
+    ),
+    (
+        "no_category",
+        ("progressCriteria", "categories"),
+        lambda group, criteria: not _group_categories(criteria),
+    ),
+)
+
+
+def _group_criteria(group) -> dict:
+    criteria = group.get("progressCriteria")
+    return criteria if isinstance(criteria, dict) else {}
+
+
 def _watch_group_exclusion(group) -> Optional[str]:
     """Why watching a category cannot earn a reward group, whatever its
     progress, or None when it can. The reasons are the names the campaign
     evaluation log uses."""
-    if not isinstance(group, dict) or not group.get("id"):
+    if not isinstance(group, dict):
         return "malformed_group"
-    # Only the lane the account selected on a track earns progress, and the
-    # miner does not read selections. A group on a track without a lane is
-    # not a choice, and earns like any other.
-    if group.get("lane") is not None:
-        return "lane"
-    criteria = group.get("progressCriteria")
-    if not isinstance(criteria, dict) or criteria.get("requirementType") != "WATCH":
-        return "no_watch_requirement"
-    requirements = criteria.get("requirements")
-    if (
-        _count(
-            requirements.get("minutesWatched")
-            if isinstance(requirements, dict)
-            else None
-        )
-        <= 0
-    ):
-        return "no_watch_requirement"
-    # A group limited to channels by ID cannot be matched to a category.
-    if criteria.get("channels"):
-        return "channel_limited"
-    if not _group_categories(criteria):
-        return "no_category"
+    criteria = _group_criteria(group)
+    for reason, _field, applies in _GROUP_EXCLUSION_RULES:
+        if applies(group, criteria):
+            return reason
     return None
 
 
 def _group_exclusion_fields(group) -> list:
-    """The fields of a reward group (as paths within it) each rule of
-    _watch_group_exclusion reads, for the rules that leave the group out.
-    Each of those rules alone is enough to leave it out."""
-    criteria = group.get("progressCriteria")
-    criteria = criteria if isinstance(criteria, dict) else {}
-    requirements = criteria.get("requirements")
-    excluded = []
-    if not group.get("id"):
-        excluded.append(("id",))
-    if group.get("lane") is not None:
-        excluded.append(("lane",))
-    if criteria.get("requirementType") != "WATCH":
-        excluded.append(("progressCriteria", "requirementType"))
-    if (
-        _count(
-            requirements.get("minutesWatched")
-            if isinstance(requirements, dict)
-            else None
-        )
-        <= 0
-    ):
-        excluded.append(("progressCriteria", "requirements", "minutesWatched"))
-    if criteria.get("channels"):
-        excluded.append(("progressCriteria", "channels"))
-    if not _group_categories(criteria):
-        excluded.append(("progressCriteria", "categories"))
-    return excluded
+    """The fields of a reward group (as paths within it) read by each rule
+    of _GROUP_EXCLUSION_RULES that leaves the group out. Each of those rules
+    alone is enough to leave it out."""
+    criteria = _group_criteria(group)
+    return [
+        field
+        for _reason, field, applies in _GROUP_EXCLUSION_RULES
+        if applies(group, criteria)
+    ]
 
 
 # The fields of a reward group (as paths within it) that converting it
@@ -211,7 +222,7 @@ def reward_group_errors_matter(group, paths) -> bool:
     """Whether fields of a reward group that failed to load (paths within
     it, such as ["lane"] or ["progressCriteria", "channels"]) can change
     what converting it gives: at least one is a field it reads, and no rule
-    of _watch_group_exclusion that reads none of them leaves the group out
+    of _GROUP_EXCLUSION_RULES that reads none of them leaves the group out
     anyway."""
     if not isinstance(group, dict):
         return True
