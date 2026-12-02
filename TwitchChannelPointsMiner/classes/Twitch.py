@@ -55,12 +55,14 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    asks_for_no_watch_time,
     campaign_from_reward_groups,
     is_watch_reward_campaign,
     is_watch_reward_listing,
     repeat_drop_id,
     repeat_drop_name,
     reward_category_views,
+    unwatchable_reward_groups,
     with_claim_instance_ids,
     with_reward_category,
 )
@@ -446,6 +448,7 @@ class Twitch(object):
         "watch_reward_lock",
         "drop_report_order_lock",
         "watch_reward_lookup_failures",
+        "watch_reward_unwatchable",
         "watch_reward_claim_thread",
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
@@ -663,6 +666,18 @@ class Twitch(object):
         # When the reward-group lookup of a campaign last failed, so it is
         # not repeated on every refresh.
         self.watch_reward_lookup_failures = {}
+        # What the reward-group lookup last said of a campaign that asks for
+        # watch time, when it found nothing to store, by campaign ID:
+        # {"order": the lookup's request order, "listing": that of the
+        # listing that said it asks for watch time, "groups": why each group
+        # was left out, or None when Twitch did not answer, "floor" and
+        # "asked": see __watch_reward_lookup_replaces and
+        # __forget_watch_reward_lookup}, or a marker once a listing says it
+        # asks for no watch time (see __forget_watch_reward_lookup). Read
+        # only for the campaign evaluation log of a campaign that has no
+        # record, so one stored later leaves it be: it still says why an
+        # evaluation that started before did not watch for it.
+        self.watch_reward_unwatchable = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
         # (see __claim_waiting_watch_rewards_by_deadline). Taken before the
@@ -3389,16 +3404,26 @@ class Twitch(object):
 
         with self.__inventory_completions_lock():
             completed_campaign_ids = self.__merge_completed_drop_campaigns(inventory)
+        # Each taken before its listing is requested: a listing that says a
+        # quest asks for no watch time is as new as that, not as the moment
+        # it is read (see __forget_watch_reward_lookup).
+        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
         dashboard_campaigns = self.__get_drops_dashboard(status="OPEN")
         # Snapshot this thread's dashboard outcome for the discovery filters.
         # Stubs that never write the thread-local count as a loaded dashboard.
         self.campaign_lookup_unavailable = getattr(
             _drops_dashboard_state, "unavailable", False
         )
+        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
         raw_query_campaigns, _ = self.__get_reward_campaigns_raw_query()
         campaigns_by_id = {}
+        # The request order of the listing each kept record's requirements
+        # came from.
+        requirements_order = {}
         closed_campaign_ids = set()
-        for campaign in dashboard_campaigns + raw_query_campaigns:
+        for source_order, campaign in [
+            (dashboard_order, campaign) for campaign in dashboard_campaigns
+        ] + [(raw_query_order, campaign) for campaign in raw_query_campaigns]:
             if not isinstance(campaign, dict):
                 continue
             campaign_id = campaign.get("id")
@@ -3421,12 +3446,37 @@ class Twitch(object):
                         existing.get("_is_reward_campaign", False),
                     )
                 campaigns_by_id[campaign_id] = campaign
+                requirements_order[campaign_id] = source_order
             else:
                 # What says a reward campaign is earned by watching may come
                 # from either source; the record kept must not lose it.
                 for key in ("unlockRequirements", "isSitewide"):
                     if existing.get(key) is None and campaign.get(key) is not None:
                         existing[key] = campaign[key]
+                        if key == "unlockRequirements":
+                            requirements_order[campaign_id] = source_order
+        # The record kept above is what the miner acts on this pass (it looks
+        # up the groups of one whose requirements say watch time), so the
+        # reason logged for a quest follows that record, not a source the
+        # merge left out.
+        for campaign_id, campaign in campaigns_by_id.items():
+            if campaign.get("_is_reward_campaign") is True and (
+                asks_for_no_watch_time(campaign)
+            ):
+                # Before any other source can replace the listing that says
+                # so (a completed record with a game, say).
+                self.__forget_watch_reward_lookup(
+                    campaign_id, requirements_order[campaign_id]
+                )
+        # What the reward-group lookup said of each campaign, read once a
+        # pass (or as this pass's own lookup answered), so that another
+        # thread's evaluation cannot change it between the steps below.
+        pass_lookups = {}
+
+        def _pass_lookup(campaign_id):
+            if campaign_id not in pass_lookups:
+                pass_lookups[campaign_id] = self.__watch_reward_lookup(campaign_id)
+            return pass_lookups[campaign_id]
 
         advertised_campaigns = getattr(self, "advertised_drop_campaigns", {})
         for campaign_id, campaign in list(advertised_campaigns.items()):
@@ -3468,15 +3518,29 @@ class Twitch(object):
             ):
                 continue
             listed = campaigns_by_id.get(str(campaign_id))
+            # Known to ask for watch time from an earlier listing, as in the
+            # evaluation below. None for one a listing of this pass says
+            # asks for none (see __forget_watch_reward_lookup).
+            lookup = _pass_lookup(str(campaign_id))
             if str(campaign_id) in self.__watch_reward_campaigns() or (
                 isinstance(listed, dict)
                 and listed.get("_is_reward_campaign") is True
-                and is_watch_reward_listing(listed)
+                and (is_watch_reward_listing(listed) or lookup is not None)
             ):
                 # Twitch reports a reward campaign as completed once any of
                 # its groups is; the listing is what the evaluation below
                 # needs to judge one that watching earns by its own groups.
                 continue
+            if lookup is not None and self.__is_open_drop_campaign(campaign) is True:
+                # No listing names it this pass: the completed record stands
+                # in for it, still a reward campaign, and not a Drop campaign
+                # of the category it is filed under ("Special Events"). One
+                # that has ended is reported completed, as before.
+                campaign = {
+                    **campaign,
+                    "_is_reward_campaign": True,
+                    "_quest_stand_in": True,
+                }
             campaigns_by_id[str(campaign_id)] = campaign
 
         # A reward campaign (quest) that watching can earn is evaluated as a
@@ -3490,7 +3554,11 @@ class Twitch(object):
         # the next repeat open.
         unlisted_reward_ids = set()
         reward_claims_tried = set()
-        for campaign_id, stored in list(self.__watch_reward_campaigns().items()):
+        # The stored campaigns as this evaluation converts them: one a
+        # channel listing on another thread stores after this is met again
+        # only as resolved details below.
+        stored_at_conversion = dict(self.__watch_reward_campaigns())
+        for campaign_id, stored in stored_at_conversion.items():
             named_closed = self.__reward_campaign_named_closed(
                 campaign_id,
                 named_open=campaign_id in campaigns_by_id,
@@ -3519,8 +3587,17 @@ class Twitch(object):
             elif campaign.get(
                 "_is_reward_campaign"
             ) is True and is_watch_reward_listing(campaign):
-                stored = self.__load_watch_reward_campaign(campaign)
+                stored, lookup = self.__load_watch_reward_campaign(
+                    campaign, requirements_order.get(campaign_id)
+                )
+                if stored is None and lookup is not None:
+                    # This pass's own answer.
+                    pass_lookups[campaign_id] = lookup
+                else:
+                    _pass_lookup(campaign_id)
             else:
+                if campaign.get("_is_reward_campaign") is True:
+                    _pass_lookup(campaign_id)
                 continue
             if stored is None:
                 continue
@@ -3633,6 +3710,29 @@ class Twitch(object):
                 continue
             campaign_id = campaign.get("id")
             if campaign_id not in [None, ""]:
+                stored_now = str(campaign_id) in self.__watch_reward_campaigns()
+                if stored_now and str(campaign_id) not in stored_at_conversion:
+                    # A channel listing on another thread stored it while
+                    # this evaluation ran, before or after its details were
+                    # requested: Twitch's completed flag does not say what
+                    # is left to watch for, and neither these details nor
+                    # its record were checked against the listings and the
+                    # configured categories as the stored campaigns above
+                    # were. The next evaluation converts it as one of them.
+                    continue
+                if (
+                    _pass_lookup(str(campaign_id)) is not None
+                    and not is_watch_reward_campaign(campaign)
+                    and not stored_now
+                    and self.__is_open_drop_campaign(campaign) is True
+                ):
+                    # A quest the reward-group lookup knows, as for a
+                    # completed record with a game above.
+                    campaign = {
+                        **campaign,
+                        "_is_reward_campaign": True,
+                        "_quest_stand_in": True,
+                    }
                 campaigns_by_id[str(campaign_id)] = campaign
 
         inventory_campaigns = {
@@ -3651,7 +3751,9 @@ class Twitch(object):
         # eligible through the catalog.
         for campaign_id in tuple(self.completed_drop_campaigns):
             game_slug = self.campaign_game_slugs.get(str(campaign_id))
-            if game_slug:
+            # A quest the reward-group lookup knows is no Drop campaign of the
+            # category an earlier pass filed it under (see the stand-ins).
+            if game_slug and _pass_lookup(str(campaign_id)) is None:
                 _record_twitch_campaign(game_slug, campaign_id)
         awarded_benefit_ids, awarded_benefit_fingerprints = self.__awarded_benefits(
             inventory
@@ -3666,15 +3768,65 @@ class Twitch(object):
             if not isinstance(campaign, dict):
                 continue
             is_reward_campaign = campaign.get("_is_reward_campaign") is True
-            if is_reward_campaign is True:
+            if (
+                is_reward_campaign is True
+                and campaign.get("_quest_stand_in") is not True
+            ):
+                # A stand-in for an unlisted quest is tagged only for its
+                # label here: no listing named it, so, as before, it is not
+                # recorded (a channel listing on another thread may have
+                # stored the quest since).
+                #
                 # Record this globally (independent of completion/category
                 # match below) so per-channel discovery -- which has no
                 # earn-mechanism field of its own -- can also recognize and
-                # exclude it.
-                self.reward_campaign_ids.add(campaign_id)
+                # exclude it. Not one a channel listing on another thread
+                # has stored since: storing it takes it out of this set
+                # after the record is in.
+                with _watch_reward_lock(self):
+                    if campaign_id not in self.__watch_reward_campaigns():
+                        self.reward_campaign_ids.add(campaign_id)
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
+            lookup = _pass_lookup(campaign_id)
+            unwatchable = lookup.get("groups") if lookup is not None else None
+            if is_reward_campaign is True and (
+                is_watch_reward_listing(campaign)
+                # An earlier listing said so: one without its requirements
+                # (the source that sends them can fail) changes nothing,
+                # unlike one that says it asks for no watch time now.
+                or (lookup is not None and not asks_for_no_watch_time(campaign))
+            ):
+                # A reward campaign that asks for watch time but was not
+                # converted above: its reward groups found nothing watching
+                # a category can earn, or have not been loaded. Either says
+                # more than the checks below, which would read Twitch's
+                # completed flag (set once any one reward is claimed) or its
+                # missing game.
+                evaluation = {
+                    "campaign": campaign.get("name"),
+                    "campaign_id": campaign_id,
+                    "game": game_name,
+                    "game_slug": game_slug,
+                    "matches_configured_category": _slug_requested(game_slug),
+                    "drops": [],
+                    "active_incomplete": None,
+                    "skip_reason": (
+                        "reward_groups_not_loaded"
+                        if unwatchable is None
+                        else "reward_campaign_not_watchable"
+                    ),
+                }
+                if unwatchable is not None:
+                    evaluation["excluded_reward_groups"] = copy.deepcopy(unwatchable)
+                campaign_evaluations.append(evaluation)
+                if campaign.get("_quest_stand_in") is True and game_slug:
+                    # Its details resolved, as a completed Drop campaign's
+                    # are below: not asked for again (and, as the reward-
+                    # group lookup knows it, not counted in that category).
+                    self.campaign_game_slugs[campaign_id] = game_slug
+                continue
             if campaign_id in completed_campaign_ids:
                 # A purchase-gated reward campaign's completion status says
                 # nothing about a separate, still-incomplete drop campaign
@@ -3723,11 +3875,16 @@ class Twitch(object):
             }
             if not _slug_requested(game_slug):
                 evaluation["active_incomplete"] = None
-                evaluation["skip_reason"] = (
-                    "missing_game_metadata"
-                    if game_slug == ""
-                    else "category_not_configured"
-                )
+                if game_slug != "":
+                    evaluation["skip_reason"] = "category_not_configured"
+                elif is_reward_campaign is True and asks_for_no_watch_time(campaign):
+                    # A reward campaign has no game of its own; one that
+                    # says it asks for no watch time is skipped for that,
+                    # under the label any reward campaign that watching
+                    # does not earn gets (below).
+                    evaluation["skip_reason"] = "requires_subscription_or_purchase"
+                else:
+                    evaluation["skip_reason"] = "missing_game_metadata"
                 campaign_evaluations.append(evaluation)
                 continue
 
@@ -10948,8 +11105,10 @@ class Twitch(object):
 
     def __request_watch_reward_groups(self, campaign_id):
         """A reward campaign converted from Twitch's answer about its reward
-        groups, which carries no progress. None when Twitch does not answer
-        or watching earns nothing in it."""
+        groups, which carries no progress, and why watching earns nothing in
+        it (see unwatchable_reward_groups): (campaign, {}) when it does,
+        (None, reasons) when it does not, and (None, None) when Twitch does
+        not answer with the campaign."""
         request = copy.deepcopy(GQLOperations.RewardCampaignDetails)
         request["variables"] = {"id": campaign_id}
         try:
@@ -10962,11 +11121,55 @@ class Twitch(object):
                 f"{error}",
                 level=logging.DEBUG,
             )
-            return None
+            return None, None
         data = response.get("data") if isinstance(response, dict) else None
-        if not isinstance(data, dict):
-            return None
-        return campaign_from_reward_groups(data.get("dropsCampaign"))
+        details = data.get("dropsCampaign") if isinstance(data, dict) else None
+        if not isinstance(details, dict):
+            return None, None
+        campaign = campaign_from_reward_groups(details)
+        if campaign is not None:
+            # Stored as before, whatever errors came with the answer.
+            return campaign, {}
+        if not isinstance(details.get("rewardGroups"), list) or any(
+            self.__reward_groups_error(error, details)
+            for error in response.get("errors") or []
+        ):
+            # A field that failed comes back null: a group missing, or its
+            # criteria, is no answer about what watching can earn.
+            return None, None
+        return None, unwatchable_reward_groups(details)
+
+    @staticmethod
+    def __reward_groups_error(error, details) -> bool:
+        """Whether an error of a RewardCampaignDetails answer (whose
+        dropsCampaign is details) can have left out part of what converting
+        the campaign reads (its ID, dates and each reward group's ID, lane
+        and criteria): one that names no field, or names the campaign itself
+        or one of those, or a field of a group that came back null (a field
+        that cannot be null takes the group with it), rather than another
+        field (its game, or a reward's image, say)."""
+        path = error.get("path") if isinstance(error, dict) else None
+        if not isinstance(path, list) or len(path) < 2:
+            return True
+        if path[0] != "dropsCampaign":
+            return True
+        if path[1] != "rewardGroups":
+            return path[1] in ("id", "startAt", "endAt")
+        if len(path) < 4:
+            return True
+        groups = details.get("rewardGroups")
+        index = path[2]
+        if (
+            not isinstance(groups, list)
+            or not isinstance(index, int)
+            or isinstance(index, bool)
+            or not 0 <= index < len(groups)
+            or not isinstance(groups[index], dict)
+        ):
+            return True
+        # Within a group, what says whether watching can earn it; a reward's
+        # own fields (its image, say) do not.
+        return path[3] in ("id", "lane", "progressCriteria")
 
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
@@ -10984,7 +11187,7 @@ class Twitch(object):
         if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
             return
         details["categories_checked_at"] = time.time()
-        campaign = self.__request_watch_reward_groups(str(stored["id"]))
+        campaign, _ = self.__request_watch_reward_groups(str(stored["id"]))
         if campaign is None:
             return
         known_ids = {category["id"] for category in details.get("categories") or []}
@@ -10996,15 +11199,22 @@ class Twitch(object):
         if added:
             details["categories"] = list(details.get("categories") or []) + added
 
-    def __load_watch_reward_campaign(self, listing):
+    def __load_watch_reward_campaign(self, listing, listing_order=None):
         """The stored record of a reward campaign the dashboard lists as
         earned by watching, looking up its reward groups when it was never
-        seen on a channel. None when Twitch does not answer, or when watching
-        earns nothing in it."""
+        seen on a channel, and what that lookup said (an entry of
+        watch_reward_unwatchable).
+
+        The record is None when Twitch does not answer, or when watching
+        earns nothing in it. What the lookup said is None when no lookup
+        was sent; for one that Twitch did not answer it is what an earlier
+        answer said, if one did. listing_order is the request order of the
+        listing that says it asks for watch time (the lookup's own when not
+        given)."""
         campaign_id = str(listing.get("id") or "")
         known = self.__watch_reward_campaigns().get(campaign_id)
         if known is not None:
-            return known
+            return known, None
         failures = getattr(self, "watch_reward_lookup_failures", None)
         if failures is None:
             failures = self.watch_reward_lookup_failures = {}
@@ -11013,19 +11223,182 @@ class Twitch(object):
             failed_at is not None
             and (time.time() - failed_at) < WATCH_REWARD_LOOKUP_RETRY_SECONDS
         ):
-            return None
-        campaign = self.__request_watch_reward_groups(campaign_id)
+            if listing_order is None:
+                listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+            with _watch_reward_lock(self):
+                self.__note_watch_time_listing(campaign_id, listing_order)
+            return None, None
+        request_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        if listing_order is None:
+            listing_order = request_order
+        campaign, unwatchable = self.__request_watch_reward_groups(campaign_id)
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
         if campaign is None:
             failures[campaign_id] = time.time()
+            said = {
+                "order": request_order,
+                "listing": listing_order,
+                "groups": unwatchable,
+            }
+            with _watch_reward_lock(self):
+                # A channel listing on another thread may have stored the
+                # campaign meanwhile; its record is the newer word.
+                known = self.__watch_reward_campaigns().get(campaign_id)
+                current = unwatchable_by_id.get(campaign_id)
+                if known is None and self.__watch_reward_lookup_replaces(
+                    current, request_order, listing_order, unwatchable
+                ):
+                    # The newest no-watch-time marker's order stays with
+                    # what replaces it, for a lookup still on its way.
+                    said["floor"] = (current or {}).get("floor") or 0
+                    if (
+                        current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
+                        # The listing of a lookup it replaces still counts
+                        # as having asked for watch time.
+                        said["asked"] = max(
+                            current.get("asked") or 0,
+                            current.get("listing", current["order"]),
+                        )
+                    unwatchable_by_id[campaign_id] = said
+                elif known is None:
+                    current = self.__note_watch_time_listing(campaign_id, listing_order)
+                    if (
+                        unwatchable is None
+                        and current is not None
+                        and current.get("asks_for_no_watch_time") is not True
+                    ):
+                        said = current
+            if known is not None:
+                return known, None
+            name = listing.get("name") or campaign_id
+            if unwatchable is None:
+                # What an earlier answer said still stands for the log.
+                self.__log_drop_check(
+                    f"reward campaign '{name}' asks for watch time, but "
+                    "Twitch did not answer with its reward groups",
+                    level=logging.DEBUG,
+                )
+                return None, said
+            reasons = ", ".join(
+                f"{reason} ({len(groups)})" if groups else reason
+                for reason, groups in unwatchable.items()
+            )
             self.__log_drop_check(
-                f"reward campaign '{listing.get('name') or campaign_id}' asks "
-                "for watch time, but Twitch reported no reward group that "
-                "watching a category can earn; skipping it",
+                f"reward campaign '{name}' asks for watch time, but Twitch "
+                "reported no reward group that watching a category can "
+                f"earn ({reasons}); skipping it",
                 level=logging.DEBUG,
             )
-            return None
+            return None, said
         failures.pop(campaign_id, None)
-        return self.__remember_watch_reward_campaign(campaign)
+        return self.__remember_watch_reward_campaign(campaign), None
+
+    def __note_watch_time_listing(self, campaign_id, listing_order):
+        """A listing requested as listing_order says the campaign asks for
+        watch time, and what the reward-group lookup said of it stands: a
+        listing requested before this one that says it asks for none leaves
+        it be (see __forget_watch_reward_lookup), and a marker such a listing
+        left gives way to it. Called with watch_reward_lock held; returns
+        the campaign's entry."""
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
+        current = unwatchable_by_id.get(campaign_id)
+        if current is None or listing_order < (current.get("floor") or 0):
+            return current
+        if current.get("asks_for_no_watch_time") is not True:
+            current = unwatchable_by_id[campaign_id] = {
+                **current,
+                "asked": max(current.get("asked") or 0, listing_order),
+            }
+        elif current.get("listing", current["order"]) < listing_order:
+            # Newer than the listing that said it asks for none: it does
+            # again, and what its groups are is not known.
+            current = unwatchable_by_id[campaign_id] = {
+                "order": listing_order,
+                "listing": listing_order,
+                "groups": None,
+                "floor": current.get("floor") or 0,
+            }
+        return current
+
+    @staticmethod
+    def __watch_reward_lookup_replaces(
+        previous, request_order, listing_order, groups
+    ) -> bool:
+        """Whether a reward-group lookup sent as request_order, for a listing
+        requested as listing_order that says the campaign asks for watch
+        time, which found nothing to store (groups None: Twitch did not
+        answer), replaces what watch_reward_unwatchable holds for the
+        campaign. Two threads can ask at once, and the slower answer can be
+        the older one. Whether the campaign asks for watch time is as new as
+        the listing that says so; what its groups are, as the lookup."""
+        if previous is None:
+            return True
+        if listing_order < (previous.get("floor") or 0):
+            # Its listing was requested before one that said it asks for
+            # no watch time.
+            return False
+        if previous.get("asks_for_no_watch_time") is True:
+            # A listing requested after that one says it asks for watch
+            # time again.
+            return previous.get("listing", previous["order"]) < listing_order
+        if groups is None:
+            # An answer that says nothing keeps what an earlier one said,
+            # and takes the place of an older one that said nothing either.
+            return previous["groups"] is None and previous["order"] < request_order
+        return previous["groups"] is None or previous["order"] < request_order
+
+    def __watch_reward_lookup(self, campaign_id):
+        """What the reward-group lookup last said of a campaign that asks
+        for watch time (see watch_reward_unwatchable), or None."""
+        lookup = (getattr(self, "watch_reward_unwatchable", None) or {}).get(
+            campaign_id
+        )
+        if lookup is None or lookup.get("asks_for_no_watch_time") is True:
+            return None
+        return lookup
+
+    def __forget_watch_reward_lookup(self, campaign_id, listing_order=None):
+        """A listing, requested as listing_order, says the campaign asks for
+        no watch time: what the reward-group lookup said before no longer
+        holds, for later listings that leave out the requirements either.
+        A marker in its place keeps a lookup for a listing requested before
+        from bringing it back. What a lookup said for a listing requested
+        after this one (or since asked again for one) is the newer word,
+        and stays."""
+        unwatchable_by_id = getattr(self, "watch_reward_unwatchable", None)
+        if unwatchable_by_id is None:
+            unwatchable_by_id = self.watch_reward_unwatchable = {}
+        with _watch_reward_lock(self):
+            if listing_order is None:
+                listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
+            current = unwatchable_by_id.get(campaign_id)
+            if (
+                current is not None
+                and max(
+                    current.get("listing", current["order"]),
+                    current.get("asked") or 0,
+                )
+                > listing_order
+            ):
+                # Still, nothing sent before the listing comes back.
+                unwatchable_by_id[campaign_id] = {
+                    **current,
+                    "floor": max(current.get("floor") or 0, listing_order),
+                }
+                return
+            unwatchable_by_id[campaign_id] = {
+                "order": listing_order,
+                "listing": listing_order,
+                "groups": None,
+                "asks_for_no_watch_time": True,
+                "floor": listing_order,
+            }
 
     def __watch_reward_windows_opened(self, campaign) -> list:
         """When the windows opened that the stored campaign's record, read
