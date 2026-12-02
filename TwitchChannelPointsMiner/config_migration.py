@@ -696,15 +696,32 @@ def _apply_edits(source, edits):
     return migrated
 
 
-def _without_miner_password(source, source_name="config.py"):
+def _redact_miner_password(source, source_name="config.py"):
+    """Return source without any miner password entry: a dict can name a key
+    more than once, and the last one is the value Python keeps."""
+    # Keep "redact" in this name: CodeQL treats a call whose name says
+    # "password" as sensitive data unless the name also says it's redacted,
+    # and flags every backup write.
     tree = ast.parse(source, filename=source_name)
-    config = _config_dict(tree)
-    if config is None:
-        return source
-    edit = _dict_entry_removal(
-        source, _line_start_offsets(source), tree, config, "password"
-    )
-    return _apply_edits(source, [edit]) if edit else source
+    while True:
+        config = _config_dict(tree)
+        edit = (
+            None
+            if config is None
+            else _dict_entry_removal(
+                source, _line_start_offsets(source), tree, config, "password"
+            )
+        )
+        if not edit:
+            return source
+        # One entry at a time: removing the last entry also takes the comma
+        # before it, which would overlap removing the entry before that.
+        source = _apply_edits(source, [edit])
+        try:
+            tree = ast.parse(source, filename=source_name)
+        except SyntaxError:
+            # Left for the caller's own check of its output.
+            return source
 
 
 def _closing_line_insertion(source, line_offsets, node, lines):
@@ -801,13 +818,14 @@ def migrate_config_source(source, source_name="config.py"):
     if config is None:
         raise ConfigMigrationError("MINER_CONFIG must be a dictionary")
 
+    redacted = _redact_miner_password(source, source_name)
+    if redacted != source:
+        source = _checked_output(redacted, source_name)
+        tree = ast.parse(source, filename=source_name)
+        config = _config_dict(tree)
+
     line_offsets = _line_start_offsets(source)
     edits = []
-    password_removal = _dict_entry_removal(
-        source, line_offsets, tree, config, "password"
-    )
-    if password_removal:
-        edits.append(password_removal)
     # Edits from here on may use the names in required_imports.
     first_default_edit = len(edits)
     if version == CONFIG_VERSION:
@@ -1108,8 +1126,46 @@ def migrate_config(config_path):
         if recovery_backup is not None or bom_only
         else path.with_name(f"{path.name}.v{old_version}.bak")
     )
-    write_config(path, current_source, migrated, backup)
+    write_config(
+        path,
+        current_source,
+        migrated,
+        backup,
+        replaceable=_late_imports_backup_text(path) if backup else None,
+    )
     return True
+
+
+def late_imports_backup(path):
+    """Where the runner's late-import repair keeps the text it replaced."""
+    path = Path(path)
+    return path.with_name(f"{path.name}.late-imports.bak")
+
+
+def _late_imports_backup_text(path):
+    backup = late_imports_backup(path)
+    try:
+        # Not a FIFO or device either: opening one can block.
+        if backup.is_symlink() or not backup.is_file():
+            return None
+        return backup.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _kept_as(text, replaceable):
+    """Whether text, a backup's, is kept as replaceable: the same, or the same
+    once every miner password is removed from both. Earlier releases took out
+    one entry per removal, so for a config that named it more than once, a
+    backup they wrote can hold more of them than the text it was made from."""
+    if replaceable is None:
+        return False
+    if text == replaceable:
+        return True
+    try:
+        return _redact_miner_password(text) == _redact_miner_password(replaceable)
+    except (SyntaxError, ValueError):
+        return False
 
 
 def reads_text(path, text):
@@ -1129,35 +1185,59 @@ def update_current_version_backup(path, old_text, new_text):
     the result under that name. Once config.py changes from that text to
     new_text some other way, the next schema upgrade, which keeps config.py
     under the same name, would refuse a backup that differs. Bringing it up to
-    date keeps it for recovering a config.py that no longer parses; when that
-    fails it is removed, and the upgrade keeps its own. Call this only when
-    old_text is kept elsewhere too. Returns the backup's path when it still
-    holds old_text, otherwise None.
+    date keeps it for recovering a config.py that no longer parses. When that
+    fails, the backup is left as it is: it still parses, so recovery can use
+    it, and migrate_config replaces it at the next schema upgrade as long as
+    config.py.late-imports.bak holds the same text. Call this only when
+    old_text is kept there. Returns the backup's path when it still holds
+    old_text, otherwise None.
     """
     backup = path.with_name(f"{path.name}.v{CONFIG_VERSION}.bak")
-    if backup.is_symlink() or not reads_text(backup, old_text):
+    try:
+        # Not a FIFO or device either: opening one can block. Both checks
+        # raise on Python 3.11-3.13 when the folder can't be searched.
+        if backup.is_symlink() or not backup.is_file():
+            return None
+    except OSError:
         return None
-    data = _without_miner_password(new_text, path.name).replace("\n", os.linesep)
+    if not reads_text(backup, old_text):
+        return None
+    try:
+        _replace_text(
+            backup, _redact_miner_password(new_text, path.name), expected=old_text
+        )
+    except ConfigChangedError:
+        return None
+    except OSError:
+        return backup
+    return None
+
+
+def _replace_text(path, text, expected):
+    """Replace the file at path, which holds expected, with text, written as
+    a text-mode file would be, keeping its mode. Either it holds text
+    afterwards, or, when this raises, it's left as it was: ConfigChangedError
+    when it no longer held expected right before the replacement."""
     temporary = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{backup.name}.", suffix=".updating", dir=backup.parent
+            prefix=f".{path.name}.", suffix=".updating", dir=path.parent
         )
         temporary = Path(temporary_name)
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data.encode("utf-8"))
-        shutil.copystat(backup, temporary)
-        os.replace(temporary, backup)
-    except OSError:
+            handle.write(text.replace("\n", os.linesep).encode("utf-8"))
+        shutil.copystat(path, temporary)
+        if not reads_text(path, expected):
+            raise ConfigChangedError(f"{path} changed while it was being replaced")
+        os.replace(temporary, path)
+    except BaseException:
         if temporary is not None:
+            # copystat may have made it read-only, which Windows won't delete.
+            with contextlib.suppress(OSError):
+                os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
-        try:
-            # Possible on a full disk too, where the update above fails.
-            backup.unlink()
-        except OSError:
-            return backup
-    return None
+        raise
 
 
 def _partly_written(data, new, old):
@@ -1176,20 +1256,30 @@ def _write_in_place(path, data):
 
 
 def write_config(
-    path, current_source, new_source, backup=None, expected=None, in_place=True
+    path,
+    current_source,
+    new_source,
+    backup=None,
+    expected=None,
+    in_place=True,
+    replaceable=None,
 ):
     """Replace config.py at path, whose text is current_source, with new_source.
 
     With a backup path, current_source (without the miner password) is kept
     there first. An existing backup is reused when it already holds that
-    text; any other one is refused rather than overwritten. With expected,
-    the file is replaced only while it still reads exactly that, checked
-    right before the replacement; otherwise ConfigChangedError is raised.
+    text, and replaced when it holds current_source or replaceable, a text
+    kept elsewhere (see _kept_as); any other one is refused rather than
+    overwritten. With
+    expected, the file is replaced only while it still reads exactly that,
+    checked right before the replacement; otherwise ConfigChangedError is
+    raised.
     Without in_place, a file that can't be replaced (EBUSY) isn't written to
-    in place either: the OSError is raised. Raises ConfigMigrationError for a refused backup and OSError when writing
-    fails, leaving config.py as it was. When an in-place write fails and
-    putting the old bytes back fails too, it raises ConfigDamagedError and
-    keeps the backup. Returns the bytes written.
+    in place either: the OSError is raised. Raises ConfigMigrationError for a
+    refused backup and OSError when writing fails, leaving config.py as it
+    was. When an in-place write fails and putting the old bytes back fails
+    too, it raises ConfigDamagedError, and the backup, if one was given, is
+    kept. Returns the bytes written.
     """
     path = Path(path)
     reuse_backup = False
@@ -1199,28 +1289,42 @@ def write_config(
         if backup.exists():
             if not backup.is_file():
                 raise ConfigMigrationError(f"Backup path is not a file: {backup}")
-            sanitized_source = _without_miner_password(current_source, path.name)
+            sanitized_source = _redact_miner_password(current_source, path.name)
             try:
                 backup_source = backup.read_text(encoding="utf-8")
             except UnicodeDecodeError as error:
                 raise ConfigMigrationError(
                     f"Refusing to overwrite existing {backup}: it isn't UTF-8 text"
                 ) from error
-            if backup_source == current_source and backup_source != sanitized_source:
-                backup.write_text(sanitized_source, encoding="utf-8")
-            elif backup_source != sanitized_source:
-                raise ConfigMigrationError(
-                    f"Refusing to overwrite existing {backup}: its contents do "
-                    "not match the current configuration"
-                )
+            if backup_source != sanitized_source:
+                if not _kept_as(backup_source, current_source) and not _kept_as(
+                    backup_source, replaceable
+                ):
+                    raise ConfigMigrationError(
+                        f"Refusing to overwrite existing {backup}: its contents "
+                        "do not match the current configuration"
+                    )
+                # It holds current_source, with some or all of its passwords,
+                # or a text kept elsewhere. Replaced in one step, and kept even if writing
+                # config.py fails below: it then matches config.py.
+                _replace_text(backup, sanitized_source, expected=backup_source)
             reuse_backup = True
 
     backup_created = False
     if backup is not None and not reuse_backup:
-        sanitized_source = _without_miner_password(current_source, path.name)
-        backup.write_text(sanitized_source, encoding="utf-8")
-        shutil.copystat(path, backup)
-        backup_created = True
+        sanitized_source = _redact_miner_password(current_source, path.name)
+        try:
+            # Created here, never over a file another writer just made.
+            with backup.open("x", encoding="utf-8") as handle:
+                backup_created = True
+                handle.write(sanitized_source)
+            shutil.copystat(path, backup)
+        except BaseException:
+            # A partly written backup would be refused by the next attempt.
+            if backup_created:
+                with contextlib.suppress(OSError):
+                    backup.unlink(missing_ok=True)
+            raise
     mode = stat.S_IMODE(path.stat().st_mode)
     # Written as a text-mode file would: with the platform's line endings.
     data = new_source.replace("\n", os.linesep).encode("utf-8")

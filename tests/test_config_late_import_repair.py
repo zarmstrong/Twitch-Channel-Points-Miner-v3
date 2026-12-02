@@ -806,13 +806,8 @@ def test_a_repaired_config_without_its_password_can_be_recovered(tmp_path):
     assert config.read_text(encoding="utf-8") == repaired
 
 
-@pytest.mark.parametrize("removable", [True, False])
-def test_the_repair_removes_a_current_version_backup_it_cant_update(
-    tmp_path, monkeypatch, caplog, removable
-):
+def _fill_disk_on_backup_update(monkeypatch):
     # The disk fills up after config.py is saved.
-    config = _config(tmp_path, _WITH_PASSWORD)
-    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
     replace = config_migration.os.replace
 
     def full_disk(source, target):
@@ -821,30 +816,367 @@ def test_the_repair_removes_a_current_version_backup_it_cant_update(
         return replace(source, target)
 
     monkeypatch.setattr(config_migration.os, "replace", full_disk)
-    if not removable:
-        unlink = config_migration.Path.unlink
 
-        def keep_backup(self, *args, **kwargs):
-            if self == upgrade_backup:
-                raise OSError(errno.EACCES, "Permission denied")
-            return unlink(self, *args, **kwargs)
 
-        monkeypatch.setattr(config_migration.Path, "unlink", keep_backup)
-
+def _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog):
+    config = _config(tmp_path, _WITH_PASSWORD)
+    _fill_disk_on_backup_update(monkeypatch)
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
         _load_config(config)
+    monkeypatch.undo()
+    return config
+
+
+def test_the_repair_keeps_a_current_version_backup_it_cant_update(
+    tmp_path, monkeypatch, caplog
+):
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
 
     assert config.read_text(encoding="utf-8").startswith("import logging\n")
     assert list(tmp_path.glob(".config.py.*")) == []
-    if removable:
-        assert not upgrade_backup.exists()
-        assert len(_warnings(caplog)) == 1
-        monkeypatch.undo()
-        monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
-        assert config_migration.migrate_config(config) is True
-    else:
-        assert "secret" not in upgrade_backup.read_text(encoding="utf-8")
-        assert upgrade_backup.name in _warnings(caplog)[-1]
+    replaced = _backup(tmp_path).read_text(encoding="utf-8")
+    assert "secret" not in replaced
+    assert upgrade_backup.read_text(encoding="utf-8") == replaced
+    assert upgrade_backup.name in _warnings(caplog)[-1]
+
+
+def test_a_backup_that_cant_be_checked_isnt_updated(tmp_path, monkeypatch):
+    # Path.is_symlink() and is_file() raise on Python 3.11-3.13 when the
+    # folder can't be searched. The repair has saved config.py by then, so
+    # the runner mustn't report it as unsaved.
+    config = _config(tmp_path, "new\n")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    upgrade_backup.write_text("old\n", encoding="utf-8")
+    checks = {"is_symlink": Path.is_symlink, "is_file": Path.is_file}
+
+    for name, check in checks.items():
+
+        def unsearchable(self, check=check):
+            if self == upgrade_backup:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return check(self)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(Path, name, unsearchable)
+            result = config_migration.update_current_version_backup(
+                config, "old\n", "new\n"
+            )
+
+        assert result is None
+        assert upgrade_backup.read_text(encoding="utf-8") == "old\n"
+
+
+def test_a_config_whose_backup_update_failed_can_be_recovered(
+    tmp_path, monkeypatch, caplog
+):
+    # The backup recovery uses used to be deleted, so a config that stopped
+    # parsing later couldn't be rebuilt from it.
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+
+    _load_config(config)
+
+    # Recovered from the text before the repair, then repaired again.
+    assert config.read_text(encoding="utf-8") == repaired
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert upgrade_backup.read_text(encoding="utf-8") == repaired
+
+
+def test_a_config_whose_backup_update_failed_takes_the_next_schema_upgrade(
+    tmp_path, monkeypatch, caplog
+):
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    replaced = _backup(tmp_path).read_text(encoding="utf-8")
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    assert upgrade_backup.read_text(encoding="utf-8") == repaired
+    assert _backup(tmp_path).read_text(encoding="utf-8") == replaced
+
+
+@pytest.mark.parametrize("late_imports", ["missing", "other-text", "symlink"])
+def test_the_schema_upgrade_refuses_a_stale_backup_kept_nowhere_else(
+    tmp_path, monkeypatch, caplog, late_imports
+):
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    stale = upgrade_backup.read_text(encoding="utf-8")
+    kept = _backup(tmp_path)
+    kept.unlink()
+    if late_imports == "other-text":
+        kept.write_text(stale.replace("alice", "bob"), encoding="utf-8")
+    elif late_imports == "symlink":
+        target = tmp_path / "elsewhere.py"
+        target.write_text(stale, encoding="utf-8")
+        try:
+            kept.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks aren't available")
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    with pytest.raises(config_migration.ConfigMigrationError, match="Refusing"):
+        config_migration.migrate_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+    assert upgrade_backup.read_text(encoding="utf-8") == stale
+
+
+@pytest.mark.parametrize("failing", [".updating", ".migrating"])
+def test_a_failed_schema_upgrade_keeps_the_backup_recovery_needs(
+    tmp_path, monkeypatch, caplog, failing
+):
+    # The disk is full during the upgrade: either replacing the stale backup
+    # or saving the upgraded config.py fails.
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    stale = upgrade_backup.read_text(encoding="utf-8")
+    replace = config_migration.os.replace
+
+    def full_disk(source, target):
+        if str(source).endswith(failing):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return replace(source, target)
+
+    monkeypatch.setattr(config_migration.os, "replace", full_disk)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    with pytest.raises(OSError):
+        config_migration.migrate_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+    assert list(tmp_path.glob(".config.py*")) == []
+    # Either still the text before the repair, or already config.py's.
+    expected = stale if failing == ".updating" else repaired
+    assert upgrade_backup.read_text(encoding="utf-8") == expected
+    monkeypatch.undo()
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+
+    _load_config(config)
+
+    assert config.read_text(encoding="utf-8") == repaired
+
+
+def _blocks(call):
+    finished = threading.Event()
+    result = []
+
+    def run():
+        result.append(call())
+        finished.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    return not finished.wait(5), result
+
+
+@pytest.mark.skipif(not hasattr(config_migration.os, "mkfifo"), reason="no FIFOs")
+def test_backups_that_arent_regular_files_arent_opened(tmp_path, monkeypatch):
+    # Opening a FIFO with no writer blocks: the upgrade would hang holding the
+    # config lock.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    config_migration.os.mkfifo(_backup(tmp_path))
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    blocked, result = _blocks(lambda: config_migration.migrate_config(config))
+
+    assert not blocked and result == [True]
+    monkeypatch.undo()
+    current = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    current.unlink()
+    config_migration.os.mkfifo(current)
+
+    blocked, result = _blocks(
+        lambda: config_migration.update_current_version_backup(config, "old", "new")
+    )
+
+    assert not blocked and result == [None]
+
+
+def test_no_backup_keeps_a_password_a_config_names_twice(tmp_path, monkeypatch, caplog):
+    # A dict can name a key twice. Removing one entry left the other in
+    # config.py and in a versioned backup kept after a failed update.
+    twice = _WITH_PASSWORD.replace(
+        '"password": "secret"', '"password": "secret", "password": "again"'
+    )
+    config = _config(tmp_path, twice)
+    _fill_disk_on_backup_update(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _load_config(config)
+    monkeypatch.undo()
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+
+    for path in (config, upgrade_backup, _backup(tmp_path)):
+        assert "password" not in path.read_text(encoding="utf-8"), path.name
+
+    # Recovery and the next schema upgrade still find no password to keep.
+    config.write_text("MINER_CONFIG = {\n", encoding="utf-8")
+    _load_config(config)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+    assert config_migration.migrate_config(config) is True
+
+    for path in tmp_path.glob("config.py*"):
+        assert "password" not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_a_stale_backup_an_earlier_release_left_a_password_in_is_replaced(
+    tmp_path, monkeypatch
+):
+    # Earlier releases took out one entry per removal, so the versioned
+    # backup can keep a second password the late-imports backup lost.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    _backup(tmp_path).write_text(EARLIER_LATE_IMPORT_OUTPUT, encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    upgrade_backup.write_text(
+        EARLIER_LATE_IMPORT_OUTPUT.replace(
+            '"username": "alice"', '"username": "alice", "password": "again"'
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
+
+
+def test_an_interrupted_earlier_release_backup_doesnt_block_the_migration(
+    tmp_path,
+):
+    # An earlier release wrote the backup with one of two passwords removed,
+    # then stopped before saving config.py. There's no late-imports backup.
+    twice = _WITH_PASSWORD.replace(
+        '"password": "secret"', '"password": "secret", "password": "again"'
+    )
+    config = _config(tmp_path, twice)
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    upgrade_backup.write_text(
+        _WITH_PASSWORD.replace('"secret"', '"again"'), encoding="utf-8"
+    )
+
+    assert config_migration.migrate_config(config) is True
+
+    assert "password" not in config.read_text(encoding="utf-8")
+    assert "password" not in upgrade_backup.read_text(encoding="utf-8")
+
+
+def test_an_unreadable_late_imports_backup_doesnt_stop_a_migration(
+    tmp_path, monkeypatch
+):
+    # Python before 3.14 raises from is_file() and is_symlink() on EACCES.
+    config = _config(tmp_path, "import logging\n" + EARLIER_LATE_IMPORT_OUTPUT)
+    kept = _backup(tmp_path)
+    is_symlink = config_migration.Path.is_symlink
+
+    def denied(self):
+        if self == kept:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return is_symlink(self)
+
+    monkeypatch.setattr(config_migration.Path, "is_symlink", denied)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    assert config_migration.migrate_config(config) is True
+
+
+def test_a_failed_backup_update_leaves_no_read_only_temporary_file(
+    tmp_path, monkeypatch
+):
+    # Windows won't delete a read-only file, and copystat copies the backup's
+    # read-only flag onto the temporary file.
+    backup = tmp_path / "config.py.v1.bak"
+    backup.write_text("old\n", encoding="utf-8")
+    backup.chmod(0o444)
+    unlink = config_migration.Path.unlink
+
+    def windows_unlink(self, *args, **kwargs):
+        if self.exists() and not self.stat().st_mode & 0o200:
+            raise PermissionError(errno.EACCES, "Access is denied")
+        return unlink(self, *args, **kwargs)
+
+    def replace_denied(source, target):
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    monkeypatch.setattr(config_migration.Path, "unlink", windows_unlink)
+    monkeypatch.setattr(config_migration.os, "replace", replace_denied)
+
+    with pytest.raises(PermissionError):
+        config_migration._replace_text(backup, "new\n", expected="old\n")
+
+    assert [path.name for path in tmp_path.iterdir()] == [backup.name]
+    assert backup.read_text(encoding="utf-8") == "old\n"
+
+
+def test_the_schema_upgrade_keeps_a_stale_backup_saved_while_it_replaces_it(
+    tmp_path, monkeypatch, caplog
+):
+    config = _repair_with_a_failed_backup_update(tmp_path, monkeypatch, caplog)
+    repaired = config.read_text(encoding="utf-8")
+    upgrade_backup = tmp_path / f"config.py.v{CONFIG_VERSION}.bak"
+    copystat = config_migration.shutil.copystat
+
+    def save_during_replacement(source, target):
+        copystat(source, target)
+        if str(target).endswith(".updating"):
+            upgrade_backup.write_text("# saved meanwhile\n", encoding="utf-8")
+
+    monkeypatch.setattr(config_migration.shutil, "copystat", save_during_replacement)
+    monkeypatch.setattr(config_migration, "CONFIG_VERSION", CONFIG_VERSION + 1)
+
+    with pytest.raises(config_migration.ConfigChangedError):
+        config_migration.migrate_config(config)
+
+    assert upgrade_backup.read_text(encoding="utf-8") == "# saved meanwhile\n"
+    assert config.read_text(encoding="utf-8") == repaired
+    assert list(tmp_path.glob(".config.py*")) == []
+
+
+def test_write_config_leaves_a_backup_another_writer_made_meanwhile(
+    tmp_path, monkeypatch
+):
+    # The backup appears after write_config saw no file there.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    backup = tmp_path / "config.py.v1.bak"
+    backup.write_text("# someone else's\n", encoding="utf-8")
+    exists = config_migration.Path.exists
+
+    def not_yet(self, *args, **kwargs):
+        return False if self == backup else exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(config_migration.Path, "exists", not_yet)
+
+    with pytest.raises(FileExistsError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", backup
+        )
+
+    monkeypatch.undo()
+    assert backup.read_text(encoding="utf-8") == "# someone else's\n"
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
+
+
+def test_write_config_removes_a_backup_it_couldnt_finish(tmp_path, monkeypatch):
+    # A partly written backup would make every later attempt refuse it.
+    config = _config(tmp_path, EARLIER_LATE_IMPORT_OUTPUT)
+    backup = tmp_path / "config.py.v1.bak"
+
+    def copystat_fails(source, target):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(config_migration.shutil, "copystat", copystat_fails)
+
+    with pytest.raises(OSError):
+        config_migration.write_config(
+            config, EARLIER_LATE_IMPORT_OUTPUT, "import logging\n", backup
+        )
+
+    assert not backup.exists()
+    assert config.read_text(encoding="utf-8") == EARLIER_LATE_IMPORT_OUTPUT
 
 
 @pytest.mark.parametrize("kind", ["other-text", "symlink"])
