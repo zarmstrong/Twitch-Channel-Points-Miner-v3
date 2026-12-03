@@ -12155,9 +12155,10 @@ class Twitch(object):
         categories Twitch evaluated.
 
         A listing requested before the one that last named a campaign
-        changes nothing for it: two threads read the listings, and the one
-        that finishes last may have asked first. A campaign a listing leaves
-        out stays as the last listing to name it left it."""
+        changes nothing of what it said, open or closed: two threads read
+        the listings, and the one that finishes last may have asked first.
+        Only its tag of the campaign as a quest still counts. A campaign a
+        listing leaves out stays as the last listing to name it left it."""
         now = utc_now()
         named = {}
         for campaign in campaigns or []:
@@ -12184,6 +12185,13 @@ class Twitch(object):
             for campaign_id, (closed, name, tagged) in named.items():
                 previous = words.get(campaign_id)
                 if previous is not None and previous[0] > listing_order:
+                    if tagged and not previous[3]:
+                        # Whether it is a quest doesn't change between
+                        # listings: an older one that tagged it still says
+                        # so, whatever the newer one said of it.
+                        words[campaign_id] = (*previous[:3], True)
+                        if previous[1]:
+                            changed.append(campaign_id)
                     continue
                 words[campaign_id] = (
                     listing_order,

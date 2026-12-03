@@ -1666,6 +1666,26 @@ def test_closure_a_listing_gave_before_the_campaign_was_known_as_a_quest_counts(
     assert skip_reasons(entries) == ["completed_campaign"]
 
 
+def test_older_listing_that_tags_a_quest_finishing_last_still_says_it_is_one():
+    # The listing query asks first and tags the quest; the dashboard asks
+    # later, returns it among Drop campaigns as ended, and finishes first.
+    twitch = bare_twitch()
+    older = next(twitch_module._WATCH_REWARD_REQUEST_ORDER)
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [{**CLOSED_LISTINGS[0], "_is_reward_campaign": False}],
+    )
+    assert not twitch._Twitch__quest_named_closed("quest-1")
+
+    twitch._Twitch__note_listing_word(older, [listing()])
+
+    # Named closed by the newer listing, and a quest by the older one: an
+    # evaluation reads it among the closed quests.
+    assert twitch._Twitch__known_quest("quest-1")
+    assert twitch._Twitch__quest_named_closed("quest-1")
+    assert twitch._Twitch__quests_named_closed() == {"quest-1": "Launch Celebration"}
+
+
 def test_bare_completed_id_of_a_quest_named_closed_is_logged_without_details(
     monkeypatch,
 ):
