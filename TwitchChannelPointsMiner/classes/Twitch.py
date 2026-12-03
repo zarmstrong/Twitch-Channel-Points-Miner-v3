@@ -12040,7 +12040,10 @@ class Twitch(object):
         listing query), requested as listing_order, says of the quests among
         `campaigns`, the campaigns it returned: whether it names each as
         open or as closed. A quest is a campaign the listing tags as a
-        reward campaign, or one with a stored record. Each listing helper
+        reward campaign, or one known as a quest already (a stored record,
+        a listing's earlier word on it, or what the reward-group lookup
+        said of it), whichever field the listing returned it in. Each
+        listing helper
         returns one entry per ID. One that has not started yet is not named:
         Twitch has not closed it.
 
@@ -12050,14 +12053,18 @@ class Twitch(object):
         stays as the last listing to name it left it."""
         now = utc_now()
         named = {}
-        stored_ids = set(self.__watch_reward_campaigns())
+        known_ids = (
+            set(self.__watch_reward_campaigns())
+            | set(getattr(self, "watch_reward_listing_word", None) or {})
+            | set(getattr(self, "watch_reward_unwatchable", None) or {})
+        )
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or campaign.get("id") in [None, ""]:
                 continue
             campaign_id = str(campaign["id"])
             if (
                 campaign.get("_is_reward_campaign") is not True
-                and campaign_id not in stored_ids
+                and campaign_id not in known_ids
             ):
                 continue
             starts_at = self.__parse_twitch_datetime(

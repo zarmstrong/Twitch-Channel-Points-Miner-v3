@@ -1598,6 +1598,27 @@ def test_completed_record_does_not_stand_in_for_a_quest_named_closed(
     assert len(lookups) == 1
 
 
+def test_quest_the_dashboard_names_closed_among_drop_campaigns_is_still_a_quest(
+    monkeypatch,
+):
+    # Known from the lookup, not stored. The dashboard returns it in a field
+    # it tags as a Drop campaign's, as ended; its completed record has a
+    # date to come.
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    inventory = copy.deepcopy(COMPLETED_QUEST_WITH_GAME)
+    inventory["completedRewardCampaigns"][0]["endAt"] = END_AT
+
+    _, entries = evaluation_entries(
+        monkeypatch,
+        twitch,
+        [{**CLOSED_LISTINGS[0], "_is_reward_campaign": False}],
+        inventory,
+    )
+
+    assert skip_reasons(entries) == ["completed_campaign"]
+
+
 def test_bare_completed_id_of_a_quest_named_closed_is_logged_without_details(
     monkeypatch,
 ):
