@@ -392,6 +392,7 @@ class Twitch(object):
         "reward_group_link_warned",
         "reward_group_latest_status",
         "drop_inventory_listed_ids",
+        "drop_inventory_listed_known",
         "drop_watch_health",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
@@ -562,8 +563,11 @@ class Twitch(object):
         # Drop ID -> (request order, status) of the newest listing that
         # reported the drop finished.
         self.reward_group_latest_status = {}
-        # The drop IDs the latest inventory lists in progress.
+        # The drop IDs any inventory read this session listed in progress,
+        # and whether a read has been able to say (see
+        # __unlisted_reward_group_finished_ids).
         self.drop_inventory_listed_ids = frozenset()
+        self.drop_inventory_listed_known = False
         self.drop_watch_health = {}
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
@@ -1184,11 +1188,6 @@ class Twitch(object):
             progress_by_game = {}
             finished_ids = set()
             listed_ids = self.__inventory_listed_drop_ids(inventory)
-            if listed_ids is None:
-                # The last read that could say stands.
-                listed_ids = frozenset(
-                    getattr(self, "drop_inventory_listed_ids", None) or ()
-                )
             accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
             # A read that started before a claim was accepted can land after
             # it, still listing the drop as incomplete and without the new
@@ -1300,7 +1299,15 @@ class Twitch(object):
                 if drop_id
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
-            self.drop_inventory_listed_ids = listed_ids
+            if listed_ids is not None:
+                # Added to, never replaced: reads on several threads publish
+                # in the order they finish, and an older one can lack a drop
+                # a newer one listed.
+                self.drop_inventory_listed_ids = (
+                    frozenset(getattr(self, "drop_inventory_listed_ids", None) or ())
+                    | listed_ids
+                )
+                self.drop_inventory_listed_known = True
             self.drop_inventory_progress_updated_at = time.time()
 
     def __watch_reward_progress_rows(self, campaigns) -> Tuple[dict, set]:
@@ -13548,27 +13555,29 @@ class Twitch(object):
                     listed.add(str(drop["id"]))
         return frozenset(listed)
 
-    def __unlisted_reward_group_finished_ids(self, listed_ids=None) -> frozenset:
+    def __unlisted_reward_group_finished_ids(self, inventory_listed=None) -> frozenset:
         """The drops a channel's progress listing reports finished (see
-        __remember_finished_reward_groups) that the inventory doesn't list.
+        __remember_finished_reward_groups) that no inventory read lists.
 
         A drop the inventory lists is ruled by its own record there: its
         minutes, and the instance Twitch issues for the claim. A listing can
         report one CLAIMABLE before that instance is out, and counting it
-        finished then would hold back the claim. Without `listed_ids`, the
-        latest inventory read's are used, and nothing counts before the
-        first read: until then a listed drop can't be told from one that
-        isn't. An inventory read that can't say which drops it lists (see
-        __inventory_listed_drop_ids) counts as not given."""
+        finished then would hold back the claim. Every drop an inventory read
+        of this session listed counts as listed (reads finish out of order),
+        `inventory_listed` (the IDs of an inventory at hand, or None) among
+        them, and nothing counts before a read has been able to say which
+        drops it lists (see __inventory_listed_drop_ids)."""
         finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
         if not finished:
             return finished
-        if listed_ids is None:
-            # Not given, or the inventory read at hand can't say.
-            if not getattr(self, "drop_inventory_progress_updated_at", 0):
-                return frozenset()
-            listed_ids = getattr(self, "drop_inventory_listed_ids", None) or ()
-        return finished - frozenset(listed_ids)
+        listed = frozenset(getattr(self, "drop_inventory_listed_ids", None) or ())
+        known = getattr(self, "drop_inventory_listed_known", False) is True
+        if inventory_listed is not None:
+            listed |= inventory_listed
+            known = True
+        if not known:
+            return frozenset()
+        return finished - listed
 
     def __remember_finished_reward_groups(self, campaigns, requested=None):
         """Remember the drops a channel's DropChannelCampaignsProgress
