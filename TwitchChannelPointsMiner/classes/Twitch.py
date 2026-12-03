@@ -5706,17 +5706,7 @@ class Twitch(object):
             ):
                 # No channel check has said which campaigns the count is
                 # for (discovery seeded it, or every check failed), and all
-                # it could stand for is a quest Twitch closed since. The
-                # count goes too: the next evaluation leaves the quest out
-                # of the category's campaigns, and the count would stand
-                # again. Discovery or a channel check sets a new one.
-                key = (eligibility_slug, streamer.username)
-                with self.__eligibility_lock():
-                    if self.category_campaign_eligibility.get(key) is eligibility:
-                        self.category_campaign_eligibility[key] = (
-                            0,
-                            eligibility[1],
-                        )
+                # it could stand for is a quest Twitch closed since.
                 return False
             return eligible_campaigns > 0
 
@@ -5758,11 +5748,17 @@ class Twitch(object):
         return False
 
     def __only_closed_quests_left(self, game_slug, username) -> bool:
-        """Whether the last evaluation's campaigns for the category held a
-        quest the channel could earn that a listing has named as closed
-        since, and nothing else the channel can earn is left: every other
-        one is completed or restricted to other channels, and no catalog
-        campaign is open to it (category discovery counts from both)."""
+        """Whether a quest that counts in the category has been named as
+        closed by a listing, and nothing else the channel can earn is left
+        in it: every campaign of the last evaluation's for the category is
+        completed, closed, or restricted to other channels, and no catalog
+        campaign is open to it (category discovery counts from both).
+
+        Read from what stays known of the quest (its stored record, the
+        category a pass filed it under, or the evaluation's campaigns), not
+        only from the evaluation's campaigns: the next evaluation leaves it
+        out of them. Nothing is changed, so a newer listing that names the
+        quest open again counts at once."""
 
         def earnable(campaign):
             scope, channel_logins = campaign_channel_scope(campaign)
@@ -5778,6 +5774,9 @@ class Twitch(object):
         ]
         if not any(
             self.__quest_named_closed(campaign.get("id")) for campaign in evaluated
+        ) and not any(
+            self.__quest_counts_in(campaign_id, game_slug)
+            for campaign_id in self.__quests_named_closed()
         ):
             return False
         if any(
@@ -5793,6 +5792,28 @@ class Twitch(object):
             campaign.get("id") in completed
             for campaign in self.__without_quests_named_closed(evaluated)
         )
+
+    def __quest_counts_in(self, campaign_id, game_slug) -> bool:
+        """Whether the quest's stored record has drops that count in the
+        category, or a pass filed the quest under it. Read without a lock:
+        a stored record is replaced, not changed in place."""
+        if (getattr(self, "campaign_game_slugs", None) or {}).get(
+            campaign_id
+        ) == game_slug:
+            return True
+        record = (getattr(self, "watch_reward_campaigns", None) or {}).get(campaign_id)
+        if not isinstance(record, dict):
+            return False
+        for drop in list(record.get("timeBasedDrops") or []):
+            for category in (drop.get("_reward_group") or {}).get("categories") or []:
+                name = (
+                    (category.get("displayName") or category.get("name") or "")
+                    if isinstance(category, dict)
+                    else ""
+                ).strip()
+                if name and self.__slugify(name) == game_slug:
+                    return True
+        return False
 
     def __drops_condition(self, streamer):
         # Refreshed eligibility also applies when category discovery selects an

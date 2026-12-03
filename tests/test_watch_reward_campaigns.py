@@ -1836,24 +1836,27 @@ def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
+@pytest.mark.parametrize("checked", ["before", "after"])
 @pytest.mark.parametrize("source", ["evaluated", "catalog"])
 @pytest.mark.parametrize(
     "also", [None, "open to every channel", "for this channel", "for another channel"]
 )
 def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
-    also, source
+    also, source, checked
 ):
     # Discovery counted the channel from the last evaluation's campaigns;
     # no channel check has said which campaigns it is for (or each failed).
     twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
     quest = {"id": "quest-1", "name": "Launch Celebration", "all_channels": True}
     other = {"id": "drop-campaign", "name": "Other", "all_channels": True}
     if also in ["for this channel", "for another channel"]:
         login = "quest-channel" if also == "for this channel" else "other-channel"
         other = {**other, "all_channels": False, "channels": [{"name": login}]}
-    twitch.active_drop_campaigns = {
-        "example-game": [quest] + ([other] if also and source == "evaluated" else [])
-    }
+    others = [other] if also and source == "evaluated" else []
+    twitch.active_drop_campaigns = {"example-game": [quest] + others}
     if also and source == "catalog":
         twitch.twitchdrops_app_campaigns = {"example-game": [other]}
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
@@ -1861,21 +1864,22 @@ def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
     assert twitch._Twitch__category_drops_condition(streamer) is True
 
     name_closed(twitch)
+    still_watched = also in ["open to every channel", "for this channel"]
+    if checked == "before":
+        # Checked before the next evaluation, and after it again.
+        assert twitch._Twitch__category_drops_condition(streamer) is still_watched
+    # The next evaluation leaves the quest out of the category's campaigns
+    # (a dashboard outage keeps discovery's count).
+    twitch.active_drop_campaigns = {"example-game": others}
 
     # Still watched only for a campaign the channel can earn.
-    still_watched = also in ["open to every channel", "for this channel"]
     assert twitch._Twitch__category_drops_condition(streamer) is still_watched
 
-    # The next evaluation leaves the quest out of the category's campaigns:
-    # the count it was seeded for doesn't stand again.
-    twitch.active_drop_campaigns = {
-        "example-game": [
-            campaign
-            for campaign in twitch.active_drop_campaigns["example-game"]
-            if campaign["id"] != "quest-1"
-        ]
-    }
-    assert twitch._Twitch__category_drops_condition(streamer) is still_watched
+    # A newer listing names the quest open again: the count stands again.
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER), [listing()]
+    )
+    assert twitch._Twitch__category_drops_condition(streamer) is True
 
 
 def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
