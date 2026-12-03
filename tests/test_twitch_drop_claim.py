@@ -2336,14 +2336,23 @@ def test_followed_streamer_entities_lose_unclaimable_finished_drops(monkeypatch)
         [finished_only, mixed, with_instance]
     )
 
-    assert kept == [mixed, with_instance]
-    assert [drop.id for drop in mixed.drops] == ["drop-open"]
+    assert [campaign.id for campaign in kept] == ["campaign-mixed", "campaign-instance"]
+    assert [drop.id for drop in kept[0].drops] == ["drop-open"]
+    # A copy sharing the Drop entities: the sync's own campaign keeps both,
+    # so a drop that stops counting finished is back on the next pass.
+    assert [drop.id for drop in mixed.drops] == ["drop-finished-2", "drop-open"]
+    assert kept[0].drops[0] is mixed.drops[1]
+    assert kept[1] is with_instance
     # Kept for the claim: the inventory issued its instance.
     assert [drop.id for drop in with_instance.drops] == ["drop-claimable"]
     streamer.stream.campaigns = twitch._Twitch__without_unclaimable_finished_drops(
         [finished_only]
     )
     assert Streamer.drops_condition(streamer) is False
+    # Once the drop no longer counts finished, the next pass keeps it.
+    twitch.reward_group_finished_ids = frozenset()
+    assert twitch._Twitch__without_unclaimable_finished_drops([mixed]) == [mixed]
+    assert len(mixed.drops) == 2
 
 
 def _listing_inventory(drop_id, instance=None):
@@ -2506,6 +2515,60 @@ def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
 
     assert link_required_events(caplog) == []
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_null_in_progress_list_without_error_means_none(monkeypatch):
+    # An account with nothing in progress: the list is null with no error.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": None}, set()
+    )
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_null_in_progress_list_with_an_error_stays_unknown(monkeypatch):
+    twitch = bare_twitch(monkeypatch)
+    nulled_drops = _listing_inventory("campaign-link-group")
+    nulled_drops["dropCampaignsInProgress"][0]["timeBasedDrops"] = None
+    twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": None},
+        {("currentUser", "inventory", "dropCampaignsInProgress")},
+    )
+    twitch._Twitch__cache_drop_inventory_progress(
+        nulled_drops,
+        {("currentUser", "inventory", "dropCampaignsInProgress", 0, "timeBasedDrops")},
+    )
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
+def test_partial_inventory_read_still_counts_the_drops_it_lists(monkeypatch):
+    # One campaign's drops nulled by an error says nothing about another's,
+    # which the read does list.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    partial = _listing_inventory("campaign-link-group")
+    broken = copy.deepcopy(partial["dropCampaignsInProgress"][0])
+    broken["id"] = "campaign-broken"
+    broken["timeBasedDrops"] = None
+    partial["dropCampaignsInProgress"].append(broken)
+
+    assert (
+        "campaign-link-group"
+        not in twitch._Twitch__completed_drop_ids_from_inventory(partial)
+    )
+    twitch._Twitch__cache_drop_inventory_progress(partial)
+    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
 
 
 def test_channel_check_ignores_outdated_inventory_progress(monkeypatch):
@@ -3712,7 +3775,9 @@ def test_partial_completed_inventory_does_not_resurrect_category(monkeypatch, wr
     )
     twitch.gql = SimpleNamespace(get_inventory=lambda: response)
     monkeypatch.setattr(
-        Twitch, "_Twitch__cache_drop_inventory_progress", lambda self, inventory: None
+        Twitch,
+        "_Twitch__cache_drop_inventory_progress",
+        lambda self, inventory, *_: None,
     )
     monkeypatch.setattr(
         Twitch, "_Twitch__get_drops_dashboard", lambda self, status: [campaign_data()]

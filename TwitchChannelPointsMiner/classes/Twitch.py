@@ -1183,11 +1183,13 @@ class Twitch(object):
         ascii_value = ascii_value.replace("'", "")
         return re.sub(r"[^a-z0-9]+", "-", ascii_value.lower()).strip("-")
 
-    def __cache_drop_inventory_progress(self, inventory: dict):
+    def __cache_drop_inventory_progress(self, inventory: dict, error_paths=None):
         with self.__drop_state_lock("drop_inventory_cache_lock"):
             progress_by_game = {}
             finished_ids = set()
-            listed_ids = self.__inventory_listed_drop_ids(inventory)
+            listed_ids, listed_complete = self.__inventory_listed_drop_ids(
+                inventory, error_paths
+            )
             accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
             # A read that started before a claim was accepted can land after
             # it, still listing the drop as incomplete and without the new
@@ -1299,14 +1301,14 @@ class Twitch(object):
                 if drop_id
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
-            if listed_ids is not None:
-                # Added to, never replaced: reads on several threads publish
-                # in the order they finish, and an older one can lack a drop
-                # a newer one listed.
-                self.drop_inventory_listed_ids = (
-                    frozenset(getattr(self, "drop_inventory_listed_ids", None) or ())
-                    | listed_ids
-                )
+            # Added to, never replaced: reads on several threads publish in
+            # the order they finish, and an older one can lack a drop a newer
+            # one listed. An incomplete read still says what it lists.
+            self.drop_inventory_listed_ids = (
+                frozenset(getattr(self, "drop_inventory_listed_ids", None) or ())
+                | listed_ids
+            )
+            if listed_complete:
                 self.drop_inventory_listed_known = True
             self.drop_inventory_progress_updated_at = time.time()
 
@@ -2901,7 +2903,7 @@ class Twitch(object):
             | set(getattr(self, "accepted_drop_ids", None) or ())
             | set(getattr(self, "restored_finished_drop_ids", None) or ())
             | self.__unlisted_reward_group_finished_ids(
-                self.__inventory_listed_drop_ids(inventory)
+                *self.__inventory_listed_drop_ids(inventory)
             )
         )
 
@@ -10309,7 +10311,7 @@ class Twitch(object):
                     )
                 if cache_key:
                     self.awarded_game_event_drops[str(cache_key)] = awarded_drop
-            self.__cache_drop_inventory_progress(inventory)
+            self.__cache_drop_inventory_progress(inventory, error_paths)
             with self.__inventory_completions_lock():
                 self.__merge_completed_drop_campaigns(inventory)
                 # Sync and startup inventory reads also observe completions.
@@ -13535,27 +13537,43 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __inventory_listed_drop_ids(inventory) -> Optional[frozenset]:
-        """The IDs of the drops an Inventory response lists in progress, or
-        None when it can't say: a GraphQL error nulls the list, or a
-        campaign's drops, and an absent drop is then not one Twitch left
-        out."""
+    def __inventory_listed_drop_ids(
+        inventory, error_paths=None
+    ) -> Tuple[frozenset, bool]:
+        """The IDs of the drops an Inventory response lists in progress, and
+        whether that is all of them. A null list, or a campaign's null
+        drops, is none when `error_paths` (the response's GraphQL error
+        paths) has no error there, and else a field that failed to load: a
+        drop missing then is not one Twitch left out. Without
+        `error_paths`, every null is taken for a failure."""
+        progress_path = ("currentUser", "inventory", "dropCampaignsInProgress")
+        progress_failed = error_paths is None or any(
+            tuple(path[:3]) == progress_path for path in error_paths
+        )
         campaigns = (inventory or {}).get("dropCampaignsInProgress")
+        if campaigns is None and not progress_failed:
+            campaigns = []
         if not isinstance(campaigns, list):
-            return None
+            return frozenset(), False
         listed = set()
+        complete = True
         for campaign in campaigns:
-            if not isinstance(campaign, dict):
-                return None
-            drops = campaign.get("timeBasedDrops")
+            drops = (
+                campaign.get("timeBasedDrops") if isinstance(campaign, dict) else None
+            )
+            if drops is None and isinstance(campaign, dict) and not progress_failed:
+                drops = []
             if not isinstance(drops, list):
-                return None
+                complete = False
+                continue
             for drop in drops:
                 if isinstance(drop, dict) and drop.get("id"):
                     listed.add(str(drop["id"]))
-        return frozenset(listed)
+        return frozenset(listed), complete
 
-    def __unlisted_reward_group_finished_ids(self, inventory_listed=None) -> frozenset:
+    def __unlisted_reward_group_finished_ids(
+        self, inventory_listed=frozenset(), inventory_complete=False
+    ) -> frozenset:
         """The drops a channel's progress listing reports finished (see
         __remember_finished_reward_groups) that no inventory read lists.
 
@@ -13564,17 +13582,17 @@ class Twitch(object):
         report one CLAIMABLE before that instance is out, and counting it
         finished then would hold back the claim. Every drop an inventory read
         of this session listed counts as listed (reads finish out of order),
-        `inventory_listed` (the IDs of an inventory at hand, or None) among
-        them, and nothing counts before a read has been able to say which
-        drops it lists (see __inventory_listed_drop_ids)."""
+        `inventory_listed` (those of an inventory at hand) among them, and
+        nothing counts before a read has listed all its drops
+        (`inventory_complete` for the one at hand; see
+        __inventory_listed_drop_ids)."""
         finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
         if not finished:
             return finished
         listed = frozenset(getattr(self, "drop_inventory_listed_ids", None) or ())
         known = getattr(self, "drop_inventory_listed_known", False) is True
-        if inventory_listed is not None:
-            listed |= inventory_listed
-            known = True
+        listed |= frozenset(inventory_listed or ())
+        known = known or inventory_complete is True
         if not known:
             return frozenset()
         return finished - listed
@@ -15014,9 +15032,11 @@ class Twitch(object):
         and an inventory that never lists them never updates them, so they
         read as unwatched: a configured or followed streamer, whose Drops
         eligibility is read from these entities, would keep the Drops slot.
-        A drop with an instance is kept for the claim. The entities are
-        shared with the sync's campaign list, which loses the drops too until
-        the next refresh rebuilds them."""
+        A drop with an instance is kept for the claim. A campaign that loses
+        a drop comes back as a copy holding the same Drop entities, so
+        progress synced into the sync's own campaigns shows in it too, and
+        the next pass, which starts from those again, puts back a drop that
+        no longer counts finished."""
         finished = self.__unlisted_reward_group_finished_ids()
         if not finished:
             return campaigns
@@ -15027,10 +15047,12 @@ class Twitch(object):
                 for drop in campaign.drops
                 if str(drop.id) not in finished or drop.drop_instance_id is not None
             ]
+            if not kept:
+                continue
             if len(kept) != len(campaign.drops):
+                campaign = copy.copy(campaign)
                 campaign.drops = kept
-            if kept:
-                kept_campaigns.append(campaign)
+            kept_campaigns.append(campaign)
         return kept_campaigns
 
     @staticmethod

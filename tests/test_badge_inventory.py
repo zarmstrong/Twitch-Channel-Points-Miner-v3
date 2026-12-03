@@ -940,7 +940,7 @@ def _inventory_twitch(monkeypatch, inventory, error_path):
     twitch = bare_twitch(SimpleNamespace(get_inventory=lambda: response))
     twitch.completed_drop_campaigns = set()
     monkeypatch.setattr(
-        Twitch, "_Twitch__cache_drop_inventory_progress", lambda self, inv: None
+        Twitch, "_Twitch__cache_drop_inventory_progress", lambda self, inv, *_: None
     )
     return twitch
 
