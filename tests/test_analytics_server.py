@@ -1390,6 +1390,18 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "$('#config-panel').on('input change', 'input, select'" in script
     assert "configEdits.mark(configEditKey(this));" in script
 
+    # Rebuilt rows get the user's own elements back (elementFields() and
+    # putBackElement() in config_edits.js), taken out before the rebuild.
+    assert "elementFields($(container).find('[data-edit-key]').get())" in (
+        _script_function(script, "configFields")
+    )
+    edited_values = _script_function(script, "editedFieldValues")
+    assert "fieldDrafts(configEdits, configFields(container))" in edited_values
+    assert ".detach();" in edited_values
+    assert "restoreFieldDrafts(configEdits, configFields(container), drafts)" in (
+        _script_function(script, "restoreEditedFields")
+    )
+
     # A field is drawn only when the tracker says it wasn't edited.
     assert "configEdits.show(configEditKey(field[0])" in _script_function(
         script, "showConfigValue"

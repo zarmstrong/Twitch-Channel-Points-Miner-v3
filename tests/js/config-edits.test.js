@@ -9,8 +9,11 @@ const path = require('node:path');
 const {
   createConfigEdits,
   createConfigRequests,
+  editKeyOf,
+  elementFields,
   fieldDrafts,
   mergeEditedOrder,
+  putBackElement,
   restoreFieldDrafts,
 } = require(path.join(__dirname, '..', '..', 'assets', 'config_edits.js'));
 
@@ -385,4 +388,129 @@ test('without a timeout the request is used as it is', async () => {
     render: () => {},
   });
   assert.deepEqual(await requests.load(), { ok: true, config: { ok: 1 } });
+});
+
+// Just enough of a DOM element for elementFields() and putBackElement():
+// attributes, an id, disabled, a value, and a parent.
+class FakeElement {
+  constructor(attributes = {}, value = '') {
+    this.attributeMap = new Map(Object.entries(attributes));
+    this.value = value;
+    this.disabled = false;
+    this.parentNode = null;
+  }
+
+  get id() {
+    return this.attributeMap.get('id') || '';
+  }
+
+  get attributes() {
+    return [...this.attributeMap].map(([name, value]) => ({ name, value }));
+  }
+
+  getAttribute(name) {
+    return this.attributeMap.has(name) ? this.attributeMap.get(name) : null;
+  }
+
+  hasAttribute(name) {
+    return this.attributeMap.has(name);
+  }
+
+  setAttribute(name, value) {
+    this.attributeMap.set(name, String(value));
+  }
+
+  removeAttribute(name) {
+    this.attributeMap.delete(name);
+  }
+}
+
+class FakeParent {
+  constructor(children) {
+    this.children = [];
+    children.forEach((child) => this.append(child));
+  }
+
+  append(child) {
+    child.parentNode = this;
+    this.children.push(child);
+  }
+
+  replaceChild(added, removed) {
+    const index = this.children.indexOf(removed);
+    assert.notEqual(index, -1);
+    removed.parentNode = null;
+    added.parentNode = this;
+    this.children[index] = added;
+  }
+}
+
+// A notification card as renderNotificationSettings() draws it from config.py.
+function notificationCard(tokenPlaceholder) {
+  return new FakeParent([
+    new FakeElement({ 'data-edit-key': 'notification:telegram:enabled', type: 'checkbox' }),
+    new FakeElement({
+      'data-edit-key': 'notification:telegram:token',
+      type: 'password',
+      placeholder: tokenPlaceholder,
+    }),
+    new FakeElement({ 'data-edit-key': 'notification:telegram:chat_id', type: 'number' }, '123'),
+  ]);
+}
+
+test('editKeyOf() reads data-edit-key, then the id', () => {
+  assert.equal(editKeyOf(new FakeElement({ 'data-edit-key': 'source:badges', id: 'x' })), 'source:badges');
+  assert.equal(editKeyOf(new FakeElement({ id: 'console-log-level' })), 'console-log-level');
+  assert.equal(editKeyOf(new FakeElement()), '');
+  assert.equal(editKeyOf(null), '');
+});
+
+test('a rebuilt notification card gets back the typed secret element', () => {
+  const edits = createConfigEdits();
+  const before = notificationCard('');
+  const typed = before.children[1];
+  typed.value = 'typed-secret';
+  edits.mark('notification:telegram:token');
+
+  // Another section is saved: the card is rebuilt from config.py.
+  const drafts = fieldDrafts(edits, elementFields(before.children));
+  const after = notificationCard('Configured — leave blank to keep');
+  const rebuiltChatId = after.children[2];
+  restoreFieldDrafts(edits, elementFields(after.children), drafts);
+
+  assert.equal(after.children[1], typed);
+  assert.equal(after.children[1].value, 'typed-secret');
+  // Its attributes are config.py's now.
+  assert.equal(typed.getAttribute('placeholder'), 'Configured — leave blank to keep');
+  assert.equal(typed.parentNode, after);
+  // Fields nobody edited are the rebuilt ones.
+  assert.equal(after.children[2], rebuiltChatId);
+  assert.equal(after.children[0].parentNode, after);
+});
+
+test('putBackElement() drops attributes the rebuilt field no longer has', () => {
+  const kept = new FakeElement({ 'data-edit-key': 'history-retention-days', max: '3650', title: 'old' }, '1e');
+  const rebuilt = new FakeElement({ 'data-edit-key': 'history-retention-days', title: 'new' });
+  const parent = new FakeParent([rebuilt]);
+  putBackElement(kept, rebuilt);
+  assert.deepEqual(parent.children, [kept]);
+  assert.equal(kept.value, '1e');
+  assert.deepEqual(kept.attributes, [
+    { name: 'data-edit-key', value: 'history-retention-days' },
+    { name: 'title', value: 'new' },
+  ]);
+  assert.equal(rebuilt.parentNode, null);
+});
+
+test('a rebuilt field that is disabled now is not replaced', () => {
+  const edits = createConfigEdits();
+  const before = new FakeParent([new FakeElement({ 'data-edit-key': 'source:followers' })]);
+  edits.mark('source:followers');
+  const drafts = fieldDrafts(edits, elementFields(before.children));
+  const locked = new FakeElement({ 'data-edit-key': 'source:followers' });
+  locked.disabled = true;
+  const after = new FakeParent([locked]);
+  restoreFieldDrafts(edits, elementFields(after.children), drafts);
+  assert.deepEqual(after.children, [locked]);
+  assert.equal(edits.isEdited('source:followers'), false);
 });

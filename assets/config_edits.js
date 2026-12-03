@@ -83,6 +83,44 @@ function restoreFieldDrafts(edits, fields, drafts) {
     });
 }
 
+// A Config tab field's key: its data-edit-key attribute, or its id.
+function editKeyOf(element) {
+    if (!element) return '';
+    return element.getAttribute('data-edit-key') || element.id || '';
+}
+
+// Puts kept, the user's own element for a field, in place of rebuilt, the
+// element just drawn for it from config.py. kept keeps its value (a number
+// box's unfinished text, say), and takes rebuilt's attributes (placeholder,
+// title, limits), which come from config.py.
+function putBackElement(kept, rebuilt) {
+    Array.prototype.slice.call(kept.attributes).forEach(function (attribute) {
+        if (!rebuilt.hasAttribute(attribute.name)) kept.removeAttribute(attribute.name);
+    });
+    Array.prototype.slice.call(rebuilt.attributes).forEach(function (attribute) {
+        kept.setAttribute(attribute.name, attribute.value);
+    });
+    rebuilt.parentNode.replaceChild(kept, rebuilt);
+}
+
+// Field elements as fieldDrafts() and restoreFieldDrafts() use them. A
+// changed field's draft is its element itself, which restoreFieldDrafts()
+// puts back into the rebuilt row with putBackElement().
+function elementFields(elements) {
+    return Array.prototype.map.call(elements || [], function (element) {
+        return {
+            key: editKeyOf(element),
+            disabled: element.disabled === true,
+            read: function () {
+                return { element: element };
+            },
+            write: function (draft) {
+                putBackElement(draft.element, element);
+            }
+        };
+    });
+}
+
 // Sends the Config tab's /config requests one at a time, in the order they
 // were made, so the replies are drawn in the order config.py was written: a
 // slow reply never draws an older config.py over a newer one.
@@ -184,8 +222,11 @@ if (typeof module === 'object' && module.exports) {
     module.exports = {
         createConfigEdits: createConfigEdits,
         createConfigRequests: createConfigRequests,
+        editKeyOf: editKeyOf,
+        elementFields: elementFields,
         fieldDrafts: fieldDrafts,
         mergeEditedOrder: mergeEditedOrder,
+        putBackElement: putBackElement,
         restoreFieldDrafts: restoreFieldDrafts
     };
 }

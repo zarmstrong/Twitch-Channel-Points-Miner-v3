@@ -1367,8 +1367,7 @@ function escapeHtml(text) {
 
 // A Config tab field's key in configEdits: its data-edit-key, or its id.
 function configEditKey(element) {
-    if (!element) return '';
-    return element.getAttribute('data-edit-key') || element.id || '';
+    return editKeyOf(element);
 }
 
 // Draws config.py's value in the field with show(field), unless the user
@@ -1378,33 +1377,10 @@ function showConfigValue(selector, show) {
     configEdits.show(configEditKey(field[0]), function () { show(field); });
 }
 
-// The [data-edit-key] fields inside container, as fieldDrafts() and
-// restoreFieldDrafts() in config_edits.js use them. A changed field's draft
-// is its element itself, so a rebuilt row gets back exactly what the user
-// entered (a number box's unfinished text, say) and its jQuery data.
+// The [data-edit-key] fields inside container (elementFields() in
+// config_edits.js).
 function configFields(container) {
-    return $(container).find('[data-edit-key]').map(function () {
-        var element = this;
-        return {
-            key: configEditKey(element),
-            disabled: $(element).prop('disabled') === true,
-            read: function () {
-                return { element: element };
-            },
-            write: function (draft) {
-                var kept = draft.element;
-                // The rebuilt field's attributes (placeholder, title, limits)
-                // come from config.py; its value stays the user's.
-                Array.prototype.slice.call(kept.attributes).forEach(function (attribute) {
-                    if (!element.hasAttribute(attribute.name)) kept.removeAttribute(attribute.name);
-                });
-                Array.prototype.slice.call(element.attributes).forEach(function (attribute) {
-                    kept.setAttribute(attribute.name, attribute.value);
-                });
-                $(element).replaceWith(kept);
-            }
-        };
-    }).get();
+    return elementFields($(container).find('[data-edit-key]').get());
 }
 
 // The user's own elements for the changed fields inside container, by key,
