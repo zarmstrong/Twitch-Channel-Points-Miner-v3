@@ -53,6 +53,31 @@ function createConfigEdits() {
     };
 }
 
+// The drafts to keep from fields, a list of { key, read() }: read()'s value
+// for each field the user changed, by key.
+function fieldDrafts(edits, fields) {
+    var drafts = {};
+    (fields || []).forEach(function (field) {
+        if (edits.isEdited(field.key)) drafts[field.key] = field.read();
+    });
+    return drafts;
+}
+
+// Puts fieldDrafts()'s drafts back into rebuilt fields, a list of
+// { key, disabled, write(draft) }. A field that is disabled now (read-only,
+// or locked by config.py) can't be changed, so its edit is dropped and it
+// keeps the value config.py holds.
+function restoreFieldDrafts(edits, fields, drafts) {
+    (fields || []).forEach(function (field) {
+        if (!Object.prototype.hasOwnProperty.call(drafts, field.key)) return;
+        if (field.disabled) {
+            edits.forget(field.key);
+            return;
+        }
+        field.write(drafts[field.key]);
+    });
+}
+
 // Sends the Config tab's /config requests one at a time, in the order they
 // were made, so the replies are drawn in the order config.py was written: a
 // slow reply never draws an older config.py over a newer one.
@@ -131,6 +156,8 @@ if (typeof module === 'object' && module.exports) {
     module.exports = {
         createConfigEdits: createConfigEdits,
         createConfigRequests: createConfigRequests,
-        mergeEditedOrder: mergeEditedOrder
+        fieldDrafts: fieldDrafts,
+        mergeEditedOrder: mergeEditedOrder,
+        restoreFieldDrafts: restoreFieldDrafts
     };
 }

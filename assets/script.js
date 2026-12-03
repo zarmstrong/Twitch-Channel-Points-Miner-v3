@@ -1376,52 +1376,53 @@ function showConfigValue(selector, show) {
     if (!configEdits.isEdited(configEditKey(field[0]))) show(field);
 }
 
+// The [data-edit-key] fields inside container, as fieldDrafts() and
+// restoreFieldDrafts() in config_edits.js use them.
+function configFields(container) {
+    return $(container).find('[data-edit-key]').map(function () {
+        var field = $(this);
+        return {
+            key: configEditKey(this),
+            disabled: field.prop('disabled') === true,
+            read: function () {
+                if (field.hasClass('event-capsules')) {
+                    return {
+                        events: field.find('.event-capsule[aria-pressed="true"]').map(function () {
+                            return $(this).attr('data-event');
+                        }).get()
+                    };
+                }
+                if (field.is(':checkbox')) {
+                    return { checked: field.prop('checked'), indeterminate: field.prop('indeterminate') };
+                }
+                return { value: field.val() };
+            },
+            write: function (draft) {
+                if (draft.events) {
+                    field.find('.event-capsule').each(function () {
+                        var selected = draft.events.indexOf($(this).attr('data-event')) !== -1;
+                        $(this).attr('aria-pressed', selected ? 'true' : 'false').toggleClass('is-link', selected);
+                    });
+                } else if (Object.prototype.hasOwnProperty.call(draft, 'checked')) {
+                    field.prop('checked', draft.checked).prop('indeterminate', draft.indeterminate);
+                } else {
+                    field.val(draft.value);
+                }
+            }
+        };
+    }).get();
+}
+
 // What the user entered in each changed field inside container, by key, to
 // put back with restoreEditedFields() once the container is rebuilt.
 function editedFieldValues(container) {
-    var values = {};
-    $(container).find('[data-edit-key]').each(function () {
-        var key = configEditKey(this);
-        if (!configEdits.isEdited(key)) return;
-        var field = $(this);
-        if (field.hasClass('event-capsules')) {
-            values[key] = {
-                events: field.find('.event-capsule[aria-pressed="true"]').map(function () {
-                    return $(this).attr('data-event');
-                }).get()
-            };
-        } else if (field.is(':checkbox')) {
-            values[key] = { checked: field.prop('checked'), indeterminate: field.prop('indeterminate') };
-        } else {
-            values[key] = { value: field.val() };
-        }
-    });
-    return values;
+    return fieldDrafts(configEdits, configFields(container));
 }
 
 // Puts editedFieldValues()'s values back into the rebuilt container. A field
 // that can't be changed any more shows what config.py holds instead.
-function restoreEditedFields(container, values) {
-    $(container).find('[data-edit-key]').each(function () {
-        var key = configEditKey(this);
-        if (!Object.prototype.hasOwnProperty.call(values, key)) return;
-        var field = $(this);
-        if (field.prop('disabled')) {
-            configEdits.forget(key);
-            return;
-        }
-        var value = values[key];
-        if (value.events) {
-            field.find('.event-capsule').each(function () {
-                var selected = value.events.indexOf($(this).attr('data-event')) !== -1;
-                $(this).attr('aria-pressed', selected ? 'true' : 'false').toggleClass('is-link', selected);
-            });
-        } else if (Object.prototype.hasOwnProperty.call(value, 'checked')) {
-            field.prop('checked', value.checked).prop('indeterminate', value.indeterminate);
-        } else {
-            field.val(value.value);
-        }
-    });
+function restoreEditedFields(container, drafts) {
+    restoreFieldDrafts(configEdits, configFields(container), drafts);
 }
 
 // The rows of container that are open (<details open>), by their attribute
@@ -2102,6 +2103,9 @@ function saveHistorySettings(event) {
         return;
     }
     if (!Object.keys(values).length) {
+        // The form matches config.py, so later redraws update it again.
+        configEdits.forget('history-retention-days');
+        configEdits.forget('history-import-analytics');
         showConfigMessage('No History settings were changed.', false);
         return;
     }

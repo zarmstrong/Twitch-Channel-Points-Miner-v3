@@ -9,7 +9,9 @@ const path = require('node:path');
 const {
   createConfigEdits,
   createConfigRequests,
+  fieldDrafts,
   mergeEditedOrder,
+  restoreFieldDrafts,
 } = require(path.join(__dirname, '..', '..', 'assets', 'config_edits.js'));
 
 test('an edited field stays edited until a save of it succeeds', () => {
@@ -235,4 +237,65 @@ test('the save point is taken when the save is made, not when it is sent', async
   server.sent[1].answer({});
   await saving;
   assert.equal(edits.isEdited('update-check-enabled'), true);
+});
+
+// A fake field: value is what it shows.
+function fakeField(key, value, disabled = false) {
+  return {
+    key,
+    disabled,
+    value,
+    read() {
+      return { value: this.value };
+    },
+    write(draft) {
+      this.value = draft.value;
+    },
+  };
+}
+
+test('a rebuilt row gets back only the values the user changed', () => {
+  const edits = createConfigEdits();
+  const before = [
+    fakeField('streamer:alice:points_limit', '500'),
+    fakeField('streamer:alice:chat', 'ONLINE'),
+    fakeField('notification:telegram:token', 'typed-secret'),
+  ];
+  edits.mark('streamer:alice:points_limit');
+  edits.mark('notification:telegram:token');
+  const drafts = fieldDrafts(edits, before);
+  assert.deepEqual(drafts, {
+    'streamer:alice:points_limit': { value: '500' },
+    'notification:telegram:token': { value: 'typed-secret' },
+  });
+
+  // Rebuilt from config.py's values.
+  const after = [
+    fakeField('streamer:alice:points_limit', ''),
+    fakeField('streamer:alice:chat', 'ALWAYS'),
+    fakeField('notification:telegram:token', ''),
+  ];
+  restoreFieldDrafts(edits, after, drafts);
+  assert.deepEqual(after.map((field) => field.value), ['500', 'ALWAYS', 'typed-secret']);
+  assert.equal(edits.isEdited('streamer:alice:points_limit'), true);
+});
+
+test('a field that is disabled now keeps config.py\'s value and drops its edit', () => {
+  const edits = createConfigEdits();
+  edits.mark('source:followers');
+  const drafts = fieldDrafts(edits, [fakeField('source:followers', 'on')]);
+  const after = [fakeField('source:followers', 'off', true)];
+  restoreFieldDrafts(edits, after, drafts);
+  assert.equal(after[0].value, 'off');
+  assert.equal(edits.isEdited('source:followers'), false);
+});
+
+test('rows that are new or gone are left alone', () => {
+  const edits = createConfigEdits();
+  edits.mark('streamer:bob:favorite');
+  const drafts = fieldDrafts(edits, [fakeField('streamer:bob:favorite', 'x')]);
+  const after = [fakeField('streamer:carol:favorite', 'y')];
+  restoreFieldDrafts(edits, after, drafts);
+  assert.equal(after[0].value, 'y');
+  assert.deepEqual(fieldDrafts(edits, []), {});
 });

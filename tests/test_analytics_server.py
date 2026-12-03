@@ -1361,13 +1361,96 @@ def test_failed_config_update_resyncs_from_server():
     update_web_config_fn = script.split("function updateWebConfig", 1)[1].split(
         "\nfunction saveStreamerSettings", 1
     )[0]
-    fail_branch = update_web_config_fn.split(").fail(function (xhr) {", 1)[1].split(
-        "}).always(", 1
-    )[0]
+    # What runs once the save's result is in, after the success branch.
+    fail_branch = update_web_config_fn.split("if (result.ok) {", 1)[1].split(
+        "return;\n        }", 1
+    )[1]
 
     # A failed write (e.g. a dropped reorder) must not leave the DOM showing
     # an order/state that was never actually saved.
     assert "loadWebConfig();" in fail_branch
+
+
+def _script_function(script, name):
+    body = script.split(f"\nfunction {name}(", 1)[1]
+    return body.split("\nfunction ", 1)[0]
+
+
+def test_config_tab_redraw_keeps_unsaved_edits():
+    # Issue #427: a save redraws the Config tab from its reply. Every field
+    # it sets must go through the edit tracking (assets/config_edits.js,
+    # tested in tests/js/config-edits.test.js), so unsaved edits in other
+    # sections survive.
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    page = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+
+    assert page.index("filename='config_edits.js'") < page.index("filename='script.js'")
+    # Typing or changing any Config tab field marks it edited.
+    assert "$('#config-panel').on('input change', 'input, select'" in script
+    assert "configEdits.mark(configEditKey(this));" in script
+
+    render = _script_function(script, "renderWebConfig")
+    for field in (
+        "category-limit",
+        "category-sort",
+        "category-refresh",
+        "category-drops-enabled",
+        "category-drops-override-streamers",
+        "console-log-level",
+        "file-log-level",
+        "daily-report-enabled",
+        "daily-report-time",
+        "update-check-enabled",
+        "update-check-interval",
+        "update-check-startup-only",
+        "android-login-enabled",
+    ):
+        assert f"showConfigValue('#{field}'" in render, field
+    # No field is set directly.
+    assert not re.search(r"\$\('#[\w-]+'\)\s*\.(val|prop)\(", render)
+
+    history = _script_function(script, "renderHistorySettings")
+    # The comparison baseline is always config.py's, even for kept fields.
+    assert history.index(
+        "loadedHistorySettings = normalizeHistorySettings(history);"
+    ) < history.index("showConfigValue('#history-retention-days'")
+    assert "showConfigValue('#history-import-analytics'" in history
+
+    # Rows the tab rebuilds get the user's values back.
+    for name in (
+        "renderConfiguredStreamers",
+        "renderSourceSettings",
+        "renderNotificationSettings",
+    ):
+        body = _script_function(script, name)
+        assert body.index("editedFieldValues(container)") < body.index(
+            "container.empty()"
+        ), name
+        assert "restoreEditedFields(container, edited);" in body, name
+
+    # Each save names the section it sends, so only its edits are cleared.
+    for name in (
+        "saveCategorySettings",
+        "saveSourceSettings",
+        "saveLoggingSettings",
+        "saveUpdateSettings",
+        "saveLoginSettings",
+        "saveHistorySettings",
+    ):
+        assert "button, this);" in _script_function(script, name), name
+    assert "button, item);" in _script_function(script, "saveStreamerSettings")
+    assert "button, card);" in _script_function(script, "saveNotificationSettings")
+    assert "configRequests.save(payload, keys)" in _script_function(
+        script, "updateWebConfig"
+    )
+
+    # Every /config request goes through the one queue, so replies are drawn
+    # in order.
+    assert script.count("url: '/config'") == 2
+    assert "$.getJSON('/config')" not in script
+    assert "configRequests.load()" in _script_function(script, "loadWebConfig")
+    assert "configRequests.save(" in _script_function(script, "addWebConfigValue")
 
 
 def test_notification_forms_do_not_nest_two_column_grids():
