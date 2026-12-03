@@ -5702,7 +5702,7 @@ class Twitch(object):
             if (
                 eligible_campaigns > 0
                 and not campaign_ids
-                and self.__only_closed_quests_left(eligibility_slug)
+                and self.__only_closed_quests_left(eligibility_slug, streamer.username)
             ):
                 # No channel check has said which campaigns the count is
                 # for (discovery seeded it, or every check failed), and all
@@ -5747,25 +5747,40 @@ class Twitch(object):
 
         return False
 
-    def __only_closed_quests_left(self, game_slug) -> bool:
+    def __only_closed_quests_left(self, game_slug, username) -> bool:
         """Whether the last evaluation's campaigns for the category held a
-        quest a listing has named as closed since, and nothing else left to
-        mine: every other one completed, and no catalog campaign for it
-        (category discovery counts from both)."""
-        evaluated = list(
-            (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug) or []
-        )
+        quest the channel could earn that a listing has named as closed
+        since, and nothing else the channel can earn is left: every other
+        one is completed or restricted to other channels, and no catalog
+        campaign is open to it (category discovery counts from both)."""
+
+        def earnable(campaign):
+            scope, channel_logins = campaign_channel_scope(campaign)
+            return scope is CampaignChannelScope.OPEN or username in channel_logins
+
+        evaluated = [
+            campaign
+            for campaign in (
+                (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+            if isinstance(campaign, dict) and earnable(campaign)
+        ]
         if not any(
-            self.__quest_named_closed(campaign.get("id"))
-            for campaign in evaluated
-            if isinstance(campaign, dict)
+            self.__quest_named_closed(campaign.get("id")) for campaign in evaluated
         ):
             return False
-        if (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug):
+        if any(
+            earnable(campaign)
+            for campaign in (
+                (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+        ):
             return False
         completed = getattr(self, "completed_drop_campaigns", None) or ()
-        return not any(
-            not isinstance(campaign, dict) or campaign.get("id") not in completed
+        return all(
+            campaign.get("id") in completed
             for campaign in self.__without_quests_named_closed(evaluated)
         )
 
@@ -15391,7 +15406,16 @@ class Twitch(object):
                     if (
                         streamer.settings.claim_drops is True
                         and streamer.is_online is True
-                        and streamer.stream.campaigns_ids != []
+                        and (
+                            streamer.stream.campaigns_ids != []
+                            # A channel check that left the quest out as
+                            # closed can leave the stream no IDs: what it
+                            # held still goes, with the reason.
+                            or any(
+                                self.__quest_named_closed(campaign.id)
+                                for campaign in streamer.stream.campaigns
+                            )
+                        )
                     ):
                         previous_campaigns = list(streamer.stream.campaigns)
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!

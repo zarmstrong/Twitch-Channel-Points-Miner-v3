@@ -1811,17 +1811,25 @@ def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
-@pytest.mark.parametrize("also", [None, "evaluated campaign", "catalog campaign"])
-def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(also):
+@pytest.mark.parametrize("source", ["evaluated", "catalog"])
+@pytest.mark.parametrize(
+    "also", [None, "open to every channel", "for this channel", "for another channel"]
+)
+def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
+    also, source
+):
     # Discovery counted the channel from the last evaluation's campaigns;
     # no channel check has said which campaigns it is for (or each failed).
     twitch = bare_twitch()
     quest = {"id": "quest-1", "name": "Launch Celebration", "all_channels": True}
     other = {"id": "drop-campaign", "name": "Other", "all_channels": True}
+    if also in ["for this channel", "for another channel"]:
+        login = "quest-channel" if also == "for this channel" else "other-channel"
+        other = {**other, "all_channels": False, "channels": [{"name": login}]}
     twitch.active_drop_campaigns = {
-        "example-game": [quest] + ([other] if also == "evaluated campaign" else [])
+        "example-game": [quest] + ([other] if also and source == "evaluated" else [])
     }
-    if also == "catalog campaign":
+    if also and source == "catalog":
         twitch.twitchdrops_app_campaigns = {"example-game": [other]}
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
     streamer = quest_channel(())
@@ -1829,7 +1837,10 @@ def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(also)
 
     name_closed(twitch)
 
-    assert twitch._Twitch__category_drops_condition(streamer) is (also is not None)
+    # Still watched only for a campaign the channel can earn.
+    assert twitch._Twitch__category_drops_condition(streamer) is (
+        also in ["open to every channel", "for this channel"]
+    )
 
 
 def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
@@ -9434,6 +9445,38 @@ def test_channel_offline_when_its_quest_closed_says_twitch_closed_it(
     ]
     assert "because Twitch closed" in line
     assert "captured" not in line
+
+
+def test_channel_check_that_leaves_a_closed_quest_out_says_twitch_closed_it(
+    monkeypatch, caplog
+):
+    # The channel's check, after the closure, leaves the stream no IDs: the
+    # sync still takes the quest off the stream, with the reason.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    def checked_after_the_closure():
+        name_closed(twitch)
+        loop.streamer.stream.campaigns_ids = []
+
+    loop.before_pass[1] = checked_after_the_closure
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert drop_ids(loop.stream_campaigns[0]) == [["group-watch#0"]]
+    assert loop.stream_campaigns[1] == []
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching" in record.getMessage()
+    ]
+    assert "because Twitch closed" in line
 
 
 def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it(
