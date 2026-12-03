@@ -1729,6 +1729,24 @@ def test_quest_that_has_not_started_is_not_named_closed(monkeypatch):
     assert getattr(twitch, "watch_reward_listing_word", {}) == {}
 
 
+def test_startup_listings_say_which_quests_are_closed(monkeypatch):
+    # The open campaigns logged at startup come from the same two listings.
+    twitch = drops_listing_twitch(failing_progress_query)
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status=None, return_raw=False: ([CLOSED_LISTINGS[0]], {}),
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], {})
+    )
+
+    assert twitch.log_open_drop_campaigns() == []
+
+    campaigns, _, _ = twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert [campaign["id"] for campaign in campaigns] == ["drop-campaign"]
+
+
 def test_stored_quest_named_closed_is_left_out_of_a_channel_listing(monkeypatch):
     twitch = drops_listing_twitch(failing_progress_query)
     evaluate(monkeypatch, twitch, [CLOSED_LISTINGS[0]])
@@ -4627,6 +4645,28 @@ def test_progress_cache_holds_the_reward_drops_that_can_be_watched_now():
     assert twitch.drop_inventory_progress == {}
 
 
+def test_progress_cache_leaves_out_a_quest_named_closed():
+    # The channel pick keeps a channel that still has a reward to earn.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch._Twitch__cache_drop_inventory_progress({})
+    assert set(twitch.drop_inventory_progress) == {"example-game"}
+
+    # At once, not at the next inventory read.
+    name_closed(twitch)
+    assert twitch.drop_inventory_progress == {}
+    twitch._Twitch__cache_drop_inventory_progress({})
+    assert twitch.drop_inventory_progress == {}
+
+    # A newer listing that names it as open brings it back.
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER), [listing()]
+    )
+    assert set(twitch.drop_inventory_progress) == {"example-game"}
+
+
 def test_progress_cache_is_not_built_by_a_listing_alone():
     # Readers take a built cache as the inventory's word on every game; a
     # listing only updates one an inventory read has built.
@@ -6129,6 +6169,15 @@ def test_failed_channel_lookup_is_left_to_the_ordinary_refresh(
     twitch = category_retry_twitch(group_self, end_at)
 
     twitch.retry_failed_watch_reward_category(slugs)
+
+    assert twitch.watch_reward_pending_starts == set()
+
+
+def test_failed_channel_lookup_of_a_quest_named_closed_is_not_retried():
+    twitch = category_retry_twitch(progress(minutes=5, window=open_window()))
+    name_closed(twitch)
+
+    twitch.retry_failed_watch_reward_category({"example-game"})
 
     assert twitch.watch_reward_pending_starts == set()
 
@@ -9114,7 +9163,7 @@ def test_campaign_a_refresh_would_not_take_is_not_added_between_refreshes(
 
 
 @pytest.mark.parametrize("by", ["the refresh's dashboard", "another listing"])
-def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, by):
+def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
     # Watched for from the record (the channel listed it), until an
     # account-wide listing names it as closed: the refresh's own dashboard,
     # or an evaluation's listing between refreshes.
@@ -9130,12 +9179,23 @@ def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, by):
     else:
         loop.dashboard = [CLOSED_LISTINGS[0]]
 
-    loop.run(2)
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
 
     watched_first = [] if by == "the refresh's dashboard" else [["group-watch#0"]]
     assert drop_ids(loop.campaigns[0]) == watched_first
     assert drop_ids(loop.stream_campaigns[0]) == watched_first
     assert loop.campaigns[1] == [] and loop.stream_campaigns[1] == []
+    stopped = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching" in record.getMessage()
+    ]
+    if by == "another listing":
+        # Not "all drops were captured": 12 of its 60 minutes are in.
+        [line] = stopped
+        assert "because Twitch closed" in line
+        assert "captured" not in line
 
 
 def test_reward_the_account_has_the_badge_of_is_not_added_every_sync(
