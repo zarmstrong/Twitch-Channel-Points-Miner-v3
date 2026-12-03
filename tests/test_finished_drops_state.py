@@ -331,7 +331,7 @@ def _saving_miner(tmp_path, twitch):
     miner = _miner(tmp_path, twitch)
     miner.finished_drops_save_lock = threading.RLock()
     miner.finished_drops_saver = None
-    miner.finished_drops_saver_lock = threading.Lock()
+    miner.finished_drops_saver_lock = threading.RLock()
     miner.finished_drops_wake = threading.Event()
     miner.finished_drops_saver_stop = threading.Event()
     twitch.finished_drops_listener = miner._finished_drops_changed
@@ -389,18 +389,11 @@ def test_no_saver_starts_after_shutdown(tmp_path):
 
 
 def test_signal_save_during_a_record_update_does_not_deadlock_with_the_saver(
-    tmp_path, monkeypatch
+    tmp_path,
 ):
     # The main thread holds the record lock mid-update when end() runs as a
     # signal handler and saves, while the saver holds the save lock and
     # waits for that record lock.
-    import sys
-
-    monkeypatch.setattr(
-        sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"],
-        "FINISHED_DROPS_SAVE_LOCK_WAIT_SECONDS",
-        0.2,
-    )
     twitch = _twitch()
     twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
     miner = _saving_miner(tmp_path, twitch)
