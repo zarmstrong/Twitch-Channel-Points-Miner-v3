@@ -1856,75 +1856,56 @@ def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
-@pytest.mark.parametrize("checked", ["before", "after"])
-@pytest.mark.parametrize("source", ["evaluated", "catalog"])
-@pytest.mark.parametrize(
-    "also", [None, "open to every channel", "for this channel", "for another channel"]
-)
-def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
-    also, source, checked
-):
+@pytest.mark.parametrize("evaluated", ["before", "after"])
+def test_discovery_count_of_a_channel_is_checked_again_at_the_closure(evaluated):
     # Discovery counted the channel from the last evaluation's campaigns;
-    # no channel check has said which campaigns it is for (or each failed).
+    # no channel check has said which campaigns it is for. Only a check can
+    # say what is left there: it is asked for at once, and the count stands
+    # until it answers.
     twitch = bare_twitch()
     twitch._Twitch__remember_watch_reward_campaign(
         convert(watch_group(progress(minutes=12, window=open_window())))
     )
     quest = {"id": "quest-1", "name": "Launch Celebration", "all_channels": True}
-    other = {"id": "drop-campaign", "name": "Other", "all_channels": True}
-    if also in ["for this channel", "for another channel"]:
-        login = "quest-channel" if also == "for this channel" else "other-channel"
-        other = {**other, "all_channels": False, "channels": [{"name": login}]}
-    others = [other] if also and source == "evaluated" else []
-    twitch.active_drop_campaigns = {"example-game": [quest] + others}
-    if also and source == "catalog":
-        twitch.twitchdrops_app_campaigns = {"example-game": [other]}
+    twitch.active_drop_campaigns = {"example-game": [quest]}
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
     streamer = quest_channel(())
+    refreshes = []
+    streamer.stream.request_refresh = lambda: refreshes.append(True)
     assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == []
 
     name_closed(twitch)
-    still_watched = also in ["open to every channel", "for this channel"]
-    if checked == "before":
-        # Checked before the next evaluation, and after it again.
-        assert twitch._Twitch__category_drops_condition(streamer) is still_watched
-    # The next evaluation leaves the quest out of the category's campaigns
-    # (a dashboard outage keeps discovery's count).
-    twitch.active_drop_campaigns = {"example-game": others}
+    if evaluated == "after":
+        # The next evaluation leaves the quest out of the category's
+        # campaigns: the stored record still says where it counts.
+        twitch.active_drop_campaigns = {"example-game": []}
 
-    # Still watched only for a campaign the channel can earn.
-    assert twitch._Twitch__category_drops_condition(streamer) is still_watched
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == [True]
 
-    # A newer listing names the quest open again: the count stands again.
+    # A newer listing names the quest open again: nothing to check.
     twitch._Twitch__note_listing_word(
         next(twitch_module._WATCH_REWARD_REQUEST_ORDER), [listing()]
     )
     assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == [True]
 
 
-def test_discovery_count_is_not_kept_for_a_catalog_campaign_that_has_ended():
-    # The catalog is kept between category refreshes.
+def test_channel_whose_check_listed_no_closed_quest_is_not_checked_again():
     twitch = bare_twitch()
     twitch._Twitch__remember_watch_reward_campaign(
         convert(watch_group(progress(minutes=12, window=open_window())))
     )
-    twitch.active_drop_campaigns = {"example-game": []}
-    twitch.twitchdrops_app_campaigns = {
-        "example-game": [
-            {
-                "id": "twitchdrops-app-1",
-                "name": "Other",
-                "all_channels": True,
-                "ends_at": stamp(utc_now() - timedelta(hours=1)),
-            }
-        ]
-    }
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
-    streamer = quest_channel(())
+    streamer = quest_channel(("drop-campaign",))
+    refreshes = []
+    streamer.stream.request_refresh = lambda: refreshes.append(True)
 
     name_closed(twitch)
 
-    assert twitch._Twitch__category_drops_condition(streamer) is False
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == []
 
 
 def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
@@ -9573,29 +9554,32 @@ def test_channel_check_that_leaves_a_closed_quest_out_says_twitch_closed_it(
     assert "because Twitch closed" in line
 
 
-def test_sync_does_not_say_it_stopped_a_channel_still_eligible_for_another_campaign(
-    monkeypatch, caplog
-):
+def test_sync_does_not_say_it_stopped_a_channel_it_checks_again(monkeypatch, caplog):
     # The channel's check counted a Drop campaign the sync holds no record
-    # of (its details were withheld): the channel stays eligible for it.
+    # of (its details were withheld) with the quest: whether anything is
+    # left there is for the channel's next check to say.
     gql, _ = channel_listing()
     twitch = bare_twitch(gql)
     twitch._Twitch__store_listed_watch_rewards(
         [convert(watch_group(progress(minutes=12, window=open_window())))]
     )
     list_on_a_channel(twitch)
-    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (2, 2)}
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 2)}
     loop = CampaignSyncLoop(monkeypatch, twitch, ("quest-1", "drop-campaign"))
+    refreshes = []
+    loop.streamer.stream.request_refresh = lambda: refreshes.append(True)
     loop.before_pass[1] = lambda: name_closed(twitch)
 
     with caplog.at_level(logging.INFO):
         loop.run(2)
 
     assert loop.stream_campaigns[1] == []
+    assert refreshes
     messages = [record.getMessage() for record in caplog.records]
     assert not [line for line in messages if "Stopped watching" in line]
-    [line] = [line for line in messages if "still eligible" in line]
+    [line] = [line for line in messages if "checking the channel again" in line]
     assert line.startswith("Twitch closed")
+    assert "eligible" not in line
 
 
 def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it(

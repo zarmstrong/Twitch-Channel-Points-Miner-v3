@@ -5682,18 +5682,6 @@ class Twitch(object):
             for campaign_id in campaign_ids
         ):
             return False
-        if any(self.__quest_named_closed(campaign_id) for campaign_id in campaign_ids):
-            # The channel's last check counted the quest with its other
-            # campaigns, and only a check can say which of those are left
-            # to earn: the count stands until the next one, which the
-            # minute watcher's next online check makes now, rather than at
-            # the end of the usual wait.
-            request_refresh = getattr(streamer.stream, "request_refresh", None)
-            if callable(request_refresh):
-                request_refresh()
-
-        # A count with no channel IDs behind it is read against what is
-        # left to earn in the category (see __only_closed_quests_left).
         eligibility_slug = game_slug
         eligibility = self.category_campaign_eligibility.get(
             (game_slug, streamer.username)
@@ -5705,15 +5693,24 @@ class Twitch(object):
             )
         if eligibility is not None:
             eligible_campaigns, _ = eligibility
-            if (
-                eligible_campaigns > 0
-                and not campaign_ids
-                and self.__only_closed_quests_left(eligibility_slug, streamer.username)
+            if eligible_campaigns > 0 and (
+                any(self.__quest_named_closed(c) for c in campaign_ids)
+                or (
+                    not campaign_ids and self.__closed_quest_counts_in(eligibility_slug)
+                )
             ):
-                # No channel check has said which campaigns the count is
-                # for (discovery seeded it, or every check failed), and all
-                # it could stand for is a quest Twitch closed since.
-                return False
+                # The count may include a quest a listing has named as
+                # closed since: the channel's last check counted it with
+                # other campaigns, or discovery counted the category's
+                # campaigns with no check since. Only a channel check can
+                # say what is left to earn there (it leaves the quest out),
+                # so the minute watcher's next online check makes one now,
+                # not at the end of the usual wait. The count stands until
+                # it answers: a failed check is no verdict, here as for
+                # any other campaign.
+                request_refresh = getattr(streamer.stream, "request_refresh", None)
+                if callable(request_refresh):
+                    request_refresh()
             return eligible_campaigns > 0
 
         # A refresh can prove that a previously selected category has no
@@ -5753,62 +5750,23 @@ class Twitch(object):
 
         return False
 
-    def __only_closed_quests_left(self, game_slug, username) -> bool:
-        """Whether a quest that counts in the category has been named as
-        closed by a listing, and nothing else the channel can earn is left
-        in it: every campaign of the last evaluation's for the category is
-        completed, closed, or restricted to other channels, and no catalog
-        campaign is open to it (category discovery counts from both).
-
-        Read from what stays known of the quest (its stored record, the
-        category a pass filed it under, or the evaluation's campaigns), not
-        only from the evaluation's campaigns: the next evaluation leaves it
-        out of them. Nothing is changed, so a newer listing that names the
-        quest open again counts at once."""
-
-        def earnable(campaign):
-            scope, channel_logins = campaign_channel_scope(campaign)
-            return scope is CampaignChannelScope.OPEN or username in channel_logins
-
-        evaluated = [
-            campaign
+    def __closed_quest_counts_in(self, game_slug) -> bool:
+        """Whether a quest a listing has named as closed counts in the
+        category: it is among the last evaluation's campaigns for it, its
+        stored record has drops that count in it, or a pass filed it under
+        it. Read from what stays known of the quest, not only from the
+        evaluation's campaigns: the next evaluation leaves it out of them."""
+        if any(
+            isinstance(campaign, dict) and self.__quest_named_closed(campaign.get("id"))
             for campaign in (
                 (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
                 or []
             )
-            if isinstance(campaign, dict) and earnable(campaign)
-        ]
-        if not any(
-            self.__quest_named_closed(campaign.get("id")) for campaign in evaluated
-        ) and not any(
+        ):
+            return True
+        return any(
             self.__quest_counts_in(campaign_id, game_slug)
             for campaign_id in self.__quests_named_closed()
-        ):
-            return False
-        now = utc_now()
-
-        def ended(campaign):
-            ends_at = self.__parse_twitch_datetime(
-                campaign.get("ends_at")
-                or campaign.get("endsAt")
-                or campaign.get("endAt")
-            )
-            return ends_at is not None and now > ends_at
-
-        # The catalog is kept between category refreshes: one that has
-        # ended since is nothing left.
-        if any(
-            isinstance(campaign, dict) and earnable(campaign) and not ended(campaign)
-            for campaign in (
-                (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
-                or []
-            )
-        ):
-            return False
-        completed = getattr(self, "completed_drop_campaigns", None) or ()
-        return all(
-            campaign.get("id") in completed
-            for campaign in self.__without_quests_named_closed(evaluated)
         )
 
     def __quest_counts_in(self, campaign_id, game_slug) -> bool:
@@ -15515,10 +15473,12 @@ class Twitch(object):
                                 and closed_campaigns
                                 and self.__category_drops_condition(streamer) is True
                             ):
-                                # The channel's other campaigns, which the
-                                # sync holds no record of, still count.
+                                # The channel's last count, which may
+                                # include the quest, stands until its next
+                                # check, which is asked for now (see
+                                # __category_drops_condition).
                                 logger.info(
-                                    f"Twitch closed {self.__describe_campaigns(closed_campaigns)} on category channel {streamer.username} for {game_label}; the channel is still eligible for its other Drops campaigns",
+                                    f"Twitch closed {self.__describe_campaigns(closed_campaigns)} on category channel {streamer.username} for {game_label}; checking the channel again for its other Drops campaigns",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,
