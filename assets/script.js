@@ -1858,11 +1858,15 @@ function addWebConfigValue(kind, input) {
 
 // Saves one Config tab action. payload is the action, or a function that
 // builds it when it is sent (createConfigRequests()). section is the form or
-// row whose fields the save sends: once it succeeds, they show what config.py now holds, while the
+// row whose enabled fields the save sends: once it succeeds, they show what config.py now holds, while the
 // other sections keep the user's unsaved edits.
 function updateWebConfig(payload, successMessage, button, section) {
     if (button) button.prop('disabled', true);
-    var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').map(function () {
+    // A disabled field isn't sent (the update interval while startup-only is
+    // on), so its edit stays.
+    var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').filter(function () {
+        return !this.disabled;
+    }).map(function () {
         return configEditKey(this);
     }).get() : [];
     return configRequests.save(payload, keys).then(function (result) {

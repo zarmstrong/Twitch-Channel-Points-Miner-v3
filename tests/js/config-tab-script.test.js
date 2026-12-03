@@ -247,6 +247,10 @@ function fakeJQuery(root) {
       });
     }
 
+    change(handler) {
+      return this.on('change', handler);
+    }
+
     off() {
       return this.each(function () {
         this.handlers = [];
@@ -466,6 +470,8 @@ const TAB_FUNCTIONS = [
   'saveStreamerSettings',
   'saveNotificationSettings',
   'saveSourceSettings',
+  'saveUpdateSettings',
+  'toggleUpdateInterval',
 ];
 
 // The Config tab code from script.js on a fake page, with a fake server:
@@ -501,7 +507,6 @@ function configTab() {
     CustomEvent: class CustomEvent {},
     console: { error: (...items) => errors.push(items) },
     showConfigMessage: (message, isError) => messages.push({ message, isError }),
-    toggleUpdateInterval: () => {},
     // What makeSortable() passes its onEnd to.
     Sortable: {
       create(container, options) {
@@ -530,8 +535,10 @@ function configTab() {
     scriptStatement('var configRequests = createConfigRequests({', '\n});\n'),
     ...TAB_FUNCTIONS.map(scriptFunction),
   ].join('\n'), context);
-  // The page's edit handler, as script.js registers it.
+  // The page's edit handler and the startup-only switch's, as script.js
+  // registers them.
   vm.runInContext(scriptStatement("$('#config-panel').on('input change'", '\n    });\n'), context);
+  vm.runInContext(scriptStatement("$('#update-check-startup-only').change(toggleUpdateInterval);", '\n'), context);
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const tab = {
@@ -555,6 +562,8 @@ function configTab() {
       else node.value = value;
       const panel = tab.field('#config-panel');
       panel.handlers.filter((item) => item.events.includes('input') && node.matches(item.selector))
+        .forEach((item) => item.handler.call(node, {}));
+      node.handlers.filter((item) => item.events.includes('change'))
         .forEach((item) => item.handler.call(node, {}));
     },
     async answer(config) {
@@ -966,4 +975,25 @@ test('a reorder waiting behind an add whose answer was lost includes the added s
   await tab.answer(configReply({ streamers: withDave }));
   assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['carol', 'dave', 'alice', 'bob']);
   assert.deepEqual([...tab.sent[3].payload.usernames], ['carol', 'dave', 'alice', 'bob']);
+});
+
+test('a field a save leaves out because it is disabled keeps its edit', async () => {
+  const tab = await loadedTab();
+  tab.change('#update-check-interval', '72');
+  tab.change('#update-check-startup-only', true);
+  assert.equal(tab.field('#update-check-interval').props.disabled, true);
+  tab.submit('update-settings-form', 'saveUpdateSettings');
+  await tab.settle();
+  assert.deepEqual({ ...tab.sent[1].payload.values }, { enabled: true, startup_only: true });
+  // Changed again before the reply.
+  tab.change('#update-check-startup-only', false);
+  assert.equal(tab.field('#update-check-interval').props.disabled, false);
+  await tab.answer(configReply({ updates: { enabled: true, interval_hours: 24, startup_only: true } }));
+
+  assert.equal(tab.field('#update-check-interval').value, '72');
+  assert.equal(tab.field('#update-check-interval').props.disabled, false);
+  assert.equal(tab.field('#update-check-startup-only').props.checked, false);
+  assert.equal(tab.context.configEdits.isEdited('update-check-interval'), true);
+  // The enabled box was sent: it shows config.py's value again.
+  assert.equal(tab.context.configEdits.isEdited('update-check-enabled'), false);
 });
