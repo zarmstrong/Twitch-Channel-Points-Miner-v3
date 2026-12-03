@@ -9438,12 +9438,20 @@ class Twitch(object):
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
         prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
-        game_name = streamer.stream.game_name() if not channel_query_answered else None
+        prior_game_slug = getattr(streamer.stream, "campaigns_ids_game_slug", None)
+        game_name = streamer.stream.game_name()
         game_slug = self.__slugify(game_name) if game_name else ""
-        if game_slug and any(
-            self.__quest_named_closed(campaign_id)
-            and self.__quest_counts_in(campaign_id, game_slug)
-            for campaign_id in prior_ids
+        # Recorded for the next check, which reads the IDs as this game's.
+        streamer.stream.campaigns_ids_game_slug = game_slug
+        if (
+            not channel_query_answered
+            and game_slug
+            and prior_game_slug == game_slug
+            and any(
+                self.__quest_named_closed(campaign_id)
+                and self.__quest_counts_in(campaign_id, game_slug)
+                for campaign_id in prior_ids
+            )
         ):
             # Nor does it undo what is known of a channel whose IDs held a
             # quest of its current category that a listing has named as
@@ -9452,9 +9460,11 @@ class Twitch(object):
             # __category_drops_condition). Left to the fallback, an empty
             # list would leave the channel's last count, which included the
             # quest, in charge, and a list of only the quest would drop the
-            # channel's other campaigns. IDs of a game the channel has left
-            # are not kept: the quest's category says it is the same game,
-            # and a campaign known to be another game's goes.
+            # channel's other campaigns. Only IDs a check resolved for the
+            # game the channel plays now are kept, as what was resolved for
+            # a game it has left says nothing of this one whether or not the
+            # campaign's game is known, and of those none known to be
+            # another game's.
             game_slugs = getattr(self, "campaign_game_slugs", None) or {}
             campaign_ids = list(campaign_ids) + [
                 campaign_id
@@ -12705,6 +12715,9 @@ class Twitch(object):
             {**entry, "self": {"isAccountConnected": True}}
             for campaign in list(self.__watch_reward_campaigns().values())
             if self.__is_open_drop_campaign(campaign) is True
+            # Its record keeps the dates it was stored with: a listing may
+            # have named it as closed since.
+            and not self.__quest_named_closed(campaign.get("id"))
             for entry in self.__watch_reward_category_entries(campaign)
         ]
 
@@ -15491,7 +15504,7 @@ class Twitch(object):
                                 if callable(request_refresh):
                                     request_refresh()
                                 logger.info(
-                                    f"Twitch closed {self.__describe_campaigns(closed_campaigns)} on category channel {streamer.username} for {game_label}; checking the channel again for its other Drops campaigns",
+                                    f"{self.__describe_campaigns(closed_campaigns)} ended on category channel {streamer.username} for {game_label}; checking the channel again for its other Drops campaigns",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,
@@ -15505,7 +15518,7 @@ class Twitch(object):
                                 # Left out because Twitch closed it, not
                                 # because its drops were captured.
                                 logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because Twitch closed {self.__describe_campaigns(closed_campaigns)}{Fore.RESET}",
+                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {self.__describe_campaigns(closed_campaigns)} ended{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,

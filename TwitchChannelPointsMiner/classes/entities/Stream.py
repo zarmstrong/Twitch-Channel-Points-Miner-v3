@@ -34,6 +34,7 @@ class Stream(object):
         "campaigns",
         "campaigns_ids",
         "channel_campaign_ids",
+        "campaigns_ids_game_slug",
         "viewers_count",
         "spade_url",
         "payload",
@@ -65,6 +66,8 @@ class Stream(object):
         self.campaigns_ids = []
         # The subset of campaigns_ids Twitch advertised on this channel itself.
         self.channel_campaign_ids = []
+        # The category campaigns_ids were resolved for.
+        self.campaigns_ids_game_slug = None
 
         self.viewers_count = 0
         self.__last_update = 0

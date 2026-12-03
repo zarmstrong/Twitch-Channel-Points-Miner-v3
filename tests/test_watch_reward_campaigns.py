@@ -11,6 +11,7 @@ import importlib
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -1824,7 +1825,9 @@ def quest_channel(campaigns_ids=("quest-1",)):
         is_online=True,
         settings=SimpleNamespace(claim_drops=True),
         stream=SimpleNamespace(
-            game_name=lambda: "Example Game", campaigns_ids=list(campaigns_ids)
+            game_name=lambda: "Example Game",
+            campaigns_ids=list(campaigns_ids),
+            campaigns_ids_game_slug="example-game",
         ),
     )
 
@@ -1988,6 +1991,50 @@ def test_failed_channel_check_keeps_no_campaign_of_a_game_the_channel_left(left)
     assert streamer.stream.campaigns_ids == (
         [] if left == "the game" else ["quest-1", "drop-campaign"]
     )
+
+
+@pytest.mark.parametrize("resolved_for", ["old-game", None])
+def test_failed_channel_check_keeps_no_campaign_resolved_for_another_game(
+    resolved_for,
+):
+    # The channel's IDs were resolved for another game (or it is not known
+    # which), and hold a campaign of unknown game with a quest that counts
+    # in the channel's game now too.
+    def failing(channel_id):
+        raise RetryError("DropChannelCampaignsProgress", [])
+
+    twitch = bare_twitch(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=failing, get_available_drops=failing
+        )
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    streamer = quest_channel(("quest-1", "old-campaign"))
+    streamer.stream.campaigns_ids_game_slug = resolved_for
+    streamer.channel_id = "4242"
+    twitch.discovered_open_drop_campaigns = []
+    name_closed(twitch)
+
+    twitch._update_stream_campaigns(streamer)
+
+    assert streamer.stream.campaigns_ids == []
+    # The next check reads the IDs as this game's.
+    assert streamer.stream.campaigns_ids_game_slug == "example-game"
+
+
+def test_quest_named_closed_is_no_inventory_entry_of_the_sync():
+    # Its record keeps the end date it was stored with.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    assert twitch._Twitch__watch_reward_progress_entries() != []
+
+    name_closed(twitch)
+
+    assert twitch._Twitch__watch_reward_progress_entries() == []
 
 
 def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():
@@ -9513,13 +9560,11 @@ def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
     if by != "the refresh's dashboard":
         # Not "all drops were captured": 12 of its 60 minutes are in.
         [line] = stopped
-        assert "because Twitch closed" in line
+        assert re.search(r"because .*' ended", line)
         assert "captured" not in line
 
 
-def test_channel_offline_when_its_quest_closed_says_twitch_closed_it(
-    monkeypatch, caplog
-):
+def test_channel_offline_when_its_quest_closed_says_it_ended(monkeypatch, caplog):
     # The channel goes offline, the quest is named closed, and the channel
     # comes back still holding it from before.
     gql, _ = channel_listing()
@@ -9547,11 +9592,11 @@ def test_channel_offline_when_its_quest_closed_says_twitch_closed_it(
         for record in caplog.records
         if "Stopped watching" in record.getMessage()
     ]
-    assert "because Twitch closed" in line
+    assert re.search(r"because .*' ended", line)
     assert "captured" not in line
 
 
-def test_channel_check_that_leaves_a_closed_quest_out_says_twitch_closed_it(
+def test_channel_check_that_leaves_a_closed_quest_out_says_it_ended(
     monkeypatch, caplog
 ):
     # The channel's check, after the closure, leaves the stream no IDs: the
@@ -9580,7 +9625,7 @@ def test_channel_check_that_leaves_a_closed_quest_out_says_twitch_closed_it(
         for record in caplog.records
         if "Stopped watching" in record.getMessage()
     ]
-    assert "because Twitch closed" in line
+    assert re.search(r"because .*' ended", line)
 
 
 def test_sync_does_not_say_it_stopped_a_channel_it_checks_again(monkeypatch, caplog):
@@ -9607,7 +9652,7 @@ def test_sync_does_not_say_it_stopped_a_channel_it_checks_again(monkeypatch, cap
     messages = [record.getMessage() for record in caplog.records]
     assert not [line for line in messages if "Stopped watching" in line]
     [line] = [line for line in messages if "checking the channel again" in line]
-    assert line.startswith("Twitch closed")
+    assert "' ended on category channel quest-channel" in line
     assert "eligible" not in line
 
 
@@ -9643,7 +9688,7 @@ def test_sync_asks_for_the_check_it_says_it_makes(monkeypatch, caplog):
     assert refreshes
 
 
-def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it(
+def test_refresh_that_no_longer_lists_a_quest_named_closed_says_it_ended(
     monkeypatch, caplog
 ):
     # Watched for until the next refresh, which finds neither the dashboard
@@ -9676,7 +9721,7 @@ def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it
         for record in caplog.records
         if "Stopped watching" in record.getMessage()
     ]
-    assert "because Twitch closed" in line
+    assert re.search(r"because .*' ended", line)
 
 
 def test_reward_the_account_has_the_badge_of_is_not_added_every_sync(
