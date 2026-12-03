@@ -9382,6 +9382,20 @@ class Twitch(object):
                 if campaign_id in campaign_ids
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
+        if not channel_query_answered:
+            # Nor does it undo what is known of a quest the channel's IDs
+            # held that a listing has named as closed since: kept, the
+            # watch check still sees the channel has nothing else (see
+            # __category_drops_condition), where an empty list would leave
+            # the channel's last count, which included the quest, in charge.
+            campaign_ids = list(campaign_ids) + [
+                campaign_id
+                for campaign_id in (
+                    getattr(streamer.stream, "campaigns_ids", None) or []
+                )
+                if campaign_id not in campaign_ids
+                and self.__quest_named_closed(campaign_id)
+            ]
         return campaign_ids
 
     def __resolve_campaign_ids_from_streamer(self, streamer):
@@ -12046,6 +12060,11 @@ class Twitch(object):
         listing helper
         returns one entry per ID. One that has not started yet is not named:
         Twitch has not closed it.
+
+        A quest never seen before that a listing returns in a field for Drop
+        campaigns carries nothing that tells it from one: it is not named.
+        Read as a quest, a Drop campaign named as closed would be left out
+        of the sync and of the categories Twitch evaluated.
 
         A listing requested before the one that last named a quest changes
         nothing for it: two threads read the listings, and the one that

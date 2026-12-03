@@ -1789,6 +1789,32 @@ def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
+def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
+    # The channel's last check counted the quest; the one after the closure
+    # gets no answer from Twitch, which is no verdict on the channel.
+    def failing(channel_id):
+        raise RetryError("DropChannelCampaignsProgress", [])
+
+    twitch = bare_twitch(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=failing, get_available_drops=failing
+        )
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
+    streamer = quest_channel()
+    streamer.channel_id = "4242"
+    twitch.discovered_open_drop_campaigns = []
+    name_closed(twitch)
+
+    twitch._update_stream_campaigns(streamer)
+
+    assert streamer.stream.campaigns_ids == ["quest-1"]
+    assert twitch._Twitch__category_drops_condition(streamer) is False
+
+
 def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():
     # A channel the user configured keeps the campaigns the sync gave its
     # stream, the quest's included, until the sync's next pass.
