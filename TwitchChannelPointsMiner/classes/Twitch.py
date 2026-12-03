@@ -5683,6 +5683,11 @@ class Twitch(object):
         ):
             return False
 
+        # A positive count discovery seeded from the last evaluation, with no
+        # channel check since, can include a quest a listing has named as
+        # closed after that evaluation: it stands until the next evaluation
+        # or channel check, as everything an evaluation publishes does (see
+        # closed_quests in __active_drop_category_slugs_from_campaigns).
         eligibility = self.category_campaign_eligibility.get(
             (game_slug, streamer.username)
         )
@@ -5745,7 +5750,18 @@ class Twitch(object):
         # not remain Drop-eligible until that much slower cycle runs again.
         self.__remove_ineligible_badge_drops(streamer.stream.campaigns)
         if streamer.drops_condition() is True:
-            return True
+            watchable = [
+                campaign
+                for campaign in streamer.stream.campaigns
+                if campaign.has_watchable_drops()
+            ]
+            # The sync leaves a quest named closed out of the stream's
+            # campaigns on its next pass; until then it is no reason either.
+            if not watchable or not all(
+                self.__quest_named_closed(getattr(campaign, "id", None))
+                for campaign in watchable
+            ):
+                return True
 
         return False
 
@@ -15112,6 +15128,7 @@ class Twitch(object):
         previous_progress_step = time.monotonic()
         while self.running:
             try:
+                held_campaigns = list(campaigns)
                 campaign_refresh = time.time() >= next_campaigns_refresh
                 if campaign_refresh:
                     # Stays at the retry delay unless the refresh completes.
@@ -15271,10 +15288,12 @@ class Twitch(object):
                 # account-wide listing (this refresh's dashboard, or an
                 # evaluation's listing on another thread) has named as
                 # closed since is not watched for from its record. Read once,
-                # for the log lines below too.
+                # for the log lines below too, over the campaigns held before
+                # a refresh as well: one the refresh no longer lists may be
+                # gone because Twitch closed it.
                 closed_ids = {
                     campaign.id
-                    for campaign in campaigns
+                    for campaign in held_campaigns + campaigns
                     if self.__quest_named_closed(campaign.id)
                 }
                 campaigns = [

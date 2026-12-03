@@ -1768,6 +1768,29 @@ def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
+def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():
+    # A channel the user configured keeps the campaigns the sync gave its
+    # stream, the quest's included, until the sync's next pass.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    entity = twitch._Twitch__running_campaign_entity(
+        twitch.watch_reward_campaigns["quest-1"]
+    )
+    streamer = quest_channel()
+    streamer.from_category = False
+    streamer.stream.campaigns = [entity]
+    streamer.drops_condition = functools.partial(Streamer.drops_condition, streamer)
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    name_closed(twitch)
+
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+
 def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched():
     twitch = bare_twitch()
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 2)}
@@ -9260,6 +9283,42 @@ def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
         [line] = stopped
         assert "because Twitch closed" in line
         assert "captured" not in line
+
+
+def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it(
+    monkeypatch, caplog
+):
+    # Watched for until the next refresh, which finds neither the dashboard
+    # nor a channel listing it: a listing named it as closed meanwhile.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    def closed_before_the_refresh():
+        twitch.advertised_drop_campaigns.clear()
+        name_closed(twitch)
+
+    loop.before_pass[15] = closed_before_the_refresh
+
+    with caplog.at_level(logging.INFO):
+        loop.run(16)
+
+    assert [asked_in for asked_in, what in loop.asked if what == "dashboard"] == [
+        0,
+        15,
+    ]
+    assert drop_ids(loop.stream_campaigns[14]) == [["group-watch#0"]]
+    assert loop.stream_campaigns[15] == []
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching" in record.getMessage()
+    ]
+    assert "because Twitch closed" in line
 
 
 def test_reward_the_account_has_the_badge_of_is_not_added_every_sync(
