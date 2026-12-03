@@ -281,18 +281,75 @@ test('requests are sent one at a time and drawn in order', async () => {
     { action: 'update_category' },
     { action: 'update_logging' },
   ]);
-  // A failed request doesn't stop the ones after it.
+  // A failed request is reported at once. It doesn't stop the ones after
+  // it, but the tab is reloaded from config.py before they are sent.
   server.sent[1].refuse({ status: 500 });
   assert.equal((await second).ok, false);
   await settle();
   assert.equal(server.sent.length, 3);
   assert.equal(server.sent[2].payload, null);
-  server.sent[2].answer({ written: 1, reloaded: true });
+  server.sent[2].answer({ written: 1, resync: true });
+  await settle();
+  assert.equal(server.sent.length, 4);
+  assert.equal(server.sent[3].payload, null);
+  server.sent[3].answer({ written: 1, reloaded: true });
   assert.deepEqual(await reload, { ok: true, config: { written: 1, reloaded: true } });
-  assert.deepEqual(rendered, [{ written: 1 }, { written: 1, reloaded: true }]);
+  assert.deepEqual(rendered, [{ written: 1 }, { written: 1, resync: true }, { written: 1, reloaded: true }]);
   // The failed logging save kept its edit.
   assert.equal(edits.isEdited('console-log-level'), true);
   assert.equal(edits.isEdited('category-limit'), false);
+});
+
+test('a failed save reloads config.py before the next request is built', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const rendered = [];
+  const reloads = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: (config) => rendered.push(config),
+    reloaded: (result) => reloads.push(result),
+  });
+  // The add's answer is lost, though config.py got dave; a reorder waits
+  // behind it, built from the latest drawn list.
+  const adding = requests.save({ action: 'add', value: 'dave' }, []);
+  const reordering = requests.save(() => ({ action: 'reorder', names: rendered[rendered.length - 1].names }), []);
+  await settle();
+  server.sent[0].refuse({ status: 0, statusText: 'timeout' });
+  assert.equal((await adding).ok, false);
+  await settle();
+  assert.equal(server.sent.length, 2);
+  assert.equal(server.sent[1].payload, null);
+  server.sent[1].answer({ names: ['alice', 'dave'] });
+  await settle();
+  assert.deepEqual(reloads, [{ ok: true, config: { names: ['alice', 'dave'] } }]);
+  assert.deepEqual(server.sent[2].payload, { action: 'reorder', names: ['alice', 'dave'] });
+  server.sent[2].answer({ names: ['alice', 'dave'] });
+  assert.equal((await reordering).ok, true);
+});
+
+test('a failed reload after a failed save is reported, and the queue moves on', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const reloads = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    reloaded: (result) => reloads.push(result),
+  });
+  const saving = requests.save({ action: 'update_logging' }, []);
+  const loading = requests.load();
+  await settle();
+  server.sent[0].refuse({ status: 500 });
+  await saving;
+  await settle();
+  server.sent[1].refuse({ status: 0 });
+  await settle();
+  assert.deepEqual(reloads, [{ ok: false, error: { status: 0 } }]);
+  server.sent[2].answer({ ok: 1 });
+  assert.deepEqual(await loading, { ok: true, config: { ok: 1 } });
 });
 
 test('a load that fails draws nothing', async () => {
@@ -452,8 +509,9 @@ test('a request that never answers times out, is aborted, and frees the queue', 
   // The edit is kept, and the next request goes out.
   assert.equal(edits.isEdited('category-limit'), true);
   assert.deepEqual(await reload, { ok: true, config: { from: 'server' } });
-  assert.deepEqual(sent, ['stuck', 'aborted', 'load']);
-  assert.deepEqual(rendered, [{ from: 'server' }]);
+  // Reloaded after the failure, then the load that was waiting.
+  assert.deepEqual(sent, ['stuck', 'aborted', 'load', 'load']);
+  assert.deepEqual(rendered, [{ from: 'server' }, { from: 'server' }]);
   // An answered request stops its timer.
   assert.equal(clock.timers.size, 0);
 });

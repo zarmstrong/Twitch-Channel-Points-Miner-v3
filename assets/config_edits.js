@@ -139,6 +139,8 @@ function elementFields(elements) {
 // tracker. A request that hasn't answered after options.timeoutMs is aborted
 // (when it has abort()) and fails, so it can't hold up the ones after it;
 // options.setTimeout and options.clearTimeout default to the global ones.
+// options.reloaded(result) is told how the reload after a failed action went
+// (see save()).
 function createConfigRequests(options) {
     var edits = options.edits;
     var tail = Promise.resolve();
@@ -164,12 +166,15 @@ function createConfigRequests(options) {
         });
     }
 
-    function enqueue(payload) {
-        var run = tail.then(function () {
-            return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
-        });
+    // Runs job() once the jobs before it are done; job returns a promise.
+    function enqueue(job) {
+        var run = tail.then(job);
         tail = run.then(function () {}, function () {});
         return run;
+    }
+
+    function request(payload) {
+        return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
     }
 
     // Draws a reply. The request worked even if drawing it fails, so the
@@ -183,26 +188,44 @@ function createConfigRequests(options) {
         return { ok: true, config: config };
     }
 
+    function reload() {
+        return request(null).then(drawn, function (error) {
+            return { ok: false, error: error };
+        });
+    }
+
     // Redraws the tab from config.py, keeping the user's edits. Resolves with
     // { ok: true, config }, plus renderError when the tab couldn't be drawn,
     // or { ok: false, error }.
     function load() {
-        return enqueue(null).then(drawn, function (error) {
-            return { ok: false, error: error };
-        });
+        return enqueue(reload);
     }
 
     // Sends one Config tab action. keys are the fields whose values it
     // sends: once it succeeds they show config.py's values again, unless
     // the user changed them after this call. Edits elsewhere stay, and a
-    // failed save keeps every edit. Resolves like load().
+    // failed save keeps every edit. Resolves like load(), as soon as the
+    // action is answered.
+    //
+    // A failed action may still have been applied (it got no answer), or
+    // have moved rows on the page (a refused drag), so the tab is reloaded
+    // from config.py before the next request is sent: requests built when
+    // they are sent build on what config.py holds. options.reloaded(result)
+    // gets that reload's result, like load()'s.
     function save(payload, keys) {
         var point = edits.savePoint(keys);
-        return enqueue(payload).then(function (config) {
-            edits.saved(point);
-            return drawn(config);
-        }, function (error) {
-            return { ok: false, error: error };
+        return new Promise(function (resolve) {
+            enqueue(function () {
+                return request(payload).then(function (config) {
+                    edits.saved(point);
+                    resolve(drawn(config));
+                }, function (error) {
+                    resolve({ ok: false, error: error });
+                    return reload().then(function (result) {
+                        if (options.reloaded) options.reloaded(result);
+                    });
+                });
+            });
         });
     }
 

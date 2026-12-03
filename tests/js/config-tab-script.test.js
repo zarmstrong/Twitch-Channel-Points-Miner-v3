@@ -458,6 +458,7 @@ const TAB_FUNCTIONS = [
   'reportConfigRenderError',
   'reportConfigOutcomeUnknown',
   'loadWebConfig',
+  'reportConfigLoad',
   'addWebConfigValue',
   'updateWebConfig',
   'saveCategorySettings',
@@ -944,4 +945,25 @@ test('a category listed twice can be dragged', async () => {
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Chess', 'Chess']);
   await tab.answer(configReply({ categories: ['Art', 'Chess', 'Chess'] }));
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Chess', 'Chess']);
+});
+
+test('a reorder waiting behind an add whose answer was lost includes the added streamer', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: THREE_STREAMERS }));
+
+  tab.field('#new-streamer').value = 'dave';
+  tab.context.addWebConfigValue('streamers', tab.$('#new-streamer'));
+  await tab.settle();
+  tab.drag('configured-streamers', ['carol', 'alice', 'bob'], STREAMER_ROW);
+  // The add's answer never comes, though config.py got dave.
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  assert.match(tab.messages[0].message, /may or may not have been saved/);
+  // config.py is read again before the reorder is sent.
+  assert.equal(tab.sent[2].payload, null);
+  const withDave = ['alice', 'bob', 'carol', 'dave'].map((username) => ({ username, settings: {} }));
+  await tab.answer(configReply({ streamers: withDave }));
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['carol', 'dave', 'alice', 'bob']);
+  assert.deepEqual([...tab.sent[3].payload.usernames], ['carol', 'dave', 'alice', 'bob']);
 });

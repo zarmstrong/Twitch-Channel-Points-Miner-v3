@@ -157,6 +157,10 @@ var configRequests = createConfigRequests({
     },
     render: function (config) {
         renderWebConfig(config);
+    },
+    // The reload the queue makes after a failed action.
+    reloaded: function (result) {
+        reportConfigLoad(result);
     }
 });
 
@@ -1808,22 +1812,25 @@ function reportConfigRenderError(result) {
 // A /config request that got no answer (configOutcomeUnknown()): the server
 // may still have applied it, so the tab is reloaded from config.py instead of
 // inviting a retry that would apply it twice.
+// (configRequests reloads the tab after any failed action.)
 function reportConfigOutcomeUnknown() {
     showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration.', true);
-    loadWebConfig();
 }
 
 function loadWebConfig() {
-    return configRequests.load().then(function (result) {
-        if (result.ok) {
-            configLoaded = true;
-            reportConfigRenderError(result);
-            return;
-        }
-        var xhr = result.error;
-        showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
-            ? xhr.responseJSON.error : 'Unable to load configuration.', true);
-    });
+    return configRequests.load().then(reportConfigLoad);
+}
+
+// Reports how a reload of the tab from config.py went.
+function reportConfigLoad(result) {
+    if (result.ok) {
+        configLoaded = true;
+        reportConfigRenderError(result);
+        return;
+    }
+    var xhr = result.error;
+    showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
+        ? xhr.responseJSON.error : 'Unable to load configuration.', true);
 }
 
 function addWebConfigValue(kind, input) {
@@ -1871,15 +1878,12 @@ function updateWebConfig(payload, successMessage, button, section) {
             reportConfigOutcomeUnknown();
             return;
         }
+        // configRequests reloads the tab before the next request: the DOM
+        // may show a change that wasn't saved (SortableJS moves a row before
+        // onEnd fires). Edited fields, including the ones this save sent,
+        // keep what the user entered.
         showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
             ? xhr.responseJSON.error : 'Unable to update configuration.', true);
-        // The write didn't take effect server-side (e.g. a failed drag
-        // reorder), but the DOM may already reflect the attempted change
-        // (SortableJS moves the row before onEnd fires). Resync from the
-        // server so the displayed order doesn't silently diverge from
-        // config.py's actual contents. Edited fields, including the ones this
-        // save sent, keep what the user entered.
-        loadWebConfig();
     });
 }
 

@@ -1362,17 +1362,18 @@ def test_failed_config_update_resyncs_from_server():
     script = (Path(__file__).resolve().parents[1] / "assets" / "script.js").read_text(
         encoding="utf-8"
     )
-    update_web_config_fn = script.split("function updateWebConfig", 1)[1].split(
-        "\nfunction saveStreamerSettings", 1
-    )[0]
-    # What runs once the save's result is in, after the success branch.
-    fail_branch = update_web_config_fn.split("if (result.ok) {", 1)[1].split(
-        "return;\n        }", 1
-    )[1]
-
     # A failed write (e.g. a dropped reorder) must not leave the DOM showing
-    # an order/state that was never actually saved.
-    assert "loadWebConfig();" in fail_branch
+    # an order/state that was never actually saved: the request queue
+    # (createConfigRequests() in config_edits.js, tested in
+    # tests/js/config-edits.test.js) reloads the tab after a failed action,
+    # and reports the reload like loadWebConfig() does.
+    requests = script.split("var configRequests = createConfigRequests({", 1)[1].split(
+        "\n});", 1
+    )[0]
+    assert (
+        "reloaded: function (result) {\n        reportConfigLoad(result);" in requests
+    )
+    assert "configRequests.load().then(reportConfigLoad)" in script
 
 
 def _script_function(script, name):
@@ -1495,9 +1496,8 @@ def test_config_tab_redraw_keeps_unsaved_edits():
         body = _script_function(script, name)
         assert "if (configOutcomeUnknown(xhr)) {" in body, name
         assert "reportConfigRenderError(result);" in body, name
-    assert "loadWebConfig();" in _script_function(script, "reportConfigOutcomeUnknown")
     assert "reportConfigRenderError(result);" in _script_function(
-        script, "loadWebConfig"
+        script, "reportConfigLoad"
     )
 
 
