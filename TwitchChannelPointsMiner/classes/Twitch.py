@@ -5682,12 +5682,18 @@ class Twitch(object):
             for campaign_id in campaign_ids
         ):
             return False
+        if any(self.__quest_named_closed(campaign_id) for campaign_id in campaign_ids):
+            # The channel's last check counted the quest with its other
+            # campaigns, and only a check can say which of those are left
+            # to earn: the count stands until the next one, which the
+            # minute watcher's next online check makes now, rather than at
+            # the end of the usual wait.
+            request_refresh = getattr(streamer.stream, "request_refresh", None)
+            if callable(request_refresh):
+                request_refresh()
 
-        # A positive count discovery seeded from the last evaluation, with no
-        # channel check since, can include a quest a listing has named as
-        # closed after that evaluation: it stands until the next evaluation
-        # or channel check, as everything an evaluation publishes does (see
-        # closed_quests in __active_drop_category_slugs_from_campaigns).
+        # A count with no channel IDs behind it is read against what is
+        # left to earn in the category (see __only_closed_quests_left).
         eligibility_slug = game_slug
         eligibility = self.category_campaign_eligibility.get(
             (game_slug, streamer.username)

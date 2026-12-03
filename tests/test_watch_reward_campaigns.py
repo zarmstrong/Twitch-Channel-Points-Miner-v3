@@ -1959,13 +1959,20 @@ def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():
 
 
 def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched():
+    # Until its next check, which is asked for at once: the count may have
+    # been for the quest alone (the other campaign's drops can all be in).
     twitch = bare_twitch()
     twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 2)}
+    streamer = quest_channel(("quest-1", "drop-campaign"))
+    refreshes = []
+    streamer.stream.request_refresh = lambda: refreshes.append(True)
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == []
+
     name_closed(twitch)
 
-    streamer = quest_channel(("quest-1", "drop-campaign"))
-
     assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert refreshes == [True]
 
 
 def test_startup_listings_say_which_quests_are_closed(monkeypatch):
