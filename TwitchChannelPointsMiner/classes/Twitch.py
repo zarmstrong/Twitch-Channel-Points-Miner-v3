@@ -211,6 +211,30 @@ def _drop_report_order_lock(twitch):
     )
 
 
+# Held across a read-modify-write of a report file, so two writers of the same
+# file never lose each other's row. Only ever around the file: the in-memory
+# report (drop_report_state) is under analytics_mutex, which is never held
+# across disk I/O, so a stalled write keeps no reader of that report waiting.
+_DROPS_REPORT_FILE_FALLBACK_LOCK = RLock()
+_NOW_WATCHING_FILE_FALLBACK_LOCK = Lock()
+
+
+def _drops_report_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "drops_report_file_lock", None)
+        or _DROPS_REPORT_FILE_FALLBACK_LOCK
+    )
+
+
+def _now_watching_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "now_watching_file_lock", None)
+        or _NOW_WATCHING_FILE_FALLBACK_LOCK
+    )
+
+
 def _channel_progress_query_lock(twitch):
     return (
         getattr(twitch, "channel_progress_query_lock", None)
@@ -449,6 +473,8 @@ class Twitch(object):
         "watch_reward_campaigns",
         "watch_reward_lock",
         "drop_report_order_lock",
+        "drops_report_file_lock",
+        "now_watching_file_lock",
         "watch_reward_lookup_failures",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
@@ -663,6 +689,15 @@ class Twitch(object):
         # record or mark a claim accepted would take it again on the same
         # thread.
         self.drop_report_order_lock = RLock()
+        # Held across each read-modify-write of drops_by_category.json, and
+        # only for that: analytics_mutex guards the in-memory report alone, so
+        # the main loop's read of it never waits behind a slow disk (#392).
+        # Taken after the report-order lock and before the watch-reward lock,
+        # never while holding that one or the analytics mutex. Reentrant like
+        # the report-order lock.
+        self.drops_report_file_lock = RLock()
+        # The same for now_watching.json.
+        self.now_watching_file_lock = Lock()
         # The drop each accepted claim ID was last accepted for. A repeating
         # reward group is claimed under one ID once per repeat.
         self.accepted_claim_drop_ids = {}
@@ -10760,18 +10795,25 @@ class Twitch(object):
         # repeats this record saw counted.
         rows_found = set()
         try:
-            with mutex:
-                known = getattr(self, "watch_reward_earned_rows", None) or frozenset()
-                finished = (
-                    getattr(self, "watch_reward_finished_rows", None) or frozenset()
-                )
-                pending = known - finished
-                state = getattr(self, "drop_report_state", None) or {}
-                rows_found.update(
-                    str(row.get("drop_id") or "")
-                    for row in list(state.values())
-                    if isinstance(row, dict)
-                )
+            # The file's lock, not analytics_mutex, is held across the file's
+            # read-modify-write: a stalled disk would otherwise keep every
+            # reader of the in-memory report waiting (#392). It also keeps
+            # two of these from both reading the same finished rows.
+            with _drops_report_file_lock(self):
+                with mutex:
+                    known = (
+                        getattr(self, "watch_reward_earned_rows", None) or frozenset()
+                    )
+                    finished = (
+                        getattr(self, "watch_reward_finished_rows", None) or frozenset()
+                    )
+                    pending = known - finished
+                    state = getattr(self, "drop_report_state", None) or {}
+                    rows_found.update(
+                        str(row.get("drop_id") or "")
+                        for row in list(state.values())
+                        if isinstance(row, dict)
+                    )
 
                 def finish(row) -> bool:
                     if not isinstance(row, dict):
@@ -10799,10 +10841,12 @@ class Twitch(object):
                     return True
 
                 if pending:
-                    for row in list(state.values()):
-                        finish(row)
+                    with mutex:
+                        for row in list(state.values()):
+                            finish(row)
                     self.__finish_report_file_rows(finish)
-                    self.watch_reward_finished_rows = frozenset(finished | pending)
+                    with mutex:
+                        self.watch_reward_finished_rows = frozenset(finished | pending)
         except (OSError, ValueError) as error:
             # The record is stored all the same, and these rows are looked
             # at again with the next one: the caller reads some errors as a
@@ -10874,7 +10918,8 @@ class Twitch(object):
     @staticmethod
     def __finish_report_file_rows(finish):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the analytics lock held."""
+        if it changed one. Called with the report file's lock held, and not
+        the analytics lock."""
         if Settings.enable_analytics is not True:
             return
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
@@ -13010,7 +13055,7 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "now_watching.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        with _now_watching_file_lock(self):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(entries, temp_handle, indent=4)
             os.replace(temp_file, analytics_file)
@@ -13158,7 +13203,9 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        # Not under analytics_mutex: that would keep the in-memory report's
+        # readers waiting on the disk.
+        with _drops_report_file_lock(self):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 data = {}
                 if os.path.isfile(analytics_file):
@@ -13285,7 +13332,8 @@ class Twitch(object):
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
 
-        with self.analytics_mutex:
+        # Only the file is changed, so analytics_mutex isn't needed.
+        with _drops_report_file_lock(self):
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
