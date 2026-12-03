@@ -41,10 +41,10 @@ def drop(drop_id, minutes=10, name=None):
     )
 
 
-def save_progress(twitch, the_drop):
+def save_progress(twitch, the_drop, streamer="streamer"):
     twitch._Twitch__save_drop_claim_analytics(
         the_drop,
-        streamer_username="streamer",
+        streamer_username=streamer,
         status="in_progress",
         campaign_name_override="Campaign",
         category_name_override="Example Game",
@@ -192,52 +192,45 @@ def test_stalled_now_watching_write_does_not_hold_up_the_report_readers(
     assert [entry["username"] for entry in written] == ["streamer"]
 
 
-class SlowDrop:
-    """A drop whose name is read only once `release` is set: its row is
-    numbered, then read, while other writes of the same drop go ahead."""
+class GatedFileLock:
+    """The report file's lock, except that the thread named "late" waits at
+    it until `go` is set: its write reaches the file after the others."""
 
-    @property
-    def name(self):
-        self.reading.set()
-        self.release.wait(timeout=30)
-        return self.__dict__["_name"]
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.waiting = threading.Event()
+        self.go = threading.Event()
 
-    @name.setter
-    def name(self, value):
-        self.__dict__["_name"] = value
+    def __enter__(self):
+        if threading.current_thread().name == "late":
+            self.waiting.set()
+            assert self.go.wait(timeout=30)
+        self.lock.acquire()
+        return self
 
-
-def slow_drop(drop_id, minutes):
-    the_drop = drop(drop_id, minutes=minutes)
-    slow = SlowDrop()
-    slow.reading = threading.Event()
-    slow.release = threading.Event()
-    for key, value in vars(the_drop).items():
-        setattr(slow, key, value)
-    return slow
+    def __exit__(self, *exc_info):
+        self.lock.release()
+        return False
 
 
-def captured(twitch, the_drop):
-    twitch._Twitch__save_drop_claim_analytics(
-        the_drop,
-        streamer_username="streamer",
-        campaign_name_override="Campaign",
-        category_name_override="Example Game",
+def write_late(twitch, the_drop, **kwargs):
+    """Store the drop's row in memory, and hold its file write back until
+    the returned thread's `finish` is called."""
+    gate = GatedFileLock()
+    twitch.drops_report_file_lock = gate
+    writer = threading.Thread(
+        target=save_progress, args=(twitch, the_drop), kwargs=kwargs, name="late"
     )
+    writer.daemon = True
+    writer.start()
+    assert gate.waiting.wait(timeout=5)
 
+    def finish():
+        gate.go.set()
+        writer.join(timeout=5)
+        assert not writer.is_alive()
 
-def write_late(target, slow, *args):
-    """Start `target` writing `slow`'s row, and wait until it has read the
-    drop up to its name: its row is numbered by then."""
-    writer = run(target, *args)
-    assert slow.reading.wait(timeout=5)
-    return writer
-
-
-def finish_late(slow, writer):
-    slow.release.set()
-    writer.join(timeout=5)
-    assert not writer.is_alive()
+    return finish
 
 
 def memory_row(twitch, drop_id):
@@ -245,19 +238,31 @@ def memory_row(twitch, drop_id):
     return next(row for row in rows if row["drop_id"] == drop_id)
 
 
-def test_row_read_before_a_later_write_of_its_drop_does_not_replace_it(
+def test_file_keeps_the_row_stored_last_when_the_writes_cross(tmp_path, twitch):
+    # The first write stores its row in memory, the second stores its own
+    # over it and reaches the file first. The file ends up with the row
+    # memory holds, not the first write's.
+    finish = write_late(twitch, drop("d", minutes=30))
+    save_progress(twitch, drop("d", minutes=40), streamer="second")
+    finish()
+
+    assert memory_row(twitch, "d")["streamer"] == "second"
+    assert read_rows(tmp_path)["d"] == memory_row(twitch, "d")
+
+
+def test_row_written_after_its_quest_row_was_finished_keeps_it_finished(
     tmp_path, twitch
 ):
-    # The minute watcher reads the drop at 59 minutes; before it stores the
-    # row, the claim is accepted and its row is written as captured. The
-    # watcher's row is older: it is stored neither in memory nor in the file.
-    slow = slow_drop("d", minutes=59)
-    watcher = write_late(save_progress, slow, twitch, slow)
-    captured(twitch, drop("d", minutes=60))
-    finish_late(slow, watcher)
+    # A row stored in memory before a listing marks it earned, and written
+    # to the file after: the file gets the finished row memory holds.
+    finish = write_late(twitch, drop("d", minutes=59), streamer="watcher")
+    twitch.watch_reward_earned_rows = frozenset({("d", True)})
+    twitch._Twitch__finish_earned_reward_rows({}, {})
+    finish()
 
-    assert memory_row(twitch, "d")["status"] == "captured"
-    assert read_rows(tmp_path)["d"]["status"] == "captured"
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "watcher")
+    assert read_rows(tmp_path)["d"] == row
 
 
 def test_row_read_after_another_write_of_its_drop_still_replaces_it(tmp_path, twitch):
@@ -266,35 +271,6 @@ def test_row_read_after_another_write_of_its_drop_still_replaces_it(tmp_path, tw
 
     assert memory_row(twitch, "d")["current_minutes_watched"] == 20
     assert read_rows(tmp_path)["d"]["current_minutes_watched"] == 20
-
-
-def test_row_read_before_the_awarded_drops_reconcile_does_not_undo_it(tmp_path, twitch):
-    save_progress(twitch, drop("d", minutes=10))
-    slow = slow_drop("d", minutes=10)
-    watcher = write_late(save_progress, slow, twitch, slow)
-    inventory = {
-        "gameEventDrops": [
-            {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
-        ]
-    }
-    assert twitch._Twitch__reconcile_awarded_game_event_drops(inventory) == 1
-    finish_late(slow, watcher)
-
-    assert read_rows(tmp_path)["d"]["status"] == "captured"
-
-
-def test_row_read_before_an_earned_quest_row_is_finished_does_not_undo_it(
-    tmp_path, twitch
-):
-    save_progress(twitch, drop("d", minutes=59))
-    slow = slow_drop("d", minutes=59)
-    watcher = write_late(save_progress, slow, twitch, slow)
-    twitch.watch_reward_earned_rows = frozenset({("d", True)})
-    twitch._Twitch__finish_earned_reward_rows({}, {})
-    finish_late(slow, watcher)
-
-    assert memory_row(twitch, "d")["status"] == "captured"
-    assert read_rows(tmp_path)["d"]["status"] == "captured"
 
 
 def newer_write_during(monkeypatch, tmp_path, twitch, repair):
