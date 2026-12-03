@@ -1390,17 +1390,18 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "$('#config-panel').on('input change', 'input, select'" in script
     assert "configEdits.mark(configEditKey(this));" in script
 
-    # Rebuilt rows get the user's own elements back (elementFields() and
-    # putBackElement() in config_edits.js), taken out before the rebuild.
+    # Rebuilt rows get the user's own elements back: rebuildRows(),
+    # elementFields() and putBackElement() in config_edits.js. The old rows
+    # are detached, not emptied, and put back if the rebuild throws.
     assert "elementFields($(container).find('[data-edit-key]').get())" in (
         _script_function(script, "configFields")
     )
-    edited_values = _script_function(script, "editedFieldValues")
-    assert "fieldDrafts(configEdits, configFields(container))" in edited_values
-    assert ".detach();" in edited_values
-    assert "restoreFieldDrafts(configEdits, configFields(container), drafts)" in (
-        _script_function(script, "restoreEditedFields")
-    )
+    rebuild = _script_function(script, "rebuildConfigRows")
+    assert "rebuildRows(configEdits, {" in rebuild
+    assert "return configFields(container);" in rebuild
+    assert "return container.children().detach();" in rebuild
+    assert "container.empty().append(old);" in rebuild
+    assert "old.remove();" in rebuild
 
     # A field is drawn only when the tracker says it wasn't edited.
     assert "configEdits.show(configEditKey(field[0])" in _script_function(
@@ -1447,11 +1448,17 @@ def test_config_tab_redraw_keeps_unsaved_edits():
         "renderSourceSettings",
         "renderNotificationSettings",
     ):
-        body = _script_function(script, name)
-        assert body.index("editedFieldValues(container)") < body.index(
-            "container.empty()"
+        assert "rebuildConfigRows(container, function (" in _script_function(
+            script, name
         ), name
-        assert "restoreEditedFields(container, edited);" in body, name
+    for name in (
+        "renderConfiguredStreamers",
+        "buildConfiguredStreamers",
+        "renderSourceSettings",
+        "renderNotificationSettings",
+        "drawNotificationCard",
+    ):
+        assert ".empty()" not in _script_function(script, name), name
 
     # Each save names the section it sends, so only its edits are cleared.
     for name in (
@@ -1477,6 +1484,17 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "timeoutMs: CONFIG_REQUEST_TIMEOUT_MS," in script
     assert "configRequests.load()" in _script_function(script, "loadWebConfig")
     assert "configRequests.save(" in _script_function(script, "addWebConfigValue")
+    # A request with no answer may still have been applied: it reloads rather
+    # than reporting a plain failure. A reply that couldn't be drawn is
+    # reported after the save's own message.
+    for name in ("updateWebConfig", "addWebConfigValue"):
+        body = _script_function(script, name)
+        assert "if (configOutcomeUnknown(xhr)) {" in body, name
+        assert "reportConfigRenderError(result);" in body, name
+    assert "loadWebConfig();" in _script_function(script, "reportConfigOutcomeUnknown")
+    assert "reportConfigRenderError(result);" in _script_function(
+        script, "loadWebConfig"
+    )
 
 
 def test_notification_forms_do_not_nest_two_column_grids():

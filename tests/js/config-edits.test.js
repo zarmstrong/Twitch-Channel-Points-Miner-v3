@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const path = require('node:path');
 const {
+  configOutcomeUnknown,
   createConfigEdits,
   createConfigRequests,
   editKeyOf,
@@ -14,6 +15,7 @@ const {
   fieldDrafts,
   mergeEditedOrder,
   putBackElement,
+  rebuildRows,
   restoreFieldDrafts,
 } = require(path.join(__dirname, '..', '..', 'assets', 'config_edits.js'));
 
@@ -184,6 +186,60 @@ test('a failed save keeps every edit and draws nothing', async () => {
   assert.deepEqual(await saving, { ok: false, error: xhr });
   assert.equal(edits.isEdited('android-login-enabled'), true);
   assert.deepEqual(rendered, []);
+});
+
+test('a reply that cannot be drawn still counts as saved and frees the queue', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const broken = new Error('row render bug');
+  let calls = 0;
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {
+      calls += 1;
+      if (calls === 1) throw broken;
+    },
+  });
+  edits.mark('console-log-level');
+  edits.mark('category-limit');
+  const saving = requests.save({ action: 'update_logging' }, ['console-log-level']);
+  const reload = requests.load();
+  await settle();
+  server.sent[0].answer({ version: 2 });
+  // config.py was written, so the save worked: its edits are saved, the
+  // others stay, and the render error comes with the result.
+  assert.deepEqual(await saving, { ok: true, config: { version: 2 }, renderError: broken });
+  assert.equal(edits.isEdited('console-log-level'), false);
+  assert.equal(edits.isEdited('category-limit'), true);
+  await settle();
+  server.sent[1].answer({ version: 2 });
+  assert.deepEqual(await reload, { ok: true, config: { version: 2 } });
+});
+
+test('a load whose reply cannot be drawn reports the error with the result', async () => {
+  const edits = createConfigEdits();
+  const broken = new Error('row render bug');
+  const requests = createConfigRequests({
+    edits,
+    send: () => Promise.resolve({ version: 3 }),
+    render: () => {
+      throw broken;
+    },
+  });
+  assert.deepEqual(await requests.load(), { ok: true, config: { version: 3 }, renderError: broken });
+});
+
+test('a request with no answer has an unknown outcome', () => {
+  // The queue's own timeout, and jQuery's status for an aborted or
+  // unreachable request.
+  assert.equal(configOutcomeUnknown({ status: 0, statusText: 'timeout' }), true);
+  assert.equal(configOutcomeUnknown({ status: 0, statusText: 'error' }), true);
+  // The server answered: the request failed.
+  assert.equal(configOutcomeUnknown({ status: 400, responseJSON: { error: 'refused' } }), false);
+  assert.equal(configOutcomeUnknown({ status: 500 }), false);
+  assert.equal(configOutcomeUnknown(null), false);
+  assert.equal(configOutcomeUnknown(undefined), false);
 });
 
 test('requests are sent one at a time and drawn in order', async () => {
@@ -513,4 +569,83 @@ test('a rebuilt field that is disabled now is not replaced', () => {
   restoreFieldDrafts(edits, elementFields(after.children), drafts);
   assert.deepEqual(after.children, [locked]);
   assert.equal(edits.isEdited('source:followers'), false);
+});
+
+// rebuildRows()'s view of a FakeParent whose children are the fields, the
+// way rebuildConfigRows() in script.js works on a jQuery container.
+function fakeRows(parent) {
+  const log = [];
+  return {
+    log,
+    fields: () => elementFields(parent.children),
+    detach() {
+      const old = parent.children;
+      parent.children = [];
+      old.forEach((child) => {
+        child.parentNode = null;
+      });
+      return old;
+    },
+    putBack(old) {
+      log.push('putBack');
+      parent.children.forEach((child) => {
+        child.parentNode = null;
+      });
+      parent.children = [];
+      old.forEach((child) => parent.append(child));
+    },
+    discard(old) {
+      log.push(['discard', old.length]);
+    },
+  };
+}
+
+test('rebuildRows() gives the rebuilt rows the user\'s typed fields', () => {
+  const edits = createConfigEdits();
+  const parent = notificationCard('');
+  const typed = parent.children[1];
+  typed.value = 'typed-secret';
+  edits.mark('notification:telegram:token');
+  const rows = fakeRows(parent);
+  let seen = null;
+
+  rebuildRows(edits, rows, (drafts) => {
+    seen = Object.keys(drafts);
+    // The user's element is still in the old rows while they are rebuilt.
+    assert.equal(drafts['notification:telegram:token'].element, typed);
+    notificationCard('Configured — leave blank to keep').children.slice().forEach((child) => parent.append(child));
+  });
+
+  assert.deepEqual(seen, ['notification:telegram:token']);
+  assert.equal(parent.children.length, 3);
+  assert.equal(parent.children[1], typed);
+  assert.equal(typed.value, 'typed-secret');
+  assert.equal(typed.parentNode, parent);
+  assert.equal(typed.getAttribute('placeholder'), 'Configured — leave blank to keep');
+  assert.deepEqual(rows.log, [['discard', 3]]);
+  assert.equal(edits.isEdited('notification:telegram:token'), true);
+});
+
+test('rebuildRows() puts the old rows back when the rebuild throws', () => {
+  const edits = createConfigEdits();
+  const parent = notificationCard('');
+  const before = parent.children.slice();
+  const typed = before[1];
+  typed.value = 'typed-secret';
+  edits.mark('notification:telegram:token');
+  const rows = fakeRows(parent);
+  const broken = new Error('row render bug');
+
+  assert.throws(() => rebuildRows(edits, rows, () => {
+    // Half drawn, then a bug.
+    parent.append(new FakeElement({ 'data-edit-key': 'notification:telegram:enabled' }));
+    throw broken;
+  }), broken);
+
+  // The rows are as they were, with what the user typed, and still edited.
+  assert.deepEqual(parent.children, before);
+  assert.equal(typed.parentNode, parent);
+  assert.equal(typed.value, 'typed-secret');
+  assert.deepEqual(rows.log, ['putBack']);
+  assert.equal(edits.isEdited('notification:telegram:token'), true);
 });

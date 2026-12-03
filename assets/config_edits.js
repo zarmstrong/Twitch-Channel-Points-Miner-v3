@@ -164,13 +164,22 @@ function createConfigRequests(options) {
         return run;
     }
 
-    // Redraws the tab from config.py, keeping the user's edits. Resolves with
-    // { ok: true, config } or { ok: false, error }.
-    function load() {
-        return enqueue(null).then(function (config) {
+    // Draws a reply. The request worked even if drawing it fails, so the
+    // error is passed on with the result instead of failing it.
+    function drawn(config) {
+        try {
             options.render(config);
-            return { ok: true, config: config };
-        }, function (error) {
+        } catch (error) {
+            return { ok: true, config: config, renderError: error };
+        }
+        return { ok: true, config: config };
+    }
+
+    // Redraws the tab from config.py, keeping the user's edits. Resolves with
+    // { ok: true, config }, plus renderError when the tab couldn't be drawn,
+    // or { ok: false, error }.
+    function load() {
+        return enqueue(null).then(drawn, function (error) {
             return { ok: false, error: error };
         });
     }
@@ -183,14 +192,39 @@ function createConfigRequests(options) {
         var point = edits.savePoint(keys);
         return enqueue(payload).then(function (config) {
             edits.saved(point);
-            options.render(config);
-            return { ok: true, config: config };
+            return drawn(config);
         }, function (error) {
             return { ok: false, error: error };
         });
     }
 
     return { load: load, save: save };
+}
+
+// True when a /config request got no answer: it timed out or the connection
+// failed (status 0). The server may still have applied it.
+function configOutcomeUnknown(error) {
+    return Boolean(error) && error.status === 0;
+}
+
+// Rebuilds a container's rows with build(drafts), giving the user's changed
+// fields back to the rebuilt rows. rows works on the container:
+// rows.fields() lists its fields (elementFields()), rows.detach() takes its
+// rows out and returns them, rows.putBack(old) puts old back in their place
+// (dropping anything build() drew), and rows.discard(old) throws them away.
+// If build() throws, the old rows, with the user's fields in them, are put
+// back and the error is thrown on.
+function rebuildRows(edits, rows, build) {
+    var drafts = fieldDrafts(edits, rows.fields());
+    var old = rows.detach();
+    try {
+        build(drafts);
+    } catch (error) {
+        rows.putBack(old);
+        throw error;
+    }
+    restoreFieldDrafts(edits, rows.fields(), drafts);
+    rows.discard(old);
 }
 
 // The order to draw rows in: shown (the order on the tab, which the user
@@ -222,11 +256,13 @@ if (typeof module === 'object' && module.exports) {
     module.exports = {
         createConfigEdits: createConfigEdits,
         createConfigRequests: createConfigRequests,
+        configOutcomeUnknown: configOutcomeUnknown,
         editKeyOf: editKeyOf,
         elementFields: elementFields,
         fieldDrafts: fieldDrafts,
         mergeEditedOrder: mergeEditedOrder,
         putBackElement: putBackElement,
+        rebuildRows: rebuildRows,
         restoreFieldDrafts: restoreFieldDrafts
     };
 }

@@ -1383,21 +1383,28 @@ function configFields(container) {
     return elementFields($(container).find('[data-edit-key]').get());
 }
 
-// The user's own elements for the changed fields inside container, by key,
-// taken out of it before it is rebuilt (so emptying it doesn't drop their
-// data), to put back with restoreEditedFields().
-function editedFieldValues(container) {
-    var drafts = fieldDrafts(configEdits, configFields(container));
-    Object.keys(drafts).forEach(function (key) {
-        $(drafts[key].element).detach();
-    });
-    return drafts;
-}
-
-// Puts editedFieldValues()'s elements back into the rebuilt container. A
-// field that can't be changed any more shows what config.py holds instead.
-function restoreEditedFields(container, drafts) {
-    restoreFieldDrafts(configEdits, configFields(container), drafts);
+// Empties container and draws its rows again with build(edited), where
+// edited holds the user's own elements for the fields they changed, by key
+// (rebuildRows() in config_edits.js). Those elements go back into the rebuilt
+// rows, keeping what the user entered; a field that can't be changed any more
+// shows what config.py holds instead. The old rows are detached rather than
+// emptied, so the user's elements keep their data, and if build() throws they
+// are put back as they were.
+function rebuildConfigRows(container, build) {
+    rebuildRows(configEdits, {
+        fields: function () {
+            return configFields(container);
+        },
+        detach: function () {
+            return container.children().detach();
+        },
+        putBack: function (old) {
+            container.empty().append(old);
+        },
+        discard: function (old) {
+            old.remove();
+        }
+    }, build);
 }
 
 // Runs rebuild(), which redraws container, and then gives the focus back to
@@ -1414,8 +1421,17 @@ function keepConfigFocus(container, rebuild) {
             selection = null;
         }
     }
-    rebuild();
-    if (!inside || document.activeElement === focused) return;
+    // Also when rebuild() throws: the old rows are back then.
+    try {
+        rebuild();
+    } finally {
+        if (inside && document.activeElement !== focused) {
+            refocusConfigField(container, focused, key, selection);
+        }
+    }
+}
+
+function refocusConfigField(container, focused, key, selection) {
     var target = document.body.contains(focused)
         ? focused
         : (key ? container.find('[data-edit-key]').filter(function () {
@@ -1516,7 +1532,33 @@ function makeSortable(containerEl, onEnd) {
 
 function renderConfiguredStreamers(streamers) {
     var container = $('#configured-streamers');
-    var edited = editedFieldValues(container);
+    var open = openConfigRows(container, 'data-username');
+    rebuildConfigRows(container, function (edited) {
+        buildConfiguredStreamers(container, streamers, edited);
+    });
+    reopenConfigRows(container, 'data-username', open);
+    $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
+    $('.remove-streamer').off('click').on('click', function () {
+        var username = $(this).closest('.config-streamer').attr('data-username');
+        showConfirmDialog({
+            title: 'Remove streamer?',
+            message: `Remove ${username} from the miner configuration?`,
+            confirmLabel: 'Remove',
+            onConfirm: function () {
+                updateWebConfig({ action: 'remove', kind: 'streamers', value: username }, `${username} was removed.`);
+            }
+        });
+    });
+    // Prevent a plain click (no drag) on the handle from toggling the
+    // enclosing <details> row open/closed via its <summary> ancestor.
+    $('#configured-streamers .drag-handle').off('click').on('click', function (event) {
+        event.preventDefault();
+    });
+}
+
+// Draws the streamers' rows into the emptied container. edited holds the
+// user's changed fields (rebuildConfigRows()).
+function buildConfiguredStreamers(container, streamers, edited) {
     // An edited Streak only box keeps the custom window it was edited
     // against, so the checked box still saves that window.
     var editedWindows = {};
@@ -1526,8 +1568,6 @@ function renderConfiguredStreamers(streamers) {
             editedWindows[key] = element.data('configured-value');
         }
     });
-    var open = openConfigRows(container, 'data-username');
-    container.empty();
     if (!configuredStreamersSortable) {
         configuredStreamersSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-streamers .config-streamer').map(function () {
@@ -1600,25 +1640,6 @@ function renderConfiguredStreamers(streamers) {
         item.append(controls);
         container.append(item);
     });
-    restoreEditedFields(container, edited);
-    reopenConfigRows(container, 'data-username', open);
-    $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
-    $('.remove-streamer').off('click').on('click', function () {
-        var username = $(this).closest('.config-streamer').attr('data-username');
-        showConfirmDialog({
-            title: 'Remove streamer?',
-            message: `Remove ${username} from the miner configuration?`,
-            confirmLabel: 'Remove',
-            onConfirm: function () {
-                updateWebConfig({ action: 'remove', kind: 'streamers', value: username }, `${username} was removed.`);
-            }
-        });
-    });
-    // Prevent a plain click (no drag) on the handle from toggling the
-    // enclosing <details> row open/closed via its <summary> ancestor.
-    $('#configured-streamers .drag-handle').off('click').on('click', function (event) {
-        event.preventDefault();
-    });
 }
 
 function renderConfiguredCategories(categories) {
@@ -1668,11 +1689,9 @@ var SOURCE_LABELS = {
 function renderSourceSettings(config, sourceOrder) {
     var editable = config.sources_editable !== false;
     var container = $('#source-settings-list').attr('data-edit-key', 'source-order');
-    var edited = editedFieldValues(container);
     var shownOrder = container.children('.config-source').map(function () {
         return $(this).attr('data-source-row');
     }).get();
-    container.empty();
     $('#source-settings-note').prop('hidden', editable);
     // A save would write the switches' values over settings they can't show.
     $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
@@ -1689,19 +1708,20 @@ function renderSourceSettings(config, sourceOrder) {
     } else if (configEdits.isEdited('source-order')) {
         order = mergeEditedOrder(shownOrder, order);
     }
-    order.forEach(function (source) {
-        var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
-        row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
-        var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
-        var state = sourceSwitchState(source, config);
-        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source, 'data-edit-key': `source:${source}` })
-            .prop('checked', state.checked).prop('disabled', state.disabled);
-        if (state.title) label.attr('title', state.title);
-        label.prepend(input);
-        row.append(label);
-        container.append(row);
+    rebuildConfigRows(container, function () {
+        order.forEach(function (source) {
+            var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
+            row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
+            var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
+            var state = sourceSwitchState(source, config);
+            var input = $('<input>').attr({ type: 'checkbox', 'data-source': source, 'data-edit-key': `source:${source}` })
+                .prop('checked', state.checked).prop('disabled', state.disabled);
+            if (state.title) label.attr('title', state.title);
+            label.prepend(input);
+            row.append(label);
+            container.append(row);
+        });
     });
-    restoreEditedFields(container, edited);
 }
 
 // Renders save/error feedback as a stack of temporary toasts (top-right,
@@ -1742,10 +1762,27 @@ function showConfigMessage(message, isError) {
     }
 }
 
+// A /config request worked, but its reply couldn't be drawn (a bug in a row's
+// drawing, say): the rows that failed keep what they showed before.
+function reportConfigRenderError(result) {
+    if (!result.renderError) return;
+    console.error('The Config tab could not be redrawn:', result.renderError);
+    showConfigMessage('The Config tab could not be fully redrawn. Reload the page to see the current settings.', true);
+}
+
+// A /config request that got no answer (configOutcomeUnknown()): the server
+// may still have applied it, so the tab is reloaded from config.py instead of
+// inviting a retry that would apply it twice.
+function reportConfigOutcomeUnknown() {
+    showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration.', true);
+    loadWebConfig();
+}
+
 function loadWebConfig() {
     return configRequests.load().then(function (result) {
         if (result.ok) {
             configLoaded = true;
+            reportConfigRenderError(result);
             return;
         }
         var xhr = result.error;
@@ -1762,6 +1799,10 @@ function addWebConfigValue(kind, input) {
         button.prop('disabled', false);
         if (!result.ok) {
             var xhr = result.error;
+            if (configOutcomeUnknown(xhr)) {
+                reportConfigOutcomeUnknown();
+                return;
+            }
             showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
                 ? xhr.responseJSON.error : 'Unable to update configuration.', true);
             return;
@@ -1769,6 +1810,7 @@ function addWebConfigValue(kind, input) {
         window.dispatchEvent(new CustomEvent('web-config-updated'));
         input.val('');
         showConfigMessage(`${value} was added. The miner will reload it shortly.`, false);
+        reportConfigRenderError(result);
     });
 }
 
@@ -1785,9 +1827,14 @@ function updateWebConfig(payload, successMessage, button, section) {
         if (result.ok) {
             window.dispatchEvent(new CustomEvent('web-config-updated'));
             showConfigMessage(successMessage, false);
+            reportConfigRenderError(result);
             return;
         }
         var xhr = result.error;
+        if (configOutcomeUnknown(xhr)) {
+            reportConfigOutcomeUnknown();
+            return;
+        }
         showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
             ? xhr.responseJSON.error : 'Unable to update configuration.', true);
         // The write didn't take effect server-side (e.g. a failed drag
@@ -2130,41 +2177,12 @@ function saveHistorySettings(event) {
 
 function renderNotificationSettings(config) {
     var container = $('#notification-settings');
-    var edited = editedFieldValues(container);
     var open = openConfigRows(container, 'data-provider');
-    container.empty();
-    Object.keys(config.notification_schemas || {}).forEach(function (provider) {
-        var schema = config.notification_schemas[provider];
-        var state = config.notifications[provider];
-        var card = $('<details>').addClass('notification-config config-item').attr('data-provider', provider);
-        var summary = $('<summary>').append($('<strong>').text(provider.charAt(0).toUpperCase() + provider.slice(1)));
-        summary.append($('<span>').addClass('tag').text(state.enabled ? 'Enabled' : 'Disabled'));
-        card.append(summary);
-        var fields = $('<div>').addClass('config-settings-grid notification-fields');
-        var enabled = $('<input>').attr({ type: 'checkbox', 'data-notification-enabled': true }).prop('checked', state.enabled);
-        fields.append($('<label>').addClass('checkbox config-checkbox').append(enabled).append(' Enabled'));
-        schema.fields.forEach(function (name) {
-            fields.append(buildNotificationField(name, state.fields[name], false, false, config.notification_event_options));
+    rebuildConfigRows(container, function () {
+        Object.keys(config.notification_schemas || {}).forEach(function (provider) {
+            drawNotificationCard(container, provider, config);
         });
-        schema.secrets.forEach(function (name) {
-            fields.append(buildNotificationField(name, '', true, state.secrets[name] === true, config.notification_event_options));
-        });
-        var actions = $('<div>').addClass('config-item-actions notification-actions');
-        actions.append($('<button>').addClass('button is-small is-link save-notification').attr('type', 'button').text('Save notification'));
-        actions.append($('<button>')
-            .addClass('button is-small test-notification')
-            .attr('type', 'button')
-            .prop('disabled', state.test_available !== true)
-            .text('Send test'));
-        fields.append(actions);
-        card.append(fields);
-        enabled.attr('data-edit-key', `notification:${provider}:enabled`);
-        fields.find('[data-field]').each(function () {
-            $(this).attr('data-edit-key', `notification:${provider}:${$(this).attr('data-field')}`);
-        });
-        container.append(card);
     });
-    restoreEditedFields(container, edited);
     reopenConfigRows(container, 'data-provider', open);
     $('.save-notification').off('click').on('click', saveNotificationSettings);
     $('.test-notification').off('click').on('click', sendTestNotification);
@@ -2175,6 +2193,39 @@ function renderNotificationSettings(config) {
         capsule.toggleClass('is-link', selected);
         configEdits.mark(configEditKey(capsule.closest('.event-capsules')[0]));
     });
+}
+
+// Draws provider's card from config, the settings as config.py holds them.
+function drawNotificationCard(container, provider, config) {
+    var schema = config.notification_schemas[provider];
+    var state = config.notifications[provider];
+    var card = $('<details>').addClass('notification-config config-item').attr('data-provider', provider);
+    var summary = $('<summary>').append($('<strong>').text(provider.charAt(0).toUpperCase() + provider.slice(1)));
+    summary.append($('<span>').addClass('tag').text(state.enabled ? 'Enabled' : 'Disabled'));
+    card.append(summary);
+    var fields = $('<div>').addClass('config-settings-grid notification-fields');
+    var enabled = $('<input>').attr({ type: 'checkbox', 'data-notification-enabled': true }).prop('checked', state.enabled);
+    fields.append($('<label>').addClass('checkbox config-checkbox').append(enabled).append(' Enabled'));
+    schema.fields.forEach(function (name) {
+        fields.append(buildNotificationField(name, state.fields[name], false, false, config.notification_event_options));
+    });
+    schema.secrets.forEach(function (name) {
+        fields.append(buildNotificationField(name, '', true, state.secrets[name] === true, config.notification_event_options));
+    });
+    var actions = $('<div>').addClass('config-item-actions notification-actions');
+    actions.append($('<button>').addClass('button is-small is-link save-notification').attr('type', 'button').text('Save notification'));
+    actions.append($('<button>')
+        .addClass('button is-small test-notification')
+        .attr('type', 'button')
+        .prop('disabled', state.test_available !== true)
+        .text('Send test'));
+    fields.append(actions);
+    card.append(fields);
+    enabled.attr('data-edit-key', `notification:${provider}:enabled`);
+    fields.find('[data-field]').each(function () {
+        $(this).attr('data-edit-key', `notification:${provider}:${$(this).attr('data-field')}`);
+    });
+    container.append(card);
 }
 
 function buildNotificationField(name, value, secret, configured, eventOptions) {
