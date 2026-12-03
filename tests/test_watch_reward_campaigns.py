@@ -886,13 +886,20 @@ def evaluate(
     """Run the account-wide evaluation. Every category's directory lists
     `channels`; each directory request is appended to directory_calls. The
     hand-written listing query returns nothing unless the test patched it."""
-    monkeypatch.setattr(
-        Twitch,
-        "_Twitch__get_drops_dashboard",
-        lambda self, status="OPEN": (
-            dashboard(self) if callable(dashboard) else copy.deepcopy(dashboard)
-        ),
-    )
+
+    def get_drops_dashboard(self, status=None):
+        campaigns = dashboard(self) if callable(dashboard) else copy.deepcopy(dashboard)
+        if status is not None and status.upper() == "OPEN":
+            # As the real one filters the campaigns it read.
+            campaigns = [
+                campaign
+                for campaign in campaigns
+                if isinstance(campaign, dict)
+                and self._Twitch__is_open_drop_campaign(campaign) is True
+            ]
+        return campaigns
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_dashboard", get_drops_dashboard)
     if not raw_query_patched:
         monkeypatch.setattr(
             Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
@@ -1506,6 +1513,246 @@ def test_completed_record_of_an_ended_quest_is_reported_completed(monkeypatch):
     _, entries = evaluation_entries(monkeypatch, twitch, [], inventory)
 
     assert [entry["skip_reason"] for entry in entries] == ["completed_campaign"]
+
+
+# Twitch names a quest it has closed ahead of its end date with an end date
+# that has passed (the status of a quest it lists is always UNKNOWN), or with
+# a closed status.
+CLOSED_LISTINGS = [listing(endsAt="2020-02-01T00:00:00Z"), listing(status="EXPIRED")]
+CLOSED_IDS = ["ended early", "expired"]
+
+
+def listing_sources(monkeypatch, dashboard, raw_query):
+    """Have the listing query return what raw_query holds when it is asked
+    (a list the test can change between passes), and return the dashboard
+    argument for evaluate()."""
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_reward_campaigns_raw_query",
+        lambda self: (copy.deepcopy(raw_query), []),
+    )
+    return lambda self: copy.deepcopy(dashboard)
+
+
+def all_evaluation_entries(monkeypatch, twitch, dashboard, inventory=None, **kwargs):
+    """Run evaluate() and return every campaign evaluation log logged while
+    it ran (another evaluation run from inside it logs its own first)."""
+    logged = []
+    real = Twitch._Twitch__log_drop_check_json
+
+    def capture(self, label, payload, *args, **log_kwargs):
+        if label == "Twitch campaign evaluation for configured categories":
+            logged.append(copy.deepcopy(payload))
+        return real(self, label, payload, *args, **log_kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__log_drop_check_json", capture)
+    return evaluate(monkeypatch, twitch, dashboard, inventory, **kwargs), logged
+
+
+def skip_reasons(entries):
+    return [entry.get("skip_reason") for entry in entries]
+
+
+@pytest.mark.parametrize("closed", CLOSED_LISTINGS, ids=CLOSED_IDS)
+@pytest.mark.parametrize("source", ["dashboard", "listing query"])
+def test_completed_record_does_not_stand_in_for_a_quest_named_closed(
+    monkeypatch, closed, source
+):
+    # The lookup found every group on a lane. Twitch then closes the quest:
+    # a listing names it as closed, and the inventory has its completed
+    # record, filed under "Special Events".
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    raw_query = [closed] if source == "listing query" else []
+    dashboard = listing_sources(
+        monkeypatch, [closed] if source == "dashboard" else [], raw_query
+    )
+
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch,
+        twitch,
+        dashboard,
+        COMPLETED_QUEST_WITH_GAME,
+        raw_query_patched=True,
+    )
+
+    assert skip_reasons(entries) == ["completed_campaign"]
+    # Still no Drop campaign of the category its record is filed under.
+    assert "special-events" not in twitch_games
+
+    # Later listings leave it out: it is still closed.
+    raw_query.clear()
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME, raw_query_patched=True
+    )
+    assert skip_reasons(entries) == ["completed_campaign"]
+    assert "special-events" not in twitch_games
+    assert len(lookups) == 1
+
+
+def test_resolved_details_do_not_stand_in_for_a_quest_named_closed(monkeypatch):
+    # As above, with an inventory that gives only the quest's ID: its
+    # details are looked up, filed under "Special Events".
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    resolved = []
+
+    def details(self, campaigns, may_be_stale=False, **_):
+        resolved.extend(campaign["id"] for campaign in campaigns)
+        return [
+            {
+                "id": campaign["id"],
+                "name": "Launch Celebration",
+                "status": "ACTIVE",
+                "startAt": START_AT,
+                "endAt": END_AT,
+                "game": {"id": "509663", "displayName": "Special Events"},
+                "timeBasedDrops": [],
+            }
+            for campaign in campaigns
+        ]
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_campaigns_details", details)
+
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, [CLOSED_LISTINGS[0]], COMPLETED_QUEST
+    )
+
+    assert resolved == ["quest-1"]
+    assert skip_reasons(entries) == ["completed_campaign"]
+    assert "special-events" not in twitch_games
+
+    # Resolved once, as a completed Drop campaign's details are, and still
+    # counted nowhere.
+    (_, twitch_games), _ = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST)
+    assert resolved == ["quest-1"]
+    assert "special-events" not in twitch_games
+
+
+def test_quest_the_listing_query_names_closed_after_the_dashboard_is_not_looked_up(
+    monkeypatch,
+):
+    # Never looked up: the dashboard names it as open, the listing query,
+    # requested after it, as closed.
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    dashboard = listing_sources(monkeypatch, [listing()], [CLOSED_LISTINGS[0]])
+
+    (_, twitch_games), entries = evaluation_entries(
+        monkeypatch,
+        twitch,
+        dashboard,
+        COMPLETED_QUEST_WITH_GAME,
+        raw_query_patched=True,
+    )
+
+    assert skip_reasons(entries) == ["completed_campaign"]
+    assert lookups == []
+    assert "special-events" not in twitch_games
+
+
+@pytest.mark.parametrize(
+    "inventory",
+    [{}, COMPLETED_QUEST, COMPLETED_QUEST_WITH_GAME],
+    ids=["no record", "bare ID", "record with a game"],
+)
+@pytest.mark.parametrize("closed", CLOSED_LISTINGS, ids=CLOSED_IDS)
+@pytest.mark.parametrize("source", ["dashboard", "listing query"])
+def test_stored_quest_named_closed_is_reported_completed(
+    monkeypatch, source, closed, inventory
+):
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    (deadlines, _), _ = evaluation_entries(monkeypatch, twitch, [listing()])
+    assert set(deadlines) == {"example-game"}
+    raw_query = [closed] if source == "listing query" else []
+    dashboard = listing_sources(
+        monkeypatch, [closed] if source == "dashboard" else [], raw_query
+    )
+
+    (deadlines, twitch_games), entries = evaluation_entries(
+        monkeypatch, twitch, dashboard, inventory, raw_query_patched=True
+    )
+
+    assert deadlines == {}
+    assert skip_reasons(entries) == ["completed_campaign"]
+    assert "special-events" not in twitch_games
+
+    # Nor watched for when later listings leave it out.
+    raw_query.clear()
+    (deadlines, _), entries = evaluation_entries(
+        monkeypatch, twitch, [], inventory, raw_query_patched=True
+    )
+    assert deadlines == {}
+    assert skip_reasons(entries) == ["completed_campaign"]
+
+
+def test_stored_quest_named_closed_is_left_out_of_a_channel_listing(monkeypatch):
+    twitch = drops_listing_twitch(failing_progress_query)
+    evaluate(monkeypatch, twitch, [CLOSED_LISTINGS[0]])
+
+    campaigns, _, _ = twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert [campaign["id"] for campaign in campaigns] == ["drop-campaign"]
+
+
+@pytest.mark.parametrize("closed_first", [False, True])
+def test_quest_takes_the_word_of_the_listing_requested_last(monkeypatch, closed_first):
+    # While this evaluation's dashboard request is on its way, another
+    # evaluation's, requested after it, names the stored quest the other
+    # way. This evaluation's listing query leaves it out.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    older, newer = (
+        (CLOSED_LISTINGS[0], listing())
+        if closed_first
+        else (listing(), CLOSED_LISTINGS[0])
+    )
+
+    def dashboard(self):
+        evaluate(monkeypatch, twitch, [newer])
+        monkeypatch.setattr(
+            Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+        )
+        return [copy.deepcopy(older)]
+
+    (deadlines, _), logged = all_evaluation_entries(monkeypatch, twitch, dashboard)
+
+    mined = {"example-game"} if closed_first else set()
+    assert set(deadlines) == mined
+    assert skip_reasons(logged[-1]) == [None if closed_first else "completed_campaign"]
+    # And so it stays while later listings leave it out.
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [])
+    assert set(deadlines) == mined
+    assert skip_reasons(entries) == [None if closed_first else "completed_campaign"]
+
+
+def test_closure_noted_after_a_pass_checked_the_quest_is_left_to_the_next(
+    monkeypatch,
+):
+    # Another evaluation names the stored quest as closed while this one
+    # brings its record up to date, after it checked what the listings said.
+    twitch, _, _ = evaluation_twitch(watch_group(progress(minutes=5)))
+    evaluation_entries(monkeypatch, twitch, [listing()])
+    real = Twitch._Twitch__recheck_watch_reward_categories
+    closed = []
+
+    def recheck(self, stored):
+        if not closed:
+            closed.append(True)
+            evaluate(monkeypatch, twitch, [CLOSED_LISTINGS[0]])
+        return real(self, stored)
+
+    monkeypatch.setattr(Twitch, "_Twitch__recheck_watch_reward_categories", recheck)
+
+    (deadlines, _), logged = all_evaluation_entries(monkeypatch, twitch, [listing()])
+
+    assert closed
+    # This pass acts on what it checked.
+    assert set(deadlines) == {"example-game"}
+    assert skip_reasons(logged[-1]) == [None]
+    # The next one on the closure.
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [])
+    assert deadlines == {}
+    assert skip_reasons(entries) == ["completed_campaign"]
 
 
 def test_stand_in_for_an_unlisted_quest_does_not_exclude_it_from_channels(
