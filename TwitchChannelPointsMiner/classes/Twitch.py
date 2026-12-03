@@ -9438,20 +9438,29 @@ class Twitch(object):
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
         prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
-        if not channel_query_answered and any(
-            self.__quest_named_closed(campaign_id) for campaign_id in prior_ids
+        game_name = streamer.stream.game_name() if not channel_query_answered else None
+        game_slug = self.__slugify(game_name) if game_name else ""
+        if game_slug and any(
+            self.__quest_named_closed(campaign_id)
+            and self.__quest_counts_in(campaign_id, game_slug)
+            for campaign_id in prior_ids
         ):
             # Nor does it undo what is known of a channel whose IDs held a
-            # quest a listing has named as closed since: its IDs are kept,
-            # so the watch check still sees whether the channel has anything
-            # else (see __category_drops_condition). Left to the fallback,
-            # an empty list would leave the channel's last count, which
-            # included the quest, in charge, and a list of only the quest
-            # would drop the channel's other campaigns.
+            # quest of its current category that a listing has named as
+            # closed since: its IDs are kept, so the watch check still sees
+            # whether the channel has anything else (see
+            # __category_drops_condition). Left to the fallback, an empty
+            # list would leave the channel's last count, which included the
+            # quest, in charge, and a list of only the quest would drop the
+            # channel's other campaigns. IDs of a game the channel has left
+            # are not kept: the quest's category says it is the same game,
+            # and a campaign known to be another game's goes.
+            game_slugs = getattr(self, "campaign_game_slugs", None) or {}
             campaign_ids = list(campaign_ids) + [
                 campaign_id
                 for campaign_id in prior_ids
                 if campaign_id not in campaign_ids
+                and game_slugs.get(campaign_id) in (None, game_slug)
             ]
         return campaign_ids
 
@@ -15475,8 +15484,12 @@ class Twitch(object):
                             ):
                                 # The channel's last count, which may
                                 # include the quest, stands until its next
-                                # check, which is asked for now (see
-                                # __category_drops_condition).
+                                # check, which is asked for now.
+                                request_refresh = getattr(
+                                    streamer.stream, "request_refresh", None
+                                )
+                                if callable(request_refresh):
+                                    request_refresh()
                                 logger.info(
                                     f"Twitch closed {self.__describe_campaigns(closed_campaigns)} on category channel {streamer.username} for {game_label}; checking the channel again for its other Drops campaigns",
                                     extra={
