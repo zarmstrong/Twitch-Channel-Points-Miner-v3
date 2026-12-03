@@ -10,6 +10,7 @@ const {
   configOutcomeUnknown,
   createConfigEdits,
   createConfigRequests,
+  createPendingOrders,
   editKeyOf,
   elementFields,
   fieldDrafts,
@@ -595,6 +596,32 @@ test('two rebuilt fields with one key get the draft once', () => {
   assert.deepEqual(rowOne.children, [typed]);
   assert.deepEqual(rowTwo.children, [second]);
   assert.equal(typed.value, '500');
+});
+
+test('a pending order is drawn until its own request finishes', () => {
+  const orders = createPendingOrders();
+  const configured = ['alice', 'bob', 'carol'];
+  assert.deepEqual(orders.arrange('streamers', configured, (name) => name), configured);
+  const first = orders.start('streamers', ['bob', 'carol', 'alice']);
+  // Another reply, from config.py's old order, and one that added dave.
+  assert.deepEqual(orders.arrange('streamers', configured, (name) => name), ['bob', 'carol', 'alice']);
+  assert.deepEqual(orders.arrange('streamers', ['alice', 'dave', 'bob', 'carol'], (name) => name), ['bob', 'carol', 'alice', 'dave']);
+  // Other lists aren't affected.
+  assert.deepEqual(orders.arrange('categories', ['x', 'y'], (name) => name), ['x', 'y']);
+  // Dragged again before the first request finished: the first one's finish
+  // leaves the second order.
+  const second = orders.start('streamers', ['carol', 'bob', 'alice']);
+  orders.finish('streamers', first);
+  assert.deepEqual(orders.arrange('streamers', configured, (name) => name), ['carol', 'bob', 'alice']);
+  orders.finish('streamers', second);
+  assert.deepEqual(orders.arrange('streamers', configured, (name) => name), configured);
+});
+
+test('a pending order leaves a list with a repeated name in config.py\'s order', () => {
+  const orders = createPendingOrders();
+  orders.start('streamers', ['bob', 'alice']);
+  const items = [{ name: 'alice' }, { name: 'bob' }, { name: 'alice' }];
+  assert.equal(orders.arrange('streamers', items, (item) => item.name), items);
 });
 
 // rebuildRows()'s view of a FakeParent whose children are the fields, the

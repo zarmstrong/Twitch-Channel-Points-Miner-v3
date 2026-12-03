@@ -19,6 +19,7 @@ const vm = require('node:vm');
 const assets = path.join(__dirname, '..', '..', 'assets');
 const configEditsSource = fs.readFileSync(path.join(assets, 'config_edits.js'), 'utf8');
 const historySettingsSource = fs.readFileSync(path.join(assets, 'history_settings.js'), 'utf8');
+const sourceSettingsSource = fs.readFileSync(path.join(assets, 'source_settings.js'), 'utf8');
 const script = fs.readFileSync(path.join(assets, 'script.js'), 'utf8');
 
 // The source of script.js's top-level function name, up to the next one.
@@ -371,7 +372,11 @@ function configPage() {
         input('category-refresh', { type: 'number' }),
         checkbox('category-drops-enabled'),
       ]),
-      form('source-settings-form', [element('div', { id: 'source-settings-list' }), checkbox('category-drops-override-streamers')]),
+      form('source-settings-form', [
+        element('p', { id: 'source-settings-note' }),
+        element('div', { id: 'source-settings-list' }),
+        checkbox('category-drops-override-streamers'),
+      ]),
       form('logging-settings-form', [
         select('console-log-level'),
         select('file-log-level'),
@@ -400,7 +405,10 @@ function configReply(changes = {}) {
     streamers: [{ username: 'alice', settings: { points_limit: 100, chat: 'ONLINE' } }],
     categories: [],
     category: { limit: 10, sort: 'VIEWERS_DESC', refresh_interval_hours: 6, drops_enabled: false },
-    source_order: [],
+    sources: { streamers: true, followers: true, categories: false, badges: false, wildcard_categories: false },
+    source_order: ['streamers', 'followers', 'categories', 'badges', 'wildcard_categories'],
+    always_on_sources: [],
+    locked_sources: [],
     sources_editable: true,
     category_drops_override_streamers: false,
     logging: { console_level: 'INFO', file_level: 'DEBUG', daily_report: false, daily_report_time: '09:00' },
@@ -431,7 +439,10 @@ const TAB_FUNCTIONS = [
   'openConfigRows',
   'reopenConfigRows',
   'renderWebConfig',
+  'makeSortable',
   'renderConfiguredStreamers',
+  'renderConfiguredCategories',
+  'renderSourceSettings',
   'buildConfiguredStreamers',
   'renderHistorySettings',
   'renderNotificationSettings',
@@ -446,6 +457,7 @@ const TAB_FUNCTIONS = [
   'saveLoggingSettings',
   'saveStreamerSettings',
   'saveNotificationSettings',
+  'saveSourceSettings',
 ];
 
 // The Config tab code from script.js on a fake page, with a fake server:
@@ -456,6 +468,8 @@ function configTab() {
   const timers = [];
   const messages = [];
   const errors = [];
+  // The lists' drag callbacks, by container id.
+  const sortables = {};
   const context = vm.createContext({
     $: Object.assign(fakeJQuery(root), {
       ajax(options) {
@@ -480,10 +494,13 @@ function configTab() {
     console: { error: (...items) => errors.push(items) },
     showConfigMessage: (message, isError) => messages.push({ message, isError }),
     toggleUpdateInterval: () => {},
-    renderConfiguredCategories: () => {},
-    renderSourceSettings: () => {},
-    makeSortable: () => ({}),
-    configuredStreamersSortable: {},
+    // What makeSortable() passes its onEnd to.
+    Sortable: {
+      create(container, options) {
+        sortables[container.id] = options.onEnd;
+        return {};
+      },
+    },
     sendTestNotification: () => {},
     showConfirmDialog: () => {},
     loadedHistorySettings: null,
@@ -491,9 +508,15 @@ function configTab() {
   // The page loads these before script.js, so their globals are the page's.
   vm.runInContext(configEditsSource, context);
   vm.runInContext(historySettingsSource, context);
+  vm.runInContext(sourceSettingsSource, context);
   vm.runInContext([
     scriptStatement('var configLoaded = false;', '\n'),
     scriptStatement('var configEdits = createConfigEdits();', '\n'),
+    scriptStatement('var pendingOrders = createPendingOrders();', '\n'),
+    scriptStatement('var configuredStreamersSortable = null;', '\n'),
+    scriptStatement('var configuredCategoriesSortable = null;', '\n'),
+    scriptStatement('var sourceSettingsSortable = null;', '\n'),
+    scriptStatement('var SOURCE_LABELS = {', '\n};\n'),
     scriptStatement('var CONFIG_REQUEST_TIMEOUT_MS', '\n'),
     scriptStatement('var configRequests = createConfigRequests({', '\n});\n'),
     ...TAB_FUNCTIONS.map(scriptFunction),
@@ -537,6 +560,19 @@ function configTab() {
     },
     submit(formId, saver) {
       context[saver].call(tab.field(`#${formId}`), { preventDefault() {} });
+    },
+    // The user drags the rows of #listId into the order of names, read with
+    // nameOf(row); SortableJS moves the rows, then calls onEnd.
+    drag(listId, names, nameOf) {
+      const list = tab.field(`#${listId}`);
+      const rows = list.children.slice();
+      const moved = names.map((name) => rows.find((row) => nameOf(row) === name));
+      assert.ok(moved.every(Boolean));
+      list.children = moved.concat(rows.filter((row) => !moved.includes(row)));
+      sortables[listId]({ oldIndex: 0, newIndex: 1 });
+    },
+    rowNames(listId, nameOf) {
+      return tab.field(`#${listId}`).children.map(nameOf);
     },
   };
   return tab;
@@ -720,21 +756,101 @@ test('a username listed twice gets rows with keys of their own', async () => {
   assert.ok(keys.includes('streamer:alice#2:chat'));
 });
 
-test('an edited Streak only box keeps the window it was edited against', async () => {
+test('an edited Streak only box saves the window its label shows', async () => {
   const tab = configTab();
   tab.context.loadWebConfig();
   await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: 15 } }] }));
   const box = '.config-streamer[data-username="alice"] [data-setting="streak_only"]';
-  assert.equal(tab.field(box).dataMap['configured-value'], 15);
+  assert.equal(tab.field(box).getAttribute('data-configured-value'), '15');
   tab.change(box, false);
   tab.change(box, true);
+  const kept = tab.field(box);
 
-  // Redrawn from a config.py that now says streak_only=true.
+  // Redrawn from a config.py whose window is 30 now.
   tab.context.loadWebConfig();
-  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: true } }] }));
-  assert.equal(tab.field(box).dataMap['configured-value'], 15);
-  // Saving the row sends the window.
+  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: 30 } }] }));
+  assert.equal(tab.field(box), kept);
+  assert.equal(kept.props.checked, true);
+  assert.match(kept.parent.textContent, /\(30 min\)/);
   tab.context.saveStreamerSettings.call(tab.field('.config-streamer[data-username="alice"] .save-streamer-settings'));
   await tab.settle();
-  assert.equal(tab.sent[2].payload.settings.streak_only, 15);
+  assert.equal(tab.sent[2].payload.settings.streak_only, 30);
+});
+
+const SOURCE_ROW = (row) => row.getAttribute('data-source-row');
+const STREAMER_ROW = (row) => row.getAttribute('data-username');
+const CATEGORY_ROW = (row) => row.descendants().find((node) => (node.getAttribute('class') || '').includes('config-item-name')).textContent;
+
+test('a dragged source order survives another section\'s save and is saved', async () => {
+  const tab = await loadedTab();
+  const dragged = ['followers', 'streamers', 'categories', 'badges', 'wildcard_categories'];
+  tab.drag('source-settings-list', dragged, SOURCE_ROW);
+  tab.change('[data-source="categories"]', true);
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  assert.deepEqual(tab.rowNames('source-settings-list', SOURCE_ROW), dragged);
+  assert.equal(tab.field('[data-source="categories"]').props.checked, true);
+
+  tab.submit('source-settings-form', 'saveSourceSettings');
+  await tab.settle();
+  assert.deepEqual([...tab.sent[2].payload.order], dragged);
+  assert.equal(tab.sent[2].payload.values.categories, true);
+  await tab.answer(configReply({
+    sources: { streamers: true, followers: true, categories: true, badges: false, wildcard_categories: false },
+    source_order: dragged,
+  }));
+  assert.equal(tab.context.configEdits.isEdited('source-order'), false);
+  assert.equal(tab.context.configEdits.isEdited('source:categories'), false);
+});
+
+test('a source order shown read-only is config.py\'s', async () => {
+  const tab = await loadedTab();
+  tab.drag('source-settings-list', ['followers', 'streamers'], SOURCE_ROW);
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ sources_editable: false }));
+  assert.deepEqual(tab.rowNames('source-settings-list', SOURCE_ROW), configReply().source_order);
+  assert.equal(tab.context.configEdits.isEdited('source-order'), false);
+});
+
+const THREE_STREAMERS = ['alice', 'bob', 'carol'].map((username) => ({ username, settings: {} }));
+
+test('a streamer drag waiting behind another save is not undone by its reply', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: THREE_STREAMERS }));
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  tab.drag('configured-streamers', ['bob', 'carol', 'alice'], STREAMER_ROW);
+  // The logging reply comes first, from config.py's old order.
+  await tab.answer(configReply({ streamers: THREE_STREAMERS }));
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['bob', 'carol', 'alice']);
+  // Then the reorder is sent and saved.
+  assert.deepEqual([...tab.sent[2].payload.usernames], ['bob', 'carol', 'alice']);
+  const saved = ['bob', 'carol', 'alice'].map((username) => ({ username, settings: {} }));
+  await tab.answer(configReply({ streamers: saved }));
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['bob', 'carol', 'alice']);
+
+  // A refused reorder shows config.py's order again.
+  tab.drag('configured-streamers', ['carol', 'bob', 'alice'], STREAMER_ROW);
+  await tab.fail({ status: 400, responseJSON: { error: 'refused' } });
+  assert.equal(tab.sent[4].payload, null);
+  await tab.answer(configReply({ streamers: saved }));
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['bob', 'carol', 'alice']);
+});
+
+test('a category drag waiting behind another save is not undone by its reply', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess', 'Art', 'Music'] }));
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  tab.drag('configured-categories', ['Music', 'Chess', 'Art'], CATEGORY_ROW);
+  await tab.answer(configReply({ categories: ['Chess', 'Art', 'Music'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Chess', 'Art']);
+  assert.deepEqual([...tab.sent[2].payload.categories], ['Music', 'Chess', 'Art']);
+  await tab.answer(configReply({ categories: ['Music', 'Chess', 'Art'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Chess', 'Art']);
 });

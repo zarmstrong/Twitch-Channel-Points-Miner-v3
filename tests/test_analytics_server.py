@@ -1299,12 +1299,16 @@ def test_config_ui_preserves_an_integer_streak_only_window():
         "function renderConfiguredCategories", 1
     )[0]
     assert "Number.isInteger(value)" in render_streamers
-    assert ".data('configured-value', value)" in render_streamers
+    assert (
+        ".attr('data-configured-value', JSON.stringify(value === undefined ? null : value))"
+        in render_streamers
+    )
     assert "(${value} min)" in render_streamers
 
     save_streamer = script.split("function saveStreamerSettings", 1)[1].split(
         "function saveCategorySettings", 1
     )[0]
+    assert "JSON.parse(input.attr('data-configured-value') || 'null')" in save_streamer
     assert "Number.isInteger(configuredValue)" in save_streamer
     assert "checked === Boolean(configuredValue)" in save_streamer
     assert "settings[name] = configuredValue;" in save_streamer

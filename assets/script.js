@@ -136,6 +136,8 @@ var webConfigState = null;
 // The Config tab fields the user changed since they were last drawn
 // (createConfigEdits() in config_edits.js).
 var configEdits = createConfigEdits();
+// Streamer and category orders dragged but not saved yet.
+var pendingOrders = createPendingOrders();
 // Sends /config requests one at a time (createConfigRequests() in
 // config_edits.js), so an older reply never draws over a newer one.
 var CONFIG_REQUEST_TIMEOUT_MS = 60 * 1000;
@@ -1533,6 +1535,9 @@ function makeSortable(containerEl, onEnd) {
 function renderConfiguredStreamers(streamers) {
     var container = $('#configured-streamers');
     var open = openConfigRows(container, 'data-username');
+    streamers = pendingOrders.arrange('streamers', streamers, function (streamer) {
+        return streamer.username;
+    });
     rebuildConfigRows(container, function () {
         buildConfiguredStreamers(container, streamers);
     });
@@ -1557,15 +1562,17 @@ function renderConfiguredStreamers(streamers) {
 }
 
 // Draws the streamers' rows into the emptied container. An edited field
-// goes back afterwards as the user's own element (rebuildConfigRows()), so an
-// edited Streak only box keeps the custom window it was edited against.
+// goes back afterwards as the user's own element (rebuildConfigRows()).
 function buildConfiguredStreamers(container, streamers) {
     if (!configuredStreamersSortable) {
         configuredStreamersSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-streamers .config-streamer').map(function () {
                 return $(this).attr('data-username');
             }).get();
-            updateWebConfig({ action: 'reorder_streamers', usernames: reordered }, 'Streamer order was updated.');
+            var token = pendingOrders.start('streamers', reordered);
+            updateWebConfig({ action: 'reorder_streamers', usernames: reordered }, 'Streamer order was updated.').then(function () {
+                pendingOrders.finish('streamers', token);
+            });
         });
     }
     if (!streamers.length) {
@@ -1608,7 +1615,9 @@ function buildConfiguredStreamers(container, streamers) {
                 .attr('type', 'checkbox')
                 .attr('data-setting', setting[0])
                 .attr('data-edit-key', editKey)
-                .data('configured-value', value)
+                // An attribute, not jQuery data: a kept (edited) box takes the
+                // rebuilt box's attributes, so it saves the window its label shows.
+                .attr('data-configured-value', JSON.stringify(value === undefined ? null : value))
                 .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
             controls.append(label);
         });
@@ -1637,13 +1646,19 @@ function buildConfiguredStreamers(container, streamers) {
 }
 
 function renderConfiguredCategories(categories) {
+    categories = pendingOrders.arrange('categories', categories, function (category) {
+        return category;
+    });
     var container = $('#configured-categories').empty();
     if (!configuredCategoriesSortable) {
         configuredCategoriesSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-categories .config-item-name').map(function () {
                 return $(this).text();
             }).get();
-            updateWebConfig({ action: 'reorder_categories', categories: reordered }, 'Category order was updated.');
+            var token = pendingOrders.start('categories', reordered);
+            updateWebConfig({ action: 'reorder_categories', categories: reordered }, 'Category order was updated.').then(function () {
+                pendingOrders.finish('categories', token);
+            });
         });
     }
     if (!categories.length) {
@@ -1849,7 +1864,7 @@ function saveStreamerSettings() {
     item.find('input[type="checkbox"][data-setting]').each(function () {
         var input = $(this);
         var name = input.data('setting');
-        var configuredValue = input.data('configured-value');
+        var configuredValue = JSON.parse(input.attr('data-configured-value') || 'null');
         var checked = input.prop('checked');
         // An untouched integer streak_only keeps its custom window instead of
         // being rewritten to true/false just because another setting changed.

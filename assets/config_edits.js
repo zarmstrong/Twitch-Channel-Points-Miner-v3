@@ -233,6 +233,37 @@ function rebuildRows(edits, rows, build) {
     rows.discard(old);
 }
 
+// The orders lists were dragged into whose reorder requests haven't
+// finished. Until they do, a reply to another request (drawn first, since
+// requests go one at a time) shows the dragged order, not config.py's old one.
+// start(list, order) returns a token for finish(list, token), which ends it
+// unless the list was dragged again since. arrange(list, items, nameOf) puts
+// items, config.py's list, in the dragged order.
+function createPendingOrders() {
+    var pending = {};
+    var counter = 0;
+    return {
+        start: function (list, order) {
+            counter += 1;
+            pending[list] = { order: order.slice(), token: counter };
+            return counter;
+        },
+        finish: function (list, token) {
+            if (pending[list] && pending[list].token === token) delete pending[list];
+        },
+        arrange: function (list, items, nameOf) {
+            var entry = pending[list];
+            if (!entry) return items;
+            var names = items.map(nameOf);
+            // A name listed twice can't be placed by name: config.py's order.
+            if (names.some(function (name, index) { return names.indexOf(name) !== index; })) return items;
+            return mergeEditedOrder(entry.order, names).map(function (name) {
+                return items[names.indexOf(name)];
+            });
+        }
+    };
+}
+
 // The order to draw rows in: shown (the order on the tab, which the user
 // changed) with the rows config.py no longer has left out, and any row it
 // newly has added where config.py puts it.
@@ -262,6 +293,7 @@ if (typeof module === 'object' && module.exports) {
     module.exports = {
         createConfigEdits: createConfigEdits,
         createConfigRequests: createConfigRequests,
+        createPendingOrders: createPendingOrders,
         configOutcomeUnknown: configOutcomeUnknown,
         editKeyOf: editKeyOf,
         elementFields: elementFields,
