@@ -1641,6 +1641,31 @@ def test_completed_quest_no_listing_named_is_no_drop_campaign_of_its_category(
     assert "special-events" not in twitch_games
 
 
+def test_closure_a_listing_gave_before_the_campaign_was_known_as_a_quest_counts(
+    monkeypatch,
+):
+    # The dashboard returns a quest never seen before among Drop campaigns,
+    # as ended; a channel's listing stores it later, with its own end date
+    # to come.
+    twitch, _, _ = evaluation_twitch()
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [{**CLOSED_LISTINGS[0], "_is_reward_campaign": False}],
+    )
+    # A Drop campaign as far as anything can tell.
+    assert not twitch._Twitch__quest_named_closed("quest-1")
+    assert not twitch._Twitch__known_quest("quest-1")
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+
+    assert twitch._Twitch__quest_named_closed("quest-1")
+    (deadlines, _), entries = evaluation_entries(monkeypatch, twitch, [])
+    assert deadlines == {}
+    assert skip_reasons(entries) == ["completed_campaign"]
+
+
 def test_bare_completed_id_of_a_quest_named_closed_is_logged_without_details(
     monkeypatch,
 ):
@@ -1838,9 +1863,19 @@ def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
     name_closed(twitch)
 
     # Still watched only for a campaign the channel can earn.
-    assert twitch._Twitch__category_drops_condition(streamer) is (
-        also in ["open to every channel", "for this channel"]
-    )
+    still_watched = also in ["open to every channel", "for this channel"]
+    assert twitch._Twitch__category_drops_condition(streamer) is still_watched
+
+    # The next evaluation leaves the quest out of the category's campaigns:
+    # the count it was seeded for doesn't stand again.
+    twitch.active_drop_campaigns = {
+        "example-game": [
+            campaign
+            for campaign in twitch.active_drop_campaigns["example-game"]
+            if campaign["id"] != "quest-1"
+        ]
+    }
+    assert twitch._Twitch__category_drops_condition(streamer) is still_watched
 
 
 def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
