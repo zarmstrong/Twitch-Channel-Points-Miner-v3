@@ -9,7 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    Campaign,
+    campaign_from_channel_progress,
+)
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
@@ -2018,6 +2021,152 @@ def test_fully_watched_drop_without_instance_is_not_finished(monkeypatch):
     )
 
     assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
+def _channel_progress_campaign(status, connected=False, campaign_id="campaign-link"):
+    # Fallout 76 "World Pets" (#472): one 60m drop whose code reward needs a
+    # linked game account. Only the channel progress listing reports it.
+    return {
+        "id": campaign_id,
+        "name": "Linked Rewards",
+        "startAt": "2020-01-01T00:00:00Z",
+        "endAt": "2099-01-01T00:00:00Z",
+        "game": {"id": "game-1", "name": "Example Game"},
+        "rewardGroups": [
+            {
+                "id": f"{campaign_id}-group",
+                "name": "Watch Drops",
+                "track": None,
+                "lane": None,
+                "progressCriteria": {
+                    "requirementType": "WATCH",
+                    "requirements": {"minutesWatched": 60, "subs": None},
+                    "isRepeatable": False,
+                    "channels": None,
+                    "categories": [{"id": "game-1", "displayName": "Example Game"}],
+                },
+                "rewards": [
+                    {
+                        "id": f"{campaign_id}-reward",
+                        "name": "Watch Drops 1",
+                        "distributionType": "CODE",
+                        "accountLinkURL": "https://example.test/link",
+                        "isAccountConnected": connected,
+                    }
+                ],
+                "self": {
+                    "status": status,
+                    "currentMinutesWatched": 60 if status != "IN_PROGRESS" else 20,
+                    "currentSubs": 0,
+                    "grantCount": 0,
+                },
+            }
+        ],
+    }
+
+
+def _channel_progress_twitch(monkeypatch, *raw_campaigns):
+    twitch = bare_twitch(monkeypatch)
+    campaigns = [campaign_from_channel_progress(raw) for raw in raw_campaigns]
+    twitch.gql = SimpleNamespace(
+        get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+            campaigns=copy.deepcopy(campaigns), campaigns_available=True
+        ),
+        get_available_drops=lambda channel_id: pytest.fail("listing not expected"),
+    )
+    twitch.drop_inventory_minutes_by_drop_id = {}
+    twitch.drop_inventory_progress_updated_at = time.time()
+    twitch.awarded_game_event_drops = {}
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_campaigns_details", lambda self, *a, **k: []
+    )
+    return twitch
+
+
+def test_channel_check_rules_out_claimable_drop_waiting_for_account_link(
+    monkeypatch, caplog
+):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMABLE")
+    )
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+    # The account-wide evaluation reads the same verdict.
+    assert "campaign-link-group" in twitch._Twitch__completed_drop_ids_from_inventory(
+        {}
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "link your game account" in record.getMessage()
+    ]
+    assert warnings == [
+        'Can\'t claim Drops from "Linked Rewards" (Example Game): link your game '
+        "account at https://example.test/link. Earned Drops stay claimable for a "
+        "while after linking."
+    ]
+
+
+def test_channel_check_rules_out_claimed_drop_without_warning(monkeypatch, caplog):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMED", connected=False)
+    )
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+    assert "link your game account" not in caplog.text
+
+
+def test_channel_check_keeps_in_progress_channel_progress_drop(monkeypatch):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("IN_PROGRESS")
+    )
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        1,
+        1,
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
+def test_link_warning_is_given_once_per_campaign(monkeypatch, caplog):
+    first = _channel_progress_campaign("CLAIMABLE")
+    second_group = copy.deepcopy(first["rewardGroups"][0])
+    second_group["id"] = "campaign-link-group-2"
+    first["rewardGroups"].append(second_group)
+    other = _channel_progress_campaign("CLAIMABLE", campaign_id="campaign-other")
+    other["name"] = "Other Rewards"
+    twitch = _channel_progress_twitch(monkeypatch, first, other)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.reward_group_finished_ids == frozenset(
+        {"campaign-link-group", "campaign-link-group-2", "campaign-other-group"}
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "link your game account" in record.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert any('"Linked Rewards"' in message for message in warnings)
+    assert any('"Other Rewards"' in message for message in warnings)
 
 
 def test_channel_check_ignores_outdated_inventory_progress(monkeypatch):

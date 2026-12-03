@@ -42,6 +42,7 @@ from TwitchChannelPointsMiner.classes.DropBadgeCatalog import (
     completed_signature_matches,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    FINISHED_GROUP_KEY,
     Campaign,
     CampaignChannelScope,
     campaign_channel_scope,
@@ -368,6 +369,7 @@ class Twitch(object):
         "drop_report_state",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
+        "reward_group_finished_lock",
         "drop_progress_events",
         "drop_progress_events_lock",
         "drop_complete_last_full",
@@ -385,6 +387,8 @@ class Twitch(object):
         "drop_inventory_minutes_by_drop_id",
         "drop_inventory_finished_ids",
         "accepted_drop_ids",
+        "reward_group_finished_ids",
+        "reward_group_link_warned",
         "drop_watch_health",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
@@ -542,6 +546,11 @@ class Twitch(object):
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
+        # Drop IDs a channel's campaign progress listing reports finished
+        # (see __remember_finished_reward_groups), and the campaigns among
+        # them already warned about a game account to link.
+        self.reward_group_finished_ids = frozenset()
+        self.reward_group_link_warned = frozenset()
         self.drop_watch_health = {}
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
@@ -2855,8 +2864,14 @@ class Twitch(object):
                     completed_ids.add(str(drop["id"]))
 
         # Claims Twitch accepted count too: the inventory may never confirm
-        # them (for example, when the game account is not linked).
-        return completed_ids | set(getattr(self, "accepted_drop_ids", None) or ())
+        # them (for example, when the game account is not linked). So do
+        # drops a channel's progress listing reports finished: the inventory
+        # may never list their campaign at all.
+        return (
+            completed_ids
+            | set(getattr(self, "accepted_drop_ids", None) or ())
+            | set(getattr(self, "reward_group_finished_ids", None) or ())
+        )
 
     def __completed_campaign_ids_from_inventory(self, inventory: dict) -> set:
         completed_ids = set()
@@ -9980,6 +9995,7 @@ class Twitch(object):
                 requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
                 response = progress_query(str(channel_id))
                 if response.campaigns_available:
+                    self.__remember_finished_reward_groups(response.campaigns)
                     return (
                         self.__store_listed_watch_rewards(
                             response.campaigns, requested
@@ -13462,9 +13478,76 @@ class Twitch(object):
         # no inventory minutes and looks unwatched, so the channel stays
         # Drop-eligible when Twitch never confirms the claim (for example,
         # when the game account is not linked).
-        return frozenset(
-            getattr(self, "drop_inventory_finished_ids", None) or ()
-        ) | frozenset(getattr(self, "accepted_drop_ids", None) or ())
+        return (
+            frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
+            | frozenset(getattr(self, "accepted_drop_ids", None) or ())
+            | frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+        )
+
+    def __remember_finished_reward_groups(self, campaigns):
+        """Remember the drops a channel's DropChannelCampaignsProgress
+        listing reports finished (FINISHED_GROUP_KEY), for
+        __finished_drop_ids.
+
+        The inventory never lists some of these campaigns: a drop whose code
+        reward Twitch holds until the game account is linked stays
+        claimable, never claimed, and nothing else says it was watched in
+        full. Without this it reads as unwatched and keeps a channel in the
+        Drops slot until the campaign ends. A game account to link is warned
+        about once per campaign."""
+        found = {}
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict):
+                continue
+            for drop in campaign.get("timeBasedDrops") or []:
+                if not isinstance(drop, dict):
+                    continue
+                mark = drop.get(FINISHED_GROUP_KEY)
+                drop_id = str(drop.get("id") or "")
+                if drop_id and isinstance(mark, dict):
+                    found[drop_id] = (campaign, drop, mark)
+        if not found:
+            return
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+            new_ids = sorted(set(found) - known)
+            if not new_ids:
+                return
+            self.reward_group_finished_ids = known | frozenset(new_ids)
+            warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
+            to_warn = {}
+            for drop_id in new_ids:
+                campaign, _, mark = found[drop_id]
+                campaign_id = str(campaign.get("id") or "")
+                if (
+                    campaign_id
+                    and mark.get("account_link_url")
+                    and campaign_id not in warned
+                    and campaign_id not in to_warn
+                ):
+                    to_warn[campaign_id] = (campaign, mark["account_link_url"])
+            self.reward_group_link_warned = warned | frozenset(to_warn)
+        for drop_id in new_ids:
+            campaign, drop, mark = found[drop_id]
+            self.__log_drop_check(
+                f"drop '{drop.get('name') or drop_id}' of campaign "
+                f"'{campaign.get('name') or campaign.get('id')}' is finished "
+                f"(Twitch: {mark.get('status')}); not watching for it again",
+                level=logging.DEBUG,
+            )
+        for campaign, url in to_warn.values():
+            game = campaign.get("game") or {}
+            category_name = (
+                game.get("displayName") or game.get("name")
+                if isinstance(game, dict)
+                else None
+            )
+            logger.warning(
+                f'Can\'t claim Drops from "{campaign.get("name") or "Unknown campaign"}" '
+                f"({category_name or 'Unknown game'}): link your game account "
+                f"at {url}. Earned Drops stay claimable for a while after linking.",
+                extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
+            )
 
     @staticmethod
     def __campaign_link_from_inventory(campaign):
