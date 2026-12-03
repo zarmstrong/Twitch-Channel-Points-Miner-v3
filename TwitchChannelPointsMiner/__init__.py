@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-__version__ = "3.25.1"  # x-release-please-version
+__version__ = "3.25.2"  # x-release-please-version
 
 from .TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
