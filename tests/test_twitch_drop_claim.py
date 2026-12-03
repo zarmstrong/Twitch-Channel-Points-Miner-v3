@@ -2223,6 +2223,32 @@ def test_link_warning_is_given_once_per_campaign(monkeypatch, caplog):
     assert any('"Other Rewards"' in message for message in warnings)
 
 
+def test_link_warning_is_logged_while_the_status_is_still_current(monkeypatch):
+    # A thread that decided to warn must not let go of the lock before it
+    # logs, or a newer listing saying the reward was claimed could be
+    # recorded in between and the warning would contradict it.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    held = []
+
+    class LockProbe(logging.Handler):
+        def emit(self, record):
+            if "link your game account" in record.getMessage():
+                held.append(twitch.reward_group_finished_lock.locked())
+
+    probe = LockProbe(level=logging.WARNING)
+    twitch_logger = logging.getLogger(Twitch.__module__)
+    twitch_logger.addHandler(probe)
+    try:
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        )
+    finally:
+        twitch_logger.removeHandler(probe)
+
+    assert held == [True]
+
+
 def test_link_warning_waits_for_a_listing_that_names_the_link(monkeypatch, caplog):
     # A listing that doesn't say whether the account is connected marks the
     # drop finished without a link; a later one that names the link warns.

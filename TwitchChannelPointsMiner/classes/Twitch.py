@@ -13603,6 +13603,23 @@ class Twitch(object):
                     for campaign_id in fresh
                     if campaign_id not in claim_warned
                 ]
+            # Logged before the lock is let go, or a newer listing saying the
+            # reward was claimed could be recorded between the check and the
+            # warning. The logger only queues the record (see logger.py), so
+            # no notification is sent under the lock.
+            for campaign, url in to_warn:
+                game = campaign.get("game") or {}
+                category_name = (
+                    game.get("displayName") or game.get("name")
+                    if isinstance(game, dict)
+                    else None
+                )
+                logger.warning(
+                    f'Can\'t claim Drops from "{campaign.get("name") or "Unknown campaign"}" '
+                    f"({category_name or 'Unknown game'}): link your game account "
+                    f"at {url}. Earned Drops stay claimable for a while after linking.",
+                    extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
+                )
         for drop_id in newly_finished:
             campaign, drop, mark = found.get(drop_id, ({}, {}, {}))
             self.__log_drop_check(
@@ -13610,19 +13627,6 @@ class Twitch(object):
                 f"'{campaign.get('name') or campaign.get('id')}' is finished "
                 f"(Twitch: {mark.get('status')})",
                 level=logging.DEBUG,
-            )
-        for campaign, url in to_warn:
-            game = campaign.get("game") or {}
-            category_name = (
-                game.get("displayName") or game.get("name")
-                if isinstance(game, dict)
-                else None
-            )
-            logger.warning(
-                f'Can\'t claim Drops from "{campaign.get("name") or "Unknown campaign"}" '
-                f"({category_name or 'Unknown game'}): link your game account "
-                f"at {url}. Earned Drops stay claimable for a while after linking.",
-                extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
             )
 
     @staticmethod
