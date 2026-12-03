@@ -13539,14 +13539,13 @@ class Twitch(object):
     def __finished_inventory_drops(self, campaign) -> dict:
         """{drop_id: expires_at} for an inventory campaign's drops with
         nothing left to watch: claimed (or with an accepted claim), or fully
-        watched with an instance to claim. Neither can become unwatched
-        again, and the next session may never see the campaign listed: the
-        reward can be claimed elsewhere while the miner is stopped.
+        watched. Neither can become unwatched again, and the next session may
+        never see the campaign listed: the reward can be claimed elsewhere
+        while the miner is stopped.
 
-        A fully watched drop without an instance is not finished here, as in
-        __cache_drop_inventory_progress: until Twitch issues the instance it
-        may still need watching, though the report already calls it
-        captured."""
+        Fully watched counts as the daily report counts it captured, with no
+        claim instance needed (#470): the saved report already makes such a
+        drop finished after a restart, and this keeps the two in step."""
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
@@ -13565,7 +13564,11 @@ class Twitch(object):
                 drop_self.get("isClaimed") is True
                 or (instance_id and instance_id in accepted_claims)
                 or drop_id in accepted_ids
-                or (instance_id and 0 < required <= current)
+                or (
+                    0 < required <= current
+                    and drop_self.get("hasPreconditionsMet") is not False
+                    and not drop_sub_requirement_unmet(drop)
+                )
             ):
                 finished[drop_id] = self.__finished_drop_expiry(
                     self.__parse_twitch_datetime(drop.get("endAt")), campaign_end

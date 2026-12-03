@@ -2076,6 +2076,32 @@ def test_fully_watched_unclaimed_drop_is_kept_across_a_restart(monkeypatch):
     assert not getattr(twitch, "accepted_drop_ids", None)
 
 
+def test_fully_watched_drop_without_an_instance_is_kept_like_the_report_does(
+    monkeypatch,
+):
+    # The daily report calls it captured, which #471 restores as finished;
+    # the saved record agrees with the daily report off too.
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(
+        _daily_drop_inventory(campaign, 180, instance=None)
+    )
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"daily-drop"}
+
+
+def test_fully_watched_drop_waiting_on_preconditions_is_not_kept(monkeypatch):
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    inventory = _daily_drop_inventory(campaign, 180, instance=None)
+    inventory["dropCampaignsInProgress"][0]["timeBasedDrops"][0]["self"][
+        "hasPreconditionsMet"
+    ] = False
+    twitch._Twitch__cache_drop_inventory_progress(inventory)
+
+    assert twitch.finished_drops_to_save() is None
+
+
 def test_drop_still_being_watched_is_not_kept_across_a_restart(monkeypatch):
     twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
     twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 120))

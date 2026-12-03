@@ -13,7 +13,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -336,6 +335,8 @@ BADGE_LOOKUP_FAILURE_LIMIT = 12
 # How often the main loop, waiting for its next pass, asks whether a reward
 # campaign has called for a category refresh meanwhile.
 MAIN_LOOP_REWARD_CHECK_SECONDS = 5
+# How long a finished Drops save waits for another one before it saves anyway.
+FINISHED_DROPS_SAVE_LOCK_WAIT_SECONDS = 2
 
 
 def _load_daily_report_state(path):
@@ -744,14 +745,19 @@ class TwitchChannelPointsMiner:
         # Drop progress lives in memory, so put back what was recorded since
         # the last report before run() scrapes the inventory and captures the
         # session baseline; otherwise a restart loses it from the next report.
-        # Its captured rows say which drops are finished: those are kept
-        # (and saved below) with the daily report off too.
         if self._daily_report_enabled():
             self.twitch.restore_drop_report_state(
                 self.daily_report_drop_progress_latest
             )
-        else:
-            self.twitch.restore_captured_drops(self.daily_report_drop_progress_latest)
+        # Its captured rows say which drops are finished, with the daily
+        # report off too: all of them, past the report's 7 days, as each is
+        # kept until its own drop ends (and saved to the file below).
+        if daily_report_state is not None:
+            for snapshot in (
+                daily_report_state["drop_progress"],
+                daily_report_state["drop_progress_latest"],
+            ):
+                self.twitch.restore_captured_drops(snapshot)
         # The drops finished in earlier sessions, whatever the logger
         # settings: Twitch can stop listing a campaign once its last reward
         # is claimed while channels still advertise it, which would make it
@@ -3550,8 +3556,15 @@ class TwitchChannelPointsMiner:
             path = getattr(self, "finished_drops_state_path", None)
             if twitch is None or path is None:
                 return
-            lock = getattr(self, "finished_drops_save_lock", None) or nullcontext()
-            with lock:
+            lock = getattr(self, "finished_drops_save_lock", None)
+            # A signal handler's save can wait on the saver, which waits on
+            # the record lock the interrupted thread holds: after a short
+            # wait, save without the lock. The version check below still
+            # repeats a save another one left older.
+            locked = lock is not None and lock.acquire(
+                timeout=FINISHED_DROPS_SAVE_LOCK_WAIT_SECONDS
+            )
+            try:
                 for _attempt in range(3):
                     pending = twitch.finished_drops_to_save()
                     if pending is None:
@@ -3566,6 +3579,9 @@ class TwitchChannelPointsMiner:
                     if not saved:
                         return
                     twitch.finished_drops_saved(version)
+            finally:
+                if locked:
+                    lock.release()
         except Exception:
             logger.warning("Unable to save the finished Drops state", exc_info=True)
 

@@ -388,6 +388,54 @@ def test_no_saver_starts_after_shutdown(tmp_path):
     assert miner.finished_drops_saver is None
 
 
+def test_signal_save_during_a_record_update_does_not_deadlock_with_the_saver(
+    tmp_path, monkeypatch
+):
+    # The main thread holds the record lock mid-update when end() runs as a
+    # signal handler and saves, while the saver holds the save lock and
+    # waits for that record lock.
+    import sys
+
+    monkeypatch.setattr(
+        sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"],
+        "FINISHED_DROPS_SAVE_LOCK_WAIT_SECONDS",
+        0.2,
+    )
+    twitch = _twitch()
+    twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
+    miner = _saving_miner(tmp_path, twitch)
+    record_lock = twitch._Twitch__finished_drop_record_lock()
+    holding_record = threading.Event()
+    saver_waiting = threading.Event()
+    real_to_save = Twitch.finished_drops_to_save
+
+    def to_save(self, now=None):
+        if threading.current_thread() is saver:
+            saver_waiting.set()
+        return real_to_save(self, now)
+
+    def interrupted_main():
+        with record_lock:
+            holding_record.set()
+            assert saver_waiting.wait(timeout=5)
+            # The signal handler's save.
+            miner.save_finished_drops()
+
+    with patch.object(Twitch, "finished_drops_to_save", to_save):
+        main = threading.Thread(target=interrupted_main, daemon=True)
+        main.start()
+        assert holding_record.wait(timeout=5)
+        saver = threading.Thread(target=miner.save_finished_drops, daemon=True)
+        saver.start()
+        main.join(timeout=5)
+        assert not main.is_alive()
+        saver.join(timeout=5)
+        assert not saver.is_alive()
+
+    assert set(load_finished_drops(miner.finished_drops_state_path)) == {"drop"}
+    miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
+
+
 def test_record_is_safe_to_update_from_several_threads():
     twitch = _twitch()
     expires = time.time() + 3600
@@ -464,22 +512,35 @@ def test_miner_restores_claimed_drops_without_the_daily_report(tmp_path, monkeyp
         "drop_id": "reported",
         "status": "captured",
     }
+    # Captured 10 days ago in a campaign still running: past the report's
+    # 7 days, but the drop has not ended.
+    old_row = {
+        "x": round((time.time() - 10 * 24 * 60 * 60) * 1000),
+        "drop_id": "long-ago",
+        "status": "captured",
+        "drop_end_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 5 * 24 * 60 * 60)
+        ),
+    }
     assert _save_daily_report_state(
         state / "daily_report.someone.json",
         None,
         {},
         {},
-        {"reported|row": captured_row},
+        {"reported|row": captured_row, "long-ago|row": old_row},
     )
 
     miner = _construct_miner(tmp_path, monkeypatch)
 
     # The report's captured row still counts, and is moved to the new file.
-    assert miner.twitch.restored_finished_drop_ids == frozenset({"won", "reported"})
+    assert miner.twitch.restored_finished_drop_ids == frozenset(
+        {"won", "reported", "long-ago"}
+    )
     assert miner.twitch.drop_report_snapshot() == {}
     miner.save_finished_drops()
     assert set(load_finished_drops(miner.finished_drops_state_path)) == {
         "won",
         "reported",
+        "long-ago",
     }
     assert not miner.twitch.accepted_drop_ids
