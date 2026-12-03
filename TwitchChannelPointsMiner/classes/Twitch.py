@@ -219,6 +219,26 @@ _DROPS_REPORT_FILE_FALLBACK_LOCK = RLock()
 _NOW_WATCHING_FILE_FALLBACK_LOCK = Lock()
 
 
+# Numbers each Drops report row in the order its contents were read from the
+# drop, or changed in the report. A row is not written over one of the same
+# drop numbered after it: two writers of a drop can reach the report in the
+# other order. A clock reading would do, but stops a row from updating after
+# the clock is set back.
+_DROP_REPORT_ROW_ORDER = itertools.count(1)
+
+
+def _drop_report_row_orders(twitch, name):
+    """The row numbers last stored in the in-memory report
+    (drop_report_state_order, under analytics_mutex) or written to
+    drops_by_category.json (drop_report_file_order, under its file lock), by
+    the row's identity key. Created lazily: tests build Twitch via __new__."""
+    orders = getattr(twitch, name, None)
+    if orders is None:
+        orders = {}
+        setattr(twitch, name, orders)
+    return orders
+
+
 def _drops_report_file_lock(twitch):
     # Same defensive getattr as above.
     return (
@@ -475,6 +495,8 @@ class Twitch(object):
         "drop_report_order_lock",
         "drops_report_file_lock",
         "now_watching_file_lock",
+        "drop_report_state_order",
+        "drop_report_file_order",
         "watch_reward_lookup_failures",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
@@ -696,6 +718,9 @@ class Twitch(object):
         # never while holding that one or the analytics mutex. Reentrant like
         # the report-order lock.
         self.drops_report_file_lock = RLock()
+        # See _drop_report_row_orders.
+        self.drop_report_state_order = {}
+        self.drop_report_file_order = {}
         # The same for now_watching.json.
         self.now_watching_file_lock = Lock()
         # The drop each accepted claim ID was last accepted for. A repeating
@@ -10841,10 +10866,21 @@ class Twitch(object):
                     return True
 
                 if pending:
+                    # A row changed here is numbered as the latest of its
+                    # drop, so a write that read the drop before this is not
+                    # written over it (see _DROP_REPORT_ROW_ORDER).
                     with mutex:
-                        for row in list(state.values()):
-                            finish(row)
-                    self.__finish_report_file_rows(finish)
+                        state_order = _drop_report_row_orders(
+                            self, "drop_report_state_order"
+                        )
+                        for key, row in list(state.items()):
+                            if finish(row):
+                                state_order[key] = next(_DROP_REPORT_ROW_ORDER)
+                    file_order = _drop_report_row_orders(self, "drop_report_file_order")
+                    for row in self.__finish_report_file_rows(finish):
+                        file_order[self.__drop_report_identity_key(row)] = next(
+                            _DROP_REPORT_ROW_ORDER
+                        )
                     with mutex:
                         self.watch_reward_finished_rows = frozenset(finished | pending)
         except (OSError, ValueError) as error:
@@ -10918,25 +10954,27 @@ class Twitch(object):
     @staticmethod
     def __finish_report_file_rows(finish):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the report file's lock held, and not
-        the analytics lock."""
+        if it changed one. Returns the rows it changed and saved. Called with
+        the report file's lock held, and not the analytics lock."""
         if Settings.enable_analytics is not True:
-            return
+            return []
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
-            return
+            return []
         with open(analytics_file, "r", encoding="utf-8") as current:
             data = json.load(current)
         drops = data.get("drops") if isinstance(data, dict) else None
         if not isinstance(drops, list):
-            return
-        if not [row for row in drops if finish(row)]:
-            return
+            return []
+        changed = [row for row in drops if finish(row)]
+        if not changed:
+            return []
         temp_file = analytics_file + ".temp"
         with open(temp_file, "w", encoding="utf-8") as temp_handle:
             json.dump(data, temp_handle, indent=4)
         with DROPS_FILE_MUTEX:
             os.replace(temp_file, analytics_file)
+        return changed
 
     @staticmethod
     def __counted_repeat_waits_for_its_claim(drop, was) -> bool:
@@ -13146,6 +13184,8 @@ class Twitch(object):
         benefit_override=None,
         item_art_url_override=None,
     ):
+        # Numbered before the drop is read: see _DROP_REPORT_ROW_ORDER.
+        row_order = next(_DROP_REPORT_ROW_ORDER)
         category_name, campaign_name = self.__drop_report_category(
             campaign, campaign_name_override, category_name_override
         )
@@ -13195,7 +13235,10 @@ class Twitch(object):
 
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
-            self.drop_report_state[report_key] = payload.copy()
+            state_order = _drop_report_row_orders(self, "drop_report_state_order")
+            if state_order.get(report_key, 0) < row_order:
+                self.drop_report_state[report_key] = payload.copy()
+                state_order[report_key] = row_order
 
         if Settings.enable_analytics is not True:
             return
@@ -13206,6 +13249,10 @@ class Twitch(object):
         # Not under analytics_mutex: that would keep the in-memory report's
         # readers waiting on the disk.
         with _drops_report_file_lock(self):
+            file_order = _drop_report_row_orders(self, "drop_report_file_order")
+            if file_order.get(report_key, 0) > row_order:
+                # Another writer got there first with a later row.
+                return
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 data = {}
                 if os.path.isfile(analytics_file):
@@ -13249,6 +13296,7 @@ class Twitch(object):
 
             with DROPS_FILE_MUTEX:
                 os.replace(temp_file, analytics_file)
+            file_order[report_key] = row_order
 
     def drop_report_snapshot(self):
         """Return the latest structured drop state tracked by this session."""
@@ -13331,6 +13379,7 @@ class Twitch(object):
         now_ms = round(time.time() * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
+        reconciled_rows = []
 
         # Only the file is changed, so analytics_mutex isn't needed.
         with _drops_report_file_lock(self):
@@ -13375,6 +13424,7 @@ class Twitch(object):
                 percentage_progress = item.get("percentage_progress") or 0
                 item["percentage_progress"] = max(percentage_progress, 100)
                 updated += 1
+                reconciled_rows.append(item)
 
             data["drops"] = drops
             data["version"] = ANALYTICS_DATA_VERSION
@@ -13384,6 +13434,13 @@ class Twitch(object):
 
             with DROPS_FILE_MUTEX:
                 os.replace(temp_file, analytics_file)
+            # The latest of their drops: a write that read the drop before
+            # this is not written over them (see _DROP_REPORT_ROW_ORDER).
+            file_order = _drop_report_row_orders(self, "drop_report_file_order")
+            for item in reconciled_rows:
+                file_order[self.__drop_report_identity_key(item)] = next(
+                    _DROP_REPORT_ROW_ORDER
+                )
 
         if updated > 0:
             self.__log_drop_check(
