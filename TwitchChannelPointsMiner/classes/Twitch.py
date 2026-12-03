@@ -2694,7 +2694,9 @@ class Twitch(object):
         candidate_scopes = []
         for campaign in [
             *self.twitchdrops_app_campaigns.get(game_slug, []),
-            *getattr(self, "active_drop_campaigns", {}).get(game_slug, []),
+            *self.__without_quests_named_closed(
+                getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
+            ),
         ]:
             scope, channel_logins = campaign_channel_scope(campaign)
             if scope is not CampaignChannelScope.UNKNOWN:
@@ -5672,7 +5674,13 @@ class Twitch(object):
 
         game_slug = self.__slugify(game_name)
         campaign_ids = set(getattr(streamer.stream, "campaigns_ids", []) or [])
-        if campaign_ids and campaign_ids.issubset(self.completed_drop_campaigns):
+        if campaign_ids and all(
+            campaign_id in self.completed_drop_campaigns
+            # Twitch ended it: the channel's last check, which counted it,
+            # is no reason to keep watching (see __quest_named_closed).
+            or self.__quest_named_closed(campaign_id)
+            for campaign_id in campaign_ids
+        ):
             return False
 
         eligibility = self.category_campaign_eligibility.get(
@@ -5704,8 +5712,10 @@ class Twitch(object):
         # Twitch reported -- and, for campaign-restricted categories, Twitch's
         # own authoritative allow-list when Twitch's private campaign query
         # fails to populate Stream.campaigns.
-        authoritative_campaigns = getattr(self, "active_drop_campaigns", {}).get(
-            game_slug, []
+        # The last evaluation's, less a quest named closed since (see
+        # closed_quests in __active_drop_category_slugs_from_campaigns).
+        authoritative_campaigns = self.__without_quests_named_closed(
+            getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
         )
         # A catalog record whose channels are unknown vouches for nobody
         # (Twitch's own campaigns are stored with a known or open scope).
@@ -6222,9 +6232,10 @@ class Twitch(object):
 
         game_slug = self.__slugify(game_name)
         active_campaigns_by_game = getattr(self, "active_drop_campaigns", {})
-        active_twitch_campaigns = active_campaigns_by_game.get(
-            game_slug
-        ) or active_campaigns_by_game.get(requested_slug, [])
+        active_twitch_campaigns = self.__without_quests_named_closed(
+            active_campaigns_by_game.get(game_slug)
+            or active_campaigns_by_game.get(requested_slug, [])
+        )
         fallback_catalog_campaigns = self.twitchdrops_app_campaigns.get(
             game_slug
         ) or self.twitchdrops_app_campaigns.get(requested_slug, [])
@@ -9526,8 +9537,8 @@ class Twitch(object):
                     )
                     self.advertised_drop_campaigns[campaign_id] = normalized_campaign
 
-        authoritative_campaigns = getattr(self, "active_drop_campaigns", {}).get(
-            game_slug, []
+        authoritative_campaigns = self.__without_quests_named_closed(
+            getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
         )
         # The gist listing one for all channels does vouch for it. Twitch's
         # channel query (for this client) can omit such a campaign on every
@@ -15259,8 +15270,16 @@ class Twitch(object):
                 # Every pass, the refresh's and those between: a quest an
                 # account-wide listing (this refresh's dashboard, or an
                 # evaluation's listing on another thread) has named as
-                # closed since is not watched for from its record.
-                campaigns = self.__without_quests_named_closed(campaigns)
+                # closed since is not watched for from its record. Read once,
+                # for the log lines below too.
+                closed_ids = {
+                    campaign.id
+                    for campaign in campaigns
+                    if self.__quest_named_closed(campaign.id)
+                }
+                campaigns = [
+                    campaign for campaign in campaigns if campaign.id not in closed_ids
+                ]
 
                 # Divide et impera :)
                 campaigns, last_full_success, previous_progress_step = (
@@ -15311,7 +15330,7 @@ class Twitch(object):
                             closed_campaigns = [
                                 campaign
                                 for campaign in previous_campaigns
-                                if self.__quest_named_closed(campaign.id)
+                                if campaign.id in closed_ids
                             ]
                             if (
                                 previous_signature != ""

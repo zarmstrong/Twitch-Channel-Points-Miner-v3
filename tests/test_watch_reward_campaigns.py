@@ -1729,6 +1729,55 @@ def test_quest_that_has_not_started_is_not_named_closed(monkeypatch):
     assert getattr(twitch, "watch_reward_listing_word", {}) == {}
 
 
+def quest_channel(campaigns_ids=("quest-1",)):
+    return SimpleNamespace(
+        username="quest-channel",
+        from_category=True,
+        is_online=True,
+        settings=SimpleNamespace(claim_drops=True),
+        stream=SimpleNamespace(
+            game_name=lambda: "Example Game", campaigns_ids=list(campaigns_ids)
+        ),
+    )
+
+
+@pytest.mark.parametrize("checked", ["by the channel's check", "not yet"])
+def test_channel_counted_for_a_quest_named_closed_stops_being_watched(checked):
+    # The channel's last check counted the quest, or no check has yet and
+    # the last evaluation filed the quest as open to every channel. Either
+    # stays until the next check or evaluation; the closure counts at once.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    if checked == "not yet":
+        twitch.active_drop_campaigns = {
+            "example-game": [
+                {"id": "quest-1", "name": "Launch Celebration", "all_channels": True}
+            ]
+        }
+    else:
+        twitch.category_campaign_eligibility = {
+            ("example-game", "quest-channel"): (1, 1)
+        }
+    streamer = quest_channel(() if checked == "not yet" else ("quest-1",))
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+
+    name_closed(twitch)
+
+    assert twitch._Twitch__category_drops_condition(streamer) is False
+
+
+def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched():
+    twitch = bare_twitch()
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 2)}
+    name_closed(twitch)
+
+    streamer = quest_channel(("quest-1", "drop-campaign"))
+
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+
+
 def test_startup_listings_say_which_quests_are_closed(monkeypatch):
     # The open campaigns logged at startup come from the same two listings.
     twitch = drops_listing_twitch(failing_progress_query)
@@ -9162,7 +9211,9 @@ def test_campaign_a_refresh_would_not_take_is_not_added_between_refreshes(
     assert loop.stream_campaigns == [[], [], []]
 
 
-@pytest.mark.parametrize("by", ["the refresh's dashboard", "another listing"])
+@pytest.mark.parametrize(
+    "by", ["the refresh's dashboard", "another listing", "a listing undone in the pass"]
+)
 def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
     # Watched for from the record (the channel listed it), until an
     # account-wide listing names it as closed: the refresh's own dashboard,
@@ -9174,10 +9225,23 @@ def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
     )
     list_on_a_channel(twitch)
     loop = CampaignSyncLoop(monkeypatch, twitch)
-    if by == "another listing":
-        loop.before_pass[1] = lambda: name_closed(twitch)
-    else:
+    if by == "the refresh's dashboard":
         loop.dashboard = [CLOSED_LISTINGS[0]]
+    else:
+        loop.before_pass[1] = lambda: name_closed(twitch)
+    if by == "a listing undone in the pass":
+        # A newer listing names it as open again while this pass reads the
+        # progress: the pass still left it out as closed.
+        sync_drop_progress = Twitch._Twitch__sync_drop_progress
+
+        def reopened(self, campaigns, *args):
+            if loop.passes == 1:
+                self._Twitch__note_listing_word(
+                    next(twitch_module._WATCH_REWARD_REQUEST_ORDER), [listing()]
+                )
+            return sync_drop_progress(self, campaigns, *args)
+
+        monkeypatch.setattr(Twitch, "_Twitch__sync_drop_progress", reopened)
 
     with caplog.at_level(logging.INFO):
         loop.run(2)
@@ -9191,7 +9255,7 @@ def test_sync_stops_watching_for_a_quest_named_closed(monkeypatch, caplog, by):
         for record in caplog.records
         if "Stopped watching" in record.getMessage()
     ]
-    if by == "another listing":
+    if by != "the refresh's dashboard":
         # Not "all drops were captured": 12 of its 60 minutes are in.
         [line] = stopped
         assert "because Twitch closed" in line
