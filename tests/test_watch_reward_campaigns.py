@@ -1902,6 +1902,31 @@ def test_discovery_count_of_a_channel_no_check_listed_stops_at_the_closure(
     assert twitch._Twitch__category_drops_condition(streamer) is True
 
 
+def test_discovery_count_is_not_kept_for_a_catalog_campaign_that_has_ended():
+    # The catalog is kept between category refreshes.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch.active_drop_campaigns = {"example-game": []}
+    twitch.twitchdrops_app_campaigns = {
+        "example-game": [
+            {
+                "id": "twitchdrops-app-1",
+                "name": "Other",
+                "all_channels": True,
+                "ends_at": stamp(utc_now() - timedelta(hours=1)),
+            }
+        ]
+    }
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (1, 1)}
+    streamer = quest_channel(())
+
+    name_closed(twitch)
+
+    assert twitch._Twitch__category_drops_condition(streamer) is False
+
+
 def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
     # The channel's last check counted the quest; the one after the closure
     # gets no answer from Twitch, which is no verdict on the channel.
@@ -9009,7 +9034,10 @@ class CampaignSyncLoop:
             from_category=True,
             settings=SimpleNamespace(claim_drops=True),
             stream=SimpleNamespace(
-                campaigns=[], campaigns_ids=list(campaigns_ids), game=dict(CATEGORY)
+                campaigns=[],
+                campaigns_ids=list(campaigns_ids),
+                game=dict(CATEGORY),
+                game_name=lambda: CATEGORY["displayName"],
             ),
         )
         twitch.running = True
@@ -9543,6 +9571,31 @@ def test_channel_check_that_leaves_a_closed_quest_out_says_twitch_closed_it(
         if "Stopped watching" in record.getMessage()
     ]
     assert "because Twitch closed" in line
+
+
+def test_sync_does_not_say_it_stopped_a_channel_still_eligible_for_another_campaign(
+    monkeypatch, caplog
+):
+    # The channel's check counted a Drop campaign the sync holds no record
+    # of (its details were withheld): the channel stays eligible for it.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (2, 2)}
+    loop = CampaignSyncLoop(monkeypatch, twitch, ("quest-1", "drop-campaign"))
+    loop.before_pass[1] = lambda: name_closed(twitch)
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.stream_campaigns[1] == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert not [line for line in messages if "Stopped watching" in line]
+    [line] = [line for line in messages if "still eligible" in line]
+    assert line.startswith("Twitch closed")
 
 
 def test_refresh_that_no_longer_lists_a_quest_named_closed_says_twitch_closed_it(

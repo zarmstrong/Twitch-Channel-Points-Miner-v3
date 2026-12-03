@@ -5785,8 +5785,20 @@ class Twitch(object):
             for campaign_id in self.__quests_named_closed()
         ):
             return False
+        now = utc_now()
+
+        def ended(campaign):
+            ends_at = self.__parse_twitch_datetime(
+                campaign.get("ends_at")
+                or campaign.get("endsAt")
+                or campaign.get("endAt")
+            )
+            return ends_at is not None and now > ends_at
+
+        # The catalog is kept between category refreshes: one that has
+        # ended since is nothing left.
         if any(
-            earnable(campaign)
+            isinstance(campaign, dict) and earnable(campaign) and not ended(campaign)
             for campaign in (
                 (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
                 or []
@@ -15498,6 +15510,21 @@ class Twitch(object):
                                 or self.__quest_named_closed(campaign.id)
                             ]
                             if (
+                                previous_signature != ""
+                                and current_signature == ""
+                                and closed_campaigns
+                                and self.__category_drops_condition(streamer) is True
+                            ):
+                                # The channel's other campaigns, which the
+                                # sync holds no record of, still count.
+                                logger.info(
+                                    f"Twitch closed {self.__describe_campaigns(closed_campaigns)} on category channel {streamer.username} for {game_label}; the channel is still eligible for its other Drops campaigns",
+                                    extra={
+                                        "event": Events.DROP_STATUS,
+                                        **SKIP_NOTIFICATIONS,
+                                    },
+                                )
+                            elif (
                                 previous_signature != ""
                                 and current_signature == ""
                                 and closed_campaigns
