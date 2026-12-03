@@ -53,6 +53,55 @@ function createConfigEdits() {
     };
 }
 
+// Sends the Config tab's /config requests one at a time, in the order they
+// were made, so the replies are drawn in the order config.py was written: a
+// slow reply never draws an older config.py over a newer one.
+//
+// options.send(payload) starts a request and returns a promise (a jqXHR) of
+// config.py's settings: a GET for a null payload, else a POST of the action.
+// options.render(config) draws them. options.edits is createConfigEdits()'s
+// tracker.
+function createConfigRequests(options) {
+    var edits = options.edits;
+    var tail = Promise.resolve();
+
+    function enqueue(payload) {
+        var run = tail.then(function () {
+            return options.send(payload);
+        });
+        tail = run.then(function () {}, function () {});
+        return run;
+    }
+
+    // Redraws the tab from config.py, keeping the user's edits. Resolves with
+    // { ok: true, config } or { ok: false, error }.
+    function load() {
+        return enqueue(null).then(function (config) {
+            options.render(config);
+            return { ok: true, config: config };
+        }, function (error) {
+            return { ok: false, error: error };
+        });
+    }
+
+    // Sends one Config tab action. keys are the fields whose values it
+    // sends: once it succeeds they show config.py's values again, unless
+    // the user changed them after this call. Edits elsewhere stay, and a
+    // failed save keeps every edit. Resolves like load().
+    function save(payload, keys) {
+        var point = edits.savePoint(keys);
+        return enqueue(payload).then(function (config) {
+            edits.saved(point);
+            options.render(config);
+            return { ok: true, config: config };
+        }, function (error) {
+            return { ok: false, error: error };
+        });
+    }
+
+    return { load: load, save: save };
+}
+
 // The order to draw rows in: shown (the order on the tab, which the user
 // changed) with the rows config.py no longer has left out, and any row it
 // newly has added where config.py puts it.
@@ -81,6 +130,7 @@ function mergeEditedOrder(shown, configured) {
 if (typeof module === 'object' && module.exports) {
     module.exports = {
         createConfigEdits: createConfigEdits,
+        createConfigRequests: createConfigRequests,
         mergeEditedOrder: mergeEditedOrder
     };
 }

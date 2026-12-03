@@ -8,6 +8,7 @@ const test = require('node:test');
 const path = require('node:path');
 const {
   createConfigEdits,
+  createConfigRequests,
   mergeEditedOrder,
 } = require(path.join(__dirname, '..', '..', 'assets', 'config_edits.js'));
 
@@ -45,14 +46,14 @@ test('a failed save, or a save of no section, clears nothing', () => {
 
 test('the save point copies its keys', () => {
   const edits = createConfigEdits();
+  edits.mark('a');
+  edits.mark('b');
   const keys = ['a'];
   const point = edits.savePoint(keys);
   keys.push('b');
-  edits.mark('a');
-  edits.mark('b');
-  // Both marked after the save was sent: still edited.
   edits.saved(point);
-  assert.deepEqual(edits.keys().sort(), ['a', 'b']);
+  // Only the key the save was sent with is cleared.
+  assert.deepEqual(edits.keys(), ['b']);
 });
 
 test('keep() drops edits of fields no longer on the tab', () => {
@@ -97,4 +98,141 @@ test('mergeEditedOrder drops rows config.py no longer has and adds new ones in p
   assert.deepEqual(mergeEditedOrder([], ['a', 'b']), ['a', 'b']);
   assert.deepEqual(mergeEditedOrder(['a', 'a', 'b'], ['a', 'b']), ['a', 'b']);
   assert.deepEqual(mergeEditedOrder(null, ['a']), ['a']);
+});
+
+// Fake /config requests: each send() waits until the test answers it.
+function fakeServer() {
+  const sent = [];
+  return {
+    sent,
+    send(payload) {
+      let answer;
+      let refuse;
+      const promise = new Promise((resolve, reject) => {
+        answer = resolve;
+        refuse = reject;
+      });
+      sent.push({ payload, answer, refuse });
+      return promise;
+    },
+  };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+function setup() {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const rendered = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: (config) => rendered.push(config),
+  });
+  return { edits, server, rendered, requests };
+}
+
+test('a save keeps the edits of other sections and clears its own', async () => {
+  const { edits, server, rendered, requests } = setup();
+  edits.mark('console-log-level');
+  edits.mark('category-limit');
+  const saving = requests.save({ action: 'update_category' }, ['category-limit', 'category-sort']);
+  await settle();
+  server.sent[0].answer({ version: 1 });
+  assert.deepEqual(await saving, { ok: true, config: { version: 1 } });
+  assert.deepEqual(rendered, [{ version: 1 }]);
+  assert.equal(edits.isEdited('category-limit'), false);
+  assert.equal(edits.isEdited('console-log-level'), true);
+});
+
+test('the edits are cleared before the reply is drawn', async () => {
+  const edits = createConfigEdits();
+  const seen = [];
+  const requests = createConfigRequests({
+    edits,
+    send: () => Promise.resolve({}),
+    render: () => seen.push(edits.isEdited('daily-report-time')),
+  });
+  edits.mark('daily-report-time');
+  await requests.save({ action: 'update_logging' }, ['daily-report-time']);
+  assert.deepEqual(seen, [false]);
+});
+
+test('a field changed while its save is in flight stays edited', async () => {
+  const { edits, server, requests } = setup();
+  edits.mark('file-log-level');
+  const saving = requests.save({ action: 'update_logging' }, ['file-log-level']);
+  edits.mark('file-log-level');
+  await settle();
+  server.sent[0].answer({});
+  await saving;
+  assert.equal(edits.isEdited('file-log-level'), true);
+});
+
+test('a failed save keeps every edit and draws nothing', async () => {
+  const { edits, server, rendered, requests } = setup();
+  edits.mark('android-login-enabled');
+  const saving = requests.save({ action: 'update_login' }, ['android-login-enabled']);
+  await settle();
+  const xhr = { status: 400, responseJSON: { error: 'refused' } };
+  server.sent[0].refuse(xhr);
+  assert.deepEqual(await saving, { ok: false, error: xhr });
+  assert.equal(edits.isEdited('android-login-enabled'), true);
+  assert.deepEqual(rendered, []);
+});
+
+test('requests are sent one at a time and drawn in order', async () => {
+  const { edits, server, rendered, requests } = setup();
+  edits.mark('category-limit');
+  edits.mark('console-log-level');
+  const first = requests.save({ action: 'update_category' }, ['category-limit']);
+  const second = requests.save({ action: 'update_logging' }, ['console-log-level']);
+  const reload = requests.load();
+  await settle();
+  // The second waits for the first to be answered.
+  assert.deepEqual(server.sent.map((item) => item.payload), [{ action: 'update_category' }]);
+  server.sent[0].answer({ written: 1 });
+  await first;
+  await settle();
+  assert.deepEqual(server.sent.map((item) => item.payload), [
+    { action: 'update_category' },
+    { action: 'update_logging' },
+  ]);
+  // A failed request doesn't stop the ones after it.
+  server.sent[1].refuse({ status: 500 });
+  assert.equal((await second).ok, false);
+  await settle();
+  assert.equal(server.sent.length, 3);
+  assert.equal(server.sent[2].payload, null);
+  server.sent[2].answer({ written: 1, reloaded: true });
+  assert.deepEqual(await reload, { ok: true, config: { written: 1, reloaded: true } });
+  assert.deepEqual(rendered, [{ written: 1 }, { written: 1, reloaded: true }]);
+  // The failed logging save kept its edit.
+  assert.equal(edits.isEdited('console-log-level'), true);
+  assert.equal(edits.isEdited('category-limit'), false);
+});
+
+test('a load that fails draws nothing', async () => {
+  const { server, rendered, requests } = setup();
+  const loading = requests.load();
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  assert.deepEqual(await loading, { ok: false, error: { status: 0 } });
+  assert.deepEqual(rendered, []);
+});
+
+test('the save point is taken when the save is made, not when it is sent', async () => {
+  const { edits, server, requests } = setup();
+  const first = requests.load();
+  edits.mark('update-check-enabled');
+  const saving = requests.save({ action: 'update_updates' }, ['update-check-enabled']);
+  // Changed again while the save waits behind the load.
+  edits.mark('update-check-enabled');
+  await settle();
+  server.sent[0].answer({});
+  await first;
+  await settle();
+  server.sent[1].answer({});
+  await saving;
+  assert.equal(edits.isEdited('update-check-enabled'), true);
 });

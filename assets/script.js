@@ -136,6 +136,25 @@ var webConfigState = null;
 // The Config tab fields the user changed since they were last drawn
 // (createConfigEdits() in config_edits.js).
 var configEdits = createConfigEdits();
+// Sends /config requests one at a time (createConfigRequests() in
+// config_edits.js), so an older reply never draws over a newer one.
+var configRequests = createConfigRequests({
+    edits: configEdits,
+    send: function (payload) {
+        if (payload === null) {
+            return $.ajax({ url: '/config', dataType: 'json' });
+        }
+        return $.ajax({
+            url: '/config',
+            method: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(payload)
+        });
+    },
+    render: function (config) {
+        renderWebConfig(config);
+    }
+});
 
 // Variable to keep track of whether auto-update log is active
 var autoUpdateLog = true;
@@ -1484,6 +1503,15 @@ function makeSortable(containerEl, onEnd) {
 function renderConfiguredStreamers(streamers) {
     var container = $('#configured-streamers');
     var edited = editedFieldValues(container);
+    // An edited Streak only box keeps the custom window it was edited
+    // against, so the checked box still saves that window.
+    var editedWindows = {};
+    container.find('input[data-setting="streak_only"]').each(function () {
+        var key = configEditKey(this);
+        if (Object.prototype.hasOwnProperty.call(edited, key)) {
+            editedWindows[key] = $(this).data('configured-value');
+        }
+    });
     var open = openConfigRows(container, 'data-username');
     container.empty();
     if (!configuredStreamersSortable) {
@@ -1517,6 +1545,10 @@ function renderConfiguredStreamers(streamers) {
             ['streak_only', 'Streak only']
         ].forEach(function (setting) {
             var value = settings[setting[0]];
+            var editKey = editKeyPrefix + setting[0];
+            if (Object.prototype.hasOwnProperty.call(editedWindows, editKey)) {
+                value = editedWindows[editKey];
+            }
             var labelText = setting[1];
             // streak_only may be an integer custom window in config.py. Show
             // it as checked and keep the configured value for saveStreamerSettings.
@@ -1527,7 +1559,7 @@ function renderConfiguredStreamers(streamers) {
             label.prepend($('<input>')
                 .attr('type', 'checkbox')
                 .attr('data-setting', setting[0])
-                .attr('data-edit-key', editKeyPrefix + setting[0])
+                .attr('data-edit-key', editKey)
                 .data('configured-value', value)
                 .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
             controls.append(label);
@@ -1697,11 +1729,13 @@ function showConfigMessage(message, isError) {
 }
 
 function loadWebConfig() {
-    $.getJSON('/config').done(function (config) {
-        configLoaded = true;
-        renderWebConfig(config);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
+    return configRequests.load().then(function (result) {
+        if (result.ok) {
+            configLoaded = true;
+            return;
+        }
+        var xhr = result.error;
+        showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
             ? xhr.responseJSON.error : 'Unable to load configuration.', true);
     });
 }
@@ -1710,21 +1744,17 @@ function addWebConfigValue(kind, input) {
     var value = input.val().trim();
     if (!value) return;
     var button = input.closest('form').find('button').prop('disabled', true);
-    $.ajax({
-        url: '/config',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify({ action: 'add', kind: kind, value: value })
-    }).done(function (config) {
-        renderWebConfig(config);
+    configRequests.save({ action: 'add', kind: kind, value: value }, []).then(function (result) {
+        button.prop('disabled', false);
+        if (!result.ok) {
+            var xhr = result.error;
+            showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
+                ? xhr.responseJSON.error : 'Unable to update configuration.', true);
+            return;
+        }
         window.dispatchEvent(new CustomEvent('web-config-updated'));
         input.val('');
         showConfigMessage(`${value} was added. The miner will reload it shortly.`, false);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-            ? xhr.responseJSON.error : 'Unable to update configuration.', true);
-    }).always(function () {
-        button.prop('disabled', false);
     });
 }
 
@@ -1733,21 +1763,18 @@ function addWebConfigValue(kind, input) {
 // other sections keep the user's unsaved edits.
 function updateWebConfig(payload, successMessage, button, section) {
     if (button) button.prop('disabled', true);
-    var savePoint = section ? configEdits.savePoint($(section).find('[data-edit-key], input[id], select[id]').map(function () {
+    var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').map(function () {
         return configEditKey(this);
-    }).get()) : null;
-    return $.ajax({
-        url: '/config',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify(payload)
-    }).done(function (config) {
-        configEdits.saved(savePoint);
-        renderWebConfig(config);
-        window.dispatchEvent(new CustomEvent('web-config-updated'));
-        showConfigMessage(successMessage, false);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
+    }).get() : [];
+    return configRequests.save(payload, keys).then(function (result) {
+        if (button) button.prop('disabled', false);
+        if (result.ok) {
+            window.dispatchEvent(new CustomEvent('web-config-updated'));
+            showConfigMessage(successMessage, false);
+            return;
+        }
+        var xhr = result.error;
+        showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
             ? xhr.responseJSON.error : 'Unable to update configuration.', true);
         // The write didn't take effect server-side (e.g. a failed drag
         // reorder), but the DOM may already reflect the attempted change
@@ -1756,8 +1783,6 @@ function updateWebConfig(payload, successMessage, button, section) {
         // config.py's actual contents. Edited fields, including the ones this
         // save sent, keep what the user entered.
         loadWebConfig();
-    }).always(function () {
-        if (button) button.prop('disabled', false);
     });
 }
 
