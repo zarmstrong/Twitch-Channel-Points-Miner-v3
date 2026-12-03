@@ -13518,8 +13518,13 @@ class Twitch(object):
         reward Twitch holds until the game account is linked stays
         claimable, never claimed, and nothing else says it was watched in
         full. Without this it reads as unwatched and keeps a channel in the
-        Drops slot until the campaign ends. A game account to link is warned
-        about once per campaign."""
+        Drops slot until the campaign ends.
+
+        A game account to link is warned about once per campaign, from
+        whichever listing first names the link (an earlier one may not), and
+        not when a refused claim has already warned about that campaign (see
+        __record_unlinked_claim). reward_group_finished_lock is a leaf lock:
+        it covers both checks, so the two paths can't both warn."""
         found = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict):
@@ -13533,25 +13538,34 @@ class Twitch(object):
                     found[drop_id] = (campaign, drop, mark)
         if not found:
             return
+        links = {}
+        for drop_id in sorted(found):
+            campaign, _, mark = found[drop_id]
+            campaign_id = str(campaign.get("id") or "")
+            if campaign_id and mark.get("account_link_url"):
+                links.setdefault(campaign_id, (campaign, mark["account_link_url"]))
+        to_warn = []
         with self.__drop_state_lock("reward_group_finished_lock"):
             known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
             new_ids = sorted(set(found) - known)
-            if not new_ids:
-                return
-            self.reward_group_finished_ids = known | frozenset(new_ids)
+            if new_ids:
+                self.reward_group_finished_ids = known | frozenset(new_ids)
             warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
-            to_warn = {}
-            for drop_id in new_ids:
-                campaign, _, mark = found[drop_id]
-                campaign_id = str(campaign.get("id") or "")
-                if (
-                    campaign_id
-                    and mark.get("account_link_url")
-                    and campaign_id not in warned
-                    and campaign_id not in to_warn
-                ):
-                    to_warn[campaign_id] = (campaign, mark["account_link_url"])
-            self.reward_group_link_warned = warned | frozenset(to_warn)
+            fresh = [campaign_id for campaign_id in links if campaign_id not in warned]
+            if fresh:
+                self.reward_group_link_warned = warned | frozenset(fresh)
+                claim_warned = {
+                    entry.get("campaign_id")
+                    for entry in (
+                        getattr(self, "unlinked_drop_claims", None) or {}
+                    ).values()
+                    if isinstance(entry, dict)
+                }
+                to_warn = [
+                    links[campaign_id]
+                    for campaign_id in fresh
+                    if campaign_id not in claim_warned
+                ]
         for drop_id in new_ids:
             campaign, drop, mark = found[drop_id]
             self.__log_drop_check(
@@ -13560,7 +13574,7 @@ class Twitch(object):
                 f"(Twitch: {mark.get('status')}); not watching for it again",
                 level=logging.DEBUG,
             )
-        for campaign, url in to_warn.values():
+        for campaign, url in to_warn:
             game = campaign.get("game") or {}
             category_name = (
                 game.get("displayName") or game.get("name")
@@ -13752,28 +13766,38 @@ class Twitch(object):
             game = campaign.game or {}
             category_name = game.get("displayName") or game.get("name")
         url = campaign_link.get("url") if isinstance(campaign_link, dict) else None
-        alive = self.unlinked_drop_claims
-        already_warned = instance_id in alive or (
-            campaign_id is not None
-            and any(entry["campaign_id"] == campaign_id for entry in alive.values())
-        )
-        self.unlinked_drop_claims = {
-            **alive,
-            instance_id: {
-                "stamp": now,
-                "campaign_id": campaign_id,
-                "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
-                "campaign": campaign_name,
-                "category": category_name,
-                "url": url,
-                "drop": str(getattr(drop, "name", None) or "Unknown drop"),
-                "connected": (
-                    campaign_link.get("connected")
-                    if isinstance(campaign_link, dict)
-                    else None
-                ),
-            },
-        }
+        # Under the same leaf lock as __remember_finished_reward_groups, which
+        # also warns about a link: whichever path comes first warns.
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            alive = self.unlinked_drop_claims
+            already_warned = (
+                instance_id in alive
+                or (
+                    campaign_id is not None
+                    and any(
+                        entry["campaign_id"] == campaign_id for entry in alive.values()
+                    )
+                )
+                or campaign_id
+                in (getattr(self, "reward_group_link_warned", None) or ())
+            )
+            self.unlinked_drop_claims = {
+                **alive,
+                instance_id: {
+                    "stamp": now,
+                    "campaign_id": campaign_id,
+                    "drop_id": str(drop.id) if getattr(drop, "id", None) else None,
+                    "campaign": campaign_name,
+                    "category": category_name,
+                    "url": url,
+                    "drop": str(getattr(drop, "name", None) or "Unknown drop"),
+                    "connected": (
+                        campaign_link.get("connected")
+                        if isinstance(campaign_link, dict)
+                        else None
+                    ),
+                },
+            }
         self.__mark_drop_accepted(drop)
         if not already_warned:
             logger.warning(
@@ -14887,6 +14911,34 @@ class Twitch(object):
             self.__remove_ineligible_badge_drops(campaigns)
         return campaigns, last_full_success, now
 
+    def __without_unclaimable_finished_drops(self, campaigns):
+        """`campaigns` without the drops a channel's progress listing reports
+        finished (see __remember_finished_reward_groups) that Twitch has
+        issued no drop instance for, and without a campaign left with none.
+
+        Their entities come from campaign details that carry no progress,
+        and an inventory that never lists them never updates them, so they
+        read as unwatched: a configured or followed streamer, whose Drops
+        eligibility is read from these entities, would keep the Drops slot.
+        A drop with an instance is kept for the claim. The entities are
+        shared with the sync's campaign list, which loses the drops too until
+        the next refresh rebuilds them."""
+        finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+        if not finished:
+            return campaigns
+        kept_campaigns = []
+        for campaign in campaigns:
+            kept = [
+                drop
+                for drop in campaign.drops
+                if str(drop.id) not in finished or drop.drop_instance_id is not None
+            ]
+            if len(kept) != len(campaign.drops):
+                campaign.drops = kept
+            if kept:
+                kept_campaigns.append(campaign)
+        return kept_campaigns
+
     @staticmethod
     def __running_campaign_entity(details):
         """The entity the campaign sync keeps for a campaign's details: None
@@ -15228,6 +15280,9 @@ class Twitch(object):
                             )
                             if campaign is not None and campaign.drops != []
                         ]
+                        current_campaigns = self.__without_unclaimable_finished_drops(
+                            current_campaigns
+                        )
 
                         previous_signature = self.__campaign_signature(
                             previous_campaigns
