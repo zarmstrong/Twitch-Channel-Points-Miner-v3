@@ -495,6 +495,11 @@ class FakeParent {
   replaceChild(added, removed) {
     const index = this.children.indexOf(removed);
     assert.notEqual(index, -1);
+    // Like the DOM: an element moved here leaves its old parent.
+    if (added.parentNode) {
+      const old = added.parentNode.children;
+      old.splice(old.indexOf(added), 1);
+    }
     removed.parentNode = null;
     added.parentNode = this;
     this.children[index] = added;
@@ -569,6 +574,27 @@ test('a rebuilt field that is disabled now is not replaced', () => {
   restoreFieldDrafts(edits, elementFields(after.children), drafts);
   assert.deepEqual(after.children, [locked]);
   assert.equal(edits.isEdited('source:followers'), false);
+});
+
+test('two rebuilt fields with one key get the draft once', () => {
+  const edits = createConfigEdits();
+  const typed = new FakeElement({ 'data-edit-key': 'streamer:alice:points_limit' }, '500');
+  const other = new FakeElement({ 'data-edit-key': 'streamer:alice:points_limit' }, '');
+  new FakeParent([typed, other]);
+  edits.mark('streamer:alice:points_limit');
+  // The first field with the key is the one kept.
+  const drafts = fieldDrafts(edits, elementFields([typed, other]));
+  assert.equal(drafts['streamer:alice:points_limit'].element, typed);
+
+  const first = new FakeElement({ 'data-edit-key': 'streamer:alice:points_limit' });
+  const second = new FakeElement({ 'data-edit-key': 'streamer:alice:points_limit' });
+  const rowOne = new FakeParent([first]);
+  const rowTwo = new FakeParent([second]);
+  restoreFieldDrafts(edits, elementFields([first, second]), drafts);
+  // Each row still has its field.
+  assert.deepEqual(rowOne.children, [typed]);
+  assert.deepEqual(rowTwo.children, [second]);
+  assert.equal(typed.value, '500');
 });
 
 // rebuildRows()'s view of a FakeParent whose children are the fields, the

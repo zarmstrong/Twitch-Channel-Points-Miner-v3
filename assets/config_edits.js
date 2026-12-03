@@ -59,11 +59,12 @@ function createConfigEdits() {
 }
 
 // The drafts to keep from fields, a list of { key, read() }: read()'s value
-// for each field the user changed, by key.
+// for each field the user changed, by key (the first field, if two share one).
 function fieldDrafts(edits, fields) {
     var drafts = {};
     (fields || []).forEach(function (field) {
-        if (edits.isEdited(field.key)) drafts[field.key] = field.read();
+        if (!edits.isEdited(field.key) || Object.prototype.hasOwnProperty.call(drafts, field.key)) return;
+        drafts[field.key] = field.read();
     });
     return drafts;
 }
@@ -73,8 +74,13 @@ function fieldDrafts(edits, fields) {
 // or locked by config.py) can't be changed, so its edit is dropped and it
 // keeps the value config.py holds.
 function restoreFieldDrafts(edits, fields, drafts) {
+    var restored = {};
     (fields || []).forEach(function (field) {
         if (!Object.prototype.hasOwnProperty.call(drafts, field.key)) return;
+        // A draft goes back once, so two fields with one key can't pass the
+        // same element between them.
+        if (Object.prototype.hasOwnProperty.call(restored, field.key)) return;
+        restored[field.key] = true;
         if (field.disabled) {
             edits.forget(field.key);
             return;

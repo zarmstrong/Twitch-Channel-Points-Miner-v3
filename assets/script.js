@@ -1580,9 +1580,14 @@ function buildConfiguredStreamers(container, streamers, edited) {
         container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
         return;
     }
+    var entries = {};
     streamers.forEach(function (streamer) {
         var settings = streamer.settings || {};
-        var editKeyPrefix = `streamer:${String(streamer.username).toLowerCase()}:`;
+        // A username config.py lists more than once gets a row per entry,
+        // each with its own keys.
+        var name = String(streamer.username).toLowerCase();
+        entries[name] = (entries[name] || 0) + 1;
+        var editKeyPrefix = entries[name] === 1 ? `streamer:${name}:` : `streamer:${name}#${entries[name]}:`;
         var item = $('<details>').addClass('config-item config-streamer').attr('data-username', streamer.username);
         var summary = $('<summary>');
         summary.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
