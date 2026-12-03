@@ -2077,34 +2077,48 @@ function restartMiner() {
         confirmLabel: 'Restart',
         onConfirm: function () {
             var button = $('#restart-miner').prop('disabled', true);
-            $.ajax({
-                url: '/config/restart',
-                method: 'POST',
-                success: function (data, status, xhr) {
-                    restartRequested(minerInstanceOf(xhr, data));
-                },
-                error: function (xhr) {
-                    if (xhr.status === 0) {
-                        // No answer at all: the request may never have
-                        // reached the miner, or the response was lost after
-                        // it accepted the restart. Re-enabling the button
-                        // now could restart the new process a second time,
-                        // so first watch for a new instance, and only report
-                        // a failure if none shows up.
-                        showConfigMessage('No answer from the miner. Checking whether it is restarting...', false);
-                        waitForMinerRestart(typeof minerInstance === 'undefined' ? null : minerInstance, function () {
-                            location.reload();
-                        }, function () {
-                            button.prop('disabled', false);
-                            showConfigMessage('Could not confirm that the miner restarted: the restart may not have been requested. Check its logs or reload this page before trying again.', true);
-                        });
-                        return;
-                    }
-                    button.prop('disabled', false);
-                    showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-                        ? xhr.responseJSON.error : 'Unable to request a restart.', true);
-                }
+            // Sent once the Config tab's saves made before it are answered,
+            // so the miner restarts with them written.
+            configRequests.after(function () {
+                sendRestartRequest(button, restartRequested);
+            }).then(null, function (error) {
+                console.error('The restart could not be requested:', error);
+                button.prop('disabled', false);
+                showConfigMessage('Unable to request a restart.', true);
             });
+        }
+    });
+}
+
+// Asks the miner to restart; restartRequested(acceptedBy) runs once it has
+// accepted (see restartMiner()).
+function sendRestartRequest(button, restartRequested) {
+    $.ajax({
+        url: '/config/restart',
+        method: 'POST',
+        success: function (data, status, xhr) {
+            restartRequested(minerInstanceOf(xhr, data));
+        },
+        error: function (xhr) {
+            if (xhr.status === 0) {
+                // No answer at all: the request may never have
+                // reached the miner, or the response was lost after
+                // it accepted the restart. Re-enabling the button
+                // now could restart the new process a second time,
+                // so first watch for a new instance, and only report
+                // a failure if none shows up.
+                showConfigMessage('No answer from the miner. Checking whether it is restarting...', false);
+                waitForMinerRestart(typeof minerInstance === 'undefined' ? null : minerInstance, function () {
+                    location.reload();
+                }, function () {
+                    button.prop('disabled', false);
+                    showConfigMessage('Could not confirm that the miner restarted: the restart may not have been requested. Check its logs or reload this page before trying again.', true);
+                });
+                return;
+            }
+            button.prop('disabled', false);
+            showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
+                ? xhr.responseJSON.error : 'Unable to request a restart.', true);
         }
     });
 }

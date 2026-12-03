@@ -436,6 +436,7 @@ function configPage() {
         element('p', { id: 'history-retention-override' }),
       ]),
       element('div', { id: 'notification-settings' }),
+      element('button', { id: 'restart-miner', type: 'button' }),
     ]),
   ]);
 }
@@ -505,6 +506,8 @@ const TAB_FUNCTIONS = [
   'saveSourceSettings',
   'saveUpdateSettings',
   'toggleUpdateInterval',
+  'restartMiner',
+  'sendRestartRequest',
 ];
 
 // The Config tab code from script.js on a fake page, with a fake server:
@@ -537,7 +540,13 @@ function configTab() {
         reply.abort = () => {
           request.aborted = true;
         };
-        request.payload = options.method === 'POST' ? JSON.parse(options.data) : null;
+        request.url = options.url;
+        request.payload = options.method === 'POST' && options.data !== undefined ? JSON.parse(options.data) : null;
+        // The restart's callbacks; the Config tab's requests pass none.
+        reply.then(
+          (data) => options.success && options.success(data, 'success', reply),
+          (error) => options.error && options.error(error),
+        );
         sent.push(request);
         return reply;
       },
@@ -1150,4 +1159,22 @@ test('the focused field keeps the focus when the reply cannot be drawn', async (
   await tab.answer(configReply({ notifications: {} }));
   assert.equal(tab.field(TOKEN), typed);
   assert.equal(tab.context.document.activeElement, typed);
+});
+
+test('a restart waits for the saves made before it', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  tab.change('#update-check-interval', '48');
+  tab.submit('update-settings-form', 'saveUpdateSettings');
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.equal(tab.field('#restart-miner').props.disabled, true);
+  // Only the logging save is out; the update save and the restart wait.
+  assert.deepEqual(tab.sent.slice(1).map((request) => request.payload && request.payload.action), ['update_logging']);
+  await tab.answer(configReply());
+  assert.deepEqual(tab.sent.slice(2).map((request) => request.payload && request.payload.action), ['update_updates']);
+  await tab.answer(configReply({ updates: { enabled: true, interval_hours: 48, startup_only: false } }));
+  assert.equal(tab.sent.length, 4);
+  assert.equal(tab.sent[3].url, '/config/restart');
 });

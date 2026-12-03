@@ -5576,16 +5576,21 @@ def test_reading_the_managed_config_holds_the_config_mutex(tmp_path, monkeypatch
 
     def record(path):
         result = []
-        probe = threading.Thread(
-            target=lambda: result.append(
-                config_editor.CONFIG_FILE_MUTEX.acquire(blocking=False)
-            )
-        )
+
+        # The probe releases what it took itself: an RLock can't be released
+        # by another thread.
+        def probe_lock():
+            taken = config_editor.CONFIG_FILE_MUTEX.acquire(blocking=False)
+            try:
+                result.append(taken)
+            finally:
+                if taken:
+                    config_editor.CONFIG_FILE_MUTEX.release()
+
+        probe = threading.Thread(target=probe_lock)
         probe.start()
         probe.join(timeout=5)
-        if result[0]:
-            config_editor.CONFIG_FILE_MUTEX.release()
-        held.append(not result[0])
+        held.append(result == [False])
         return original(path)
 
     monkeypatch.setattr(config_editor, "_base_web_config", record)

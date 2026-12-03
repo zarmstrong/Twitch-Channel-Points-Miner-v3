@@ -239,7 +239,14 @@ function createConfigRequests(options) {
         });
     }
 
-    return { load: load, save: save };
+    // Runs job() once the requests made before it are answered (and the tab
+    // reloaded after a failed one); the requests made after it wait for the
+    // promise job returns.
+    function after(job) {
+        return enqueue(job);
+    }
+
+    return { load: load, save: save, after: after };
 }
 
 // True when a /config request got no answer from the miner, so the miner may
