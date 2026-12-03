@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.25.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.1...3.25.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **drops:** keep captured drops finished across a restart ([#471](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/471)) ([49fdfa3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/49fdfa363093b668a0ce7e661e5d09791e4c26c8))
+
 ## [3.25.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.0...3.25.1) (2026-12-02)
 
 
