@@ -133,6 +133,8 @@ function elementFields(elements) {
 //
 // options.send(payload) starts a request and returns a promise (a jqXHR) of
 // config.py's settings: a GET for a null payload, else a POST of the action.
+// A payload may be a function instead: it is called when the request is
+// sent, once the requests before it are answered and drawn.
 // options.render(config) draws them. options.edits is createConfigEdits()'s
 // tracker. A request that hasn't answered after options.timeoutMs is aborted
 // (when it has abort()) and fails, so it can't hold up the ones after it;
@@ -164,7 +166,7 @@ function createConfigRequests(options) {
 
     function enqueue(payload) {
         var run = tail.then(function () {
-            return sendWithTimeout(payload);
+            return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
         });
         tail = run.then(function () {}, function () {});
         return run;

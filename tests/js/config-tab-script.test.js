@@ -253,6 +253,10 @@ function fakeJQuery(root) {
       });
     }
 
+    hasClass(name) {
+      return this.nodes.some((node) => (node.getAttribute('class') || '').split(' ').includes(name));
+    }
+
     addClass(names) {
       return this.each(function () {
         const classes = new Set((this.getAttribute('class') || '').split(' ').filter(Boolean));
@@ -365,6 +369,7 @@ function configPage() {
     element('div', { id: 'config-panel' }, [
       element('form', { id: 'add-streamer-form', class: 'config-add-form' }, [input('new-streamer'), element('button', { type: 'submit' })]),
       element('div', { id: 'configured-streamers' }),
+      element('form', { id: 'add-category-form', class: 'config-add-form' }, [input('new-category'), element('button', { type: 'submit' })]),
       element('div', { id: 'configured-categories' }),
       form('category-settings-form', [
         input('category-limit', { type: 'number' }),
@@ -439,6 +444,8 @@ const TAB_FUNCTIONS = [
   'openConfigRows',
   'reopenConfigRows',
   'renderWebConfig',
+  'configuredNames',
+  'sameName',
   'makeSortable',
   'renderConfiguredStreamers',
   'renderConfiguredCategories',
@@ -511,6 +518,7 @@ function configTab() {
   vm.runInContext(sourceSettingsSource, context);
   vm.runInContext([
     scriptStatement('var configLoaded = false;', '\n'),
+    scriptStatement('var webConfigState = null;', '\n'),
     scriptStatement('var configEdits = createConfigEdits();', '\n'),
     scriptStatement('var pendingOrders = createPendingOrders();', '\n'),
     scriptStatement('var configuredStreamersSortable = null;', '\n'),
@@ -570,6 +578,13 @@ function configTab() {
       assert.ok(moved.every(Boolean));
       list.children = moved.concat(rows.filter((row) => !moved.includes(row)));
       sortables[listId]({ oldIndex: 0, newIndex: 1 });
+    },
+    // The user clicks a node that has a click handler.
+    click(selector) {
+      const node = tab.field(selector);
+      const handlers = node.handlers.filter((item) => item.events.includes('click'));
+      assert.ok(handlers.length, `nothing handles a click on ${selector}`);
+      handlers.forEach((item) => item.handler.call(node, {}));
     },
     rowNames(listId, nameOf) {
       return tab.field(`#${listId}`).children.map(nameOf);
@@ -853,4 +868,65 @@ test('a category drag waiting behind another save is not undone by its reply', a
   assert.deepEqual([...tab.sent[2].payload.categories], ['Music', 'Chess', 'Art']);
   await tab.answer(configReply({ categories: ['Music', 'Chess', 'Art'] }));
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Chess', 'Art']);
+});
+
+test('a reorder waiting behind an add or a remove sends config.py\'s list then', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: THREE_STREAMERS }));
+
+  tab.field('#new-streamer').value = 'dave';
+  tab.context.addWebConfigValue('streamers', tab.$('#new-streamer'));
+  await tab.settle();
+  tab.drag('configured-streamers', ['carol', 'alice', 'bob'], STREAMER_ROW);
+  const withDave = ['alice', 'bob', 'carol', 'dave'].map((username) => ({ username, settings: {} }));
+  await tab.answer(configReply({ streamers: withDave }));
+  // dave is shown and sent, after the row config.py puts before him.
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['carol', 'dave', 'alice', 'bob']);
+  assert.deepEqual([...tab.sent[2].payload.usernames], ['carol', 'dave', 'alice', 'bob']);
+  const reordered = ['carol', 'dave', 'alice', 'bob'].map((username) => ({ username, settings: {} }));
+  await tab.answer(configReply({ streamers: reordered }));
+
+  // A remove waiting first: the reorder leaves the removed streamer out.
+  tab.context.updateWebConfig({ action: 'remove', kind: 'streamers', value: 'dave' }, 'dave was removed.');
+  await tab.settle();
+  tab.drag('configured-streamers', ['bob', 'carol', 'dave', 'alice'], STREAMER_ROW);
+  await tab.answer(configReply({ streamers: reordered.filter((item) => item.username !== 'dave') }));
+  assert.deepEqual([...tab.sent[4].payload.usernames], ['bob', 'carol', 'alice']);
+});
+
+test('a category reorder waiting behind an add sends the added category too', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess', 'Art'] }));
+  tab.field('#new-category').value = 'Music';
+  tab.context.addWebConfigValue('categories', tab.$('#new-category'));
+  await tab.settle();
+  tab.drag('configured-categories', ['Art', 'Chess'], CATEGORY_ROW);
+  await tab.answer(configReply({ categories: ['Chess', 'Art', 'Music'] }));
+  assert.deepEqual([...tab.sent[2].payload.categories], ['Art', 'Music', 'Chess']);
+});
+
+test('selected notification events survive another section\'s save and are saved', async () => {
+  const tab = await loadedTab();
+  const capsule = '.notification-config[data-provider="telegram"] .event-capsule[data-event="STREAMER_ONLINE"]';
+  assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'false');
+  tab.click(capsule);
+  assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
+
+  tab.context.saveNotificationSettings.call(tab.field('.notification-config[data-provider="telegram"] .save-notification'));
+  await tab.settle();
+  assert.equal(tab.sent[2].payload.action, 'update_notification');
+  assert.deepEqual([...tab.sent[2].payload.values.events], ['STREAMER_ONLINE']);
+  await tab.answer(configReply({
+    notifications: {
+      telegram: { enabled: false, fields: { chat_id: 123, events: ['STREAMER_ONLINE'] }, secrets: { token: false }, test_available: false },
+    },
+  }));
+  assert.equal(tab.context.configEdits.isEdited('notification:telegram:events'), false);
+  assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
 });

@@ -243,6 +243,27 @@ test('a request with no answer has an unknown outcome', () => {
   assert.equal(configOutcomeUnknown(undefined), false);
 });
 
+test('a payload function is called when its request is sent', async () => {
+  const { edits, server, rendered, requests } = setup();
+  const loading = requests.load();
+  let built = 0;
+  const saving = requests.save(() => {
+    built += 1;
+    return { action: 'reorder_streamers', usernames: rendered.length ? rendered[0].names : [] };
+  }, []);
+  await settle();
+  assert.equal(built, 0);
+  server.sent[0].answer({ names: ['alice', 'dave'] });
+  await loading;
+  await settle();
+  // Built from the reply drawn before it.
+  assert.equal(built, 1);
+  assert.deepEqual(server.sent[1].payload, { action: 'reorder_streamers', usernames: ['alice', 'dave'] });
+  server.sent[1].answer({ names: ['alice', 'dave'] });
+  assert.equal((await saving).ok, true);
+  assert.equal(edits.keys().length, 0);
+});
+
 test('requests are sent one at a time and drawn in order', async () => {
   const { edits, server, rendered, requests } = setup();
   edits.mark('category-limit');

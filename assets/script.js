@@ -1509,6 +1509,19 @@ function renderWebConfig(config) {
     }).get());
 }
 
+// The names of config.py's streamers or categories, as the latest reply
+// holds them.
+function configuredNames(list) {
+    var items = (webConfigState && webConfigState[list]) || [];
+    return items.map(function (item) {
+        return list === 'streamers' ? item.username : item;
+    });
+}
+
+function sameName(name) {
+    return name;
+}
+
 var configuredStreamersSortable = null;
 var configuredCategoriesSortable = null;
 var sourceSettingsSortable = null;
@@ -1570,7 +1583,14 @@ function buildConfiguredStreamers(container, streamers) {
                 return $(this).attr('data-username');
             }).get();
             var token = pendingOrders.start('streamers', reordered);
-            updateWebConfig({ action: 'reorder_streamers', usernames: reordered }, 'Streamer order was updated.').then(function () {
+            // Built when it is sent: the streamers config.py holds then (an
+            // add or remove before it may have changed them), in this order.
+            updateWebConfig(function () {
+                return {
+                    action: 'reorder_streamers',
+                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), sameName)
+                };
+            }, 'Streamer order was updated.').then(function () {
                 pendingOrders.finish('streamers', token);
             });
         });
@@ -1656,7 +1676,13 @@ function renderConfiguredCategories(categories) {
                 return $(this).text();
             }).get();
             var token = pendingOrders.start('categories', reordered);
-            updateWebConfig({ action: 'reorder_categories', categories: reordered }, 'Category order was updated.').then(function () {
+            // Built when it is sent, like the streamers' reorder.
+            updateWebConfig(function () {
+                return {
+                    action: 'reorder_categories',
+                    categories: pendingOrders.arrange('categories', configuredNames('categories'), sameName)
+                };
+            }, 'Category order was updated.').then(function () {
                 pendingOrders.finish('categories', token);
             });
         });
@@ -1823,8 +1849,9 @@ function addWebConfigValue(kind, input) {
     });
 }
 
-// Saves one Config tab action. section is the form or row whose fields the
-// save sends: once it succeeds, they show what config.py now holds, while the
+// Saves one Config tab action. payload is the action, or a function that
+// builds it when it is sent (createConfigRequests()). section is the form or
+// row whose fields the save sends: once it succeeds, they show what config.py now holds, while the
 // other sections keep the user's unsaved edits.
 function updateWebConfig(payload, successMessage, button, section) {
     if (button) button.prop('disabled', true);
