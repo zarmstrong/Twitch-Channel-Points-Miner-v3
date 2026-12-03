@@ -1529,6 +1529,60 @@ def test_drop_a_light_pass_completed_is_kept_across_a_restart(monkeypatch):
     assert set(entries) == {"drop-1"}
 
 
+def test_drop_a_light_pass_completes_is_recorded_before_inventory_catches_up(
+    monkeypatch,
+):
+    # The light pass reaches 100% and the Inventory read it triggers can
+    # still say 99: the drop is saved as finished from the light pass itself.
+    loop = SyncLoop(monkeypatch)
+    campaign = Campaign(progress_campaign(99))
+    campaign.drops[0].update(progress_campaign(99)["timeBasedDrops"][0]["self"])
+    loop.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(99)]}
+    )
+    assert loop.twitch.finished_drops_to_save() is None
+    loop.report = session(100)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    entries, _version = loop.twitch.finished_drops_to_save()
+    assert set(entries) == {"drop-1"}
+
+
+def test_drop_a_light_pass_completes_waiting_on_preconditions_is_not_recorded(
+    monkeypatch,
+):
+    loop = SyncLoop(monkeypatch)
+    campaign = Campaign(progress_campaign(99, eligible=False))
+    campaign.drops[0].update(
+        progress_campaign(99, eligible=False)["timeBasedDrops"][0]["self"]
+    )
+    loop.report = session(100)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    assert loop.twitch.finished_drops_to_save() is None
+
+
+def test_drop_a_light_pass_completed_is_kept_across_a_restart(monkeypatch):
+    # #473: the Inventory reply sent before the light pass still says 99; the
+    # drop is finished all the same, and the saved record must say so.
+    twitch = bare_twitch(monkeypatch)
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+    state = module._drop_inventory_state
+    monkeypatch.setattr(state, "started", clock["now"], raising=False)
+    clock["now"] += 1
+    twitch._Twitch__patch_light_drop_progress({"drop-1": (100, 100, False)})
+
+    twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(99)]}
+    )
+
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"drop-1"}
+
+
 def test_inventory_reply_sent_before_a_light_patch_keeps_the_newer_minutes(
     monkeypatch,
 ):

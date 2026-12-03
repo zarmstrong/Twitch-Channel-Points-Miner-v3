@@ -156,27 +156,77 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
     from datetime import datetime, timedelta, timezone
 
     twitch = _twitch()
-    ends = datetime.now(timezone.utc) + timedelta(days=10)
+    now = time.time()
+    day = 24 * 60 * 60
+    # A row has its drop's end but not its campaign's, which a channel listing
+    # uses for the drop: kept 90 days from the capture, or past the drop's end.
+    ends_soon = datetime.now(timezone.utc) + timedelta(days=10)
+    ends_late = datetime.now(timezone.utc) + timedelta(days=200)
     twitch.restore_captured_drops(
         {
             "captured": {
+                "x": round((now - 2 * day) * 1000),
                 "drop_id": "won",
                 "status": "captured",
-                "drop_end_at": ends.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "drop_end_at": ends_soon.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            "long": {
+                "x": round(now * 1000),
+                "drop_id": "long",
+                "status": "captured",
+                "drop_end_at": ends_late.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
             "ended": {
+                "x": round((now - 100 * day) * 1000),
                 "drop_id": "old",
                 "status": "captured",
                 "drop_end_at": "2020-01-01T00:00:00Z",
             },
             "watching": {"drop_id": "half", "status": "in_progress"},
+        },
+        now=now,
+    )
+
+    entries, _version = twitch.finished_drops_to_save(now=now)
+    assert set(entries) == {"won", "long"}
+    assert abs(entries["won"] - (now - 2 * day + 90 * day)) < 1
+    assert abs(entries["long"] - (ends_late + timedelta(days=1)).timestamp()) < 1
+    assert twitch.restored_finished_drop_ids == frozenset({"won", "long"})
+
+
+def test_finished_drop_is_kept_until_its_campaign_ends_not_its_own_end(
+    monkeypatch,
+):
+    # A channel listing gives the drop its campaign's dates, so an earlier
+    # drop end would let the channel look watchable again after a restart.
+    from datetime import datetime, timedelta, timezone
+
+    twitch = _twitch()
+    drop_end = datetime.now(timezone.utc) + timedelta(days=1)
+    campaign_end = datetime.now(timezone.utc) + timedelta(days=30)
+    twitch._Twitch__cache_drop_inventory_progress(
+        {
+            "dropCampaignsInProgress": [
+                {
+                    "id": "campaign",
+                    "name": "Campaign",
+                    "game": {"displayName": "Example Game"},
+                    "endAt": campaign_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "timeBasedDrops": [
+                        {
+                            "id": "early",
+                            "requiredMinutesWatched": 60,
+                            "endAt": drop_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "self": {"isClaimed": True},
+                        }
+                    ],
+                }
+            ]
         }
     )
 
     entries, _version = twitch.finished_drops_to_save()
-    assert set(entries) == {"won"}
-    assert abs(entries["won"] - (ends + timedelta(days=1)).timestamp()) < 1
-    assert twitch.restored_finished_drop_ids == frozenset({"won"})
+    assert abs(entries["early"] - (campaign_end + timedelta(days=1)).timestamp()) < 1
 
 
 def test_record_lock_is_reentrant_for_a_signal_handler_save():

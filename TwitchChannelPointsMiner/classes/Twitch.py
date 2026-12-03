@@ -146,8 +146,9 @@ DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
 DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
-# A finished drop is kept across restarts until this long after its end (clock
-# skew), or for FINISHED_DROP_UNKNOWN_END_SECONDS when its end is unknown.
+# A finished drop is kept across restarts until this long after its campaign
+# ends (clock skew), or for FINISHED_DROP_UNKNOWN_END_SECONDS from when it was
+# recorded when that end is unknown.
 FINISHED_DROP_EXPIRY_GRACE = timedelta(days=1)
 FINISHED_DROP_UNKNOWN_END_SECONDS = 90 * 24 * 60 * 60
 _drop_progress_lock_init = Lock()
@@ -13522,20 +13523,34 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __finished_drop_expiry(*ends_at):
-        """When a finished drop's ID stops mattering: a day after the first
-        known end (the drop's own, then its campaign's), as a drop whose
-        window has ended is skipped by every check that reads it.
+    def __finished_drop_expiry(drop_end, campaign_end=None, recorded_at=None):
+        """When a finished drop's ID stops mattering: a day after its
+        campaign ends, or its own end if later. A channel listing gives a
+        Drop its campaign's dates, so it can look watchable there past its
+        own end.
 
-        The inventory and a claimed Drop always carry the drop's end; only a
-        report row saved before rows recorded it has none, and that one is
-        kept for FINISHED_DROP_UNKNOWN_END_SECONDS."""
-        for end in ends_at:
-            if isinstance(end, datetime):
-                if end.tzinfo is None:
-                    end = end.replace(tzinfo=timezone.utc)
-                return (end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
-        return time.time() + FINISHED_DROP_UNKNOWN_END_SECONDS
+        Without the campaign's end (an accepted claim, a report row), it is
+        kept FINISHED_DROP_UNKNOWN_END_SECONDS from when it was recorded,
+        or to a day after the drop's end if later. Keeping one longer than
+        needed costs nothing but a line: a finished drop never needs
+        watching again."""
+
+        def aware(end):
+            if not isinstance(end, datetime):
+                return None
+            return end if end.tzinfo is not None else end.replace(tzinfo=timezone.utc)
+
+        drop_end, campaign_end = aware(drop_end), aware(campaign_end)
+        if campaign_end is not None:
+            last = max(campaign_end, drop_end or campaign_end)
+            return (last + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+        recorded_at = time.time() if recorded_at is None else recorded_at
+        expires_at = recorded_at + FINISHED_DROP_UNKNOWN_END_SECONDS
+        if drop_end is not None:
+            expires_at = max(
+                expires_at, (drop_end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+            )
+        return expires_at
 
     def __finished_inventory_drops(self, campaign, newer_minutes=None) -> dict:
         """{drop_id: expires_at} for an inventory campaign's drops with
@@ -13691,8 +13706,15 @@ class Twitch(object):
             drop_id = payload.get("drop_id")
             if drop_id in [None, ""] or is_repeat_drop_id(drop_id):
                 continue
+            recorded_ms = payload.get("x")
             expires_at = self.__finished_drop_expiry(
-                self.__parse_twitch_datetime(payload.get("drop_end_at"))
+                self.__parse_twitch_datetime(payload.get("drop_end_at")),
+                recorded_at=(
+                    recorded_ms / 1000
+                    if isinstance(recorded_ms, (int, float))
+                    and not isinstance(recorded_ms, bool)
+                    else None
+                ),
             )
             if expires_at > now:
                 captured[str(drop_id)] = max(
@@ -14944,10 +14966,12 @@ class Twitch(object):
         self.__prune_light_drop_minutes(now)
         applied_minutes = dict(getattr(self, "drop_light_applied_minutes", {}))
         drops_by_id = {}
+        campaign_end_by_drop_id = {}
         for campaign in campaigns:
             for drop in campaign.drops:
                 drop.is_printable = False
                 drops_by_id.setdefault(drop.id, []).append(drop)
+                campaign_end_by_drop_id[drop.id] = getattr(campaign, "end_at", None)
         finished_ids = self.__finished_drop_ids()
         # One report per drop per pass, keeping the highest valid minutes: a
         # PubSub event and a session reply for the same drop would otherwise
@@ -14990,6 +15014,21 @@ class Twitch(object):
                 applied = True
                 if current >= drop.minutes_required and drop.minutes_required > 0:
                     self.__update_pending_drop_claim(drop_id, drop.drop_instance_id)
+                    # Finished as the report counts it captured: an Inventory
+                    # read after this pass can still lag behind it, and the
+                    # miner can stop before one catches up (#473).
+                    if (
+                        drop.has_preconditions_met is not False
+                        and drop.needs_subscription() is False
+                    ):
+                        self.__record_finished_drops(
+                            {
+                                str(drop_id): self.__finished_drop_expiry(
+                                    getattr(drop, "end_at", None),
+                                    campaign_end_by_drop_id.get(drop_id),
+                                )
+                            }
+                        )
                 previous = updates.get(drop_id, (current, 0, False))
                 updates[drop_id] = (
                     current,
