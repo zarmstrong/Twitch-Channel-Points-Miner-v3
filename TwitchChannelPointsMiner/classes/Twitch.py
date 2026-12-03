@@ -390,6 +390,7 @@ class Twitch(object):
         "accepted_drop_ids",
         "reward_group_finished_ids",
         "reward_group_link_warned",
+        "reward_group_latest_status",
         "drop_inventory_listed_ids",
         "drop_watch_health",
         "track_drop_item_art",
@@ -558,6 +559,9 @@ class Twitch(object):
         # them already warned about a game account to link.
         self.reward_group_finished_ids = frozenset()
         self.reward_group_link_warned = frozenset()
+        # Drop ID -> (request order, status) of the newest listing that
+        # reported the drop finished.
+        self.reward_group_latest_status = {}
         # The drop IDs the latest inventory lists in progress.
         self.drop_inventory_listed_ids = frozenset()
         self.drop_watch_health = {}
@@ -1180,6 +1184,11 @@ class Twitch(object):
             progress_by_game = {}
             finished_ids = set()
             listed_ids = self.__inventory_listed_drop_ids(inventory)
+            if listed_ids is None:
+                # The last read that could say stands.
+                listed_ids = frozenset(
+                    getattr(self, "drop_inventory_listed_ids", None) or ()
+                )
             accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
             # A read that started before a claim was accepted can land after
             # it, still listing the drop as incomplete and without the new
@@ -10011,7 +10020,9 @@ class Twitch(object):
                 requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
                 response = progress_query(str(channel_id))
                 if response.campaigns_available:
-                    self.__remember_finished_reward_groups(response.campaigns)
+                    self.__remember_finished_reward_groups(
+                        response.campaigns, requested
+                    )
                     return (
                         self.__store_listed_watch_rewards(
                             response.campaigns, requested
@@ -13517,13 +13528,22 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __inventory_listed_drop_ids(inventory) -> frozenset:
-        """The IDs of the drops an Inventory response lists in progress."""
+    def __inventory_listed_drop_ids(inventory) -> Optional[frozenset]:
+        """The IDs of the drops an Inventory response lists in progress, or
+        None when it can't say: a GraphQL error nulls the list, or a
+        campaign's drops, and an absent drop is then not one Twitch left
+        out."""
+        campaigns = (inventory or {}).get("dropCampaignsInProgress")
+        if not isinstance(campaigns, list):
+            return None
         listed = set()
-        for campaign in (inventory or {}).get("dropCampaignsInProgress", []) or []:
+        for campaign in campaigns:
             if not isinstance(campaign, dict):
-                continue
-            for drop in campaign.get("timeBasedDrops", []) or []:
+                return None
+            drops = campaign.get("timeBasedDrops")
+            if not isinstance(drops, list):
+                return None
+            for drop in drops:
                 if isinstance(drop, dict) and drop.get("id"):
                     listed.add(str(drop["id"]))
         return frozenset(listed)
@@ -13538,17 +13558,19 @@ class Twitch(object):
         finished then would hold back the claim. Without `listed_ids`, the
         latest inventory read's are used, and nothing counts before the
         first read: until then a listed drop can't be told from one that
-        isn't."""
+        isn't. An inventory read that can't say which drops it lists (see
+        __inventory_listed_drop_ids) counts as not given."""
         finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
         if not finished:
             return finished
         if listed_ids is None:
+            # Not given, or the inventory read at hand can't say.
             if not getattr(self, "drop_inventory_progress_updated_at", 0):
                 return frozenset()
             listed_ids = getattr(self, "drop_inventory_listed_ids", None) or ()
         return finished - frozenset(listed_ids)
 
-    def __remember_finished_reward_groups(self, campaigns):
+    def __remember_finished_reward_groups(self, campaigns, requested=None):
         """Remember the drops a channel's DropChannelCampaignsProgress
         listing reports finished (FINISHED_GROUP_KEY), for
         __finished_drop_ids.
@@ -13562,7 +13584,8 @@ class Twitch(object):
         A game account to link is warned about once per campaign, for a drop
         that counts finished (see __unlisted_reward_group_finished_ids) and
         has no accepted claim, from whichever listing first names the link
-        (an earlier one may not), and
+        (an earlier one may not) and is the newest to report the drop
+        (`requested`, the order its request was sent in; None for now), and
         not when a refused claim has already warned about that campaign (see
         __record_unlinked_claim). reward_group_finished_lock is a leaf lock:
         it covers both checks, so the two paths can't both warn."""
@@ -13579,12 +13602,23 @@ class Twitch(object):
                     found[drop_id] = (campaign, drop, mark)
         if not found:
             return
+        if requested is None:
+            requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
         to_warn = []
         with self.__drop_state_lock("reward_group_finished_lock"):
             known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
             new_ids = sorted(set(found) - known)
             if new_ids:
                 self.reward_group_finished_ids = known | frozenset(new_ids)
+            # Requests to several channels finish out of order: one sent
+            # before the reward was claimed can be read after one that says
+            # it was. Only the newest says whether it still waits.
+            latest = dict(getattr(self, "reward_group_latest_status", None) or {})
+            for drop_id, (_, _, mark) in found.items():
+                previous = latest.get(drop_id)
+                if previous is None or previous[0] <= requested:
+                    latest[drop_id] = (requested, mark.get("status"))
+            self.reward_group_latest_status = latest
             # Only for a drop that counts finished here: one the inventory
             # lists is claimed through it, and a refused claim warns there. A
             # claim Twitch accepted says the reward went out.
@@ -13595,7 +13629,11 @@ class Twitch(object):
             for drop_id in sorted(set(found) & counted):
                 campaign, _, mark = found[drop_id]
                 campaign_id = str(campaign.get("id") or "")
-                if campaign_id and mark.get("account_link_url"):
+                if (
+                    campaign_id
+                    and mark.get("account_link_url")
+                    and latest[drop_id] == (requested, "CLAIMABLE")
+                ):
                     links.setdefault(campaign_id, (campaign, mark["account_link_url"]))
             warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
             fresh = [campaign_id for campaign_id in links if campaign_id not in warned]

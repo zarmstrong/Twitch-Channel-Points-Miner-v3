@@ -2439,6 +2439,49 @@ def test_listing_after_an_accepted_claim_does_not_ask_for_a_link(monkeypatch, ca
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
+def test_inventory_read_that_cannot_say_keeps_the_last_membership(monkeypatch):
+    # A GraphQL error can null the in-progress list, or one campaign's drops:
+    # a drop missing from such a read is not one Twitch left out.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(
+        _listing_inventory("campaign-link-group")
+    )
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    nulled_drops = _listing_inventory("other-drop")
+    nulled_drops["dropCampaignsInProgress"][0]["timeBasedDrops"] = None
+
+    for partial in ({"dropCampaignsInProgress": None}, {}, nulled_drops):
+        twitch._Twitch__cache_drop_inventory_progress(partial)
+
+        assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+        assert (
+            "campaign-link-group"
+            not in twitch._Twitch__completed_drop_ids_from_inventory(partial)
+        )
+
+
+def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
+    # The reward was claimed on Twitch between two channel requests; the
+    # older one's CLAIMABLE is read after the newer one's CLAIMED.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMED"))],
+            (2.0, 2),
+        )
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+            (1.0, 1),
+        )
+
+    assert link_required_events(caplog) == []
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
 def test_channel_check_ignores_outdated_inventory_progress(monkeypatch):
     # An old snapshot can still list a drop claimed since, so it is not used.
     twitch = _late_campaign_twitch(monkeypatch, {"drop-5": 240}, snapshot_age=901)
