@@ -44,6 +44,15 @@ function scriptStatement(first, closing) {
 // floating-point number"); other text it shows but reads as ''.
 const VALID_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+// The page whose focus Node.focus() moves: configTab() sets it. As in a
+// browser, a focused node taken off the page loses the focus.
+const focusOn = { page: null };
+
+function blurInside(node) {
+  const page = focusOn.page;
+  if (page && page.focused && node.contains(page.focused)) page.focused = null;
+}
+
 // A DOM node with what the fake jQuery and config_edits.js use. display is
 // the text a box shows; valueWrites counts writes to value, each of which
 // replaces it.
@@ -103,8 +112,13 @@ class Node {
     this.attrs.delete(name);
   }
 
+  focus() {
+    if (focusOn.page && focusOn.page.root.contains(this)) focusOn.page.focused = this;
+  }
+
   detach() {
     if (!this.parent) return;
+    blurInside(this);
     const siblings = this.parent.children;
     siblings.splice(siblings.indexOf(this), 1);
     this.parent = null;
@@ -120,6 +134,7 @@ class Node {
     added.detach();
     const index = this.children.indexOf(removed);
     assert.notEqual(index, -1);
+    blurInside(removed);
     removed.parent = null;
     added.parent = this;
     this.children[index] = added;
@@ -475,6 +490,7 @@ const TAB_FUNCTIONS = [
   'renderHistorySettings',
   'renderNotificationSettings',
   'drawNotificationCard',
+  'showNotificationEnabled',
   'buildNotificationField',
   'reportConfigRenderError',
   'reportConfigOutcomeUnknown',
@@ -501,6 +517,15 @@ function configTab() {
   const errors = [];
   // The lists' drag callbacks, by container id.
   const sortables = {};
+  const page = {
+    root,
+    focused: null,
+    get activeElement() {
+      return this.focused || root;
+    },
+    body: root,
+  };
+  focusOn.page = page;
   const context = vm.createContext({
     $: Object.assign(fakeJQuery(root), {
       ajax(options) {
@@ -519,7 +544,7 @@ function configTab() {
     }),
     setTimeout: (callback, ms) => timers.push({ callback, ms }),
     clearTimeout: () => {},
-    document: { activeElement: null, body: root },
+    document: page,
     window: { dispatchEvent: () => {} },
     CustomEvent: class CustomEvent {},
     console: { error: (...items) => errors.push(items) },
@@ -555,6 +580,7 @@ function configTab() {
   // The page's edit handler and the startup-only switch's, as script.js
   // registers them.
   vm.runInContext(scriptStatement("$('#config-panel').on('input change'", '\n    });\n'), context);
+  vm.runInContext(scriptStatement("$('#config-panel').on('change', '[data-notification-enabled]'", '\n    });\n'), context);
   vm.runInContext(scriptStatement("$('#update-check-startup-only').change(toggleUpdateInterval);", '\n'), context);
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -578,7 +604,8 @@ function configTab() {
       if (typeof value === 'boolean') node.props.checked = value;
       else node.value = value;
       const panel = tab.field('#config-panel');
-      panel.handlers.filter((item) => item.events.includes('input') && node.matches(item.selector))
+      panel.handlers
+        .filter((item) => (item.events.includes('input') || item.events.includes('change')) && node.matches(item.selector))
         .forEach((item) => item.handler.call(node, {}));
       node.handlers.filter((item) => item.events.includes('change'))
         .forEach((item) => item.handler.call(node, {}));
@@ -1073,4 +1100,54 @@ test('repeated entries of the username __proto__ keep their own edits', async ()
     ],
   }));
   assert.deepEqual(boxes().map((box) => box.value), ['111', '222']);
+});
+
+test('a notification\'s tag follows its Enabled box, also through another section\'s save', async () => {
+  const tab = await loadedTab();
+  const card = '.notification-config[data-provider="telegram"]';
+  assert.equal(tab.field(`${card} .tag`).textContent, 'Disabled');
+  tab.change(`${card} [data-notification-enabled]`, true);
+  assert.equal(tab.field(`${card} .tag`).textContent, 'Enabled');
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  // config.py still has it off, but the box the user ticked is kept.
+  assert.equal(tab.field(`${card} [data-notification-enabled]`).props.checked, true);
+  assert.equal(tab.field(`${card} .tag`).textContent, 'Enabled');
+  tab.change(`${card} [data-notification-enabled]`, false);
+  assert.equal(tab.field(`${card} .tag`).textContent, 'Disabled');
+});
+
+test('the field being typed in keeps the focus through another section\'s save', async () => {
+  const tab = await loadedTab();
+  const typed = tab.field(STREAMER_POINTS);
+  typed.focus();
+  tab.change(STREAMER_POINTS, '250');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  assert.equal(tab.field(STREAMER_POINTS), typed);
+  assert.equal(tab.context.document.activeElement, typed);
+});
+
+test('a focused field the user has not changed gives the focus to its rebuilt field', async () => {
+  const tab = await loadedTab();
+  const old = tab.field(TOKEN);
+  old.focus();
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  const rebuilt = tab.field(TOKEN);
+  assert.notEqual(rebuilt, old);
+  assert.equal(tab.context.document.activeElement, rebuilt);
+});
+
+test('the focused field keeps the focus when the reply cannot be drawn', async () => {
+  const tab = await loadedTab();
+  const typed = tab.field(TOKEN);
+  typed.focus();
+  tab.change(TOKEN, 'typed-secret');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  // Drawing the notification cards throws; the old card is put back.
+  await tab.answer(configReply({ notifications: {} }));
+  assert.equal(tab.field(TOKEN), typed);
+  assert.equal(tab.context.document.activeElement, typed);
 });

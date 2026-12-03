@@ -5565,6 +5565,36 @@ def test_public_config_writers_hold_the_config_mutex_while_writing(
     assert held and all(held)
 
 
+def test_reading_the_managed_config_holds_the_config_mutex(tmp_path, monkeypatch):
+    # The dashboard reloads after a request it gave up on; that read must
+    # wait for a Config tab write still in progress, not see config.py
+    # before it.
+    config = tmp_path / "config.py"
+    write_config(config)
+    original = config_editor._base_web_config
+    held = []
+
+    def record(path):
+        result = []
+        probe = threading.Thread(
+            target=lambda: result.append(
+                config_editor.CONFIG_FILE_MUTEX.acquire(blocking=False)
+            )
+        )
+        probe.start()
+        probe.join(timeout=5)
+        if result[0]:
+            config_editor.CONFIG_FILE_MUTEX.release()
+        held.append(not result[0])
+        return original(path)
+
+    monkeypatch.setattr(config_editor, "_base_web_config", record)
+
+    config_editor.read_managed_web_config(config)
+
+    assert held == [True]
+
+
 @pytest.mark.parametrize(
     "analytics",
     ["dict(port=9000, password='existing')", "SAVED_ANALYTICS", "False"],

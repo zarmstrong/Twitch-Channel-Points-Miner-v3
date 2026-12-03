@@ -420,6 +420,9 @@ $(document).ready(function () {
             configEdits.mark(configEditKey(this));
         }
     });
+    $('#config-panel').on('change', '[data-notification-enabled]', function () {
+        showNotificationEnabled($(this).closest('.notification-config'));
+    });
     $('#category-settings-form').submit(saveCategorySettings);
     $('#source-settings-form').submit(saveSourceSettings);
     $('#logging-settings-form').submit(saveLoggingSettings);
@@ -1814,7 +1817,7 @@ function reportConfigRenderError(result) {
 // inviting a retry that would apply it twice.
 // (configRequests reloads the tab after any failed action.)
 function reportConfigOutcomeUnknown() {
-    showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration.', true);
+    showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration: check it before trying again.', true);
 }
 
 function loadWebConfig() {
@@ -2228,6 +2231,9 @@ function renderNotificationSettings(config) {
         });
     });
     reopenConfigRows(container, 'data-provider', open);
+    container.children('.notification-config').each(function () {
+        showNotificationEnabled($(this));
+    });
     $('.save-notification').off('click').on('click', saveNotificationSettings);
     $('.test-notification').off('click').on('click', sendTestNotification);
     $('.event-capsule').off('click').on('click', function () {
@@ -2237,6 +2243,13 @@ function renderNotificationSettings(config) {
         capsule.toggleClass('is-link', selected);
         configEdits.mark(configEditKey(capsule.closest('.event-capsules')[0]));
     });
+}
+
+// Sets a notification card's Enabled/Disabled tag from its Enabled box, so
+// a box the user ticked (and kept through a redraw) isn't shown as Disabled.
+function showNotificationEnabled(card) {
+    var enabled = card.find('[data-notification-enabled]').prop('checked') === true;
+    card.children('summary').find('.tag').text(enabled ? 'Enabled' : 'Disabled');
 }
 
 // Draws provider's card from config, the settings as config.py holds them.

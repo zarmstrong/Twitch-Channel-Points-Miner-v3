@@ -757,6 +757,10 @@ def load_web_overrides(config_path):
     return data
 
 
+# Under the mutex, so a read made while a Config tab action is being written
+# (the dashboard reloads after a request it gave up on) sees the finished
+# write, never the file half-way through it.
+@_holding_config_mutex
 def read_managed_web_config(config_path):
     return _base_web_config(config_path)
 

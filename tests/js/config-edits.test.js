@@ -243,6 +243,70 @@ test('a request with no answer has an unknown outcome', () => {
   assert.equal(configOutcomeUnknown(undefined), false);
 });
 
+test('a gateway error from a proxy has an unknown outcome, the miner\'s own does not', () => {
+  const answer = (status, instance) => ({
+    status,
+    getResponseHeader: (name) => (name === 'X-Miner-Instance' ? instance : null),
+  });
+  [502, 503, 504].forEach((status) => {
+    assert.equal(configOutcomeUnknown(answer(status, null)), true, String(status));
+    assert.equal(configOutcomeUnknown({ status }), true, String(status));
+    assert.equal(configOutcomeUnknown(answer(status, 'abc123')), false, String(status));
+  });
+  assert.equal(configOutcomeUnknown(answer(500, null)), false);
+  assert.equal(configOutcomeUnknown(answer(501, null)), false);
+});
+
+test('a save whose payload function throws fails, reloads, and frees the queue', async () => {
+  const { server, requests } = setup();
+  const broken = new Error('cannot build');
+  const saving = requests.save(() => {
+    throw broken;
+  }, []);
+  assert.deepEqual(await saving, { ok: false, error: broken });
+  await settle();
+  // The failure path reloads config.py, then the queue moves on.
+  assert.equal(server.sent.length, 1);
+  assert.equal(server.sent[0].payload, null);
+  server.sent[0].answer({ ok: 1 });
+  const loading = requests.load();
+  await settle();
+  server.sent[1].answer({ ok: 2 });
+  assert.deepEqual(await loading, { ok: true, config: { ok: 2 } });
+});
+
+test('a send that throws fails a load or a save instead of leaving it unanswered', async () => {
+  const broken = new Error('send failed');
+  const requests = createConfigRequests({
+    edits: createConfigEdits(),
+    send: () => {
+      throw broken;
+    },
+    render: () => {},
+  });
+  assert.deepEqual(await requests.load(), { ok: false, error: broken });
+  assert.deepEqual(await requests.save({ action: 'update_logging' }, []), { ok: false, error: broken });
+});
+
+test('a save settles even when marking its fields saved throws', async () => {
+  const edits = createConfigEdits();
+  const broken = new Error('saved failed');
+  edits.saved = () => {
+    throw broken;
+  };
+  const server = fakeServer();
+  const requests = createConfigRequests({ edits, send: server.send, render: () => {} });
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].answer({ ok: 1 });
+  assert.deepEqual(await saving, { ok: false, error: broken });
+  // The queue is free.
+  const loading = requests.load();
+  await settle();
+  server.sent[1].answer({ ok: 2 });
+  assert.deepEqual(await loading, { ok: true, config: { ok: 2 } });
+});
+
 test('a payload function is called when its request is sent', async () => {
   const { edits, server, rendered, requests } = setup();
   const loading = requests.load();

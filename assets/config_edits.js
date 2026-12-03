@@ -173,8 +173,14 @@ function createConfigRequests(options) {
         return run;
     }
 
+    // A payload function or options.send that throws fails the request
+    // like a refused one, instead of leaving it unanswered.
     function request(payload) {
-        return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
+        try {
+            return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
+        } catch (error) {
+            return Promise.reject(error);
+        }
     }
 
     // Draws a reply. The request worked even if drawing it fails, so the
@@ -225,6 +231,10 @@ function createConfigRequests(options) {
                         if (options.reloaded) options.reloaded(result);
                     });
                 });
+            }).catch(function (error) {
+                // Only reached when the job itself throws (edits.saved(),
+                // say): resolve() does nothing if the action was answered.
+                resolve({ ok: false, error: error });
             });
         });
     }
@@ -232,10 +242,19 @@ function createConfigRequests(options) {
     return { load: load, save: save };
 }
 
-// True when a /config request got no answer: it timed out or the connection
-// failed (status 0). The server may still have applied it.
+// True when a /config request got no answer from the miner, so the miner may
+// still have applied it: it timed out or the connection failed (status 0),
+// or a reverse proxy answered 502, 503 or 504 for it. The miner's own answers
+// carry its X-Miner-Instance header, so a 503 from the miner itself is a
+// refusal like any other.
 function configOutcomeUnknown(error) {
-    return Boolean(error) && error.status === 0;
+    if (!error) return false;
+    if (error.status === 0) return true;
+    if ([502, 503, 504].indexOf(error.status) === -1) return false;
+    var instance = typeof error.getResponseHeader === 'function'
+        ? error.getResponseHeader('X-Miner-Instance')
+        : null;
+    return !instance;
 }
 
 // Rebuilds a container's rows with build(drafts), giving the user's changed
