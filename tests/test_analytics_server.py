@@ -1390,7 +1390,19 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "$('#config-panel').on('input change', 'input, select'" in script
     assert "configEdits.mark(configEditKey(this));" in script
 
+    # A field is drawn only when the tracker says it wasn't edited.
+    assert "configEdits.show(configEditKey(field[0])" in _script_function(
+        script, "showConfigValue"
+    )
+
     render = _script_function(script, "renderWebConfig")
+    # Rebuilt rows give the focus back to the field that had it.
+    for container in (
+        "configured-streamers",
+        "source-settings-list",
+        "notification-settings",
+    ):
+        assert f"keepConfigFocus($('#{container}')" in render, container
     for field in (
         "category-limit",
         "category-sort",
@@ -1449,6 +1461,8 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     # in order.
     assert script.count("url: '/config'") == 2
     assert "$.getJSON('/config')" not in script
+    # A request that never answers can't hold up the queue.
+    assert "timeoutMs: CONFIG_REQUEST_TIMEOUT_MS," in script
     assert "configRequests.load()" in _script_function(script, "loadWebConfig")
     assert "configRequests.save(" in _script_function(script, "addWebConfigValue")
 

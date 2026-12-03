@@ -19,6 +19,11 @@ function createConfigEdits() {
         isEdited: function (key) {
             return Boolean(key) && key in edits;
         },
+        // Draws config.py's value with draw() unless the user changed the
+        // field since it was last drawn.
+        show: function (key, draw) {
+            if (!(key && key in edits)) draw();
+        },
         // The field shows what config.py holds again (it can't be edited
         // now, say), so a later redraw updates it.
         forget: function (key) {
@@ -85,14 +90,37 @@ function restoreFieldDrafts(edits, fields, drafts) {
 // options.send(payload) starts a request and returns a promise (a jqXHR) of
 // config.py's settings: a GET for a null payload, else a POST of the action.
 // options.render(config) draws them. options.edits is createConfigEdits()'s
-// tracker.
+// tracker. A request that hasn't answered after options.timeoutMs is aborted
+// (when it has abort()) and fails, so it can't hold up the ones after it;
+// options.setTimeout and options.clearTimeout default to the global ones.
 function createConfigRequests(options) {
     var edits = options.edits;
     var tail = Promise.resolve();
+    var startTimer = options.setTimeout || function (callback, ms) { return setTimeout(callback, ms); };
+    var stopTimer = options.clearTimeout || function (timer) { clearTimeout(timer); };
+
+    function sendWithTimeout(payload) {
+        var request = options.send(payload);
+        if (!options.timeoutMs) return request;
+        return new Promise(function (resolve, reject) {
+            var timer = startTimer(function () {
+                timer = null;
+                reject({ status: 0, statusText: 'timeout' });
+                if (request && typeof request.abort === 'function') request.abort();
+            }, options.timeoutMs);
+            Promise.resolve(request).then(function (config) {
+                if (timer !== null) stopTimer(timer);
+                resolve(config);
+            }, function (error) {
+                if (timer !== null) stopTimer(timer);
+                reject(error);
+            });
+        });
+    }
 
     function enqueue(payload) {
         var run = tail.then(function () {
-            return options.send(payload);
+            return sendWithTimeout(payload);
         });
         tail = run.then(function () {}, function () {});
         return run;

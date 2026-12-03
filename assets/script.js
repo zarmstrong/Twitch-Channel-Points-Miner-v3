@@ -138,8 +138,10 @@ var webConfigState = null;
 var configEdits = createConfigEdits();
 // Sends /config requests one at a time (createConfigRequests() in
 // config_edits.js), so an older reply never draws over a newer one.
+var CONFIG_REQUEST_TIMEOUT_MS = 60 * 1000;
 var configRequests = createConfigRequests({
     edits: configEdits,
+    timeoutMs: CONFIG_REQUEST_TIMEOUT_MS,
     send: function (payload) {
         if (payload === null) {
             return $.ajax({ url: '/config', dataType: 'json' });
@@ -1373,56 +1375,85 @@ function configEditKey(element) {
 // changed the field since it was last drawn.
 function showConfigValue(selector, show) {
     var field = $(selector);
-    if (!configEdits.isEdited(configEditKey(field[0]))) show(field);
+    configEdits.show(configEditKey(field[0]), function () { show(field); });
 }
 
 // The [data-edit-key] fields inside container, as fieldDrafts() and
-// restoreFieldDrafts() in config_edits.js use them.
+// restoreFieldDrafts() in config_edits.js use them. A changed field's draft
+// is its element itself, so a rebuilt row gets back exactly what the user
+// entered (a number box's unfinished text, say) and its jQuery data.
 function configFields(container) {
     return $(container).find('[data-edit-key]').map(function () {
-        var field = $(this);
+        var element = this;
         return {
-            key: configEditKey(this),
-            disabled: field.prop('disabled') === true,
+            key: configEditKey(element),
+            disabled: $(element).prop('disabled') === true,
             read: function () {
-                if (field.hasClass('event-capsules')) {
-                    return {
-                        events: field.find('.event-capsule[aria-pressed="true"]').map(function () {
-                            return $(this).attr('data-event');
-                        }).get()
-                    };
-                }
-                if (field.is(':checkbox')) {
-                    return { checked: field.prop('checked'), indeterminate: field.prop('indeterminate') };
-                }
-                return { value: field.val() };
+                return { element: element };
             },
             write: function (draft) {
-                if (draft.events) {
-                    field.find('.event-capsule').each(function () {
-                        var selected = draft.events.indexOf($(this).attr('data-event')) !== -1;
-                        $(this).attr('aria-pressed', selected ? 'true' : 'false').toggleClass('is-link', selected);
-                    });
-                } else if (Object.prototype.hasOwnProperty.call(draft, 'checked')) {
-                    field.prop('checked', draft.checked).prop('indeterminate', draft.indeterminate);
-                } else {
-                    field.val(draft.value);
-                }
+                var kept = draft.element;
+                // The rebuilt field's attributes (placeholder, title, limits)
+                // come from config.py; its value stays the user's.
+                Array.prototype.slice.call(kept.attributes).forEach(function (attribute) {
+                    if (!element.hasAttribute(attribute.name)) kept.removeAttribute(attribute.name);
+                });
+                Array.prototype.slice.call(element.attributes).forEach(function (attribute) {
+                    kept.setAttribute(attribute.name, attribute.value);
+                });
+                $(element).replaceWith(kept);
             }
         };
     }).get();
 }
 
-// What the user entered in each changed field inside container, by key, to
-// put back with restoreEditedFields() once the container is rebuilt.
+// The user's own elements for the changed fields inside container, by key,
+// taken out of it before it is rebuilt (so emptying it doesn't drop their
+// data), to put back with restoreEditedFields().
 function editedFieldValues(container) {
-    return fieldDrafts(configEdits, configFields(container));
+    var drafts = fieldDrafts(configEdits, configFields(container));
+    Object.keys(drafts).forEach(function (key) {
+        $(drafts[key].element).detach();
+    });
+    return drafts;
 }
 
-// Puts editedFieldValues()'s values back into the rebuilt container. A field
-// that can't be changed any more shows what config.py holds instead.
+// Puts editedFieldValues()'s elements back into the rebuilt container. A
+// field that can't be changed any more shows what config.py holds instead.
 function restoreEditedFields(container, drafts) {
     restoreFieldDrafts(configEdits, configFields(container), drafts);
+}
+
+// Runs rebuild(), which redraws container, and then gives the focus back to
+// the field that had it (or the field with its key in the rebuilt rows).
+function keepConfigFocus(container, rebuild) {
+    var focused = document.activeElement;
+    var inside = Boolean(focused && container[0] && $.contains(container[0], focused));
+    var key = inside ? configEditKey(focused) : '';
+    var selection = null;
+    if (inside) {
+        try {
+            selection = [focused.selectionStart, focused.selectionEnd];
+        } catch (error) {
+            selection = null;
+        }
+    }
+    rebuild();
+    if (!inside || document.activeElement === focused) return;
+    var target = document.body.contains(focused)
+        ? focused
+        : (key ? container.find('[data-edit-key]').filter(function () {
+            return configEditKey(this) === key;
+        })[0] : null);
+    if (!target) return;
+    target.focus();
+    if (target === focused && selection && selection[0] !== null) {
+        try {
+            target.setSelectionRange(selection[0], selection[1]);
+        } catch (error) {
+            // Not a text box (a number box, say): the caret stays where focus() put it.
+        }
+    }
 }
 
 // The rows of container that are open (<details open>), by their attribute
@@ -1445,13 +1476,17 @@ function reopenConfigRows(container, name, open) {
 // Fields the user changed since they were last drawn keep what they entered.
 function renderWebConfig(config) {
     webConfigState = config;
-    renderConfiguredStreamers(config.streamers || []);
+    keepConfigFocus($('#configured-streamers'), function () {
+        renderConfiguredStreamers(config.streamers || []);
+    });
     renderConfiguredCategories(config.categories || []);
     showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
     showConfigValue('#category-sort', function (field) { field.val(config.category.sort); });
     showConfigValue('#category-refresh', function (field) { field.val(config.category.refresh_interval_hours); });
     showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
-    renderSourceSettings(config, config.source_order || []);
+    keepConfigFocus($('#source-settings-list'), function () {
+        renderSourceSettings(config, config.source_order || []);
+    });
     if (config.sources_editable === false) {
         // Read-only: it shows what config.py holds.
         configEdits.forget('category-drops-override-streamers');
@@ -1471,7 +1506,9 @@ function renderWebConfig(config) {
     });
     renderHistorySettings(config.history);
     toggleUpdateInterval();
-    renderNotificationSettings(config);
+    keepConfigFocus($('#notification-settings'), function () {
+        renderNotificationSettings(config);
+    });
     // Edits of fields no longer on the tab (a removed streamer's) are dropped.
     configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
         return configEditKey(this);
@@ -1507,10 +1544,10 @@ function renderConfiguredStreamers(streamers) {
     // An edited Streak only box keeps the custom window it was edited
     // against, so the checked box still saves that window.
     var editedWindows = {};
-    container.find('input[data-setting="streak_only"]').each(function () {
-        var key = configEditKey(this);
-        if (Object.prototype.hasOwnProperty.call(edited, key)) {
-            editedWindows[key] = $(this).data('configured-value');
+    Object.keys(edited).forEach(function (key) {
+        var element = $(edited[key].element);
+        if (element.attr('data-setting') === 'streak_only') {
+            editedWindows[key] = element.data('configured-value');
         }
     });
     var open = openConfigRows(container, 'data-username');

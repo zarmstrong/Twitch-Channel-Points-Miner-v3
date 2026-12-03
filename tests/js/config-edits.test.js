@@ -299,3 +299,90 @@ test('rows that are new or gone are left alone', () => {
   assert.equal(after[0].value, 'y');
   assert.deepEqual(fieldDrafts(edits, []), {});
 });
+
+test('show() draws only fields the user has not changed', () => {
+  const edits = createConfigEdits();
+  const drawn = [];
+  edits.mark('console-log-level');
+  edits.show('console-log-level', () => drawn.push('console-log-level'));
+  edits.show('file-log-level', () => drawn.push('file-log-level'));
+  edits.show('', () => drawn.push('no key'));
+  assert.deepEqual(drawn, ['file-log-level', 'no key']);
+  // Once its section is saved, it is drawn again.
+  edits.saved(edits.savePoint(['console-log-level']));
+  edits.show('console-log-level', () => drawn.push('console-log-level'));
+  assert.deepEqual(drawn, ['file-log-level', 'no key', 'console-log-level']);
+});
+
+// Timers the test fires by hand.
+function fakeTimers() {
+  const timers = new Map();
+  let next = 1;
+  return {
+    timers,
+    setTimeout(callback, ms) {
+      const id = next++;
+      timers.set(id, { callback, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    fire() {
+      const pending = [...timers.entries()];
+      timers.clear();
+      pending.forEach(([, timer]) => timer.callback());
+    },
+  };
+}
+
+test('a request that never answers times out, is aborted, and frees the queue', async () => {
+  const edits = createConfigEdits();
+  const clock = fakeTimers();
+  const sent = [];
+  const rendered = [];
+  const requests = createConfigRequests({
+    edits,
+    timeoutMs: 60000,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    send(payload) {
+      if (payload && payload.action === 'stuck') {
+        const request = new Promise(() => {});
+        request.abort = () => sent.push('aborted');
+        sent.push('stuck');
+        return request;
+      }
+      sent.push(payload === null ? 'load' : payload.action);
+      return Promise.resolve({ from: 'server' });
+    },
+    render: (config) => rendered.push(config),
+  });
+  edits.mark('category-limit');
+  const stuck = requests.save({ action: 'stuck' }, ['category-limit']);
+  const reload = requests.load();
+  await settle();
+  assert.deepEqual(sent, ['stuck']);
+  assert.equal([...clock.timers.values()][0].ms, 60000);
+  clock.fire();
+  const result = await stuck;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.statusText, 'timeout');
+  // The edit is kept, and the next request goes out.
+  assert.equal(edits.isEdited('category-limit'), true);
+  assert.deepEqual(await reload, { ok: true, config: { from: 'server' } });
+  assert.deepEqual(sent, ['stuck', 'aborted', 'load']);
+  assert.deepEqual(rendered, [{ from: 'server' }]);
+  // An answered request stops its timer.
+  assert.equal(clock.timers.size, 0);
+});
+
+test('without a timeout the request is used as it is', async () => {
+  const edits = createConfigEdits();
+  const requests = createConfigRequests({
+    edits,
+    send: () => Promise.resolve({ ok: 1 }),
+    render: () => {},
+  });
+  assert.deepEqual(await requests.load(), { ok: true, config: { ok: 1 } });
+});
