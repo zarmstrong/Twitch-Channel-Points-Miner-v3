@@ -1603,7 +1603,7 @@ function buildConfiguredStreamers(container, streamers) {
         container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
         return;
     }
-    var entries = {};
+    var entries = Object.create(null);
     streamers.forEach(function (streamer) {
         var settings = streamer.settings || {};
         // A username config.py lists more than once gets a row per entry,

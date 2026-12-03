@@ -40,7 +40,13 @@ function scriptStatement(first, closing) {
   return script.slice(start, end + closing.length);
 }
 
-// A DOM node with what the fake jQuery and config_edits.js use.
+// What a browser's number box takes as its value (HTML's "valid
+// floating-point number"); other text it shows but reads as ''.
+const VALID_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+// A DOM node with what the fake jQuery and config_edits.js use. display is
+// the text a box shows; valueWrites counts writes to value, each of which
+// replaces it.
 class Node {
   constructor(tag, attributes = {}) {
     this.tag = tag;
@@ -51,7 +57,18 @@ class Node {
     this.children = [];
     this.parent = null;
     this.textContent = '';
-    this.value = '';
+    this.display = '';
+    this.valueWrites = 0;
+  }
+
+  get value() {
+    if (this.getAttribute('type') === 'number' && !VALID_NUMBER.test(this.display)) return '';
+    return this.display;
+  }
+
+  set value(text) {
+    this.display = String(text);
+    this.valueWrites += 1;
   }
 
   get parentNode() {
@@ -634,6 +651,7 @@ test('saving one section keeps the unsaved edits of the others', async () => {
   tab.change('#category-limit', '42');
   const typedToken = tab.field(TOKEN);
   const typedPoints = tab.field(STREAMER_POINTS);
+  const typedPointsWrites = typedPoints.valueWrites;
 
   tab.submit('category-settings-form', 'saveCategorySettings');
   await tab.settle();
@@ -654,7 +672,10 @@ test('saving one section keeps the unsaved edits of the others', async () => {
   // The user's edits stay, the user's own elements in the rebuilt rows.
   assert.equal(tab.field('#console-log-level').value, 'ERROR');
   assert.equal(tab.field(STREAMER_POINTS), typedPoints);
-  assert.equal(typedPoints.value, '1e');
+  // The unfinished number shows as typed: nothing wrote the box's value.
+  assert.equal(typedPoints.display, '1e');
+  assert.equal(typedPoints.value, '');
+  assert.equal(typedPoints.valueWrites, typedPointsWrites);
   assert.equal(tab.field(TOKEN), typedToken);
   assert.equal(typedToken.value, 'typed-secret');
   assert.equal(typedToken.getAttribute('placeholder'), 'Configured — leave blank to keep');
@@ -920,27 +941,55 @@ test('a category reorder waiting behind an add sends the added category too', as
 });
 
 test('selected notification events survive another section\'s save and are saved', async () => {
-  const tab = await loadedTab();
+  const telegram = (events) => ({
+    telegram: { enabled: true, fields: { chat_id: 123, events }, secrets: { token: true }, test_available: true },
+  });
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ notifications: telegram([]) }));
   const capsule = '.notification-config[data-provider="telegram"] .event-capsule[data-event="STREAMER_ONLINE"]';
   assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'false');
   tab.click(capsule);
   assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
 
   tab.submit('logging-settings-form', 'saveLoggingSettings');
-  await tab.answer(configReply());
+  await tab.settle();
+  await tab.answer(configReply({ notifications: telegram([]) }));
   assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
 
   tab.context.saveNotificationSettings.call(tab.field('.notification-config[data-provider="telegram"] .save-notification'));
   await tab.settle();
+  const values = tab.sent[2].payload.values;
   assert.equal(tab.sent[2].payload.action, 'update_notification');
-  assert.deepEqual([...tab.sent[2].payload.values.events], ['STREAMER_ONLINE']);
-  await tab.answer(configReply({
-    notifications: {
-      telegram: { enabled: false, fields: { chat_id: 123, events: ['STREAMER_ONLINE'] }, secrets: { token: false }, test_available: false },
-    },
-  }));
+  assert.equal(values.enabled, true);
+  assert.deepEqual([...values.events], ['STREAMER_ONLINE']);
+  // A blank secret keeps the configured one.
+  assert.equal('token' in values, false);
+  await tab.answer(configReply({ notifications: telegram(['STREAMER_ONLINE']) }));
   assert.equal(tab.context.configEdits.isEdited('notification:telegram:events'), false);
   assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
+});
+
+test('a notification turned off shows config.py\'s cleared settings once saved', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    notifications: {
+      telegram: { enabled: true, fields: { chat_id: 123, events: ['STREAMER_ONLINE'] }, secrets: { token: true }, test_available: true },
+    },
+  }));
+  const card = '.notification-config[data-provider="telegram"]';
+  tab.change(`${card} [data-notification-enabled]`, false);
+  tab.context.saveNotificationSettings.call(tab.field(`${card} .save-notification`));
+  await tab.settle();
+  assert.equal(tab.sent[1].payload.values.enabled, false);
+  // config.py has telegram=None now.
+  await tab.answer(configReply());
+  assert.equal(tab.field(`${card} [data-notification-enabled]`).props.checked, false);
+  assert.equal(tab.field(`${card} .tag`).textContent, 'Disabled');
+  assert.equal(tab.field(`${card} .event-capsule[data-event="STREAMER_ONLINE"]`).getAttribute('aria-pressed'), 'false');
+  assert.equal(tab.field(`${card} [data-field="token"]`).getAttribute('placeholder'), '');
+  assert.equal(tab.context.configEdits.keys().length, 0);
 });
 
 test('a category listed twice can be dragged', async () => {
@@ -996,4 +1045,32 @@ test('a field a save leaves out because it is disabled keeps its edit', async ()
   assert.equal(tab.context.configEdits.isEdited('update-check-interval'), true);
   // The enabled box was sent: it shows config.py's value again.
   assert.equal(tab.context.configEdits.isEdited('update-check-enabled'), false);
+});
+
+test('repeated entries of the username __proto__ keep their own edits', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: [
+      { username: '__proto__', settings: { points_limit: 100 } },
+      { username: '__proto__', settings: { points_limit: 200 } },
+    ],
+  }));
+  const boxes = () => select([tab.root], '.config-streamer[data-username="__proto__"] [data-setting="points_limit"]');
+  const [first, second] = boxes();
+  assert.notEqual(first.getAttribute('data-edit-key'), second.getAttribute('data-edit-key'));
+  first.value = '111';
+  tab.context.configEdits.mark(first.getAttribute('data-edit-key'));
+  second.value = '222';
+  tab.context.configEdits.mark(second.getAttribute('data-edit-key'));
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  await tab.answer(configReply({
+    streamers: [
+      { username: '__proto__', settings: { points_limit: 100 } },
+      { username: '__proto__', settings: { points_limit: 200 } },
+    ],
+  }));
+  assert.deepEqual(boxes().map((box) => box.value), ['111', '222']);
 });
