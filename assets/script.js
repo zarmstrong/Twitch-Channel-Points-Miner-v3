@@ -133,6 +133,9 @@ var dropsLoaded = false;
 var configLoaded = false;
 var logsLoaded = false;
 var webConfigState = null;
+// The Config tab fields the user changed since they were last drawn
+// (createConfigEdits() in config_edits.js).
+var configEdits = createConfigEdits();
 
 // Variable to keep track of whether auto-update log is active
 var autoUpdateLog = true;
@@ -382,6 +385,13 @@ $(document).ready(function () {
     $('#add-category-form').submit(function (event) {
         event.preventDefault();
         addWebConfigValue('categories', $('#new-category'));
+    });
+    // Typing in a Config tab field, or changing a switch or a list, marks it
+    // edited, so redrawing the tab after another section's save keeps it.
+    $('#config-panel').on('input change', 'input, select', function () {
+        if (!$(this).closest('.config-add-form').length) {
+            configEdits.mark(configEditKey(this));
+        }
     });
     $('#category-settings-form').submit(saveCategorySettings);
     $('#source-settings-form').submit(saveSourceSettings);
@@ -1334,27 +1344,118 @@ function escapeHtml(text) {
         .replace(/'/g, '&#039;');
 }
 
+// A Config tab field's key in configEdits: its data-edit-key, or its id.
+function configEditKey(element) {
+    if (!element) return '';
+    return element.getAttribute('data-edit-key') || element.id || '';
+}
+
+// Draws config.py's value in the field with show(field), unless the user
+// changed the field since it was last drawn.
+function showConfigValue(selector, show) {
+    var field = $(selector);
+    if (!configEdits.isEdited(configEditKey(field[0]))) show(field);
+}
+
+// What the user entered in each changed field inside container, by key, to
+// put back with restoreEditedFields() once the container is rebuilt.
+function editedFieldValues(container) {
+    var values = {};
+    $(container).find('[data-edit-key]').each(function () {
+        var key = configEditKey(this);
+        if (!configEdits.isEdited(key)) return;
+        var field = $(this);
+        if (field.hasClass('event-capsules')) {
+            values[key] = {
+                events: field.find('.event-capsule[aria-pressed="true"]').map(function () {
+                    return $(this).attr('data-event');
+                }).get()
+            };
+        } else if (field.is(':checkbox')) {
+            values[key] = { checked: field.prop('checked'), indeterminate: field.prop('indeterminate') };
+        } else {
+            values[key] = { value: field.val() };
+        }
+    });
+    return values;
+}
+
+// Puts editedFieldValues()'s values back into the rebuilt container. A field
+// that can't be changed any more shows what config.py holds instead.
+function restoreEditedFields(container, values) {
+    $(container).find('[data-edit-key]').each(function () {
+        var key = configEditKey(this);
+        if (!Object.prototype.hasOwnProperty.call(values, key)) return;
+        var field = $(this);
+        if (field.prop('disabled')) {
+            configEdits.forget(key);
+            return;
+        }
+        var value = values[key];
+        if (value.events) {
+            field.find('.event-capsule').each(function () {
+                var selected = value.events.indexOf($(this).attr('data-event')) !== -1;
+                $(this).attr('aria-pressed', selected ? 'true' : 'false').toggleClass('is-link', selected);
+            });
+        } else if (Object.prototype.hasOwnProperty.call(value, 'checked')) {
+            field.prop('checked', value.checked).prop('indeterminate', value.indeterminate);
+        } else {
+            field.val(value.value);
+        }
+    });
+}
+
+// The rows of container that are open (<details open>), by their attribute
+// name, to open again once it is rebuilt.
+function openConfigRows(container, name) {
+    return container.children('[open]').map(function () {
+        return String($(this).attr(name)).toLowerCase();
+    }).get();
+}
+
+function reopenConfigRows(container, name, open) {
+    container.children().each(function () {
+        if (open.indexOf(String($(this).attr(name)).toLowerCase()) !== -1) {
+            $(this).prop('open', true);
+        }
+    });
+}
+
+// Redraws the Config tab from config, the settings as config.py holds them.
+// Fields the user changed since they were last drawn keep what they entered.
 function renderWebConfig(config) {
     webConfigState = config;
     renderConfiguredStreamers(config.streamers || []);
     renderConfiguredCategories(config.categories || []);
-    $('#category-limit').val(config.category.limit);
-    $('#category-sort').val(config.category.sort);
-    $('#category-refresh').val(config.category.refresh_interval_hours);
-    $('#category-drops-enabled').prop('checked', config.category.drops_enabled);
+    showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
+    showConfigValue('#category-sort', function (field) { field.val(config.category.sort); });
+    showConfigValue('#category-refresh', function (field) { field.val(config.category.refresh_interval_hours); });
+    showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
     renderSourceSettings(config, config.source_order || []);
-    $('#category-drops-override-streamers').prop('checked', config.category_drops_override_streamers === true);
-    $('#console-log-level').val(config.logging.console_level);
-    $('#file-log-level').val(config.logging.file_level);
-    $('#daily-report-enabled').prop('checked', config.logging.daily_report);
-    $('#daily-report-time').val(config.logging.daily_report_time);
-    $('#update-check-enabled').prop('checked', config.updates.enabled);
-    $('#update-check-interval').val(config.updates.interval_hours);
-    $('#update-check-startup-only').prop('checked', config.updates.startup_only);
-    $('#android-login-enabled').prop('checked', Boolean(config.login && config.login.android));
+    if (config.sources_editable === false) {
+        // Read-only: it shows what config.py holds.
+        configEdits.forget('category-drops-override-streamers');
+    }
+    showConfigValue('#category-drops-override-streamers', function (field) {
+        field.prop('checked', config.category_drops_override_streamers === true);
+    });
+    showConfigValue('#console-log-level', function (field) { field.val(config.logging.console_level); });
+    showConfigValue('#file-log-level', function (field) { field.val(config.logging.file_level); });
+    showConfigValue('#daily-report-enabled', function (field) { field.prop('checked', config.logging.daily_report); });
+    showConfigValue('#daily-report-time', function (field) { field.val(config.logging.daily_report_time); });
+    showConfigValue('#update-check-enabled', function (field) { field.prop('checked', config.updates.enabled); });
+    showConfigValue('#update-check-interval', function (field) { field.val(config.updates.interval_hours); });
+    showConfigValue('#update-check-startup-only', function (field) { field.prop('checked', config.updates.startup_only); });
+    showConfigValue('#android-login-enabled', function (field) {
+        field.prop('checked', Boolean(config.login && config.login.android));
+    });
     renderHistorySettings(config.history);
     toggleUpdateInterval();
     renderNotificationSettings(config);
+    // Edits of fields no longer on the tab (a removed streamer's) are dropped.
+    configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
+        return configEditKey(this);
+    }).get());
 }
 
 var configuredStreamersSortable = null;
@@ -1381,7 +1482,10 @@ function makeSortable(containerEl, onEnd) {
 }
 
 function renderConfiguredStreamers(streamers) {
-    var container = $('#configured-streamers').empty();
+    var container = $('#configured-streamers');
+    var edited = editedFieldValues(container);
+    var open = openConfigRows(container, 'data-username');
+    container.empty();
     if (!configuredStreamersSortable) {
         configuredStreamersSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-streamers .config-streamer').map(function () {
@@ -1396,6 +1500,7 @@ function renderConfiguredStreamers(streamers) {
     }
     streamers.forEach(function (streamer) {
         var settings = streamer.settings || {};
+        var editKeyPrefix = `streamer:${String(streamer.username).toLowerCase()}:`;
         var item = $('<details>').addClass('config-item config-streamer').attr('data-username', streamer.username);
         var summary = $('<summary>');
         summary.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
@@ -1422,18 +1527,25 @@ function renderConfiguredStreamers(streamers) {
             label.prepend($('<input>')
                 .attr('type', 'checkbox')
                 .attr('data-setting', setting[0])
+                .attr('data-edit-key', editKeyPrefix + setting[0])
                 .data('configured-value', value)
                 .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
             controls.append(label);
         });
-        var chat = $('<select>').attr('data-setting', 'chat');
+        var chat = $('<select>').attr({ 'data-setting': 'chat', 'data-edit-key': editKeyPrefix + 'chat' });
         ['ALWAYS', 'NEVER', 'ONLINE', 'OFFLINE'].forEach(function (value) {
             chat.append($('<option>').val(value).text(value));
         });
         chat.val(settings.chat || 'ONLINE');
         controls.append($('<label>').addClass('label').text('Chat presence').append($('<span>').addClass('select is-fullwidth').append(chat)));
         controls.append($('<label>').addClass('label').text('Points limit').append(
-            $('<input>').addClass('input').attr({ type: 'number', min: 0, placeholder: 'No limit', 'data-setting': 'points_limit' }).val(settings.points_limit)
+            $('<input>').addClass('input').attr({
+                type: 'number',
+                min: 0,
+                placeholder: 'No limit',
+                'data-setting': 'points_limit',
+                'data-edit-key': editKeyPrefix + 'points_limit'
+            }).val(settings.points_limit)
         ));
         var actions = $('<div>').addClass('config-item-actions');
         actions.append($('<button>').addClass('button is-small is-link save-streamer-settings').attr('type', 'button').text('Save settings'));
@@ -1442,6 +1554,8 @@ function renderConfiguredStreamers(streamers) {
         item.append(controls);
         container.append(item);
     });
+    restoreEditedFields(container, edited);
+    reopenConfigRows(container, 'data-username', open);
     $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
     $('.remove-streamer').off('click').on('click', function () {
         var username = $(this).closest('.config-streamer').attr('data-username');
@@ -1507,27 +1621,41 @@ var SOURCE_LABELS = {
 
 function renderSourceSettings(config, sourceOrder) {
     var editable = config.sources_editable !== false;
-    var container = $('#source-settings-list').empty();
+    var container = $('#source-settings-list').attr('data-edit-key', 'source-order');
+    var edited = editedFieldValues(container);
+    var shownOrder = container.children('.config-source').map(function () {
+        return $(this).attr('data-source-row');
+    }).get();
+    container.empty();
     $('#source-settings-note').prop('hidden', editable);
     // A save would write the switches' values over settings they can't show.
     $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
     $('#category-drops-override-streamers').prop('disabled', !editable);
     if (!sourceSettingsSortable) {
-        sourceSettingsSortable = makeSortable(container[0]);
+        sourceSettingsSortable = makeSortable(container[0], function () {
+            configEdits.mark('source-order');
+        });
     }
     var order = sourceOrder.length ? sourceOrder : Object.keys(SOURCE_LABELS);
+    if (!editable) {
+        // Read-only: it shows what config.py holds.
+        configEdits.forget('source-order');
+    } else if (configEdits.isEdited('source-order')) {
+        order = mergeEditedOrder(shownOrder, order);
+    }
     order.forEach(function (source) {
         var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
         row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
         var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
         var state = sourceSwitchState(source, config);
-        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source })
+        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source, 'data-edit-key': `source:${source}` })
             .prop('checked', state.checked).prop('disabled', state.disabled);
         if (state.title) label.attr('title', state.title);
         label.prepend(input);
         row.append(label);
         container.append(row);
     });
+    restoreEditedFields(container, edited);
 }
 
 // Renders save/error feedback as a stack of temporary toasts (top-right,
@@ -1600,14 +1728,21 @@ function addWebConfigValue(kind, input) {
     });
 }
 
-function updateWebConfig(payload, successMessage, button) {
+// Saves one Config tab action. section is the form or row whose fields the
+// save sends: once it succeeds, they show what config.py now holds, while the
+// other sections keep the user's unsaved edits.
+function updateWebConfig(payload, successMessage, button, section) {
     if (button) button.prop('disabled', true);
+    var savePoint = section ? configEdits.savePoint($(section).find('[data-edit-key], input[id], select[id]').map(function () {
+        return configEditKey(this);
+    }).get()) : null;
     return $.ajax({
         url: '/config',
         method: 'POST',
         contentType: 'application/json',
         data: JSON.stringify(payload)
     }).done(function (config) {
+        configEdits.saved(savePoint);
         renderWebConfig(config);
         window.dispatchEvent(new CustomEvent('web-config-updated'));
         showConfigMessage(successMessage, false);
@@ -1618,7 +1753,8 @@ function updateWebConfig(payload, successMessage, button) {
         // reorder), but the DOM may already reflect the attempted change
         // (SortableJS moves the row before onEnd fires). Resync from the
         // server so the displayed order doesn't silently diverge from
-        // config.py's actual contents.
+        // config.py's actual contents. Edited fields, including the ones this
+        // save sent, keep what the user entered.
         loadWebConfig();
     }).always(function () {
         if (button) button.prop('disabled', false);
@@ -1648,7 +1784,7 @@ function saveStreamerSettings() {
     });
     settings.chat = item.find('[data-setting="chat"]').val();
     var username = item.attr('data-username');
-    updateWebConfig({ action: 'update_streamer', username: username, settings: settings }, `${username} settings were saved.`, button);
+    updateWebConfig({ action: 'update_streamer', username: username, settings: settings }, `${username} settings were saved.`, button, item);
 }
 
 function saveCategorySettings(event) {
@@ -1662,7 +1798,7 @@ function saveCategorySettings(event) {
             refresh_interval_hours: Number($('#category-refresh').val()),
             drops_enabled: $('#category-drops-enabled').prop('checked')
         }
-    }, 'Category settings were saved. Restart the miner to apply them.', button);
+    }, 'Category settings were saved. Restart the miner to apply them.', button, this);
 }
 
 var RESTART_POLL_INTERVAL_MS = 2000;
@@ -1856,7 +1992,7 @@ function saveSourceSettings(event) {
         values: values,
         order: order,
         category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
-    }, 'Stream sources were saved. Restart the miner to apply them.', button);
+    }, 'Stream sources were saved. Restart the miner to apply them.', button, this);
 }
 
 function saveLoggingSettings(event) {
@@ -1870,7 +2006,7 @@ function saveLoggingSettings(event) {
             daily_report: $('#daily-report-enabled').prop('checked'),
             daily_report_time: $('#daily-report-time').val()
         }
-    }, 'Logging settings were saved. Restart the miner to apply them.', button);
+    }, 'Logging settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function toggleUpdateInterval() {
@@ -1891,7 +2027,7 @@ function saveUpdateSettings(event) {
             interval_hours: startupOnly ? undefined : Number($('#update-check-interval').val()),
             startup_only: startupOnly
         }
-    }, 'Update-check settings were saved. Restart the miner to apply them.', button);
+    }, 'Update-check settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function saveLoginSettings(event) {
@@ -1900,7 +2036,7 @@ function saveLoginSettings(event) {
     updateWebConfig({
         action: 'update_login',
         values: { android: $('#android-login-enabled').prop('checked') }
-    }, 'Login settings were saved. Restart the miner to apply them.', button);
+    }, 'Login settings were saved. Restart the miner to apply them.', button, this);
 }
 
 // The History settings as loaded (normalizeHistorySettings() in
@@ -1908,16 +2044,18 @@ function saveLoginSettings(event) {
 // until a config has rendered, so a save before that writes nothing.
 var loadedHistorySettings = null;
 
+// Saves compare the form with loadedHistorySettings, so it is always what
+// config.py holds now, even while an edited field keeps the user's value.
 function renderHistorySettings(history) {
     loadedHistorySettings = normalizeHistorySettings(history);
     var form = historySettingsForm(loadedHistorySettings);
     $('#history-retention-days')
-        .val(form.retentionValue)
         .attr('placeholder', form.retentionPlaceholder)
         .attr('max', form.retentionMax === '' ? null : form.retentionMax);
-    $('#history-import-analytics')
-        .prop('checked', form.importChecked)
-        .prop('indeterminate', form.importIndeterminate);
+    showConfigValue('#history-retention-days', function (field) { field.val(form.retentionValue); });
+    showConfigValue('#history-import-analytics', function (field) {
+        field.prop('checked', form.importChecked).prop('indeterminate', form.importIndeterminate);
+    });
     $('#history-retention-override').text(form.note).toggle(Boolean(form.note));
 }
 
@@ -1945,11 +2083,14 @@ function saveHistorySettings(event) {
     updateWebConfig({
         action: 'update_history',
         values: values
-    }, 'History settings were saved. Restart the miner to apply them.', button);
+    }, 'History settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function renderNotificationSettings(config) {
-    var container = $('#notification-settings').empty();
+    var container = $('#notification-settings');
+    var edited = editedFieldValues(container);
+    var open = openConfigRows(container, 'data-provider');
+    container.empty();
     Object.keys(config.notification_schemas || {}).forEach(function (provider) {
         var schema = config.notification_schemas[provider];
         var state = config.notifications[provider];
@@ -1975,8 +2116,14 @@ function renderNotificationSettings(config) {
             .text('Send test'));
         fields.append(actions);
         card.append(fields);
+        enabled.attr('data-edit-key', `notification:${provider}:enabled`);
+        fields.find('[data-field]').each(function () {
+            $(this).attr('data-edit-key', `notification:${provider}:${$(this).attr('data-field')}`);
+        });
         container.append(card);
     });
+    restoreEditedFields(container, edited);
+    reopenConfigRows(container, 'data-provider', open);
     $('.save-notification').off('click').on('click', saveNotificationSettings);
     $('.test-notification').off('click').on('click', sendTestNotification);
     $('.event-capsule').off('click').on('click', function () {
@@ -1984,6 +2131,7 @@ function renderNotificationSettings(config) {
         var selected = capsule.attr('aria-pressed') !== 'true';
         capsule.attr('aria-pressed', selected ? 'true' : 'false');
         capsule.toggleClass('is-link', selected);
+        configEdits.mark(configEditKey(capsule.closest('.event-capsules')[0]));
     });
 }
 
@@ -2044,7 +2192,7 @@ function saveNotificationSettings() {
         values[name] = value;
     });
     var provider = card.data('provider');
-    updateWebConfig({ action: 'update_notification', provider: provider, values: values }, `${provider} notification settings were saved. Restart the miner to apply them.`, button);
+    updateWebConfig({ action: 'update_notification', provider: provider, values: values }, `${provider} notification settings were saved. Restart the miner to apply them.`, button, card);
 }
 
 function sendTestNotification() {

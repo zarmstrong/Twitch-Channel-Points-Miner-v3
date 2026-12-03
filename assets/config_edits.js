@@ -1,0 +1,86 @@
+// The Config tab's unsaved edits (assets/script.js), kept in its own file so
+// tests/js/config-edits.test.js can drive it without a browser.
+//
+// Every save on the Config tab redraws the tab from the config.py it sends
+// back. A field the user changed since it was last drawn keeps what they
+// entered instead, until a save of its own section succeeds. Each field has a
+// key: its element id, or for the rows the tab builds (streamers, stream
+// sources, notifications) a key naming the row and the setting.
+
+function createConfigEdits() {
+    // key -> the number of the edit that changed it last.
+    var edits = Object.create(null);
+    var counter = 0;
+    return {
+        // The user changed the field.
+        mark: function (key) {
+            if (key) edits[key] = ++counter;
+        },
+        isEdited: function (key) {
+            return Boolean(key) && key in edits;
+        },
+        // The field shows what config.py holds again (it can't be edited
+        // now, say), so a later redraw updates it.
+        forget: function (key) {
+            delete edits[key];
+        },
+        // A save of the fields with these keys is being sent. Pass the result
+        // to saved() when it succeeds.
+        savePoint: function (keys) {
+            return { keys: (keys || []).slice(), counter: counter };
+        },
+        // The save succeeded, so its fields show what config.py now holds:
+        // they count as unchanged, except those the user changed again after
+        // the save was sent.
+        saved: function (point) {
+            if (!point) return;
+            point.keys.forEach(function (key) {
+                if (key in edits && edits[key] <= point.counter) delete edits[key];
+            });
+        },
+        // Forgets the edits of fields no longer on the tab (a removed
+        // streamer's settings), so adding it back draws what config.py holds.
+        keep: function (liveKeys) {
+            var live = Object.create(null);
+            (liveKeys || []).forEach(function (key) { live[key] = true; });
+            Object.keys(edits).forEach(function (key) {
+                if (!live[key]) delete edits[key];
+            });
+        },
+        keys: function () {
+            return Object.keys(edits);
+        }
+    };
+}
+
+// The order to draw rows in: shown (the order on the tab, which the user
+// changed) with the rows config.py no longer has left out, and any row it
+// newly has added where config.py puts it.
+function mergeEditedOrder(shown, configured) {
+    shown = Array.isArray(shown) ? shown : [];
+    configured = Array.isArray(configured) ? configured : [];
+    var order = shown.filter(function (item, index) {
+        return configured.indexOf(item) !== -1 && shown.indexOf(item) === index;
+    });
+    configured.forEach(function (item, index) {
+        if (order.indexOf(item) !== -1) return;
+        // After the row config.py puts before it, or first.
+        var position = 0;
+        for (var i = index - 1; i >= 0; i--) {
+            var before = order.indexOf(configured[i]);
+            if (before !== -1) {
+                position = before + 1;
+                break;
+            }
+        }
+        order.splice(position, 0, item);
+    });
+    return order;
+}
+
+if (typeof module === 'object' && module.exports) {
+    module.exports = {
+        createConfigEdits: createConfigEdits,
+        mergeEditedOrder: mergeEditedOrder
+    };
+}
