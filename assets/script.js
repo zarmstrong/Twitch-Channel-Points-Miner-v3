@@ -1533,8 +1533,8 @@ function makeSortable(containerEl, onEnd) {
 function renderConfiguredStreamers(streamers) {
     var container = $('#configured-streamers');
     var open = openConfigRows(container, 'data-username');
-    rebuildConfigRows(container, function (edited) {
-        buildConfiguredStreamers(container, streamers, edited);
+    rebuildConfigRows(container, function () {
+        buildConfiguredStreamers(container, streamers);
     });
     reopenConfigRows(container, 'data-username', open);
     $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
@@ -1556,18 +1556,10 @@ function renderConfiguredStreamers(streamers) {
     });
 }
 
-// Draws the streamers' rows into the emptied container. edited holds the
-// user's changed fields (rebuildConfigRows()).
-function buildConfiguredStreamers(container, streamers, edited) {
-    // An edited Streak only box keeps the custom window it was edited
-    // against, so the checked box still saves that window.
-    var editedWindows = {};
-    Object.keys(edited).forEach(function (key) {
-        var element = $(edited[key].element);
-        if (element.attr('data-setting') === 'streak_only') {
-            editedWindows[key] = element.data('configured-value');
-        }
-    });
+// Draws the streamers' rows into the emptied container. An edited field
+// goes back afterwards as the user's own element (rebuildConfigRows()), so an
+// edited Streak only box keeps the custom window it was edited against.
+function buildConfiguredStreamers(container, streamers) {
     if (!configuredStreamersSortable) {
         configuredStreamersSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-streamers .config-streamer').map(function () {
@@ -1605,9 +1597,6 @@ function buildConfiguredStreamers(container, streamers, edited) {
         ].forEach(function (setting) {
             var value = settings[setting[0]];
             var editKey = editKeyPrefix + setting[0];
-            if (Object.prototype.hasOwnProperty.call(editedWindows, editKey)) {
-                value = editedWindows[editKey];
-            }
             var labelText = setting[1];
             // streak_only may be an integer custom window in config.py. Show
             // it as checked and keep the configured value for saveStreamerSettings.

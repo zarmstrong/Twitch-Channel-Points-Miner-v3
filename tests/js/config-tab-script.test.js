@@ -1,9 +1,13 @@
 'use strict';
 
-// The Config tab's drawing code in assets/script.js, run in plain Node. The
-// functions under test are taken from script.js's source and run in a
-// vm context with a small fake of the jQuery calls they make, so the tests
-// drive the production code without a browser.
+// The Config tab code in assets/script.js, run in plain Node.
+//
+// script.js is a page script: its top level draws charts from the page's
+// globals, so Node can't load it whole the way it loads history.js. These
+// tests take the functions and setup statements they need from its source
+// and run them in a vm context with a small fake of the jQuery calls they
+// make, a fake page and a fake server. So the production code runs: the
+// edit handler, the section saves, the /config request queue and the redraw.
 // Run with: node tests/js/config-tab-script.test.js
 
 const assert = require('node:assert/strict');
@@ -13,8 +17,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const assets = path.join(__dirname, '..', '..', 'assets');
-const configEditsModule = require(path.join(assets, 'config_edits.js'));
-const historySettingsModule = require(path.join(assets, 'history_settings.js'));
+const configEditsSource = fs.readFileSync(path.join(assets, 'config_edits.js'), 'utf8');
+const historySettingsSource = fs.readFileSync(path.join(assets, 'history_settings.js'), 'utf8');
 const script = fs.readFileSync(path.join(assets, 'script.js'), 'utf8');
 
 // The source of script.js's top-level function name, up to the next one.
@@ -25,21 +29,32 @@ function scriptFunction(name) {
   return script.slice(start, end === -1 ? undefined : end);
 }
 
-// A DOM node with just what the fake jQuery below needs.
+// The source of the script.js statement that starts with first, up to the
+// line (at its indentation) that closes it.
+function scriptStatement(first, closing) {
+  const start = script.indexOf(first);
+  assert.notEqual(start, -1, `script.js has no ${first}`);
+  const end = script.indexOf(closing, start);
+  assert.notEqual(end, -1);
+  return script.slice(start, end + closing.length);
+}
+
+// A DOM node with what the fake jQuery and config_edits.js use.
 class Node {
-  constructor(tag) {
+  constructor(tag, attributes = {}) {
     this.tag = tag;
-    this.attrs = new Map();
+    this.attrs = new Map(Object.entries(attributes).map(([name, value]) => [name, String(value)]));
     this.props = {};
     this.dataMap = {};
+    this.handlers = [];
     this.children = [];
     this.parent = null;
     this.textContent = '';
     this.value = '';
   }
 
-  getAttribute(name) {
-    return this.attrs.has(name) ? this.attrs.get(name) : null;
+  get parentNode() {
+    return this.parent;
   }
 
   get id() {
@@ -50,23 +65,104 @@ class Node {
     return this.props.disabled === true;
   }
 
+  get attributes() {
+    return [...this.attrs].map(([name, value]) => ({ name, value }));
+  }
+
+  getAttribute(name) {
+    return this.attrs.has(name) ? this.attrs.get(name) : null;
+  }
+
+  hasAttribute(name) {
+    return this.attrs.has(name);
+  }
+
+  setAttribute(name, value) {
+    this.attrs.set(name, String(value));
+  }
+
+  removeAttribute(name) {
+    this.attrs.delete(name);
+  }
+
+  detach() {
+    if (!this.parent) return;
+    const siblings = this.parent.children;
+    siblings.splice(siblings.indexOf(this), 1);
+    this.parent = null;
+  }
+
+  appendChild(node) {
+    node.detach();
+    node.parent = this;
+    this.children.push(node);
+  }
+
+  replaceChild(added, removed) {
+    added.detach();
+    const index = this.children.indexOf(removed);
+    assert.notEqual(index, -1);
+    removed.parent = null;
+    added.parent = this;
+    this.children[index] = added;
+  }
+
+  contains(node) {
+    for (let current = node; current; current = current.parent) {
+      if (current === this) return true;
+    }
+    return false;
+  }
+
   descendants() {
     return this.children.flatMap((child) => [child, ...child.descendants()]);
   }
 
   matches(selector) {
-    const match = /^(\w+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(selector);
-    assert.ok(match, `the fake can't match ${selector}`);
-    const [, tag, attr, value] = match;
-    if (tag && this.tag !== tag) return false;
-    if (attr && !this.attrs.has(attr)) return false;
-    if (value !== undefined && this.attrs.get(attr) !== value) return false;
-    return true;
+    return selector.split(',').some((one) => simpleSelector(one.trim())(this));
   }
 }
 
-// The jQuery calls the drawing code makes, on Nodes.
-function fakeJQuery(page = {}) {
+// A test for one selector without spaces: tag, #id, .class, [attr], [attr="v"].
+function simpleSelector(selector) {
+  const match = /^(\w+)?((?:#[\w-]+|\.[\w-]+|\[[\w-]+(?:="[^"]*")?\])*)$/.exec(selector);
+  assert.ok(match, `the fake can't match ${selector}`);
+  const parts = [...match[2].matchAll(/#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\]/g)];
+  return (node) => (!match[1] || node.tag === match[1]) && parts.every((part) => {
+    if (part[1]) return node.id === part[1];
+    if (part[2]) return (node.getAttribute('class') || '').split(' ').includes(part[2]);
+    return node.attrs.has(part[3]) && (part[4] === undefined || node.attrs.get(part[3]) === part[4]);
+  });
+}
+
+// The nodes under roots that selector (with commas and spaces) picks.
+function select(roots, selector) {
+  const found = selector.split(',').flatMap((one) => {
+    let nodes = roots;
+    one.trim().split(/\s+/).forEach((part) => {
+      const test = simpleSelector(part);
+      nodes = nodes.flatMap((node) => node.descendants().filter(test));
+    });
+    return nodes;
+  });
+  return [...new Set(found)];
+}
+
+function element(tag, attributes = {}, children = []) {
+  const node = new Node(tag, attributes);
+  children.forEach((child) => node.appendChild(child));
+  return node;
+}
+
+function cleanData(node) {
+  [node, ...node.descendants()].forEach((item) => {
+    item.dataMap = {};
+    item.handlers = [];
+  });
+}
+
+// The jQuery calls the Config tab code makes, on the page under root.
+function fakeJQuery(root) {
   // A string appended is text.
   function nodesOf(item) {
     if (item instanceof Wrapped) return item.nodes;
@@ -96,8 +192,64 @@ function fakeJQuery(page = {}) {
       return this.nodes.slice();
     }
 
+    map(callback) {
+      const results = this.nodes.map((node, index) => callback.call(node, index, node));
+      return { get: () => results.filter((item) => item !== null && item !== undefined) };
+    }
+
+    filter(callback) {
+      return new Wrapped(this.nodes.filter((node, index) => callback.call(node, index, node)));
+    }
+
     find(selector) {
-      return new Wrapped(this.nodes.flatMap((node) => node.descendants().filter((child) => child.matches(selector))));
+      return new Wrapped(select(this.nodes, selector));
+    }
+
+    children(selector) {
+      const nodes = this.nodes.flatMap((node) => node.children);
+      return new Wrapped(selector ? nodes.filter((node) => node.matches(selector)) : nodes);
+    }
+
+    closest(selector) {
+      for (let node = this.nodes[0]; node; node = node.parent) {
+        if (node.tag !== '#text' && node.matches(selector)) return new Wrapped([node]);
+      }
+      return new Wrapped([]);
+    }
+
+    detach() {
+      this.nodes.forEach((node) => node.detach());
+      return this;
+    }
+
+    // Like jQuery, remove() and empty() drop the data and handlers of what
+    // they take out; detach() keeps them.
+    remove() {
+      this.nodes.forEach(cleanData);
+      return this.detach();
+    }
+
+    empty() {
+      return this.each(function () {
+        this.children.slice().forEach((child) => {
+          cleanData(child);
+          child.detach();
+        });
+      });
+    }
+
+    on(events, ...rest) {
+      const handler = rest.pop();
+      const selector = rest[0] || null;
+      return this.each(function () {
+        this.handlers.push({ events: events.split(' '), selector, handler });
+      });
+    }
+
+    off() {
+      return this.each(function () {
+        this.handlers = [];
+      });
     }
 
     addClass(names) {
@@ -112,41 +264,48 @@ function fakeJQuery(page = {}) {
       return on ? this.addClass(name) : this;
     }
 
-    attr(name, ...value) {
+    attr(name, ...set) {
       if (typeof name === 'object') {
         Object.entries(name).forEach(([key, item]) => this.attr(key, item));
         return this;
       }
-      if (!value.length) {
-        return this.nodes.length ? (this.nodes[0].getAttribute(name) ?? undefined) : undefined;
-      }
+      if (!set.length) return this.nodes.length ? (this.nodes[0].getAttribute(name) ?? undefined) : undefined;
       return this.each(function () {
-        if (value[0] === null) this.attrs.delete(name);
-        else this.attrs.set(name, String(value[0]));
+        if (set[0] === null) this.attrs.delete(name);
+        else this.attrs.set(name, String(set[0]));
       });
     }
 
     prop(name, ...set) {
-      const [value] = set;
       if (!set.length) return this.nodes.length ? this.nodes[0].props[name] : undefined;
       return this.each(function () {
-        this.props[name] = value;
+        this.props[name] = set[0];
       });
     }
 
+    // Like jQuery: a value never set is read from the data-* attribute, as
+    // true, false, null, a number or a string.
     data(name, ...set) {
-      const [value] = set;
-      if (!set.length) return this.nodes.length ? this.nodes[0].dataMap[name] : undefined;
+      if (!set.length) {
+        const node = this.nodes[0];
+        if (!node) return undefined;
+        if (Object.prototype.hasOwnProperty.call(node.dataMap, name)) return node.dataMap[name];
+        const raw = node.getAttribute(`data-${name}`);
+        if (raw === null) return undefined;
+        if (raw === 'true') return true;
+        if (raw === 'false') return false;
+        if (raw === 'null') return null;
+        return raw !== '' && String(Number(raw)) === raw ? Number(raw) : raw;
+      }
       return this.each(function () {
-        this.dataMap[name] = value;
+        this.dataMap[name] = set[0];
       });
     }
 
     text(...set) {
-      const [value] = set;
       if (!set.length) return this.nodes.length ? this.nodes[0].textContent : '';
       return this.each(function () {
-        this.textContent = String(value);
+        this.textContent = String(set[0]);
       });
     }
 
@@ -155,10 +314,9 @@ function fakeJQuery(page = {}) {
     }
 
     val(...set) {
-      const [value] = set;
       if (!set.length) return this.nodes.length ? this.nodes[0].value : undefined;
       return this.each(function () {
-        this.value = value == null ? '' : String(value);
+        this.value = set[0] == null ? '' : String(set[0]);
       });
     }
 
@@ -168,18 +326,14 @@ function fakeJQuery(page = {}) {
 
     append(...items) {
       const parent = this.nodes[0];
-      items.forEach((item) => {
-        nodesOf(item).forEach((node) => {
-          node.parent = parent;
-          parent.children.push(node);
-        });
-      });
+      items.forEach((item) => nodesOf(item).forEach((node) => parent.appendChild(node)));
       return this;
     }
 
     prepend(item) {
       const parent = this.nodes[0];
       nodesOf(item).reverse().forEach((node) => {
+        node.detach();
         node.parent = parent;
         parent.children.unshift(node);
       });
@@ -192,152 +346,395 @@ function fakeJQuery(page = {}) {
     if (arg instanceof Node) return new Wrapped([arg]);
     const tag = /^<(\w+)>$/.exec(arg);
     if (tag) return new Wrapped([new Node(tag[1])]);
-    // A page element by id, created on first use.
-    const id = /^#([\w-]+)$/.exec(arg);
-    assert.ok(id, `the fake can't select ${arg}`);
-    if (!page[id[1]]) {
-      page[id[1]] = new Node('input');
-      page[id[1]].attrs.set('id', id[1]);
-    }
-    return new Wrapped([page[id[1]]]);
+    const nodes = select([root], arg);
+    if (/^#[\w-]+$/.test(arg)) assert.equal(nodes.length, 1, `the page has no ${arg}`);
+    return new Wrapped(nodes);
   }
-
+  $.contains = (container, node) => container !== node && container.contains(node);
   return $;
 }
 
-// script.js's functions names, run in a context holding what they use.
-function loadScript(names, globals = {}) {
-  const page = {};
-  const context = vm.createContext({
-    $: fakeJQuery(page),
-    configEdits: configEditsModule.createConfigEdits(),
-    editKeyOf: configEditsModule.editKeyOf,
-    normalizeHistorySettings: historySettingsModule.normalizeHistorySettings,
-    historySettingsForm: historySettingsModule.historySettingsForm,
-    loadedHistorySettings: null,
-    ...globals,
-  });
-  vm.runInContext(names.map(scriptFunction).join('\n'), context);
-  context.page = page;
-  return context;
+// The Config tab's static sections, with the field ids script.js uses.
+function configPage() {
+  const input = (id, attributes = {}) => element('input', { id, ...attributes });
+  const select = (id) => element('select', { id });
+  const checkbox = (id) => input(id, { type: 'checkbox' });
+  const form = (id, fields) => element('form', { id }, [...fields, element('button', { type: 'submit' })]);
+  return element('body', {}, [
+    element('div', { id: 'config-panel' }, [
+      element('form', { id: 'add-streamer-form', class: 'config-add-form' }, [input('new-streamer'), element('button', { type: 'submit' })]),
+      element('div', { id: 'configured-streamers' }),
+      element('div', { id: 'configured-categories' }),
+      form('category-settings-form', [
+        input('category-limit', { type: 'number' }),
+        select('category-sort'),
+        input('category-refresh', { type: 'number' }),
+        checkbox('category-drops-enabled'),
+      ]),
+      form('source-settings-form', [element('div', { id: 'source-settings-list' }), checkbox('category-drops-override-streamers')]),
+      form('logging-settings-form', [
+        select('console-log-level'),
+        select('file-log-level'),
+        checkbox('daily-report-enabled'),
+        input('daily-report-time'),
+      ]),
+      form('update-settings-form', [
+        checkbox('update-check-enabled'),
+        input('update-check-interval', { type: 'number' }),
+        checkbox('update-check-startup-only'),
+      ]),
+      form('login-settings-form', [checkbox('android-login-enabled')]),
+      form('history-settings-form', [
+        input('history-retention-days', { type: 'number' }),
+        checkbox('history-import-analytics'),
+        element('p', { id: 'history-retention-override' }),
+      ]),
+      element('div', { id: 'notification-settings' }),
+    ]),
+  ]);
 }
 
-function keysIn(container) {
-  return configEditsModule.elementFields(container.descendants().filter((node) => node.attrs.has('data-edit-key')))
-    .map((field) => field.key);
-}
-
-const NOTIFICATION_CONFIG = {
-  notification_schemas: {
-    telegram: { fields: ['chat_id', 'events', 'disable_notification'], secrets: ['token'] },
-  },
-  notifications: {
-    telegram: {
-      enabled: false,
-      fields: { chat_id: 123, events: ['STREAMER_ONLINE'], disable_notification: false },
-      secrets: { token: true },
-      test_available: true,
+// config.py's settings as GET /config returns them.
+function configReply(changes = {}) {
+  return {
+    streamers: [{ username: 'alice', settings: { points_limit: 100, chat: 'ONLINE' } }],
+    categories: [],
+    category: { limit: 10, sort: 'VIEWERS_DESC', refresh_interval_hours: 6, drops_enabled: false },
+    source_order: [],
+    sources_editable: true,
+    category_drops_override_streamers: false,
+    logging: { console_level: 'INFO', file_level: 'DEBUG', daily_report: false, daily_report_time: '09:00' },
+    updates: { enabled: true, interval_hours: 24, startup_only: false },
+    login: { android: false },
+    history: { retention_days: 30, import_analytics: true, retention_max_days: 3650 },
+    notification_schemas: { telegram: { fields: ['chat_id', 'events'], secrets: ['token'] } },
+    notifications: {
+      telegram: {
+        enabled: false,
+        fields: { chat_id: 123, events: [] },
+        secrets: { token: false },
+        test_available: false,
+      },
     },
-  },
-  notification_event_options: ['STREAMER_ONLINE', 'BET_WIN'],
-};
-
-test('every field of a drawn notification card has its edit key', () => {
-  const context = loadScript(['drawNotificationCard', 'buildNotificationField']);
-  const container = new Node('div');
-  context.drawNotificationCard(context.$(container), 'telegram', NOTIFICATION_CONFIG);
-
-  assert.deepEqual(keysIn(container), [
-    'notification:telegram:enabled',
-    'notification:telegram:chat_id',
-    'notification:telegram:events',
-    'notification:telegram:disable_notification',
-    'notification:telegram:token',
-  ]);
-  // Each saved field (data-field) is one of them.
-  const saved = container.descendants().filter((node) => node.attrs.has('data-field'));
-  assert.equal(saved.length, 4);
-  saved.forEach((node) => {
-    assert.equal(node.getAttribute('data-edit-key'), `notification:telegram:${node.getAttribute('data-field')}`);
-  });
-});
-
-function streamerRows(context, streamers, edited = {}) {
-  const container = new Node('div');
-  context.buildConfiguredStreamers(context.$(container), streamers, edited);
-  return container;
+    notification_event_options: ['STREAMER_ONLINE'],
+    ...changes,
+  };
 }
 
-function streamerContext() {
-  return loadScript(['buildConfiguredStreamers'], {
-    configuredStreamersSortable: {},
+const TAB_FUNCTIONS = [
+  'configEditKey',
+  'showConfigValue',
+  'configFields',
+  'rebuildConfigRows',
+  'keepConfigFocus',
+  'refocusConfigField',
+  'openConfigRows',
+  'reopenConfigRows',
+  'renderWebConfig',
+  'renderConfiguredStreamers',
+  'buildConfiguredStreamers',
+  'renderHistorySettings',
+  'renderNotificationSettings',
+  'drawNotificationCard',
+  'buildNotificationField',
+  'reportConfigRenderError',
+  'reportConfigOutcomeUnknown',
+  'loadWebConfig',
+  'addWebConfigValue',
+  'updateWebConfig',
+  'saveCategorySettings',
+  'saveLoggingSettings',
+  'saveStreamerSettings',
+  'saveNotificationSettings',
+];
+
+// The Config tab code from script.js on a fake page, with a fake server:
+// server.answer(config) or server.fail(error) settles the oldest request.
+function configTab() {
+  const root = configPage();
+  const sent = [];
+  const timers = [];
+  const messages = [];
+  const errors = [];
+  const context = vm.createContext({
+    $: Object.assign(fakeJQuery(root), {
+      ajax(options) {
+        const request = {};
+        const reply = new Promise((resolve, reject) => {
+          request.resolve = resolve;
+          request.reject = reject;
+        });
+        reply.abort = () => {
+          request.aborted = true;
+        };
+        request.payload = options.method === 'POST' ? JSON.parse(options.data) : null;
+        sent.push(request);
+        return reply;
+      },
+    }),
+    setTimeout: (callback, ms) => timers.push({ callback, ms }),
+    clearTimeout: () => {},
+    document: { activeElement: null, body: root },
+    window: { dispatchEvent: () => {} },
+    CustomEvent: class CustomEvent {},
+    console: { error: (...items) => errors.push(items) },
+    showConfigMessage: (message, isError) => messages.push({ message, isError }),
+    toggleUpdateInterval: () => {},
+    renderConfiguredCategories: () => {},
+    renderSourceSettings: () => {},
     makeSortable: () => ({}),
-    updateWebConfig: () => {},
+    configuredStreamersSortable: {},
+    sendTestNotification: () => {},
+    showConfirmDialog: () => {},
+    loadedHistorySettings: null,
   });
+  // The page loads these before script.js, so their globals are the page's.
+  vm.runInContext(configEditsSource, context);
+  vm.runInContext(historySettingsSource, context);
+  vm.runInContext([
+    scriptStatement('var configLoaded = false;', '\n'),
+    scriptStatement('var configEdits = createConfigEdits();', '\n'),
+    scriptStatement('var CONFIG_REQUEST_TIMEOUT_MS', '\n'),
+    scriptStatement('var configRequests = createConfigRequests({', '\n});\n'),
+    ...TAB_FUNCTIONS.map(scriptFunction),
+  ].join('\n'), context);
+  // The page's edit handler, as script.js registers it.
+  vm.runInContext(scriptStatement("$('#config-panel').on('input change'", '\n    });\n'), context);
+
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const tab = {
+    context,
+    root,
+    sent,
+    timers,
+    messages,
+    errors,
+    settle,
+    $: context.$,
+    field: (selector) => {
+      const nodes = select([root], selector);
+      assert.equal(nodes.length, 1, selector);
+      return nodes[0];
+    },
+    // The user changes a field: its value, then the input event.
+    change(selector, value) {
+      const node = tab.field(selector);
+      if (typeof value === 'boolean') node.props.checked = value;
+      else node.value = value;
+      const panel = tab.field('#config-panel');
+      panel.handlers.filter((item) => item.events.includes('input') && node.matches(item.selector))
+        .forEach((item) => item.handler.call(node, {}));
+    },
+    async answer(config) {
+      await settle();
+      sent[sent.length - 1].resolve(config);
+      await settle();
+    },
+    async fail(error) {
+      await settle();
+      sent[sent.length - 1].reject(error);
+      await settle();
+    },
+    submit(formId, saver) {
+      context[saver].call(tab.field(`#${formId}`), { preventDefault() {} });
+    },
+  };
+  return tab;
 }
 
-test('every field of a drawn streamer row has its edit key', () => {
-  const container = streamerRows(streamerContext(), [{ username: 'Alice', settings: {} }]);
-  assert.deepEqual(keysIn(container), [
-    'streamer:alice:favorite',
-    'streamer:alice:make_predictions',
-    'streamer:alice:follow_raid',
-    'streamer:alice:claim_drops',
-    'streamer:alice:claim_moments',
-    'streamer:alice:streak_only',
-    'streamer:alice:chat',
-    'streamer:alice:points_limit',
-  ]);
+async function loadedTab() {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply());
+  assert.equal(tab.context.configLoaded, true);
+  return tab;
+}
+
+const STREAMER_POINTS = '.config-streamer[data-username="alice"] [data-setting="points_limit"]';
+const TOKEN = '.notification-config[data-provider="telegram"] [data-field="token"]';
+
+test('the tab is drawn from config.py', async () => {
+  const tab = await loadedTab();
+  assert.equal(tab.field('#console-log-level').value, 'INFO');
+  assert.equal(tab.field('#category-limit').value, '10');
+  assert.equal(tab.field(STREAMER_POINTS).value, '100');
+  assert.equal(tab.field('#history-retention-days').value, '30');
+  assert.equal(tab.field(TOKEN).value, '');
 });
 
-test('a username listed twice gets rows with keys of their own', () => {
-  const container = streamerRows(streamerContext(), [
-    { username: 'alice', settings: {} },
-    { username: 'Alice', settings: {} },
-    { username: 'bob', settings: {} },
-  ]);
-  const keys = keysIn(container);
+test('saving one section keeps the unsaved edits of the others', async () => {
+  const tab = await loadedTab();
+  tab.change('#console-log-level', 'ERROR');
+  tab.change(STREAMER_POINTS, '1e');
+  tab.change(TOKEN, 'typed-secret');
+  tab.change('#history-retention-days', '77');
+  tab.change('#category-limit', '42');
+  const typedToken = tab.field(TOKEN);
+  const typedPoints = tab.field(STREAMER_POINTS);
+
+  tab.submit('category-settings-form', 'saveCategorySettings');
+  await tab.settle();
+  assert.equal(tab.sent[1].payload.action, 'update_category');
+  assert.equal(tab.sent[1].payload.values.limit, 42);
+  // config.py changed elsewhere meanwhile too.
+  await tab.answer(configReply({
+    category: { limit: 42, sort: 'VIEWERS_DESC', refresh_interval_hours: 6, drops_enabled: false },
+    logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+    history: { retention_days: 90, import_analytics: false, retention_max_days: 3650 },
+    notifications: {
+      telegram: { enabled: false, fields: { chat_id: 456, events: [] }, secrets: { token: true }, test_available: false },
+    },
+  }));
+
+  assert.deepEqual(tab.errors, []);
+  assert.deepEqual(tab.messages, [{ message: 'Category settings were saved. Restart the miner to apply them.', isError: false }]);
+  // The user's edits stay, the user's own elements in the rebuilt rows.
+  assert.equal(tab.field('#console-log-level').value, 'ERROR');
+  assert.equal(tab.field(STREAMER_POINTS), typedPoints);
+  assert.equal(typedPoints.value, '1e');
+  assert.equal(tab.field(TOKEN), typedToken);
+  assert.equal(typedToken.value, 'typed-secret');
+  assert.equal(typedToken.getAttribute('placeholder'), 'Configured — leave blank to keep');
+  assert.equal(tab.field('#history-retention-days').value, '77');
+  // Fields nobody edited show config.py's new values.
+  assert.equal(tab.field('#file-log-level').value, 'INFO');
+  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
+  assert.equal(tab.field('#history-import-analytics').props.checked, false);
+  // The History save compares with what config.py holds now.
+  assert.equal(tab.context.loadedHistorySettings.retention_days, 90);
+  // The saved section is config.py's again, and redrawn from it next time.
+  assert.equal(tab.context.configEdits.isEdited('category-limit'), false);
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+
+  // Saving the logging section next clears its own edit only.
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  assert.equal(tab.sent[2].payload.values.console_level, 'ERROR');
+  await tab.answer(configReply({
+    logging: { console_level: 'ERROR', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+  }));
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), false);
+  assert.equal(tab.field(TOKEN), typedToken);
+  assert.equal(typedToken.value, 'typed-secret');
+});
+
+test('a failed save keeps every edit and reloads the tab', async () => {
+  const tab = await loadedTab();
+  tab.change('#console-log-level', 'ERROR');
+  tab.change(TOKEN, 'typed-secret');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.fail({ status: 400, responseJSON: { error: 'refused' } });
+  assert.deepEqual(tab.messages, [{ message: 'refused', isError: true }]);
+  // The resync.
+  assert.equal(tab.sent[2].payload, null);
+  await tab.answer(configReply({
+    logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+  }));
+  assert.equal(tab.field('#console-log-level').value, 'ERROR');
+  assert.equal(tab.field('#file-log-level').value, 'INFO');
+  assert.equal(tab.field(TOKEN).value, 'typed-secret');
+});
+
+test('a reply the tab cannot draw still reports the save and keeps the typed fields', async () => {
+  const tab = await loadedTab();
+  tab.change(TOKEN, 'typed-secret');
+  const typedToken = tab.field(TOKEN);
+  const button = tab.field('#logging-settings-form button');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  assert.equal(button.props.disabled, true);
+  // The notification settings are missing from the reply: drawing the card throws.
+  await tab.answer(configReply({ notifications: {} }));
+
+  assert.equal(button.props.disabled, false);
+  assert.equal(tab.messages[0].isError, false);
+  assert.match(tab.messages[1].message, /could not be fully redrawn/);
+  assert.equal(tab.messages[1].isError, true);
+  // The old card is back, with what the user typed.
+  assert.equal(tab.field(TOKEN), typedToken);
+  assert.equal(typedToken.value, 'typed-secret');
+  assert.equal(tab.context.configEdits.isEdited('notification:telegram:token'), true);
+});
+
+test('a save with no answer reloads instead of reporting a failure', async () => {
+  const tab = await loadedTab();
+  tab.field('#new-streamer').value = 'carol';
+  tab.context.addWebConfigValue('streamers', tab.$('#new-streamer'));
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload, { action: 'add', kind: 'streamers', value: 'carol' });
+  // The request's timer fires: no answer in time.
+  const timer = tab.timers[tab.timers.length - 1];
+  assert.equal(timer.ms, 60 * 1000);
+  timer.callback();
+  await tab.settle();
+
+  assert.equal(tab.sent[1].aborted, true);
+  assert.match(tab.messages[0].message, /may or may not have been saved/);
+  // config.py did get carol: the reload shows her.
+  assert.equal(tab.sent[2].payload, null);
+  await tab.answer(configReply({
+    streamers: [
+      { username: 'alice', settings: {} },
+      { username: 'carol', settings: {} },
+    ],
+  }));
+  assert.equal(select([tab.root], '.config-streamer[data-username="carol"]').length, 1);
+});
+
+test('a section save with no answer reloads and keeps its edits', async () => {
+  const tab = await loadedTab();
+  tab.change('#console-log-level', 'ERROR');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  assert.equal(tab.sent[1].aborted, true);
+  assert.deepEqual(tab.messages.map((item) => item.isError), [true]);
+  assert.match(tab.messages[0].message, /may or may not have been saved/);
+  assert.equal(tab.sent[2].payload, null);
+  await tab.answer(configReply({
+    logging: { console_level: 'ERROR', file_level: 'WARNING', daily_report: false, daily_report_time: '09:00' },
+  }));
+  assert.equal(tab.field('#file-log-level').value, 'WARNING');
+  assert.equal(tab.field('#console-log-level').value, 'ERROR');
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+});
+
+test('the add forms are not tracked as edits', async () => {
+  const tab = await loadedTab();
+  tab.change('#new-streamer', 'carol');
+  assert.equal(tab.context.configEdits.keys().length, 0);
+});
+
+test('a username listed twice gets rows with keys of their own', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: [
+      { username: 'alice', settings: {} },
+      { username: 'Alice', settings: {} },
+    ],
+  }));
+  const keys = select([tab.root], '#configured-streamers [data-edit-key]').map((node) => node.getAttribute('data-edit-key'));
   assert.equal(new Set(keys).size, keys.length);
   assert.ok(keys.includes('streamer:alice:chat'));
   assert.ok(keys.includes('streamer:alice#2:chat'));
-  assert.ok(keys.includes('streamer:bob:chat'));
 });
 
-test('an edited Streak only box keeps the window it was edited against', () => {
-  const context = streamerContext();
-  // config.py had streak_only=15 when the box was drawn and unticked.
-  const before = streamerRows(context, [{ username: 'alice', settings: { streak_only: 15 } }]);
-  const box = before.descendants().find((node) => node.getAttribute('data-setting') === 'streak_only');
-  assert.equal(box.dataMap['configured-value'], 15);
+test('an edited Streak only box keeps the window it was edited against', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: 15 } }] }));
+  const box = '.config-streamer[data-username="alice"] [data-setting="streak_only"]';
+  assert.equal(tab.field(box).dataMap['configured-value'], 15);
+  tab.change(box, false);
+  tab.change(box, true);
 
   // Redrawn from a config.py that now says streak_only=true.
-  const after = streamerRows(context, [{ username: 'alice', settings: { streak_only: true } }], {
-    'streamer:alice:streak_only': { element: box },
-  });
-  const rebuilt = after.descendants().find((node) => node.getAttribute('data-setting') === 'streak_only');
-  assert.equal(rebuilt.dataMap['configured-value'], 15);
-  // Not edited: the rebuilt box has config.py's value.
-  const fresh = streamerRows(context, [{ username: 'alice', settings: { streak_only: true } }]);
-  const freshBox = fresh.descendants().find((node) => node.getAttribute('data-setting') === 'streak_only');
-  assert.equal(freshBox.dataMap['configured-value'], true);
-});
-
-test('the History form compares with what config.py holds now, even when kept', () => {
-  const context = loadScript(['renderHistorySettings', 'showConfigValue', 'configEditKey']);
-  context.renderHistorySettings({ retention_days: 30, import_analytics: true, retention_max_days: 3650 });
-  const retention = context.page['history-retention-days'];
-  assert.equal(retention.value, '30');
-  assert.equal(context.loadedHistorySettings.retention_days, 30);
-
-  // The user types 77, then another section's save redraws the tab from a
-  // config.py whose History settings changed meanwhile.
-  retention.value = '77';
-  context.configEdits.mark('history-retention-days');
-  context.renderHistorySettings({ retention_days: 90, import_analytics: false, retention_max_days: 3650 });
-
-  assert.equal(retention.value, '77');
-  assert.equal(context.loadedHistorySettings.retention_days, 90);
-  assert.equal(context.loadedHistorySettings.import_analytics, false);
-  // The untouched checkbox shows config.py's value.
-  assert.equal(context.page['history-import-analytics'].props.checked, false);
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: true } }] }));
+  assert.equal(tab.field(box).dataMap['configured-value'], 15);
+  // Saving the row sends the window.
+  tab.context.saveStreamerSettings.call(tab.field('.config-streamer[data-username="alice"] .save-streamer-settings'));
+  await tab.settle();
+  assert.equal(tab.sent[2].payload.settings.streak_only, 15);
 });
