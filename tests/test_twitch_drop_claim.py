@@ -17,6 +17,7 @@ from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
+    REWARD_GROUP_LINK_WAIT_SECONDS,
     Twitch,
 )
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -2476,6 +2477,54 @@ def test_claimable_drop_on_a_linked_account_is_left_to_the_claim(monkeypatch, ca
     entity = _entity_campaign("campaign-link", ["campaign-link-group"])
     assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
     assert link_required_events(caplog) == []
+
+
+def _age_reward_group_listing(twitch, drop_id, seconds):
+    entry = twitch.reward_group_latest_status[drop_id]
+    twitch.reward_group_latest_status = {
+        **twitch.reward_group_latest_status,
+        drop_id: (*entry[:3], entry[3] - seconds),
+    }
+
+
+def test_link_wait_lapses_without_a_listing_to_confirm_it(monkeypatch):
+    # No channel the miner loads lists the campaign any more: the drop comes
+    # back to the account-wide evaluation, whose channel check reads it again.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    _age_reward_group_listing(
+        twitch, "campaign-link-group", REWARD_GROUP_LINK_WAIT_SECONDS - 60
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    _age_reward_group_listing(twitch, "campaign-link-group", 60)
+
+    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+    assert "campaign-link-group" not in (
+        twitch._Twitch__completed_drop_ids_from_inventory({})
+    )
+    entity = _entity_campaign("campaign-link", ["campaign-link-group"])
+    assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
+
+    # A new listing still waiting for the link counts it finished again.
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_claimed_reward_group_stays_finished_without_a_listing(monkeypatch):
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMED"))]
+    )
+    _age_reward_group_listing(
+        twitch, "campaign-link-group", REWARD_GROUP_LINK_WAIT_SECONDS * 24
+    )
+
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
 def test_linking_the_account_hands_the_drop_back_to_the_claim(monkeypatch):

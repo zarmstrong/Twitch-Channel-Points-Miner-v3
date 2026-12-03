@@ -146,6 +146,13 @@ DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
 DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
+# A drop a channel's listing reports claimable but waiting for a game
+# account link counts finished for this long after a listing last said so.
+# A channel the miner loads reads it again on every campaign check; with
+# none left, the drop's category comes back to the account-wide evaluation,
+# whose channel check reads it again, so an account linked meanwhile hands
+# the drop back to the claim.
+REWARD_GROUP_LINK_WAIT_SECONDS = 60 * 60
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -2882,7 +2889,7 @@ class Twitch(object):
             completed_ids
             | set(getattr(self, "accepted_drop_ids", None) or ())
             | set(getattr(self, "restored_finished_drop_ids", None) or ())
-            | set(getattr(self, "reward_group_finished_ids", None) or ())
+            | set(self.__reward_group_finished_ids())
         )
 
     def __completed_campaign_ids_from_inventory(self, inventory: dict) -> set:
@@ -13515,8 +13522,31 @@ class Twitch(object):
             frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
             | frozenset(getattr(self, "accepted_drop_ids", None) or ())
             | frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
-            | frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+            | self.__reward_group_finished_ids()
         )
+
+    def __reward_group_finished_ids(self):
+        """The drops channel listings report finished (see
+        __remember_finished_reward_groups), less those waiting for a game
+        account link that no listing has confirmed for
+        REWARD_GROUP_LINK_WAIT_SECONDS: counted finished for good, a drop
+        whose account gets linked could be left unclaimed once no channel
+        the miner loads lists its campaign any more."""
+        if not getattr(self, "reward_group_finished_ids", None):
+            return frozenset()
+        now = time.monotonic()
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            finished = frozenset(self.reward_group_finished_ids)
+            latest = getattr(self, "reward_group_latest_status", None) or {}
+            return frozenset(
+                drop_id
+                for drop_id in finished
+                if not (
+                    drop_id in latest
+                    and latest[drop_id][1] == "CLAIMABLE"
+                    and now - latest[drop_id][3] >= REWARD_GROUP_LINK_WAIT_SECONDS
+                )
+            )
 
     def __remember_finished_reward_groups(self, campaigns, requested=None):
         """Count finished the drops a channel's DropChannelCampaignsProgress
@@ -13535,6 +13565,8 @@ class Twitch(object):
         listing for a drop (`requested`, the order its request was sent in;
         None for now) decides: requests to several channels finish out of
         order, and a drop whose account gets linked is claimable like any.
+        One waiting for a link counts only while listings keep saying so
+        (see __reward_group_finished_ids).
 
         A game account to link is warned about once per campaign, unless
         Twitch accepted the drop's claim (the reward went out) or a refused
@@ -13571,13 +13603,14 @@ class Twitch(object):
                         requested,
                         mark.get("status"),
                         mark.get("account_link_url"),
+                        time.monotonic(),
                     )
                     newest.add(drop_id)
             self.reward_group_latest_status = latest
             known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
             finished = frozenset(
                 drop_id
-                for drop_id, (_, status, link_url) in latest.items()
+                for drop_id, (_, status, link_url, _) in latest.items()
                 if status in ("CLAIMED", "FULFILLED")
                 or (status == "CLAIMABLE" and link_url)
             )
@@ -14973,7 +15006,7 @@ class Twitch(object):
         progress synced into the sync's own campaigns shows in it too, and
         the next pass, which starts from those again, puts back a drop that
         no longer counts finished."""
-        finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+        finished = self.__reward_group_finished_ids()
         if not finished:
             return campaigns
         kept_campaigns = []
