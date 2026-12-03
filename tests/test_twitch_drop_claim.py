@@ -1944,6 +1944,60 @@ def _daily_drop_inventory(campaign, current, instance="instance-daily"):
     return {"dropCampaignsInProgress": [data]}
 
 
+def test_restored_captured_drop_rules_out_campaign_finished_before_restart(
+    monkeypatch,
+):
+    # Twitch can drop a campaign from the inventory as soon as its last reward
+    # is claimed, while the campaign is still advertised until it ends. The
+    # report a previous session saved says the drop was captured; a restart
+    # must not make it look unwatched and keep the channel in the Drops slot.
+    twitch, _campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch.drop_report_state = {}
+    twitch.accepted_drop_ids = frozenset()
+    twitch.analytics_mutex = Lock()
+    twitch.restore_drop_report_state(
+        {
+            "daily-drop|reward": {
+                "drop_id": "daily-drop",
+                "status": "captured",
+                "current_minutes_watched": 180,
+                "minutes_required": 180,
+            }
+        }
+    )
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset({"daily-drop"})
+    # Captured is not the same as an accepted claim: the report row must not
+    # stop a claim the previous session never got accepted.
+    assert twitch.accepted_drop_ids == frozenset()
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+
+
+def test_restored_uncaptured_drop_does_not_count_as_finished(monkeypatch):
+    twitch, _campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch.drop_report_state = {}
+    twitch.accepted_drop_ids = frozenset()
+    twitch.analytics_mutex = Lock()
+    twitch.restore_drop_report_state(
+        {
+            "daily-drop|reward": {
+                "drop_id": "daily-drop",
+                "status": "in_progress",
+                "current_minutes_watched": 120,
+                "minutes_required": 180,
+            }
+        }
+    )
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
 def test_channel_check_rules_out_fully_watched_unconfirmed_drop(monkeypatch):
     twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
     twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 180))

@@ -386,6 +386,7 @@ class Twitch(object):
         "drop_inventory_progress_updated_at",
         "drop_inventory_minutes_by_drop_id",
         "drop_inventory_finished_ids",
+        "restored_finished_drop_ids",
         "accepted_drop_ids",
         "reward_group_finished_ids",
         "reward_group_link_warned",
@@ -543,6 +544,11 @@ class Twitch(object):
         # Drop IDs the latest inventory shows with nothing left to watch:
         # claimed, fully watched and claimable, or with an accepted claim.
         self.drop_inventory_finished_ids = frozenset()
+        # Drop IDs a previous session's report recorded as captured. Twitch
+        # can drop a campaign from the inventory as soon as its last reward is
+        # claimed, so without these a restart would make a finished campaign
+        # look unwatched while it is still advertised.
+        self.restored_finished_drop_ids = frozenset()
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
@@ -2863,13 +2869,16 @@ class Twitch(object):
                 if drop_self.get("isClaimed") is True and drop.get("id"):
                     completed_ids.add(str(drop["id"]))
 
-        # Claims Twitch accepted count too: the inventory may never confirm
-        # them (for example, when the game account is not linked). So do
+        # Claims Twitch accepted and drops a previous session's report showed
+        # captured count too: the inventory may never confirm them (for
+        # example, when the game account is not linked, or once Twitch has
+        # dropped the finished campaign from its in-progress list). So do
         # drops a channel's progress listing reports finished: the inventory
         # may never list their campaign at all.
         return (
             completed_ids
             | set(getattr(self, "accepted_drop_ids", None) or ())
+            | set(getattr(self, "restored_finished_drop_ids", None) or ())
             | set(getattr(self, "reward_group_finished_ids", None) or ())
         )
 
@@ -13231,10 +13240,25 @@ class Twitch(object):
         """Seed the drop state from a previous session without overriding newer entries."""
         if not isinstance(snapshot, dict):
             return
+        # A captured row means the drop needed no more watch time when the
+        # previous session saved it. Restore those IDs so a campaign Twitch
+        # has since dropped from the inventory still counts as finished.
+        finished_drop_ids = {
+            str(payload["drop_id"])
+            for payload in snapshot.values()
+            if isinstance(payload, dict)
+            and payload.get("status") == "captured"
+            and payload.get("drop_id") not in [None, ""]
+        }
         with self.analytics_mutex:
             for tracking_key, payload in snapshot.items():
                 if isinstance(payload, dict):
                     self.drop_report_state.setdefault(tracking_key, payload.copy())
+            if finished_drop_ids:
+                self.restored_finished_drop_ids = (
+                    frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
+                    | finished_drop_ids
+                )
 
     def __save_drop_progress_analytics(
         self,
@@ -13481,6 +13505,7 @@ class Twitch(object):
         return (
             frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
             | frozenset(getattr(self, "accepted_drop_ids", None) or ())
+            | frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
             | frozenset(getattr(self, "reward_group_finished_ids", None) or ())
         )
 
