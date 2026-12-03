@@ -504,7 +504,7 @@ class TwitchChannelPointsMiner:
         "finished_drops_saver",
         "finished_drops_saver_lock",
         "finished_drops_wake",
-        "finished_drops_saver_stop",
+        "finished_drops_saver_stopped",
         "update_check_enabled",
         "update_check_interval_seconds",
         "next_update_check_at",
@@ -780,7 +780,9 @@ class TwitchChannelPointsMiner:
         # a thread interrupted while holding either.
         self.finished_drops_saver_lock = threading.RLock()
         self.finished_drops_wake = threading.Event()
-        self.finished_drops_saver_stop = threading.Event()
+        # A plain flag, not an Event: shutdown sets it, possibly as a signal
+        # handler on a thread interrupted inside an Event's own lock.
+        self.finished_drops_saver_stopped = False
         self.twitch.finished_drops_listener = self._finished_drops_changed
 
         logger.info(f"Twitch Channel Points Miner - {__version__}")
@@ -3365,6 +3367,7 @@ class TwitchChannelPointsMiner:
                 stopped.set()
 
     def __stop_workers_now(self):
+        self.__stop_finished_drops_saver()
         self.__save_daily_report_state_safely(retire_all=True)
         self.save_finished_drops()
         # Snapshot: the badge Drop thread may still be retiring streamers.
@@ -3463,7 +3466,6 @@ class TwitchChannelPointsMiner:
         self.__stop_history_journal()
 
         self.__save_daily_report_state_safely(retire_all=True)
-        self.__stop_finished_drops_saver()
         self.save_finished_drops()
 
     @staticmethod
@@ -3512,8 +3514,7 @@ class TwitchChannelPointsMiner:
         """Wake the saver (starting it the first time). Called by Twitch with
         its inventory or claim lock possibly held, so it never waits."""
         wake = getattr(self, "finished_drops_wake", None)
-        stop = getattr(self, "finished_drops_saver_stop", None)
-        if wake is None or stop is None or stop.is_set():
+        if wake is None or getattr(self, "finished_drops_saver_stopped", True):
             return
         wake.set()
         with self.finished_drops_saver_lock:
@@ -3528,18 +3529,18 @@ class TwitchChannelPointsMiner:
             self.finished_drops_saver.start()
 
     def __run_finished_drops_saver(self):
-        while not self.finished_drops_saver_stop.is_set():
+        while not self.finished_drops_saver_stopped:
             self.finished_drops_wake.wait()
             self.finished_drops_wake.clear()
-            self.save_finished_drops()
+            if not self.finished_drops_saver_stopped:
+                self.save_finished_drops()
 
     def __stop_finished_drops_saver(self):
-        # Not joined: the caller saves next, and a save the saver is in the
-        # middle of may be one this thread interrupted as a signal handler.
-        stop = getattr(self, "finished_drops_saver_stop", None)
-        if stop is not None:
-            stop.set()
-            self.finished_drops_wake.set()
+        # Shutdown saves itself once the workers have stopped. The saver is
+        # neither woken nor joined: it is a daemon, this can run as a signal
+        # handler on a thread interrupted inside the wake Event's lock, and
+        # a save the saver is in the middle of may be one that thread holds.
+        self.finished_drops_saver_stopped = True
 
     def save_finished_drops(self):
         """Write the finished drops recorded since the last save, outside

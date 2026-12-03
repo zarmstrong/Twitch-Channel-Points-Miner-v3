@@ -1208,7 +1208,9 @@ class Twitch(object):
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
-                finished_drops.update(self.__finished_inventory_drops(campaign))
+                finished_drops.update(
+                    self.__finished_inventory_drops(campaign, light_patched)
+                )
                 game = campaign.get("game") or {}
                 game_name = (game.get("displayName") or game.get("name") or "").strip()
                 game_slug = self.__slugify(game_name)
@@ -13535,7 +13537,7 @@ class Twitch(object):
                 return (end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
         return time.time() + FINISHED_DROP_UNKNOWN_END_SECONDS
 
-    def __finished_inventory_drops(self, campaign) -> dict:
+    def __finished_inventory_drops(self, campaign, newer_minutes=None) -> dict:
         """{drop_id: expires_at} for an inventory campaign's drops with
         nothing left to watch: claimed (or with an accepted claim), or fully
         watched. Neither can become unwatched again, and the next session may
@@ -13544,7 +13546,10 @@ class Twitch(object):
 
         Fully watched counts as the daily report counts it captured, with no
         claim instance needed (#470): the saved report already makes such a
-        drop finished after a restart, and this keeps the two in step."""
+        drop finished after a restart, and this keeps the two in step. Its
+        minutes are the newer of the reply's and newer_minutes, those a
+        light pass published after the Inventory request was sent."""
+        newer_minutes = newer_minutes or {}
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
@@ -13558,7 +13563,10 @@ class Twitch(object):
                 drop_self = {}
             instance_id = drop_self.get("dropInstanceID")
             required = drop.get("requiredMinutesWatched") or 0
-            current = drop_self.get("currentMinutesWatched") or 0
+            current = max(
+                drop_self.get("currentMinutesWatched") or 0,
+                newer_minutes.get(drop_id) or 0,
+            )
             if (
                 drop_self.get("isClaimed") is True
                 or (instance_id and instance_id in accepted_claims)

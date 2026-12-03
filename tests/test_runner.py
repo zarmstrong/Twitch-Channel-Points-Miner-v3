@@ -1229,7 +1229,7 @@ def test_requested_restart_saves_finished_drops_after_the_claims_stop(
     monkeypatch, tmp_path
 ):
     # run() saved before it returned; a claim Twitch accepts while the restart
-    # waits for it must still reach the file before exec.
+    # waits for it and History stops must still reach the file before exec.
     import TwitchChannelPointsMiner as package
     import TwitchChannelPointsMiner.history as history
     from TwitchChannelPointsMiner.classes.Settings import Settings
@@ -1268,4 +1268,5 @@ def test_requested_restart_saves_finished_drops_after_the_claims_stop(
 
     runner.run_config(config, tmp_path / "config.py")
 
-    assert calls == ["claims", "save", ("stop", 120), "journal", "restart"]
+    # Last before exec: the campaign sync and quest claim threads still run.
+    assert calls == ["claims", ("stop", 120), "journal", "save", "restart"]

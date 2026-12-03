@@ -333,7 +333,7 @@ def _saving_miner(tmp_path, twitch):
     miner.finished_drops_saver = None
     miner.finished_drops_saver_lock = threading.RLock()
     miner.finished_drops_wake = threading.Event()
-    miner.finished_drops_saver_stop = threading.Event()
+    miner.finished_drops_saver_stopped = False
     twitch.finished_drops_listener = miner._finished_drops_changed
     return miner
 
@@ -358,8 +358,6 @@ def test_finished_drop_is_saved_without_waiting_for_the_main_loop(tmp_path):
 
     assert set(load_finished_drops(miner.finished_drops_state_path)) == {"drop-1"}
     miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
-    miner.finished_drops_saver.join(timeout=5)
-    assert not miner.finished_drops_saver.is_alive()
 
 
 def test_record_change_never_waits_for_a_save_in_progress(tmp_path):
@@ -386,6 +384,27 @@ def test_no_saver_starts_after_shutdown(tmp_path):
     twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
 
     assert miner.finished_drops_saver is None
+
+
+def test_stopping_the_saver_never_takes_the_wake_events_lock(tmp_path):
+    # Shutdown can run as a signal handler on a thread interrupted inside
+    # the wake Event's set(), whose internal lock isn't reentrant.
+    twitch = _twitch()
+    miner = _saving_miner(tmp_path, twitch)
+    wake = miner.finished_drops_wake
+    finished = threading.Event()
+
+    def interrupted_set():
+        with wake._cond:
+            # The handler's stop runs here, inside the Event's lock.
+            miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
+        finished.set()
+
+    worker = threading.Thread(target=interrupted_set, daemon=True)
+    worker.start()
+
+    assert finished.wait(timeout=5)
+    assert miner.finished_drops_saver_stopped is True
 
 
 def test_signal_save_during_a_record_update_does_not_deadlock_with_the_saver(

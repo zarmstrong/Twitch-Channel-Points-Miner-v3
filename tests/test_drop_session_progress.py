@@ -1510,6 +1510,25 @@ def test_older_inventory_keeps_a_claim_failure_recorded_during_its_request(
     assert "reason=pending_claim" in caplog.text
 
 
+def test_drop_a_light_pass_completed_is_kept_across_a_restart(monkeypatch):
+    # #473: the Inventory reply sent before the light pass still says 99; the
+    # drop is finished all the same, and the saved record must say so.
+    twitch = bare_twitch(monkeypatch)
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+    state = module._drop_inventory_state
+    monkeypatch.setattr(state, "started", clock["now"], raising=False)
+    clock["now"] += 1
+    twitch._Twitch__patch_light_drop_progress({"drop-1": (100, 100, False)})
+
+    twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(99)]}
+    )
+
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"drop-1"}
+
+
 def test_inventory_reply_sent_before_a_light_patch_keeps_the_newer_minutes(
     monkeypatch,
 ):
