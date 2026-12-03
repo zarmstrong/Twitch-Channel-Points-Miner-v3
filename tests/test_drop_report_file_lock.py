@@ -295,3 +295,67 @@ def test_row_read_before_an_earned_quest_row_is_finished_does_not_undo_it(
 
     assert memory_row(twitch, "d")["status"] == "captured"
     assert read_rows(tmp_path)["d"]["status"] == "captured"
+
+
+def newer_write_during(monkeypatch, tmp_path, twitch, repair):
+    """Run `repair` with its file write stalled, and meanwhile write a newer
+    row of drop "d" from another source. Returns the row in memory and in
+    the file once both are done."""
+    stalled = StalledReplace(monkeypatch, "drops_by_category.json")
+    repairing = run(repair)
+    try:
+        assert stalled.writing.wait(timeout=5)
+        newer = run(
+            lambda: twitch._Twitch__save_drop_claim_analytics(
+                drop("d", minutes=60),
+                streamer_username="newer",
+                campaign_name_override="Campaign",
+                category_name_override="Example Game",
+            )
+        )
+        # Stored in memory, it waits for the file.
+        newer.join(timeout=0.5)
+        assert newer.is_alive()
+    finally:
+        stalled.release.set()
+    repairing.join(timeout=5)
+    newer.join(timeout=5)
+    assert not repairing.is_alive() and not newer.is_alive()
+    return memory_row(twitch, "d"), read_rows(tmp_path)["d"]
+
+
+def test_row_read_while_an_earned_quest_row_is_written_is_still_written(
+    monkeypatch, tmp_path, twitch
+):
+    save_progress(twitch, drop("d", minutes=59))
+    twitch.watch_reward_earned_rows = frozenset({("d", True)})
+
+    in_memory, in_file = newer_write_during(
+        monkeypatch,
+        tmp_path,
+        twitch,
+        lambda: twitch._Twitch__finish_earned_reward_rows({}, {}),
+    )
+
+    assert in_memory["streamer"] == in_file["streamer"] == "newer"
+    assert in_memory["status"] == in_file["status"] == "captured"
+
+
+def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
+    monkeypatch, tmp_path, twitch
+):
+    save_progress(twitch, drop("d", minutes=10))
+    inventory = {
+        "gameEventDrops": [
+            {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
+        ]
+    }
+
+    in_memory, in_file = newer_write_during(
+        monkeypatch,
+        tmp_path,
+        twitch,
+        lambda: twitch._Twitch__reconcile_awarded_game_event_drops(inventory),
+    )
+
+    assert in_memory["streamer"] == in_file["streamer"] == "newer"

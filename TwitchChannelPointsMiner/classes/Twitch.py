@@ -10826,6 +10826,10 @@ class Twitch(object):
             # two of these from both reading the same finished rows.
             with _drops_report_file_lock(self):
                 with mutex:
+                    # Numbered when what to finish is decided: a write that
+                    # reads the drop after this is newer, even if it reaches
+                    # the file after these rows (see _DROP_REPORT_ROW_ORDER).
+                    repair_order = next(_DROP_REPORT_ROW_ORDER)
                     known = (
                         getattr(self, "watch_reward_earned_rows", None) or frozenset()
                     )
@@ -10866,21 +10870,22 @@ class Twitch(object):
                     return True
 
                 if pending:
-                    # A row changed here is numbered as the latest of its
-                    # drop, so a write that read the drop before this is not
-                    # written over it (see _DROP_REPORT_ROW_ORDER).
+                    # A row changed here is numbered no lower than this
+                    # repair, so a write that read the drop before it was
+                    # decided is not written over it.
                     with mutex:
                         state_order = _drop_report_row_orders(
                             self, "drop_report_state_order"
                         )
                         for key, row in list(state.items()):
                             if finish(row):
-                                state_order[key] = next(_DROP_REPORT_ROW_ORDER)
+                                state_order[key] = max(
+                                    state_order.get(key, 0), repair_order
+                                )
                     file_order = _drop_report_row_orders(self, "drop_report_file_order")
                     for row in self.__finish_report_file_rows(finish):
-                        file_order[self.__drop_report_identity_key(row)] = next(
-                            _DROP_REPORT_ROW_ORDER
-                        )
+                        key = self.__drop_report_identity_key(row)
+                        file_order[key] = max(file_order.get(key, 0), repair_order)
                     with mutex:
                         self.watch_reward_finished_rows = frozenset(finished | pending)
         except (OSError, ValueError) as error:
@@ -13383,6 +13388,8 @@ class Twitch(object):
 
         # Only the file is changed, so analytics_mutex isn't needed.
         with _drops_report_file_lock(self):
+            # Numbered before the file is read: see _DROP_REPORT_ROW_ORDER.
+            reconcile_order = next(_DROP_REPORT_ROW_ORDER)
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
@@ -13434,13 +13441,12 @@ class Twitch(object):
 
             with DROPS_FILE_MUTEX:
                 os.replace(temp_file, analytics_file)
-            # The latest of their drops: a write that read the drop before
-            # this is not written over them (see _DROP_REPORT_ROW_ORDER).
+            # A write that read the drop before this is not written over
+            # these rows; one that read it after is.
             file_order = _drop_report_row_orders(self, "drop_report_file_order")
             for item in reconciled_rows:
-                file_order[self.__drop_report_identity_key(item)] = next(
-                    _DROP_REPORT_ROW_ORDER
-                )
+                key = self.__drop_report_identity_key(item)
+                file_order[key] = max(file_order.get(key, 0), reconcile_order)
 
         if updated > 0:
             self.__log_drop_check(
