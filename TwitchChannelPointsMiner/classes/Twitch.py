@@ -452,6 +452,7 @@ class Twitch(object):
         "watch_reward_lookup_failures",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
+        "watch_reward_listing_word",
         "watch_reward_claim_thread",
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
@@ -685,6 +686,11 @@ class Twitch(object):
         # reward groups, and whether some of them failed in it (see
         # __note_groups_word).
         self.watch_reward_groups_word = {}
+        # Of each quest an account-wide listing named: the request order of
+        # the newest listing to name it, whether that one named it as closed,
+        # and the name it gave (see __note_listing_word). The only place that
+        # says whether Twitch closed a quest ahead of its end date.
+        self.watch_reward_listing_word = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
         # (see __claim_waiting_watch_rewards_by_deadline). Taken before the
@@ -3415,7 +3421,9 @@ class Twitch(object):
         # quest asks for no watch time is as new as that, not as the moment
         # it is read (see __forget_watch_reward_lookup).
         dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
-        dashboard_campaigns = self.__get_drops_dashboard(status="OPEN")
+        # Unfiltered: the loop below sets the closed campaigns aside, and
+        # notes the quests it names as closed.
+        dashboard_campaigns = self.__get_drops_dashboard(status=None)
         # Snapshot this thread's dashboard outcome for the discovery filters.
         # Stubs that never write the thread-local count as a loaded dashboard.
         self.campaign_lookup_unavailable = getattr(
@@ -3427,7 +3435,9 @@ class Twitch(object):
         # The request order of the listing each kept record's requirements
         # came from.
         requirements_order = {}
-        closed_campaign_ids = set()
+        # The quests a listing of this pass names as closed, as it names
+        # them: each is logged (see closed_quests below).
+        listed_closed = {}
         for source_order, campaign in [
             (dashboard_order, campaign) for campaign in dashboard_campaigns
         ] + [(raw_query_order, campaign) for campaign in raw_query_campaigns]:
@@ -3436,10 +3446,10 @@ class Twitch(object):
             campaign_id = campaign.get("id")
             if campaign_id in [None, ""]:
                 continue
-            if self.__is_open_drop_campaign(campaign) is not True:
-                closed_campaign_ids.add(str(campaign_id))
-                continue
             campaign_id = str(campaign_id)
+            if self.__is_open_drop_campaign(campaign) is not True:
+                listed_closed.setdefault(campaign_id, campaign)
+                continue
             existing = campaigns_by_id.get(campaign_id)
             if existing is None or (
                 not existing.get("timeBasedDrops") and campaign.get("timeBasedDrops")
@@ -3475,6 +3485,36 @@ class Twitch(object):
                 self.__forget_watch_reward_lookup(
                     campaign_id, requirements_order[campaign_id]
                 )
+        # Each listing's word, in the order they were requested in.
+        self.__note_listing_word(dashboard_order, dashboard_campaigns)
+        self.__note_listing_word(raw_query_order, raw_query_campaigns)
+        # The quests the newest listing to name them named as closed (by ID,
+        # with the name it gave), read once: this pass's one check of whether
+        # Twitch closed a quest. A listing on another thread that names one
+        # as closed after this (while this pass looks groups up, rechecks
+        # them, reads progress or resolves details) is the next pass's to act
+        # on: a pass acts on what it read. So is one an evaluation that
+        # started later has acted on already, when this one finishes after
+        # it: what each publishes stands until the next pass. A quest named
+        # as closed is never mined here, never stood in for, and is logged
+        # as completed from whichever record of it the pass meets first: a
+        # listing of this pass, its stored record, its completed record in
+        # the inventory (see _closed_quest). The sync and the channel
+        # listings leave it out on their own (see __quest_named_closed).
+        closed_quests = self.__quests_named_closed()
+
+        def _closed_quest(campaign):
+            return {**campaign, "_quest_closed": True}
+
+        for campaign_id in closed_quests.keys() & set(campaigns_by_id):
+            # Named as open by an older listing: this pass's dashboard, when
+            # its listing query, or another evaluation's listing, requested
+            # after it, names the quest as closed.
+            campaigns_by_id[campaign_id] = _closed_quest(campaigns_by_id[campaign_id])
+        for campaign_id in closed_quests.keys() & set(listed_closed):
+            campaigns_by_id.setdefault(
+                campaign_id, _closed_quest(listed_closed[campaign_id])
+            )
         # What the reward-group lookup said of each campaign, read once a
         # pass (or as this pass's own lookup answered), so that another
         # thread's evaluation cannot change it between the steps below.
@@ -3502,6 +3542,9 @@ class Twitch(object):
                 # Its stored record is added below, where one the listings
                 # no longer name is dropped once channels stop reporting it.
                 continue
+            if str(campaign_id) in closed_quests:
+                # A channel's listing doesn't say Twitch opened it again.
+                continue
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             if _slug_requested(self.__slugify(game_name)):
@@ -3525,6 +3568,10 @@ class Twitch(object):
             ):
                 continue
             listed = campaigns_by_id.get(str(campaign_id))
+            if str(campaign_id) in closed_quests:
+                if listed is None:
+                    campaigns_by_id[str(campaign_id)] = _closed_quest(campaign)
+                continue
             # Known to ask for watch time from an earlier listing, as in the
             # evaluation below. None for one a listing of this pass says
             # asks for none (see __forget_watch_reward_lookup).
@@ -3566,23 +3613,25 @@ class Twitch(object):
         # only as resolved details below.
         stored_at_conversion = dict(self.__watch_reward_campaigns())
         for campaign_id, stored in stored_at_conversion.items():
-            named_closed = self.__reward_campaign_named_closed(
-                campaign_id,
-                named_open=campaign_id in campaigns_by_id,
-                named_closed=campaign_id in closed_campaign_ids,
-            )
-            if (
-                campaign_id not in campaigns_by_id
+            if campaign_id in closed_quests:
                 # Named as closed is not the same as not named: Twitch ended
                 # it ahead of the end date the stored record still has. That
                 # holds for the listings after it that leave the campaign
                 # out, until one names it as open again.
-                and named_closed is not True
+                if campaign_id not in campaigns_by_id:
+                    campaigns_by_id[campaign_id] = _closed_quest(stored)
+                continue
+            if (
+                campaign_id not in campaigns_by_id
                 and self.__is_open_drop_campaign(stored) is True
             ):
                 campaigns_by_id[campaign_id] = stored
                 unlisted_reward_ids.add(campaign_id)
         for campaign_id, campaign in list(campaigns_by_id.items()):
+            if campaign.get("_quest_closed") is True:
+                # Not mined, nor judged by its groups: logged as completed
+                # below.
+                continue
             if (
                 is_watch_reward_campaign(campaign)
                 # Known from an earlier listing: one that names it without
@@ -3669,7 +3718,10 @@ class Twitch(object):
         # is not hidden by that stale summary.
         campaigns_to_refresh = []
         for campaign in campaigns_by_id.values():
-            if str(campaign.get("id")) in completed_campaign_ids:
+            if (
+                str(campaign.get("id")) in completed_campaign_ids
+                or campaign.get("_quest_closed") is True
+            ):
                 continue
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
@@ -3708,6 +3760,13 @@ class Twitch(object):
 
         # Older inventory variants expose only campaign IDs. Resolve any IDs
         # missing from the available records so their games remain authoritative.
+        for campaign_id in closed_quests.keys() & completed_campaign_ids:
+            # Only its ID in the inventory: what the listing called it is
+            # enough to log it, with no details to ask for.
+            campaigns_by_id.setdefault(
+                campaign_id,
+                _closed_quest({"id": campaign_id, "name": closed_quests[campaign_id]}),
+            )
         completed_campaigns_to_resolve = [
             {"id": campaign_id}
             for campaign_id in completed_campaign_ids
@@ -3762,9 +3821,14 @@ class Twitch(object):
         # eligible through the catalog.
         for campaign_id in tuple(self.completed_drop_campaigns):
             game_slug = self.campaign_game_slugs.get(str(campaign_id))
-            # A quest the reward-group lookup knows is no Drop campaign of the
-            # category an earlier pass filed it under (see the stand-ins).
-            if game_slug and _pass_lookup(str(campaign_id)) is None:
+            # A quest the reward-group lookup knows, or a listing named, is no
+            # Drop campaign of the category an earlier pass filed it under
+            # (see the stand-ins and _closed_quest).
+            if (
+                game_slug
+                and _pass_lookup(str(campaign_id)) is None
+                and not self.__known_quest(campaign_id)
+            ):
                 _record_twitch_campaign(game_slug, campaign_id)
         awarded_benefit_ids, awarded_benefit_fingerprints = self.__awarded_benefits(
             inventory
@@ -3773,7 +3837,13 @@ class Twitch(object):
         (
             ambiguous_benefit_ids,
             ambiguous_benefit_names,
-        ) = self.__ambiguous_campaign_benefits(campaigns_by_id.values())
+        ) = self.__ambiguous_campaign_benefits(
+            campaign
+            for campaign in campaigns_by_id.values()
+            # Never mined (see _closed_quest): its rewards are no reason to
+            # doubt whose another campaign's are.
+            if campaign.get("_quest_closed") is not True
+        )
 
         for campaign_id, campaign in list(campaigns_by_id.items()) + extra_reward_views:
             if not isinstance(campaign, dict):
@@ -3800,6 +3870,20 @@ class Twitch(object):
             game = campaign.get("game") or {}
             game_name = (game.get("displayName") or game.get("name") or "").strip()
             game_slug = self.__slugify(game_name) if game_name else ""
+            if campaign.get("_quest_closed") is True:
+                # Twitch closed it (see closed_quests): completed, whichever
+                # record of it reached here, and no Drop campaign of the
+                # category that record may be filed under ("Special Events").
+                campaign_evaluations.append(
+                    {
+                        "campaign": campaign.get("name"),
+                        "campaign_id": campaign_id,
+                        "game": game.get("displayName"),
+                        "active_incomplete": False,
+                        "skip_reason": "completed_campaign",
+                    }
+                )
+                continue
             lookup = _pass_lookup(campaign_id)
             unwatchable = lookup.get("groups") if lookup is not None else None
             if is_reward_campaign is True and (
@@ -9981,8 +10065,12 @@ class Twitch(object):
                 response = progress_query(str(channel_id))
                 if response.campaigns_available:
                     return (
-                        self.__store_listed_watch_rewards(
-                            response.campaigns, requested
+                        # Stored all the same: what it says of progress and
+                        # claims still holds.
+                        self.__without_quests_named_closed(
+                            self.__store_listed_watch_rewards(
+                                response.campaigns, requested
+                            )
                         ),
                         True,
                         True,
@@ -10045,7 +10133,7 @@ class Twitch(object):
             )
             if campaign_id not in listed
             and self.__is_open_drop_campaign(stored) is True
-            and (stored.get("_watch_reward") or {}).get("named_closed") is not True
+            and not self.__quest_named_closed(campaign_id)
         ]
 
     def __get_reward_campaigns_raw_query(self):
@@ -10503,7 +10591,6 @@ class Twitch(object):
                 "refresh_offset": 0,
                 "refresh_channels_unanswered": frozenset(),
                 "unread_retries": 0,
-                "named_closed": False,
                 "categories_checked_at": None,
                 "groups_incomplete": (
                     stored["_watch_reward"].get("groups_incomplete") is True
@@ -10551,10 +10638,6 @@ class Twitch(object):
                 return previous
             if previous is not None:
                 self.__keep_earned_repeats_listed_as_waiting(previous, stored)
-                # A channel's listing does not say Twitch opened it again.
-                stored["_watch_reward"]["named_closed"] = (
-                    previous["_watch_reward"].get("named_closed") is True
-                )
                 previous_details = previous["_watch_reward"]
                 if (previous_details.get("groups_order") or 0) > request_order:
                     # An answer requested after this one (a recheck, or
@@ -11919,23 +12002,98 @@ class Twitch(object):
             self.__claim_watch_reward_drops_soon(stored)
         return listed
 
-    def __reward_campaign_named_closed(
-        self, campaign_id, named_open, named_closed
-    ) -> bool:
-        """Whether the last of Twitch's account-wide listings to name the
-        stored campaign named it as closed. The two arguments say how this
-        evaluation's listings name it: as open by any of them, as closed by
-        any. Named as neither, it is as the listing before left it."""
+    def __note_listing_word(self, listing_order, campaigns):
+        """Record what an account-wide listing (the Drops dashboard, or the
+        listing query), requested as listing_order, says of the quests among
+        `campaigns`, the campaigns it returned: whether it names each as
+        open or as closed. A quest is a campaign the listing tags as a
+        reward campaign, or one with a stored record. Each listing helper
+        returns one entry per ID. One that has not started yet is not named:
+        Twitch has not closed it.
+
+        A listing requested before the one that last named a quest changes
+        nothing for it: two threads read the listings, and the one that
+        finishes last may have asked first. A quest a listing leaves out
+        stays as the last listing to name it left it."""
+        now = utc_now()
+        named = {}
+        stored_ids = set(self.__watch_reward_campaigns())
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict) or campaign.get("id") in [None, ""]:
+                continue
+            campaign_id = str(campaign["id"])
+            if (
+                campaign.get("_is_reward_campaign") is not True
+                and campaign_id not in stored_ids
+            ):
+                continue
+            starts_at = self.__parse_twitch_datetime(
+                campaign.get("startsAt") or campaign.get("startAt")
+            )
+            if starts_at is not None and now < starts_at:
+                continue
+            named[campaign_id] = (
+                self.__is_open_drop_campaign(campaign) is not True,
+                campaign.get("name"),
+            )
+        if not named:
+            return
         with _watch_reward_lock(self):
-            stored = self.__watch_reward_campaigns().get(campaign_id)
-            if stored is None:
-                return named_closed and not named_open
-            details = stored["_watch_reward"]
-            if named_open or named_closed:
-                closed = not named_open
-                if (details.get("named_closed") is True) is not closed:
-                    details["named_closed"] = closed
-            return details.get("named_closed") is True
+            words = getattr(self, "watch_reward_listing_word", None)
+            if words is None:
+                words = self.watch_reward_listing_word = {}
+            for campaign_id, (closed, name) in named.items():
+                previous = words.get(campaign_id)
+                if previous is not None and previous[0] > listing_order:
+                    continue
+                words[campaign_id] = (
+                    listing_order,
+                    closed,
+                    name if name is not None else (previous or (0, False, None))[2],
+                )
+
+    def __quests_named_closed(self) -> dict:
+        """The quests the newest listing to name them named as closed, by ID,
+        with the name a listing gave each."""
+        with _watch_reward_lock(self):
+            words = dict(getattr(self, "watch_reward_listing_word", None) or {})
+        return {
+            campaign_id: name
+            for campaign_id, (_, closed, name) in words.items()
+            if closed
+        }
+
+    def __without_quests_named_closed(self, campaigns) -> list:
+        """`campaigns` (dicts or Campaign entities) without the quests the
+        newest listing to name them named as closed: their stored records
+        may still have an end date to come, and a channel may still list
+        them, but Twitch ended them."""
+        return [
+            campaign
+            for campaign in campaigns
+            if not self.__quest_named_closed(
+                campaign.get("id")
+                if isinstance(campaign, dict)
+                else getattr(campaign, "id", None)
+            )
+        ]
+
+    def __quest_named_closed(self, campaign_id) -> bool:
+        """Whether the newest listing to name the quest named it as closed:
+        Twitch ended it ahead of the end date its record may still have."""
+        with _watch_reward_lock(self):
+            word = (getattr(self, "watch_reward_listing_word", None) or {}).get(
+                str(campaign_id)
+            )
+        return word is not None and word[1] is True
+
+    def __known_quest(self, campaign_id) -> bool:
+        """Whether an account-wide listing has named the campaign as a quest
+        (reward campaign)."""
+        with _watch_reward_lock(self):
+            return str(campaign_id) in (
+                getattr(self, "watch_reward_listing_word", None) or {}
+            )
 
     def __claim_watch_reward_drops_soon(self, campaign):
         """Claim the stored campaigns' waiting rewards on a thread of their
@@ -12251,8 +12409,7 @@ class Twitch(object):
                         # accept the claim of a reward earned in a campaign
                         # it has since named as closed, but not at the cost
                         # of one in a campaign that runs.
-                        (campaign.get("_watch_reward") or {}).get("named_closed")
-                        is True,
+                        self.__quest_named_closed(campaign.get("id")),
                         ends_at or datetime.max,
                         campaign,
                         drop_dict,
@@ -14849,10 +15006,9 @@ class Twitch(object):
                 and self.__is_open_drop_campaign(listed) is True
             ):
                 continue
-            if (
-                self.__is_open_drop_campaign(details) is not True
-                or (details.get("_watch_reward") or {}).get("named_closed") is True
-            ):
+            if self.__is_open_drop_campaign(
+                details
+            ) is not True or self.__quest_named_closed(campaign_id):
                 continue
             entity = self.__running_campaign_entity(details)
             if entity is None:
@@ -14948,7 +15104,9 @@ class Twitch(object):
                     # campaign from the viewer dashboard while a channel still
                     # exposes its campaign ID and drop metadata.
                     campaign_candidates = {}
+                    dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
                     dashboard = self.__get_drops_dashboard()
+                    self.__note_listing_word(dashboard_order, dashboard)
                     # The dashboard helper reports a failed request as an
                     # empty list; tell that apart from "no open campaigns".
                     dashboard_unavailable = bool(
@@ -15083,6 +15241,11 @@ class Twitch(object):
                     campaigns = self.__add_opened_watch_reward_drops(
                         campaigns, refreshed_reward_ids
                     )
+                # Every pass, the refresh's and those between: a quest an
+                # account-wide listing (this refresh's dashboard, or an
+                # evaluation's listing on another thread) has named as
+                # closed since is not watched for from its record.
+                campaigns = self.__without_quests_named_closed(campaigns)
 
                 # Divide et impera :)
                 campaigns, last_full_success, previous_progress_step = (
