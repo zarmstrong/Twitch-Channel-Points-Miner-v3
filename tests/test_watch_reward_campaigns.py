@@ -1619,6 +1619,28 @@ def test_quest_the_dashboard_names_closed_among_drop_campaigns_is_still_a_quest(
     assert skip_reasons(entries) == ["completed_campaign"]
 
 
+@pytest.mark.parametrize("known_by", ["stored record", "reward-group lookup"])
+def test_completed_quest_no_listing_named_is_no_drop_campaign_of_its_category(
+    monkeypatch, known_by
+):
+    # An earlier pass filed its completed record under "Special Events"; no
+    # listing has named it since the miner started.
+    twitch, _, _ = evaluation_twitch()
+    if known_by == "stored record":
+        twitch._Twitch__remember_watch_reward_campaign(
+            convert(watch_group(progress(minutes=12, window=open_window())))
+        )
+    else:
+        twitch.watch_reward_unwatchable = {"quest-1": {"groups": None}}
+    twitch.completed_drop_campaigns = {"quest-1"}
+    twitch.campaign_game_slugs = {"quest-1": "special-events"}
+    assert getattr(twitch, "watch_reward_listing_word", {}) == {}
+
+    _, twitch_games = evaluate(monkeypatch, twitch, [])
+
+    assert "special-events" not in twitch_games
+
+
 def test_bare_completed_id_of_a_quest_named_closed_is_logged_without_details(
     monkeypatch,
 ):
@@ -1813,6 +1835,33 @@ def test_failed_channel_check_does_not_bring_back_a_quest_named_closed():
 
     assert streamer.stream.campaigns_ids == ["quest-1"]
     assert twitch._Twitch__category_drops_condition(streamer) is False
+
+
+def test_failed_channel_check_keeps_the_count_of_a_channel_with_another_campaign():
+    # The channel's last check counted the quest and a Drop campaign the
+    # fallbacks can't resolve; the one after the closure gets no answer.
+    def failing(channel_id):
+        raise RetryError("DropChannelCampaignsProgress", [])
+
+    twitch = bare_twitch(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=failing, get_available_drops=failing
+        )
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (2, 2)}
+    streamer = quest_channel(("quest-1", "drop-campaign"))
+    streamer.channel_id = "4242"
+    twitch.discovered_open_drop_campaigns = []
+    name_closed(twitch)
+
+    twitch._update_stream_campaigns(streamer)
+
+    # No verdict: the channel's last count stands.
+    assert streamer.stream.campaigns_ids == []
+    assert twitch._Twitch__category_drops_condition(streamer) is True
 
 
 def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():

@@ -9382,17 +9382,27 @@ class Twitch(object):
                 if campaign_id in campaign_ids
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
-        if not channel_query_answered:
-            # Nor does it undo what is known of a quest the channel's IDs
-            # held that a listing has named as closed since: kept, the
-            # watch check still sees the channel has nothing else (see
-            # __category_drops_condition), where an empty list would leave
-            # the channel's last count, which included the quest, in charge.
+        prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
+        if (
+            not channel_query_answered
+            and any(self.__quest_named_closed(c) for c in prior_ids)
+            and all(
+                campaign_id in (getattr(self, "completed_drop_campaigns", None) or ())
+                or self.__quest_named_closed(campaign_id)
+                for campaign_id in prior_ids
+            )
+        ):
+            # Nor does it undo what is known of a channel whose IDs held
+            # only campaigns completed or quests a listing has named as
+            # closed since: kept, the watch check still sees the channel has
+            # nothing left (see __category_drops_condition), where an empty
+            # list would leave the channel's last count, which included the
+            # quest, in charge. A channel that held another campaign keeps
+            # what the fallback resolved: its last count stands, as for any
+            # failed check.
             campaign_ids = list(campaign_ids) + [
                 campaign_id
-                for campaign_id in (
-                    getattr(streamer.stream, "campaigns_ids", None) or []
-                )
+                for campaign_id in prior_ids
                 if campaign_id not in campaign_ids
                 and self.__quest_named_closed(campaign_id)
             ]
@@ -12157,10 +12167,19 @@ class Twitch(object):
         return word is not None and word[1] is True
 
     def __known_quest(self, campaign_id) -> bool:
-        """Whether an account-wide listing has named the campaign as a quest
-        (reward campaign). Read without a lock, as __quest_named_closed."""
-        return str(campaign_id) in (
-            getattr(self, "watch_reward_listing_word", None) or {}
+        """Whether the campaign is known as a quest (reward campaign): it has
+        a stored record, a listing named it, or the reward-group lookup said
+        it can't be watched. The same IDs as known_ids in
+        __note_listing_word. Read without a lock: a membership test on each
+        dict, as __quest_named_closed reads the listing record."""
+        campaign_id = str(campaign_id)
+        return any(
+            campaign_id in (records or {})
+            for records in (
+                getattr(self, "watch_reward_campaigns", None),
+                getattr(self, "watch_reward_listing_word", None),
+                getattr(self, "watch_reward_unwatchable", None),
+            )
         )
 
     def __claim_watch_reward_drops_soon(self, campaign):
