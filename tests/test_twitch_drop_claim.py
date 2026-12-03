@@ -2412,6 +2412,51 @@ def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
+def test_newer_listing_wins_after_the_clock_is_set_back(monkeypatch):
+    # The clock went back between two requests; the newer one (the account
+    # is linked now) still replaces the older one's "can't be claimed".
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1000.0, 1),
+    )
+    assert "campaign-link-group" in twitch.reward_group_finished_ids
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", connected=True)
+            )
+        ],
+        (900.0, 2),
+    )
+
+    assert "campaign-link-group" not in twitch.reward_group_finished_ids
+
+
+def test_accepted_claim_waits_for_a_listing_deciding_its_link_warning(monkeypatch):
+    # A listing reads the accepted claims and logs its warning under one
+    # lock; a claim accepted meanwhile is recorded only after that.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    lock = twitch._Twitch__drop_state_lock("reward_group_finished_lock")
+    writer = threading.Thread(
+        target=twitch._Twitch__mark_drop_accepted,
+        args=(SimpleNamespace(id="campaign-link-group"),),
+    )
+
+    with lock:
+        writer.start()
+        writer.join(timeout=0.2)
+        assert writer.is_alive()
+        assert "campaign-link-group" not in getattr(twitch, "accepted_drop_ids", ())
+    writer.join(timeout=5)
+
+    assert not writer.is_alive()
+    assert "campaign-link-group" in twitch.accepted_drop_ids
+
+
 def test_claimable_drop_on_a_linked_account_is_left_to_the_claim(monkeypatch, caplog):
     # A claim in progress: counting it finished would drop the 100% reports
     # that bring the claim forward before the inventory issues its instance.
@@ -2447,14 +2492,14 @@ def test_linking_the_account_hands_the_drop_back_to_the_claim(monkeypatch):
                 _channel_progress_campaign("CLAIMABLE", connected=True)
             )
         ],
-        (2.0, 2),
+        (2.0, 3),
     )
     assert twitch._Twitch__finished_drop_ids() == frozenset()
 
     # An older listing read late changes nothing.
     twitch._Twitch__remember_finished_reward_groups(
         [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
-        (1.5, 3),
+        (1.5, 2),
     )
     assert twitch._Twitch__finished_drop_ids() == frozenset()
 

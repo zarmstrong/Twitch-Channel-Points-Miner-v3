@@ -13434,11 +13434,15 @@ class Twitch(object):
         # Twitch accepted the claim (even one it will not deliver until the
         # game account is linked), so the drop has nothing left to watch
         # while the inventory keeps listing it unclaimed. Called under the
-        # claim lock; inventory syncs never write this.
+        # claim lock; inventory syncs never write this. Also under the leaf
+        # reward_group_finished_lock, which a listing holds from reading this
+        # set until it has logged its account-link warning: a claim accepted
+        # in between would make that warning wrong.
         if drop.id:
-            self.accepted_drop_ids = frozenset(
-                getattr(self, "accepted_drop_ids", None) or ()
-            ) | {str(drop.id)}
+            with self.__drop_state_lock("reward_group_finished_lock"):
+                self.accepted_drop_ids = frozenset(
+                    getattr(self, "accepted_drop_ids", None) or ()
+                ) | {str(drop.id)}
         if drop.id:
             self.__update_pending_drop_claim(str(drop.id), clear=True)
             # A reward group's stored record keeps saying "claimable" until a
@@ -13559,7 +13563,10 @@ class Twitch(object):
             newest = set()
             for drop_id, (_, _, mark) in found.items():
                 previous = latest.get(drop_id)
-                if previous is None or previous[0] <= requested:
+                # The request counter, not the clock: a clock set back
+                # would otherwise keep a newer listing from replacing an
+                # older one until it caught up.
+                if previous is None or previous[0][1] <= requested[1]:
                     latest[drop_id] = (
                         requested,
                         mark.get("status"),
