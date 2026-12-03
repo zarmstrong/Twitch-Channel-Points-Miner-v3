@@ -599,7 +599,8 @@ def test_miner_restores_claimed_drops_without_the_daily_report(tmp_path, monkeyp
         {"won", "reported", "long-ago"}
     )
     assert miner.twitch.drop_report_snapshot() == {}
-    miner.save_finished_drops()
+    # Saved during startup, before run() rewrites the daily-report state
+    # without the rows past its 7 days.
     assert set(load_finished_drops(miner.finished_drops_state_path)) == {
         "won",
         "reported",

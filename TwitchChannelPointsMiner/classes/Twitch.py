@@ -15017,8 +15017,11 @@ class Twitch(object):
                     # Finished as the report counts it captured: an Inventory
                     # read after this pass can still lag behind it, and the
                     # miner can stop before one catches up (#473).
+                    # By the session's requirement too, should it be the
+                    # higher: a saved drop stays finished after a restart.
                     if (
-                        drop.has_preconditions_met is not False
+                        current >= (required or 0)
+                        and drop.has_preconditions_met is not False
                         and drop.needs_subscription() is False
                     ):
                         self.__record_finished_drops(

@@ -784,6 +784,9 @@ class TwitchChannelPointsMiner:
         # handler on a thread interrupted inside an Event's own lock.
         self.finished_drops_saver_stopped = False
         self.twitch.finished_drops_listener = self._finished_drops_changed
+        # Now, before run() rewrites the daily-report state without the rows
+        # past its 7 days: the captured ones above may be the only copy.
+        self.save_finished_drops()
 
         logger.info(f"Twitch Channel Points Miner - {__version__}")
         logger.info(GITHUB_REPOSITORY_URL)

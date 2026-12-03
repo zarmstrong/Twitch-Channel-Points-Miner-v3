@@ -1549,6 +1549,20 @@ def test_drop_a_light_pass_completes_is_recorded_before_inventory_catches_up(
     assert set(entries) == {"drop-1"}
 
 
+def test_light_pass_below_the_sessions_higher_requirement_is_not_recorded(
+    monkeypatch,
+):
+    # The cached Drop says 100 minutes, the session now says 200.
+    loop = SyncLoop(monkeypatch)
+    campaign = Campaign(progress_campaign(99))
+    campaign.drops[0].update(progress_campaign(99)["timeBasedDrops"][0]["self"])
+    loop.report = session(100, required=200)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    assert loop.twitch.finished_drops_to_save() is None
+
+
 def test_drop_a_light_pass_completes_waiting_on_preconditions_is_not_recorded(
     monkeypatch,
 ):
