@@ -2130,7 +2130,6 @@ def _channel_progress_twitch(monkeypatch, *raw_campaigns):
     )
     twitch.drop_inventory_minutes_by_drop_id = {}
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
     twitch.awarded_game_event_drops = {}
     monkeypatch.setattr(
         Twitch, "_Twitch__get_campaigns_details", lambda self, *a, **k: []
@@ -2231,7 +2230,6 @@ def test_link_warning_waits_for_a_listing_that_names_the_link(monkeypatch, caplo
     unknown["rewardGroups"][0]["rewards"][0]["isAccountConnected"] = None
     twitch = bare_twitch(monkeypatch)
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
 
     with caplog.at_level(logging.WARNING):
         twitch._Twitch__remember_finished_reward_groups(
@@ -2271,7 +2269,6 @@ def test_refused_claim_then_listing_warn_once(monkeypatch, caplog):
         monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
     )
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
 
     with caplog.at_level(logging.WARNING):
         assert _unlinked_claim_of_listed_campaign(twitch) is False
@@ -2287,7 +2284,6 @@ def test_listing_then_refused_claim_warn_once(monkeypatch, caplog):
         monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
     )
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
 
     with caplog.at_level(logging.WARNING):
         twitch._Twitch__remember_finished_reward_groups(
@@ -2317,7 +2313,6 @@ def test_followed_streamer_entities_lose_unclaimable_finished_drops(monkeypatch)
 
     twitch = bare_twitch(monkeypatch)
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
     finished_only = _entity_campaign("campaign-finished", ["drop-finished"])
     mixed = _entity_campaign("campaign-mixed", ["drop-finished-2", "drop-open"])
     with_instance = _entity_campaign("campaign-instance", ["drop-claimable"])
@@ -2355,113 +2350,11 @@ def test_followed_streamer_entities_lose_unclaimable_finished_drops(monkeypatch)
     assert len(mixed.drops) == 2
 
 
-def _listing_inventory(drop_id, instance=None):
-    return {
-        "dropCampaignsInProgress": [
-            {
-                "id": "campaign-link",
-                "name": "Linked Rewards",
-                "game": {"displayName": "Example Game"},
-                "timeBasedDrops": [
-                    {
-                        "id": drop_id,
-                        "name": "Watch Drops",
-                        "requiredMinutesWatched": 60,
-                        "startAt": "2020-01-01T00:00:00Z",
-                        "endAt": "2099-01-01T00:00:00Z",
-                        "self": {
-                            "hasPreconditionsMet": True,
-                            "currentMinutesWatched": 60,
-                            "dropInstanceID": instance,
-                            "isClaimed": False,
-                        },
-                    }
-                ],
-            }
-        ]
-    }
-
-
-def test_drop_the_inventory_lists_is_left_to_the_inventory(monkeypatch, caplog):
-    # A listing can report a drop CLAIMABLE before the inventory issues its
-    # instance. Counting it finished would drop the 100% reports that bring
-    # the claim forward, and its entity with them.
-    twitch = bare_twitch(monkeypatch)
-    twitch._Twitch__cache_drop_inventory_progress(
-        _listing_inventory("campaign-link-group")
-    )
-    listed = _entity_campaign("campaign-link", ["campaign-link-group"])
-
-    with caplog.at_level(logging.WARNING):
-        twitch._Twitch__remember_finished_reward_groups(
-            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-        )
-
-    assert "campaign-link-group" in twitch.reward_group_finished_ids
-    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
-    assert (
-        "campaign-link-group"
-        not in twitch._Twitch__completed_drop_ids_from_inventory(
-            _listing_inventory("campaign-link-group")
-        )
-    )
-    assert twitch._Twitch__without_unclaimable_finished_drops([listed]) == [listed]
-    assert link_required_events(caplog) == []
-
-    # Reads finish out of order: an older one without the drop, published
-    # after, doesn't hand it back to the listing.
-    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
-    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
-    assert (
-        "campaign-link-group"
-        not in twitch._Twitch__completed_drop_ids_from_inventory(
-            {"dropCampaignsInProgress": []}
-        )
-    )
-
-
-def test_null_first_inventory_read_says_nothing_about_membership(monkeypatch):
-    twitch = bare_twitch(monkeypatch)
-    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": None})
-    twitch._Twitch__remember_finished_reward_groups(
-        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-    )
-    entity = _entity_campaign("campaign-link", ["campaign-link-group"])
-
-    assert twitch._Twitch__finished_drop_ids() == frozenset()
-    assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
-
-    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
-    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
-
-
-def test_nothing_counts_finished_before_the_first_inventory_read(monkeypatch, caplog):
-    twitch = bare_twitch(monkeypatch)
-
-    with caplog.at_level(logging.WARNING):
-        twitch._Twitch__remember_finished_reward_groups(
-            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-        )
-
-    assert twitch._Twitch__finished_drop_ids() == frozenset()
-    assert link_required_events(caplog) == []
-
-    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
-    with caplog.at_level(logging.WARNING):
-        twitch._Twitch__remember_finished_reward_groups(
-            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-        )
-
-    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
-    assert len(link_required_events(caplog)) == 1
-
-
 def test_listing_after_an_accepted_claim_does_not_ask_for_a_link(monkeypatch, caplog):
     # A listing read before the reward went out can arrive after Twitch
     # accepted the claim.
     twitch = bare_twitch(monkeypatch)
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
     twitch.accepted_drop_ids = frozenset({"campaign-link-group"})
 
     with caplog.at_level(logging.WARNING):
@@ -2473,35 +2366,11 @@ def test_listing_after_an_accepted_claim_does_not_ask_for_a_link(monkeypatch, ca
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
-def test_inventory_read_that_cannot_say_keeps_the_last_membership(monkeypatch):
-    # A GraphQL error can null the in-progress list, or one campaign's drops:
-    # a drop missing from such a read is not one Twitch left out.
-    twitch = bare_twitch(monkeypatch)
-    twitch._Twitch__cache_drop_inventory_progress(
-        _listing_inventory("campaign-link-group")
-    )
-    twitch._Twitch__remember_finished_reward_groups(
-        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-    )
-    nulled_drops = _listing_inventory("other-drop")
-    nulled_drops["dropCampaignsInProgress"][0]["timeBasedDrops"] = None
-
-    for partial in ({"dropCampaignsInProgress": None}, {}, nulled_drops):
-        twitch._Twitch__cache_drop_inventory_progress(partial)
-
-        assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
-        assert (
-            "campaign-link-group"
-            not in twitch._Twitch__completed_drop_ids_from_inventory(partial)
-        )
-
-
 def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
     # The reward was claimed on Twitch between two channel requests; the
     # older one's CLAIMABLE is read after the newer one's CLAIMED.
     twitch = bare_twitch(monkeypatch)
     twitch.drop_inventory_progress_updated_at = time.time()
-    twitch.drop_inventory_listed_known = True
 
     with caplog.at_level(logging.WARNING):
         twitch._Twitch__remember_finished_reward_groups(
@@ -2517,58 +2386,61 @@ def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
-def test_null_in_progress_list_without_error_means_none(monkeypatch):
-    # An account with nothing in progress: the list is null with no error.
+def test_claimable_drop_on_a_linked_account_is_left_to_the_claim(monkeypatch, caplog):
+    # A claim in progress: counting it finished would drop the 100% reports
+    # that bring the claim forward before the inventory issues its instance.
     twitch = bare_twitch(monkeypatch)
-    twitch._Twitch__cache_drop_inventory_progress(
-        {"dropCampaignsInProgress": None}, set()
-    )
-    twitch._Twitch__remember_finished_reward_groups(
-        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-    )
 
-    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
-
-
-def test_null_in_progress_list_with_an_error_stays_unknown(monkeypatch):
-    twitch = bare_twitch(monkeypatch)
-    nulled_drops = _listing_inventory("campaign-link-group")
-    nulled_drops["dropCampaignsInProgress"][0]["timeBasedDrops"] = None
-    twitch._Twitch__cache_drop_inventory_progress(
-        {"dropCampaignsInProgress": None},
-        {("currentUser", "inventory", "dropCampaignsInProgress")},
-    )
-    twitch._Twitch__cache_drop_inventory_progress(
-        nulled_drops,
-        {("currentUser", "inventory", "dropCampaignsInProgress", 0, "timeBasedDrops")},
-    )
-    twitch._Twitch__remember_finished_reward_groups(
-        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
-    )
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", connected=True)
+                )
+            ]
+        )
 
     assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert twitch._Twitch__completed_drop_ids_from_inventory({}) == set()
+    entity = _entity_campaign("campaign-link", ["campaign-link-group"])
+    assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
+    assert link_required_events(caplog) == []
 
 
-def test_partial_inventory_read_still_counts_the_drops_it_lists(monkeypatch):
-    # One campaign's drops nulled by an error says nothing about another's,
-    # which the read does list.
+def test_linking_the_account_hands_the_drop_back_to_the_claim(monkeypatch):
     twitch = bare_twitch(monkeypatch)
-    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
     twitch._Twitch__remember_finished_reward_groups(
-        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1.0, 1),
     )
-    partial = _listing_inventory("campaign-link-group")
-    broken = copy.deepcopy(partial["dropCampaignsInProgress"][0])
-    broken["id"] = "campaign-broken"
-    broken["timeBasedDrops"] = None
-    partial["dropCampaignsInProgress"].append(broken)
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
-    assert (
-        "campaign-link-group"
-        not in twitch._Twitch__completed_drop_ids_from_inventory(partial)
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", connected=True)
+            )
+        ],
+        (2.0, 2),
     )
-    twitch._Twitch__cache_drop_inventory_progress(partial)
-    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+    # An older listing read late changes nothing.
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1.5, 3),
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMED", connected=True)
+            )
+        ],
+        (3.0, 4),
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
 
 
 def test_channel_check_ignores_outdated_inventory_progress(monkeypatch):
@@ -3777,7 +3649,7 @@ def test_partial_completed_inventory_does_not_resurrect_category(monkeypatch, wr
     monkeypatch.setattr(
         Twitch,
         "_Twitch__cache_drop_inventory_progress",
-        lambda self, inventory, *_: None,
+        lambda self, inventory: None,
     )
     monkeypatch.setattr(
         Twitch, "_Twitch__get_drops_dashboard", lambda self, status: [campaign_data()]
