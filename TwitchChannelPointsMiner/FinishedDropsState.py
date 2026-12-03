@@ -1,8 +1,8 @@
-"""The drops an account has claimed, kept on disk across restarts.
+"""The drops an account has finished, kept on disk across restarts.
 
 Twitch can drop a campaign from the inventory's in-progress list as soon as
 its last reward is claimed, while channels keep advertising it until it ends.
-Without a record of the claims, a restart makes such a campaign look unwatched
+Without a record of them, a restart makes such a campaign look unwatched
 and keeps its channel in the Drops slot (#470, #473).
 
 Each entry maps a drop ID to the time, in epoch seconds, after which it is no
@@ -40,7 +40,7 @@ def load_finished_drops(path, now=None):
         return {}
     except (OSError, ValueError, TypeError) as error:
         logger.warning(
-            "Unable to read the claimed Drops state from %s; starting without "
+            "Unable to read the finished Drops state from %s; starting without "
             "it: %s",
             path,
             error,
@@ -52,7 +52,7 @@ def load_finished_drops(path, now=None):
         or not isinstance(payload.get("drops"), dict)
     ):
         logger.warning(
-            "Unsupported or malformed claimed Drops state in %s; starting "
+            "Unsupported or malformed finished Drops state in %s; starting "
             "without it",
             path,
         )
@@ -91,7 +91,7 @@ def save_finished_drops(path, drops, warn=True):
     except (OSError, TypeError, ValueError) as error:
         if warn:
             logger.warning(
-                f"Unable to save the claimed Drops state to {target}: {error}"
+                f"Unable to save the finished Drops state to {target}: {error}"
             )
         if temporary is not None:
             try:

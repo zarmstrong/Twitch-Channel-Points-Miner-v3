@@ -81,27 +81,27 @@ def test_claimed_drop_record_saves_only_new_versions():
     expires = time.time() + 3600
     assert twitch.finished_drops_to_save() is None
 
-    twitch._Twitch__record_claimed_drops({"drop": expires})
+    twitch._Twitch__record_finished_drops({"drop": expires})
     entries, version = twitch.finished_drops_to_save()
     assert entries == {"drop": expires}
     twitch.finished_drops_saved(version)
 
     assert twitch.finished_drops_to_save() is None
     # Seen again with the same end: nothing new to write.
-    twitch._Twitch__record_claimed_drops({"drop": expires})
+    twitch._Twitch__record_finished_drops({"drop": expires})
     assert twitch.finished_drops_to_save() is None
     # A later end extends it.
-    twitch._Twitch__record_claimed_drops({"drop": expires + 60})
+    twitch._Twitch__record_finished_drops({"drop": expires + 60})
     assert twitch.finished_drops_to_save()[0] == {"drop": expires + 60}
 
 
 def test_record_changed_during_a_save_is_saved_again():
     twitch = _twitch()
     expires = time.time() + 3600
-    twitch._Twitch__record_claimed_drops({"first": expires})
+    twitch._Twitch__record_finished_drops({"first": expires})
     _entries, version = twitch.finished_drops_to_save()
     # Another thread records a claim while the file is being written.
-    twitch._Twitch__record_claimed_drops({"second": expires})
+    twitch._Twitch__record_finished_drops({"second": expires})
     twitch.finished_drops_saved(version)
 
     entries, _version = twitch.finished_drops_to_save()
@@ -112,7 +112,7 @@ def test_restored_claimed_drops_are_kept_in_the_next_save():
     twitch = _twitch()
     expires = time.time() + 3600
     twitch.restore_finished_drops({"old": expires})
-    twitch._Twitch__record_claimed_drops({"new": expires})
+    twitch._Twitch__record_finished_drops({"new": expires})
 
     entries, _version = twitch.finished_drops_to_save()
 
@@ -138,6 +138,66 @@ def test_accepted_claim_is_recorded_with_its_end():
     }
 
 
+def test_repeat_of_a_reward_group_is_not_recorded():
+    # "group#1" is this session's number for a repeat; after a restart the
+    # same number can name the repeat still being watched.
+    twitch = _twitch()
+    twitch._Twitch__mark_drop_accepted(
+        SimpleNamespace(id="group#1", end_at=None, name="Repeat")
+    )
+    twitch.restore_finished_drops({"group#0": time.time() + 3600})
+    twitch.restore_captured_drops({"row": {"drop_id": "group#2", "status": "captured"}})
+
+    assert twitch.finished_drops_to_save() is None
+    assert not getattr(twitch, "restored_finished_drop_ids", None)
+
+
+def test_captured_report_rows_are_kept_as_finished_and_saved():
+    from datetime import datetime, timedelta, timezone
+
+    twitch = _twitch()
+    ends = datetime.now(timezone.utc) + timedelta(days=10)
+    twitch.restore_captured_drops(
+        {
+            "captured": {
+                "drop_id": "won",
+                "status": "captured",
+                "drop_end_at": ends.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+            "ended": {
+                "drop_id": "old",
+                "status": "captured",
+                "drop_end_at": "2020-01-01T00:00:00Z",
+            },
+            "watching": {"drop_id": "half", "status": "in_progress"},
+        }
+    )
+
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"won"}
+    assert abs(entries["won"] - (ends + timedelta(days=1)).timestamp()) < 1
+    assert twitch.restored_finished_drop_ids == frozenset({"won"})
+
+
+def test_record_lock_is_reentrant_for_a_signal_handler_save():
+    # end() runs as a signal handler on the main thread, which may be in the
+    # middle of updating the record.
+    twitch = _twitch()
+    twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
+    result = []
+
+    def interrupted_update():
+        with twitch._Twitch__finished_drop_record_lock():
+            result.append(twitch.finished_drops_to_save())
+
+    worker = threading.Thread(target=interrupted_update, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert result and result[0] is not None
+
+
 def _miner(tmp_path, twitch):
     miner = TwitchChannelPointsMiner.__new__(TwitchChannelPointsMiner)
     miner.twitch = twitch
@@ -150,10 +210,10 @@ def test_miner_saves_claimed_drops_with_the_daily_report_off(tmp_path):
     Settings.logger = SimpleNamespace(daily_report=False)
     twitch = _twitch()
     expires = time.time() + 3600
-    twitch._Twitch__record_claimed_drops({"drop": expires})
+    twitch._Twitch__record_finished_drops({"drop": expires})
     miner = _miner(tmp_path, twitch)
 
-    miner._TwitchChannelPointsMiner__save_finished_drops_safely()
+    miner.save_finished_drops()
 
     assert load_finished_drops(miner.finished_drops_state_path) == {"drop": expires}
     assert twitch.finished_drops_to_save() is None
@@ -161,7 +221,7 @@ def test_miner_saves_claimed_drops_with_the_daily_report_off(tmp_path):
 
 def test_failed_miner_save_warns_once_and_retries(tmp_path):
     twitch = _twitch()
-    twitch._Twitch__record_claimed_drops({"drop": time.time() + 3600})
+    twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
     miner = _miner(tmp_path, twitch)
     save = MagicMock(return_value=False)
 
@@ -169,15 +229,102 @@ def test_failed_miner_save_warns_once_and_retries(tmp_path):
         "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops",
         save,
     ):
-        miner._TwitchChannelPointsMiner__save_finished_drops_safely()
-        miner._TwitchChannelPointsMiner__save_finished_drops_safely()
+        miner.save_finished_drops()
+        miner.save_finished_drops()
 
     assert [call.kwargs["warn"] for call in save.call_args_list] == [True, False]
     # Still pending: the next pass writes it.
     assert twitch.finished_drops_to_save() is not None
-    miner._TwitchChannelPointsMiner__save_finished_drops_safely()
+    miner.save_finished_drops()
     assert miner.finished_drops_save_failing is False
     assert twitch.finished_drops_to_save() is None
+
+
+def test_save_interrupted_by_a_newer_save_is_written_again(tmp_path):
+    # A signal handler's save runs inside the main loop's: the interrupted
+    # save finishes last with its older snapshot, which must not stay.
+    twitch = _twitch()
+    expires = time.time() + 3600
+    twitch._Twitch__record_finished_drops({"first": expires})
+    miner = _miner(tmp_path, twitch)
+    miner.finished_drops_save_lock = threading.RLock()
+    real_save = save_finished_drops
+    calls = []
+
+    def save(path, entries, warn=True):
+        calls.append(set(entries))
+        if len(calls) == 1:
+            twitch._Twitch__record_finished_drops({"second": expires})
+            miner.save_finished_drops()
+        return real_save(path, entries, warn=warn)
+
+    with patch(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops", save
+    ):
+        miner.save_finished_drops()
+
+    assert load_finished_drops(miner.finished_drops_state_path) == {
+        "first": expires,
+        "second": expires,
+    }
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_concurrent_saves_never_leave_an_older_snapshot(tmp_path):
+    twitch = _twitch()
+    expires = time.time() + 3600
+    miner = _miner(tmp_path, twitch)
+    miner.finished_drops_save_lock = threading.RLock()
+    real_save = save_finished_drops
+    first_writing = threading.Event()
+    release_first = threading.Event()
+
+    def save(path, entries, warn=True):
+        if set(entries) == {"first"} and not first_writing.is_set():
+            first_writing.set()
+            release_first.wait(timeout=5)
+        return real_save(path, entries, warn=warn)
+
+    twitch._Twitch__record_finished_drops({"first": expires})
+    with patch(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops", save
+    ):
+        stalled = threading.Thread(target=miner.save_finished_drops, daemon=True)
+        stalled.start()
+        assert first_writing.wait(timeout=5)
+        twitch._Twitch__record_finished_drops({"second": expires})
+        other = threading.Thread(target=miner.save_finished_drops, daemon=True)
+        other.start()
+        release_first.set()
+        stalled.join(timeout=5)
+        other.join(timeout=5)
+
+    assert load_finished_drops(miner.finished_drops_state_path) == {
+        "first": expires,
+        "second": expires,
+    }
+
+
+def test_restart_saves_claims_finished_while_it_waited_for_them(tmp_path):
+    from TwitchChannelPointsMiner import runner
+
+    twitch = _twitch()
+    expires = time.time() + 3600
+    miner = _miner(tmp_path, twitch)
+    miner.save_finished_drops()
+
+    def join_drop_claim_workers(timeout):
+        # Twitch accepts a claim while the restart waits for it.
+        twitch._Twitch__record_finished_drops({"late": expires})
+        return []
+
+    twitch_stub = SimpleNamespace(join_drop_claim_workers=join_drop_claim_workers)
+    miner.twitch = twitch_stub
+    runner._stop_drop_claims_before_restart(miner)
+    miner.twitch = twitch
+    runner._save_finished_drops_before_restart(miner)
+
+    assert load_finished_drops(miner.finished_drops_state_path) == {"late": expires}
 
 
 def test_record_is_safe_to_update_from_several_threads():
@@ -185,7 +332,7 @@ def test_record_is_safe_to_update_from_several_threads():
     expires = time.time() + 3600
     threads = [
         threading.Thread(
-            target=twitch._Twitch__record_claimed_drops, args=({f"d{n}": expires},)
+            target=twitch._Twitch__record_finished_drops, args=({f"d{n}": expires},)
         )
         for n in range(20)
     ]
@@ -266,6 +413,12 @@ def test_miner_restores_claimed_drops_without_the_daily_report(tmp_path, monkeyp
 
     miner = _construct_miner(tmp_path, monkeypatch)
 
-    assert miner.twitch.restored_finished_drop_ids == frozenset({"won"})
+    # The report's captured row still counts, and is moved to the new file.
+    assert miner.twitch.restored_finished_drop_ids == frozenset({"won", "reported"})
     assert miner.twitch.drop_report_snapshot() == {}
+    miner.save_finished_drops()
+    assert set(load_finished_drops(miner.finished_drops_state_path)) == {
+        "won",
+        "reported",
+    }
     assert not miner.twitch.accepted_drop_ids

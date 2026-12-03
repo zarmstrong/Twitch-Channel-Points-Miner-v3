@@ -57,6 +57,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     asks_for_no_watch_time,
     campaign_from_reward_groups,
+    is_repeat_drop_id,
     is_watch_reward_campaign,
     is_watch_reward_listing,
     repeat_drop_id,
@@ -145,10 +146,10 @@ DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
 DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
-# A claimed drop is kept across restarts until this long after its end (clock
-# skew), or for CLAIMED_DROP_UNKNOWN_END_SECONDS when its end is unknown.
-CLAIMED_DROP_EXPIRY_GRACE = timedelta(days=1)
-CLAIMED_DROP_UNKNOWN_END_SECONDS = 30 * 24 * 60 * 60
+# A finished drop is kept across restarts until this long after its end (clock
+# skew), or for FINISHED_DROP_UNKNOWN_END_SECONDS when its end is unknown.
+FINISHED_DROP_EXPIRY_GRACE = timedelta(days=1)
+FINISHED_DROP_UNKNOWN_END_SECONDS = 90 * 24 * 60 * 60
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -553,13 +554,13 @@ class Twitch(object):
         # claimed, so without these a restart would make a finished campaign
         # look unwatched while it is still advertised.
         self.restored_finished_drop_ids = frozenset()
-        # The claimed drops saved to disk, {drop_id: expires_at}, so a
+        # The finished drops saved to disk, {drop_id: expires_at}, so a
         # restart still knows them (see FinishedDropsState). The miner saves
         # a new version outside every lock here; this lock is a leaf.
         self.finished_drop_record = {}
         self.finished_drop_record_version = 0
         self.finished_drop_record_saved_version = 0
-        self.finished_drop_record_lock = Lock()
+        self.finished_drop_record_lock = RLock()
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
@@ -1201,11 +1202,11 @@ class Twitch(object):
                 if read_started is not None
                 else {}
             )
-            claimed_drops = {}
+            finished_drops = {}
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
-                claimed_drops.update(self.__claimed_inventory_drops(campaign))
+                finished_drops.update(self.__finished_inventory_drops(campaign))
                 game = campaign.get("game") or {}
                 game_name = (game.get("displayName") or game.get("name") or "").strip()
                 game_slug = self.__slugify(game_name)
@@ -1296,7 +1297,7 @@ class Twitch(object):
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
             self.drop_inventory_progress_updated_at = time.time()
-            self.__record_claimed_drops(claimed_drops)
+            self.__record_finished_drops(finished_drops)
 
     def __watch_reward_progress_rows(self, campaigns) -> Tuple[dict, set]:
         """The progress-cache rows of stored reward campaigns, by game
@@ -13245,25 +13246,14 @@ class Twitch(object):
         """Seed the drop state from a previous session without overriding newer entries."""
         if not isinstance(snapshot, dict):
             return
-        # A captured row means the drop needed no more watch time when the
-        # previous session saved it. Restore those IDs so a campaign Twitch
-        # has since dropped from the inventory still counts as finished.
-        finished_drop_ids = {
-            str(payload["drop_id"])
-            for payload in snapshot.values()
-            if isinstance(payload, dict)
-            and payload.get("status") == "captured"
-            and payload.get("drop_id") not in [None, ""]
-        }
         with self.analytics_mutex:
             for tracking_key, payload in snapshot.items():
                 if isinstance(payload, dict):
                     self.drop_report_state.setdefault(tracking_key, payload.copy())
-            if finished_drop_ids:
-                self.restored_finished_drop_ids = (
-                    frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
-                    | finished_drop_ids
-                )
+        # A captured row means the drop needed no more watch time when the
+        # previous session saved it, which matters once Twitch's inventory no
+        # longer lists its campaign.
+        self.restore_captured_drops(snapshot)
 
     def __save_drop_progress_analytics(
         self,
@@ -13439,9 +13429,9 @@ class Twitch(object):
             self.accepted_drop_ids = frozenset(
                 getattr(self, "accepted_drop_ids", None) or ()
             ) | {str(drop.id)}
-            self.__record_claimed_drops(
+            self.__record_finished_drops(
                 {
-                    str(drop.id): self.__claimed_drop_expiry(
+                    str(drop.id): self.__finished_drop_expiry(
                         getattr(drop, "end_at", None)
                     )
                 }
@@ -13521,28 +13511,31 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __claimed_drop_expiry(*ends_at):
-        """When a claimed drop's ID stops mattering: a day after the first
+    def __finished_drop_expiry(*ends_at):
+        """When a finished drop's ID stops mattering: a day after the first
         known end (the drop's own, then its campaign's), as a drop whose
-        window has ended is skipped by every check that reads it; 30 days
-        out when neither is known."""
+        window has ended is skipped by every check that reads it.
+
+        The inventory and a claimed Drop always carry the drop's end; only a
+        report row saved before rows recorded it has none, and that one is
+        kept for FINISHED_DROP_UNKNOWN_END_SECONDS."""
         for end in ends_at:
             if isinstance(end, datetime):
                 if end.tzinfo is None:
                     end = end.replace(tzinfo=timezone.utc)
-                return (end + CLAIMED_DROP_EXPIRY_GRACE).timestamp()
-        return time.time() + CLAIMED_DROP_UNKNOWN_END_SECONDS
+                return (end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+        return time.time() + FINISHED_DROP_UNKNOWN_END_SECONDS
 
-    def __claimed_inventory_drops(self, campaign) -> dict:
-        """{drop_id: expires_at} for an inventory campaign's claimed drops.
-
-        Only claims are kept across a restart: a claim is permanent, and
-        Twitch keeps a campaign in progress until its last reward is
-        claimed, so a fully watched drop still shows there after one."""
+    def __finished_inventory_drops(self, campaign) -> dict:
+        """{drop_id: expires_at} for an inventory campaign's drops with
+        nothing left to watch: claimed (or with an accepted claim), or fully
+        watched with an instance to claim. Neither can become unwatched
+        again, and the next session may never see the campaign listed: the
+        reward can be claimed elsewhere while the miner is stopped."""
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
-        claimed = {}
+        finished = {}
         for drop in campaign.get("timeBasedDrops", []) or []:
             if not isinstance(drop, dict) or drop.get("id") in [None, ""]:
                 continue
@@ -13550,37 +13543,48 @@ class Twitch(object):
             drop_self = drop.get("self")
             if not isinstance(drop_self, dict):
                 drop_self = {}
+            instance_id = drop_self.get("dropInstanceID")
+            required = drop.get("requiredMinutesWatched") or 0
+            current = drop_self.get("currentMinutesWatched") or 0
             if (
                 drop_self.get("isClaimed") is True
-                or (
-                    drop_self.get("dropInstanceID")
-                    and drop_self["dropInstanceID"] in accepted_claims
-                )
+                or (instance_id and instance_id in accepted_claims)
                 or drop_id in accepted_ids
+                or (instance_id and 0 < required <= current)
             ):
-                claimed[drop_id] = self.__claimed_drop_expiry(
+                finished[drop_id] = self.__finished_drop_expiry(
                     self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
                 )
-        return claimed
+        return finished
 
     def __finished_drop_record_lock(self):
-        # Created lazily for tests that build Twitch with object.__new__.
+        # Reentrant: end() saves the record as a signal handler on the main
+        # thread, which may be interrupted while updating it. Created lazily
+        # for tests that build Twitch with object.__new__.
         lock = getattr(self, "finished_drop_record_lock", None)
         if lock is None:
-            lock = Lock()
+            lock = RLock()
             self.finished_drop_record_lock = lock
         return lock
 
-    def __record_claimed_drops(self, expiries):
-        """Add claimed drops to the record saved across restarts, keeping
-        the later expiry of an ID already there."""
+    def __record_finished_drops(self, expiries):
+        """Add finished drops to the record saved across restarts, keeping
+        the later expiry of an ID already there.
+
+        A repeat of a reward group is left out: its "#N" ID is numbered by
+        this session and can name another repeat after a restart."""
+        expiries = {
+            str(drop_id): expires_at
+            for drop_id, expires_at in (expiries or {}).items()
+            if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
+        }
         if not expiries:
             return
         with self.__finished_drop_record_lock():
             record = dict(getattr(self, "finished_drop_record", None) or {})
             changed = False
             for drop_id, expires_at in expiries.items():
-                if drop_id and record.get(drop_id, float("-inf")) < expires_at:
+                if record.get(drop_id, float("-inf")) < expires_at:
                     record[drop_id] = expires_at
                     changed = True
             if changed:
@@ -13590,11 +13594,18 @@ class Twitch(object):
                 )
 
     def restore_finished_drops(self, entries):
-        """Take the claimed drops a previous session saved: they count as
+        """Take the finished drops a previous session saved: they count as
         finished in channel checks and category discovery, though Twitch may
         no longer list their campaign. They are not accepted claims, so a
         claim the previous session never got accepted can still be sent."""
-        if not isinstance(entries, dict) or not entries:
+        if not isinstance(entries, dict):
+            return
+        entries = {
+            str(drop_id): expires_at
+            for drop_id, expires_at in entries.items()
+            if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
+        }
+        if not entries:
             return
         with self.__finished_drop_record_lock():
             record = dict(getattr(self, "finished_drop_record", None) or {})
@@ -13605,6 +13616,35 @@ class Twitch(object):
             self.restored_finished_drop_ids = frozenset(
                 getattr(self, "restored_finished_drop_ids", None) or ()
             ) | frozenset(entries)
+
+    def restore_captured_drops(self, snapshot, now=None):
+        """Take the drops a saved daily-report snapshot shows captured as
+        finished, and add them to the record saved across restarts, so they
+        stay finished once the daily report is turned off."""
+        if not isinstance(snapshot, dict):
+            return
+        now = time.time() if now is None else now
+        captured = {}
+        for payload in snapshot.values():
+            if not isinstance(payload, dict) or payload.get("status") != "captured":
+                continue
+            drop_id = payload.get("drop_id")
+            if drop_id in [None, ""] or is_repeat_drop_id(drop_id):
+                continue
+            expires_at = self.__finished_drop_expiry(
+                self.__parse_twitch_datetime(payload.get("drop_end_at"))
+            )
+            if expires_at > now:
+                captured[str(drop_id)] = max(
+                    expires_at, captured.get(str(drop_id), expires_at)
+                )
+        if not captured:
+            return
+        self.__record_finished_drops(captured)
+        with self.__finished_drop_record_lock():
+            self.restored_finished_drop_ids = frozenset(
+                getattr(self, "restored_finished_drop_ids", None) or ()
+            ) | frozenset(captured)
 
     def finished_drops_to_save(self, now=None):
         """(entries, version) when the record changed since it was last
@@ -13625,10 +13665,11 @@ class Twitch(object):
             return entries, version
 
     def finished_drops_saved(self, version):
+        """The file now holds this version. Not the newest version saved: a
+        save interrupted by a signal handler's own can finish last, putting
+        an older version back, which the next save must replace."""
         with self.__finished_drop_record_lock():
-            self.finished_drop_record_saved_version = max(
-                getattr(self, "finished_drop_record_saved_version", 0), version
-            )
+            self.finished_drop_record_saved_version = version
 
     @staticmethod
     def __campaign_link_from_inventory(campaign):

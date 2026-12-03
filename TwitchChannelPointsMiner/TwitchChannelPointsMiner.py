@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -500,6 +501,7 @@ class TwitchChannelPointsMiner:
         "daily_report_state_path",
         "finished_drops_state_path",
         "finished_drops_save_failing",
+        "finished_drops_save_lock",
         "update_check_enabled",
         "update_check_interval_seconds",
         "next_update_check_at",
@@ -738,14 +740,18 @@ class TwitchChannelPointsMiner:
         # Drop progress lives in memory, so put back what was recorded since
         # the last report before run() scrapes the inventory and captures the
         # session baseline; otherwise a restart loses it from the next report.
+        # Its captured rows say which drops are finished: those are kept
+        # (and saved below) with the daily report off too.
         if self._daily_report_enabled():
             self.twitch.restore_drop_report_state(
                 self.daily_report_drop_progress_latest
             )
-        # The drops claimed in earlier sessions, whatever the logger settings:
-        # Twitch can stop listing a campaign once its last reward is claimed
-        # while channels still advertise it, which would make it look
-        # unwatched (#470).
+        else:
+            self.twitch.restore_captured_drops(self.daily_report_drop_progress_latest)
+        # The drops finished in earlier sessions, whatever the logger
+        # settings: Twitch can stop listing a campaign once its last reward
+        # is claimed while channels still advertise it, which would make it
+        # look unwatched (#470).
         self.finished_drops_state_path = os.path.join(
             Path().absolute(),
             "logs",
@@ -753,6 +759,7 @@ class TwitchChannelPointsMiner:
             f"finished_drops.{self.username.lower()}.json",
         )
         self.finished_drops_save_failing = False
+        self.finished_drops_save_lock = threading.RLock()
         self.twitch.restore_finished_drops(
             load_finished_drops(self.finished_drops_state_path)
         )
@@ -1571,7 +1578,7 @@ class TwitchChannelPointsMiner:
                         exc_info=True,
                     )
                 self.__save_daily_report_state_safely()
-                self.__save_finished_drops_safely()
+                self.save_finished_drops()
                 try:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
@@ -1644,7 +1651,7 @@ class TwitchChannelPointsMiner:
             # A requested restart leaves through here without stopping the
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
-            self.__save_finished_drops_safely()
+            self.save_finished_drops()
 
     def __wait_for_next_pass(self) -> bool:
         """Wait for the main loop's next pass, 20 to 60 seconds away.
@@ -3340,7 +3347,7 @@ class TwitchChannelPointsMiner:
 
     def __stop_workers_now(self):
         self.__save_daily_report_state_safely(retire_all=True)
-        self.__save_finished_drops_safely()
+        self.save_finished_drops()
         # Snapshot: the badge Drop thread may still be retiring streamers.
         streamers = list(self.streamers)
         for streamer in streamers:
@@ -3437,7 +3444,7 @@ class TwitchChannelPointsMiner:
         self.__stop_history_journal()
 
         self.__save_daily_report_state_safely(retire_all=True)
-        self.__save_finished_drops_safely()
+        self.save_finished_drops()
 
     @staticmethod
     def __start_history_journal():
@@ -3481,29 +3488,39 @@ class TwitchChannelPointsMiner:
         except Exception:
             logger.warning("Unable to stop History", exc_info=True)
 
-    def __save_finished_drops_safely(self):
-        """Write the claimed drops recorded since the last save, outside every
-        Twitch lock. A failed write stays pending for the next pass, and only
-        the first failure in a row warns."""
+    def save_finished_drops(self):
+        """Write the finished drops recorded since the last save, outside
+        every Twitch lock. A failed write stays pending for the next pass,
+        and only the first failure in a row warns.
+
+        One save at a time: of two, the one with the older snapshot could
+        replace the file last. Reentrant, as end() saves as a signal handler
+        on the main thread, which may be in the middle of a save; the
+        interrupted save then puts an older version back, so a save repeats
+        while the record is newer than what it wrote."""
         try:
             twitch = getattr(self, "twitch", None)
             path = getattr(self, "finished_drops_state_path", None)
             if twitch is None or path is None:
                 return
-            pending = twitch.finished_drops_to_save()
-            if pending is None:
-                return
-            entries, version = pending
-            saved = save_finished_drops(
-                path,
-                entries,
-                warn=not getattr(self, "finished_drops_save_failing", False),
-            )
-            self.finished_drops_save_failing = not saved
-            if saved:
-                twitch.finished_drops_saved(version)
+            lock = getattr(self, "finished_drops_save_lock", None) or nullcontext()
+            with lock:
+                for _attempt in range(3):
+                    pending = twitch.finished_drops_to_save()
+                    if pending is None:
+                        return
+                    entries, version = pending
+                    saved = save_finished_drops(
+                        path,
+                        entries,
+                        warn=not getattr(self, "finished_drops_save_failing", False),
+                    )
+                    self.finished_drops_save_failing = not saved
+                    if not saved:
+                        return
+                    twitch.finished_drops_saved(version)
         except Exception:
-            logger.warning("Unable to save the claimed Drops state", exc_info=True)
+            logger.warning("Unable to save the finished Drops state", exc_info=True)
 
     def __save_daily_report_state_safely(self, retire_all=False):
         # Neither shutdown (including a crash before the state was loaded) nor

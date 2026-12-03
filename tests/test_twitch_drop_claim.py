@@ -2062,11 +2062,23 @@ def test_claimed_drop_is_kept_until_its_own_end_not_for_a_fixed_week(
     assert load_finished_drops(path, now=a_day_after_end) == {}
 
 
-def test_fully_watched_unclaimed_drop_is_not_kept_across_a_restart(monkeypatch):
-    # Twitch keeps the campaign listed until the reward is claimed, so the
-    # next session's inventory shows it; only a claim is saved.
+def test_fully_watched_unclaimed_drop_is_kept_across_a_restart(monkeypatch):
+    # The reward can be claimed on Twitch while the miner is stopped, and
+    # Twitch then stops listing the campaign: the next session would never
+    # see it finished.
     twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
     twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 180))
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"daily-drop"}
+    # Not an accepted claim: the next session still claims it.
+    assert not getattr(twitch, "accepted_drop_ids", None)
+
+
+def test_drop_still_being_watched_is_not_kept_across_a_restart(monkeypatch):
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 120))
 
     assert twitch.finished_drops_to_save() is None
 

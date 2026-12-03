@@ -53,7 +53,8 @@ is skipped. Explicit `streamers` and downloaded followers are unaffected.
 Twitch can stop listing a campaign in the account's inventory as soon as its
 last reward is claimed, while channels keep advertising it until it ends. So
 that a restart doesn't make such a campaign look unwatched, the miner saves the
-Drops it has seen claimed per account in
+Drops it has seen finished (claimed, or fully watched and waiting to be
+claimed) per account in
 `logs/.state/finished_drops.<username>.json` and keeps each one until a day
 after the Drop ends.
 
