@@ -5688,15 +5688,26 @@ class Twitch(object):
         # closed after that evaluation: it stands until the next evaluation
         # or channel check, as everything an evaluation publishes does (see
         # closed_quests in __active_drop_category_slugs_from_campaigns).
+        eligibility_slug = game_slug
         eligibility = self.category_campaign_eligibility.get(
             (game_slug, streamer.username)
         )
         if eligibility is None and StreamerSource.BADGES in discovery_sources(streamer):
+            eligibility_slug = "special-events"
             eligibility = self.category_campaign_eligibility.get(
                 ("special-events", streamer.username)
             )
         if eligibility is not None:
             eligible_campaigns, _ = eligibility
+            if (
+                eligible_campaigns > 0
+                and not campaign_ids
+                and self.__only_closed_quests_left(eligibility_slug)
+            ):
+                # No channel check has said which campaigns the count is
+                # for (discovery seeded it, or every check failed), and all
+                # it could stand for is a quest Twitch closed since.
+                return False
             return eligible_campaigns > 0
 
         # A refresh can prove that a previously selected category has no
@@ -5735,6 +5746,28 @@ class Twitch(object):
                 return True
 
         return False
+
+    def __only_closed_quests_left(self, game_slug) -> bool:
+        """Whether the last evaluation's campaigns for the category held a
+        quest a listing has named as closed since, and nothing else left to
+        mine: every other one completed, and no catalog campaign for it
+        (category discovery counts from both)."""
+        evaluated = list(
+            (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug) or []
+        )
+        if not any(
+            self.__quest_named_closed(campaign.get("id"))
+            for campaign in evaluated
+            if isinstance(campaign, dict)
+        ):
+            return False
+        if (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug):
+            return False
+        completed = getattr(self, "completed_drop_campaigns", None) or ()
+        return not any(
+            not isinstance(campaign, dict) or campaign.get("id") not in completed
+            for campaign in self.__without_quests_named_closed(evaluated)
+        )
 
     def __drops_condition(self, streamer):
         # Refreshed eligibility also applies when category discovery selects an
@@ -9383,28 +9416,20 @@ class Twitch(object):
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
         prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
-        if (
-            not channel_query_answered
-            and any(self.__quest_named_closed(c) for c in prior_ids)
-            and all(
-                campaign_id in (getattr(self, "completed_drop_campaigns", None) or ())
-                or self.__quest_named_closed(campaign_id)
-                for campaign_id in prior_ids
-            )
+        if not channel_query_answered and any(
+            self.__quest_named_closed(campaign_id) for campaign_id in prior_ids
         ):
-            # Nor does it undo what is known of a channel whose IDs held
-            # only campaigns completed or quests a listing has named as
-            # closed since: kept, the watch check still sees the channel has
-            # nothing left (see __category_drops_condition), where an empty
-            # list would leave the channel's last count, which included the
-            # quest, in charge. A channel that held another campaign keeps
-            # what the fallback resolved: its last count stands, as for any
-            # failed check.
+            # Nor does it undo what is known of a channel whose IDs held a
+            # quest a listing has named as closed since: its IDs are kept,
+            # so the watch check still sees whether the channel has anything
+            # else (see __category_drops_condition). Left to the fallback,
+            # an empty list would leave the channel's last count, which
+            # included the quest, in charge, and a list of only the quest
+            # would drop the channel's other campaigns.
             campaign_ids = list(campaign_ids) + [
                 campaign_id
                 for campaign_id in prior_ids
                 if campaign_id not in campaign_ids
-                and self.__quest_named_closed(campaign_id)
             ]
         return campaign_ids
 
@@ -15391,10 +15416,14 @@ class Twitch(object):
                             previous_signature != current_signature
                             and is_drop_discovered(streamer)
                         ):
+                            # A stream's campaigns can be older than this
+                            # pass's lists: one held while the channel was
+                            # offline is in neither.
                             closed_campaigns = [
                                 campaign
                                 for campaign in previous_campaigns
                                 if campaign.id in closed_ids
+                                or self.__quest_named_closed(campaign.id)
                             ]
                             if (
                                 previous_signature != ""
