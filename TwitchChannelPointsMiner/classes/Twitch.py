@@ -394,6 +394,7 @@ class Twitch(object):
         "finished_drop_record_version",
         "finished_drop_record_saved_version",
         "finished_drop_record_lock",
+        "finished_drops_listener",
         "accepted_drop_ids",
         "drop_watch_health",
         "track_drop_item_art",
@@ -561,6 +562,8 @@ class Twitch(object):
         self.finished_drop_record_version = 0
         self.finished_drop_record_saved_version = 0
         self.finished_drop_record_lock = RLock()
+        # Called after the record changes; the miner sets it to wake its saver.
+        self.finished_drops_listener = None
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
@@ -1278,12 +1281,16 @@ class Twitch(object):
             # The inventory never lists a watch-earned reward campaign. Its
             # rows come from the stored records, or a channel Twitch stopped
             # crediting would never be noticed for one.
+            reward_campaigns = list(self.__watch_reward_campaigns().values())
             reward_rows, reward_finished_ids = self.__watch_reward_progress_rows(
-                list(self.__watch_reward_campaigns().values())
+                reward_campaigns
             )
             for game_slug, rows in reward_rows.items():
                 progress_by_game.setdefault(game_slug, []).extend(rows)
             finished_ids |= reward_finished_ids
+            finished_drops.update(
+                self.__finished_reward_drops(reward_campaigns, reward_finished_ids)
+            )
 
             self.drop_inventory_progress = {
                 game_slug: tuple(sorted(progress))
@@ -1407,6 +1414,9 @@ class Twitch(object):
                 frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
                 - set(minutes)
             ) | finished_ids
+            self.__record_finished_drops(
+                self.__finished_reward_drops([stored], finished_ids)
+            )
 
     def __with_inventory_drop_progress(self, campaign: dict) -> dict:
         """Return the campaign with the account's inventory progress applied.
@@ -13531,7 +13541,12 @@ class Twitch(object):
         nothing left to watch: claimed (or with an accepted claim), or fully
         watched with an instance to claim. Neither can become unwatched
         again, and the next session may never see the campaign listed: the
-        reward can be claimed elsewhere while the miner is stopped."""
+        reward can be claimed elsewhere while the miner is stopped.
+
+        A fully watched drop without an instance is not finished here, as in
+        __cache_drop_inventory_progress: until Twitch issues the instance it
+        may still need watching, though the report already calls it
+        captured."""
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
@@ -13555,6 +13570,25 @@ class Twitch(object):
                 finished[drop_id] = self.__finished_drop_expiry(
                     self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
                 )
+        return finished
+
+    def __finished_reward_drops(self, campaigns, finished_ids) -> dict:
+        """{drop_id: expires_at} for the stored reward campaigns' drops among
+        finished_ids (claimed, claimable or with an accepted claim): a
+        channel listing after a restart may come later than the channel
+        checks, or not at all once the miner has left the category."""
+        finished = {}
+        for campaign in campaigns:
+            campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
+            for drop in campaign.get("timeBasedDrops") or []:
+                drop_id = str(drop.get("id") or "")
+                if drop_id and drop_id in finished_ids:
+                    expires_at = self.__finished_drop_expiry(
+                        self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
+                    )
+                    finished[drop_id] = max(
+                        expires_at, finished.get(drop_id, expires_at)
+                    )
         return finished
 
     def __finished_drop_record_lock(self):
@@ -13591,6 +13625,16 @@ class Twitch(object):
                 self.finished_drop_record = record
                 self.finished_drop_record_version = (
                     getattr(self, "finished_drop_record_version", 0) + 1
+                )
+        # Outside the record lock. The miner's listener only wakes its saver,
+        # so callers holding the inventory or claim lock never wait on disk.
+        listener = getattr(self, "finished_drops_listener", None)
+        if changed and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
                 )
 
     def restore_finished_drops(self, entries):

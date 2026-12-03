@@ -502,6 +502,10 @@ class TwitchChannelPointsMiner:
         "finished_drops_state_path",
         "finished_drops_save_failing",
         "finished_drops_save_lock",
+        "finished_drops_saver",
+        "finished_drops_saver_lock",
+        "finished_drops_wake",
+        "finished_drops_saver_stop",
         "update_check_enabled",
         "update_check_interval_seconds",
         "next_update_check_at",
@@ -763,6 +767,15 @@ class TwitchChannelPointsMiner:
         self.twitch.restore_finished_drops(
             load_finished_drops(self.finished_drops_state_path)
         )
+        # A drop recorded finished is saved at once, by a thread started on
+        # the first one, rather than at the main loop's next pass: a crash or
+        # a restart in between would lose it, and Twitch may no longer list
+        # its campaign. The main loop's pass retries a failed save.
+        self.finished_drops_saver = None
+        self.finished_drops_saver_lock = threading.Lock()
+        self.finished_drops_wake = threading.Event()
+        self.finished_drops_saver_stop = threading.Event()
+        self.twitch.finished_drops_listener = self._finished_drops_changed
 
         logger.info(f"Twitch Channel Points Miner - {__version__}")
         logger.info(GITHUB_REPOSITORY_URL)
@@ -3444,6 +3457,7 @@ class TwitchChannelPointsMiner:
         self.__stop_history_journal()
 
         self.__save_daily_report_state_safely(retire_all=True)
+        self.__stop_finished_drops_saver()
         self.save_finished_drops()
 
     @staticmethod
@@ -3487,6 +3501,39 @@ class TwitchChannelPointsMiner:
             stop_history()
         except Exception:
             logger.warning("Unable to stop History", exc_info=True)
+
+    def _finished_drops_changed(self):
+        """Wake the saver (starting it the first time). Called by Twitch with
+        its inventory or claim lock possibly held, so it never waits."""
+        wake = getattr(self, "finished_drops_wake", None)
+        stop = getattr(self, "finished_drops_saver_stop", None)
+        if wake is None or stop is None or stop.is_set():
+            return
+        wake.set()
+        with self.finished_drops_saver_lock:
+            saver = getattr(self, "finished_drops_saver", None)
+            if saver is not None and saver.is_alive():
+                return
+            self.finished_drops_saver = threading.Thread(
+                target=self.__run_finished_drops_saver,
+                name="Finished Drops saver",
+                daemon=True,
+            )
+            self.finished_drops_saver.start()
+
+    def __run_finished_drops_saver(self):
+        while not self.finished_drops_saver_stop.is_set():
+            self.finished_drops_wake.wait()
+            self.finished_drops_wake.clear()
+            self.save_finished_drops()
+
+    def __stop_finished_drops_saver(self):
+        # Not joined: the caller saves next, and a save the saver is in the
+        # middle of may be one this thread interrupted as a signal handler.
+        stop = getattr(self, "finished_drops_saver_stop", None)
+        if stop is not None:
+            stop.set()
+            self.finished_drops_wake.set()
 
     def save_finished_drops(self):
         """Write the finished drops recorded since the last save, outside

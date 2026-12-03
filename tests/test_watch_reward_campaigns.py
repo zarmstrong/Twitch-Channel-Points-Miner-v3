@@ -4372,6 +4372,39 @@ def test_claimable_reward_goes_into_the_cache_as_finished():
     assert twitch.drop_inventory_finished_ids == {"group-watch#0"}
 
 
+def test_finished_one_time_reward_is_kept_across_a_restart():
+    # #473: a channel listing after a restart can come later than the channel
+    # checks, so a quest reward already finished is saved like a Drop.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(
+                progress(status="CLAIMABLE", minutes=60, window=open_window()),
+                times=1,
+            )
+        )
+    )
+    twitch._Twitch__cache_drop_inventory_progress({})
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"group-watch"}
+
+
+def test_finished_repeat_of_a_reward_is_not_kept_across_a_restart():
+    # Its "#N" number is this session's and can name another repeat later.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(progress(status="CLAIMABLE", minutes=60, window=open_window()))
+        )
+    )
+    twitch._Twitch__cache_drop_inventory_progress({})
+
+    assert twitch.drop_inventory_finished_ids == {"group-watch#0"}
+    assert twitch.finished_drops_to_save() is None
+
+
 def test_finished_group_is_its_last_repeat_not_one_more():
     # Six repeats are watched as #0 to #5 whichever way Twitch counts.
     [earned] = convert(watch_group(progress(status="CLAIMED", grants=6)))[

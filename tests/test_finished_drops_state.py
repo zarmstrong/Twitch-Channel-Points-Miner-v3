@@ -327,6 +327,67 @@ def test_restart_saves_claims_finished_while_it_waited_for_them(tmp_path):
     assert load_finished_drops(miner.finished_drops_state_path) == {"late": expires}
 
 
+def _saving_miner(tmp_path, twitch):
+    miner = _miner(tmp_path, twitch)
+    miner.finished_drops_save_lock = threading.RLock()
+    miner.finished_drops_saver = None
+    miner.finished_drops_saver_lock = threading.Lock()
+    miner.finished_drops_wake = threading.Event()
+    miner.finished_drops_saver_stop = threading.Event()
+    twitch.finished_drops_listener = miner._finished_drops_changed
+    return miner
+
+
+def test_finished_drop_is_saved_without_waiting_for_the_main_loop(tmp_path):
+    # A crash or a restart before the main loop's next pass must not lose it.
+    twitch = _twitch()
+    miner = _saving_miner(tmp_path, twitch)
+    expires = time.time() + 3600
+    saved = threading.Event()
+    real_saved = Twitch.finished_drops_saved
+
+    def mark_saved(self, version):
+        real_saved(self, version)
+        saved.set()
+
+    with patch.object(Twitch, "finished_drops_saved", mark_saved):
+        twitch._Twitch__mark_drop_accepted(
+            SimpleNamespace(id="drop-1", end_at=None, name="Reward")
+        )
+        assert saved.wait(timeout=5)
+
+    assert set(load_finished_drops(miner.finished_drops_state_path)) == {"drop-1"}
+    miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
+    miner.finished_drops_saver.join(timeout=5)
+    assert not miner.finished_drops_saver.is_alive()
+
+
+def test_record_change_never_waits_for_a_save_in_progress(tmp_path):
+    # The listener runs with the inventory or claim lock possibly held.
+    twitch = _twitch()
+    miner = _saving_miner(tmp_path, twitch)
+    with miner.finished_drops_save_lock:
+        recorder = threading.Thread(
+            target=twitch._Twitch__record_finished_drops,
+            args=({"drop": time.time() + 3600},),
+            daemon=True,
+        )
+        recorder.start()
+        recorder.join(timeout=5)
+        assert not recorder.is_alive()
+    miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
+
+
+def test_no_saver_starts_after_shutdown(tmp_path):
+    twitch = _twitch()
+    miner = _saving_miner(tmp_path, twitch)
+    miner._TwitchChannelPointsMiner__stop_finished_drops_saver()
+
+    twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
+
+    assert miner.finished_drops_saver is None
+
+
 def test_record_is_safe_to_update_from_several_threads():
     twitch = _twitch()
     expires = time.time() + 3600
