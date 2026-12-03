@@ -256,14 +256,24 @@ function createPendingOrders() {
         arrange: function (list, items, nameOf) {
             var entry = pending[list];
             if (!entry) return items;
-            var names = items.map(nameOf);
-            // A name listed twice can't be placed by name: config.py's order.
-            if (names.some(function (name, index) { return names.indexOf(name) !== index; })) return items;
-            return mergeEditedOrder(entry.order, names).map(function (name) {
+            var names = occurrences(items.map(nameOf));
+            return mergeEditedOrder(occurrences(entry.order), names).map(function (name) {
                 return items[names.indexOf(name)];
             });
         }
     };
+}
+
+// names with each one numbered by its occurrence, so a name listed more than
+// once is matched by occurrence: the first in the dragged order is config.py's
+// first, and so on.
+function occurrences(names) {
+    var seen = Object.create(null);
+    return names.map(function (name) {
+        var key = String(name);
+        seen[key] = (seen[key] || 0) + 1;
+        return key + '\u0000' + seen[key];
+    });
 }
 
 // The order to draw rows in: shown (the order on the tab, which the user

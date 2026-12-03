@@ -574,7 +574,9 @@ function configTab() {
     drag(listId, names, nameOf) {
       const list = tab.field(`#${listId}`);
       const rows = list.children.slice();
-      const moved = names.map((name) => rows.find((row) => nameOf(row) === name));
+      // A repeated name takes its rows in order.
+      const moved = [];
+      names.forEach((name) => moved.push(rows.find((row) => nameOf(row) === name && !moved.includes(row))));
       assert.ok(moved.every(Boolean));
       list.children = moved.concat(rows.filter((row) => !moved.includes(row)));
       sortables[listId]({ oldIndex: 0, newIndex: 1 });
@@ -929,4 +931,17 @@ test('selected notification events survive another section\'s save and are saved
   }));
   assert.equal(tab.context.configEdits.isEdited('notification:telegram:events'), false);
   assert.equal(tab.field(capsule).getAttribute('aria-pressed'), 'true');
+});
+
+test('a category listed twice can be dragged', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess', 'Art', 'Chess'] }));
+  tab.drag('configured-categories', ['Art', 'Chess', 'Chess'], CATEGORY_ROW);
+  await tab.settle();
+  assert.deepEqual([...tab.sent[1].payload.categories], ['Art', 'Chess', 'Chess']);
+  // Before and after its reply, the rows are in the dragged order.
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Chess', 'Chess']);
+  await tab.answer(configReply({ categories: ['Art', 'Chess', 'Chess'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Chess', 'Chess']);
 });

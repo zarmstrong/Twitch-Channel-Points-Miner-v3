@@ -638,11 +638,16 @@ test('a pending order is drawn until its own request finishes', () => {
   assert.deepEqual(orders.arrange('streamers', configured, (name) => name), configured);
 });
 
-test('a pending order leaves a list with a repeated name in config.py\'s order', () => {
+test('a pending order places a repeated name by its occurrence', () => {
   const orders = createPendingOrders();
-  orders.start('streamers', ['bob', 'alice']);
-  const items = [{ name: 'alice' }, { name: 'bob' }, { name: 'alice' }];
-  assert.equal(orders.arrange('streamers', items, (item) => item.name), items);
+  const items = [{ name: 'Chess', id: 1 }, { name: 'Art', id: 2 }, { name: 'Chess', id: 3 }];
+  orders.start('categories', ['Art', 'Chess', 'Chess']);
+  assert.deepEqual(orders.arrange('categories', items, (item) => item.name).map((item) => item.id), [2, 1, 3]);
+  orders.start('categories', ['Chess', 'Chess', 'Art']);
+  assert.deepEqual(orders.arrange('categories', items, (item) => item.name).map((item) => item.id), [1, 3, 2]);
+  // config.py has one Chess now: the second one is gone.
+  assert.deepEqual(orders.arrange('categories', [{ name: 'Chess', id: 1 }, { name: 'Art', id: 2 }], (item) => item.name)
+    .map((item) => item.id), [1, 2]);
 });
 
 // rebuildRows()'s view of a FakeParent whose children are the fields, the
