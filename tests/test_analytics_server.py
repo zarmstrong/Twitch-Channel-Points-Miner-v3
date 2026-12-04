@@ -29,6 +29,8 @@ from TwitchChannelPointsMiner.classes.AnalyticsServer import (
     streamers_available,
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
+from TwitchChannelPointsMiner.classes.entities.Bet import BetSettings
+from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
 
 
 def test_ttl_response_cache_expires_after_ttl(monkeypatch):
@@ -1217,17 +1219,6 @@ def test_config_ui_exposes_requested_management_controls():
         "restart-miner",
     ):
         assert f'id="{selector}"' in template
-    for setting in (
-        "favorite",
-        "make_predictions",
-        "follow_raid",
-        "claim_drops",
-        "claim_moments",
-        "chat",
-        "points_limit",
-        "streak_only",
-    ):
-        assert setting in script
     assert "reorder_categories" in script
     assert "remove-streamer" in script
     assert "web-config.json" not in template
@@ -1291,27 +1282,30 @@ def test_config_restart_requires_authentication():
     assert response.status_code == 403
 
 
-def test_config_ui_preserves_an_integer_streak_only_window():
+def test_streamer_dialog_has_a_field_for_every_streamer_setting():
+    # The Configure dialog edits every StreamerSettings and BetSettings
+    # option; tests/js/streamer-settings.test.js covers what each field saves.
     root = Path(__file__).resolve().parents[1]
-    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    template = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+    dialog = template.split('id="streamer-settings-modal"', 1)[1].split("</form>", 1)[0]
+    names = set(re.findall(r'name="([a-z_]+)"', dialog))
 
-    render_streamers = script.split("function renderConfiguredStreamers", 1)[1].split(
-        "function renderConfiguredCategories", 1
-    )[0]
-    assert "Number.isInteger(value)" in render_streamers
-    assert (
-        ".attr('data-configured-value', JSON.stringify(value === undefined ? null : value))"
-        in render_streamers
+    for setting in StreamerSettings.__slots__:
+        if setting != "bet":
+            assert setting in names, setting
+    for setting in BetSettings.__slots__:
+        if setting != "filter_condition":
+            assert f"bet_{setting}" in names, setting
+    assert {"filter_enabled", "filter_by", "filter_where", "filter_value"} <= names
+    # It is a page-level dialog, outside the Config tab's edit tracking.
+    assert template.index('id="streamer-settings-modal"') > template.index("</footer>")
+    assert page_script_loaded_before(template, "streamer_settings.js", "script.js")
+
+
+def page_script_loaded_before(template, first, second):
+    return template.index(f"filename='{first}'") < template.index(
+        f"filename='{second}'"
     )
-    assert "(${value} min)" in render_streamers
-
-    save_streamer = script.split("function saveStreamerSettings", 1)[1].split(
-        "function saveCategorySettings", 1
-    )[0]
-    assert "JSON.parse(input.attr('data-configured-value') || 'null')" in save_streamer
-    assert "Number.isInteger(configuredValue)" in save_streamer
-    assert "checked === Boolean(configuredValue)" in save_streamer
-    assert "settings[name] = configuredValue;" in save_streamer
 
 
 def test_web_config_lists_support_drag_and_drop_reordering():
@@ -1475,7 +1469,6 @@ def test_config_tab_redraw_keeps_unsaved_edits():
         "saveHistorySettings",
     ):
         assert "button, this);" in _script_function(script, name), name
-    assert "button, item);" in _script_function(script, "saveStreamerSettings")
     assert "button, card);" in _script_function(script, "saveNotificationSettings")
     assert "configRequests.save(payload, keys)" in _script_function(
         script, "updateWebConfig"

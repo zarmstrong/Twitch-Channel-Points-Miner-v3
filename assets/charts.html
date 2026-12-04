@@ -526,6 +526,104 @@
             </div>
         </div>
     </div>
+
+    <!-- A configured streamer's settings. It closes only through its Close
+         buttons or a successful save: a click outside it or Escape leaves it
+         open, so unsaved changes aren't lost by accident. -->
+    <div id="streamer-settings-modal" class="analytics-modal streamer-settings-modal" role="dialog" aria-modal="true"
+        aria-labelledby="streamer-settings-title" aria-describedby="streamer-settings-intro" aria-hidden="true">
+        <form id="streamer-settings-form" class="analytics-modal-card streamer-settings-card" novalidate>
+            <div class="streamer-settings-header">
+                <h2 id="streamer-settings-title" class="analytics-modal-title">Configure <span id="streamer-settings-username"></span></h2>
+                <button id="streamer-settings-close" class="delete is-medium" type="button" aria-label="Close without saving"></button>
+            </div>
+            <p id="streamer-settings-intro" class="config-help">Settings this streamer's entry in config.py doesn't set come from <code>streamer_settings</code> in <code>MINER_CONFIG</code>. Saving writes only what you change. Restart the miner to apply the changes.</p>
+
+            <fieldset class="streamer-settings-section">
+                <legend>Watching</legend>
+                <div class="streamer-settings-grid">
+                    <label class="checkbox"><input type="checkbox" name="favorite"> Favorite
+                        <span class="help">Watched first when <code>Priority.FAVORITE</code> is in the priority list.</span></label>
+                    <label class="checkbox"><input type="checkbox" name="watch_streak"> Watch streaks
+                        <span class="help">Watch the stream when it goes online to earn the watch streak.</span></label>
+                    <label class="checkbox"><input type="checkbox" name="streak_only"> Streak only
+                        <span class="help">Watch only for the watch streak, about 10 minutes per broadcast, then leave until it's claimed.</span></label>
+                    <label class="label">Streak window (minutes)
+                        <input class="input" type="number" name="streak_only_minutes" min="1" step="1" placeholder="Default (about 10)">
+                    </label>
+                    <label class="checkbox"><input type="checkbox" name="claim_drops"> Claim Drops
+                        <span class="help">Earn Drop progress on this channel and claim Drops.</span></label>
+                    <label class="checkbox"><input type="checkbox" name="claim_moments"> Claim moments</label>
+                    <label class="checkbox"><input type="checkbox" name="follow_raid"> Follow raids</label>
+                    <label class="checkbox"><input type="checkbox" name="community_goals"> Community goals
+                        <span class="help">Contribute the most points allowed to the channel's community goals.</span></label>
+                    <label class="label">Points limit
+                        <input class="input" type="number" name="points_limit" min="0" step="1" placeholder="No limit">
+                        <span class="help">Stop watching at this balance, except for a pending watch streak.</span>
+                    </label>
+                </div>
+            </fieldset>
+
+            <fieldset class="streamer-settings-section">
+                <legend>Chat</legend>
+                <div class="streamer-settings-grid">
+                    <label class="label">Join the chat
+                        <span class="select is-fullwidth"><select name="chat"></select></span>
+                    </label>
+                    <label class="checkbox"><input type="checkbox" name="gift_sub_thanks"> Thank gifted subs
+                        <span class="help">Thank the gifter in chat when someone gifts you a sub there. Check the channel's chat rules first.</span></label>
+                    <label class="label streamer-settings-wide">Thank-you message
+                        <input class="input" type="text" name="gift_sub_message" maxlength="500" autocomplete="off">
+                        <span class="help">Optional placeholders: <code>{gifter}</code>, <code>{channel}</code>, <code>{tier}</code>.</span>
+                    </label>
+                </div>
+            </fieldset>
+
+            <fieldset class="streamer-settings-section">
+                <legend>Predictions</legend>
+                <div class="streamer-settings-grid">
+                    <label class="checkbox streamer-settings-wide"><input type="checkbox" name="make_predictions"> Make predictions</label>
+                    <label class="label streamer-settings-wide">Strategy
+                        <span class="select is-fullwidth"><select name="bet_strategy"></select></span>
+                    </label>
+                    <label class="label">Percentage of balance
+                        <input class="input" type="number" name="bet_percentage" min="0" max="100" step="1" required>
+                    </label>
+                    <label class="label">Percentage gap (SMART)
+                        <input class="input" type="number" name="bet_percentage_gap" min="0" max="100" step="1" required>
+                    </label>
+                    <label class="label">Maximum points
+                        <input class="input" type="number" name="bet_max_points" min="0" step="1" required>
+                    </label>
+                    <label class="label">Minimum balance
+                        <input class="input" type="number" name="bet_minimum_points" min="0" step="1" required>
+                        <span class="help">Predict only above this balance.</span>
+                    </label>
+                    <label class="checkbox streamer-settings-wide"><input type="checkbox" name="bet_stealth_mode"> Stealth mode
+                        <span class="help">Keep a large prediction just below the current highest one.</span></label>
+                    <label class="label">Delay mode
+                        <span class="select is-fullwidth"><select name="bet_delay_mode"></select></span>
+                    </label>
+                    <label class="label"><span id="streamer-settings-delay-label">Delay (seconds)</span>
+                        <input class="input" type="number" name="bet_delay" min="0" step="any" required>
+                    </label>
+                    <label class="checkbox streamer-settings-wide"><input type="checkbox" name="filter_enabled"> Predict only when
+                        <span id="streamer-settings-filter-locked" class="help" hidden>The global <code>streamer_settings</code> in config.py sets a filter, so it can be changed here but not turned off.</span></label>
+                    <div class="streamer-settings-filter streamer-settings-wide">
+                        <span class="select"><select name="filter_by" aria-label="Value the filter compares"></select></span>
+                        <span class="select"><select name="filter_where" aria-label="Comparison"></select></span>
+                        <input class="input" type="number" name="filter_value" step="any" aria-label="Filter value">
+                    </div>
+                </div>
+            </fieldset>
+
+            <p id="streamer-settings-error" class="streamer-settings-error" role="alert" hidden></p>
+            <div class="analytics-modal-actions">
+                <button id="streamer-settings-cancel" class="button" type="button">Close</button>
+                <button id="streamer-settings-save" class="button is-link" type="submit">Save</button>
+            </div>
+        </form>
+    </div>
 </body>
 
 <script type="text/javascript">
@@ -557,6 +655,7 @@
 <script type="text/javascript" src="{{url_for('static', filename='history_settings.js', v=assetVersion)}}"></script>
 <script type="text/javascript" src="{{url_for('static', filename='source_settings.js', v=assetVersion)}}"></script>
 <script type="text/javascript" src="{{url_for('static', filename='config_edits.js', v=assetVersion)}}"></script>
+<script type="text/javascript" src="{{url_for('static', filename='streamer_settings.js', v=assetVersion)}}"></script>
 <script type="text/javascript" src="{{url_for('static', filename='script.js', v=assetVersion)}}"></script>
 <script type="text/javascript" src="{{url_for('static', filename='history.js', v=assetVersion)}}"></script>
 <script>

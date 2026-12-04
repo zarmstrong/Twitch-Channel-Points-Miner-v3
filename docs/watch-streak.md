@@ -92,7 +92,9 @@ Set an integer to override the per-broadcast window in minutes:
 StreamerSettings(streak_only=5)
 ```
 
-The dashboard shows this as `Streak only (5 min)` and keeps the custom window
-when you save other settings there. Unticking the box turns the option off.
+In the Config tab's **Configure** dialog for a streamer, the window shows in
+**Streak window (minutes)** under a ticked **Streak only** box. Saving other
+settings there keeps it. Emptying the box sets `streak_only=True` (the default
+window), and unticking **Streak only** turns the option off.
 
 `streak_only` defaults to `False`.

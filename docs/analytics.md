@@ -16,6 +16,22 @@ restart-required take effect on the next start, or immediately through the
 **Restart now** button at the bottom of the Config tab (the in-process
 restart the dashboard already uses for reauthentication).
 
+Each streamer in the **Configured streamers** list has a **Configure** button.
+It opens a dialog with every `StreamerSettings` option, the prediction
+(`BetSettings`) options and the bet filter included; see
+[Streamer settings](settings.md#streamersettings) and
+[Predictions](predictions.md). The dialog shows the settings the miner runs
+the streamer with: what its entry in `config.py` sets, and the rest inherited
+from `streamer_settings` in `MINER_CONFIG`. **Save** writes only the settings
+you changed into that entry, so the others stay inherited. The dialog stays
+open until you save or click **Close**: a click outside it or Escape doesn't
+close it, and **Close** discards unsaved changes. A save that is refused
+keeps the dialog open with the reason. Restart the miner to apply saved
+streamer settings. A streamer can't turn off a bet filter that
+`streamer_settings` sets for every streamer, because a streamer's
+`filter_condition=None` inherits it; change or remove that global filter in
+`config.py` instead.
+
 Dashboard changes are written directly to their canonical `STREAMERS`,
 `MINER_CONFIG`, `MINE_CONFIG`, and `ANALYTICS_CONFIG` values in `config.py`; unrelated source and
 comments are preserved. An existing `web-config.json` is imported automatically

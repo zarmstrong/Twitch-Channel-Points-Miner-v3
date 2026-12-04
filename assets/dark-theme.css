@@ -116,3 +116,36 @@ body .drop-row {
     color: rgba(255, 255, 255, 0.78);
     background: rgba(52, 62, 89, 0.72);
 }
+
+/* style.css loads after this file, so these rules are one class more
+   specific than the ones they override there. */
+.streamer-settings-modal .streamer-settings-card {
+    background: #2b2d3e;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+}
+
+.streamer-settings-modal .analytics-modal-title,
+.streamer-settings-modal .label,
+.streamer-settings-modal .checkbox,
+.streamer-settings-modal .streamer-settings-section legend {
+    color: #fff;
+}
+
+.streamer-settings-modal .config-help,
+.streamer-settings-modal .streamer-settings-grid .help {
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.streamer-settings-modal .streamer-settings-section {
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+.streamer-settings-modal .input::placeholder {
+    color: rgba(255, 255, 255, 0.58);
+    opacity: 1;
+}
+
+.streamer-settings-modal .streamer-settings-error {
+    color: #ffb3c1;
+    background: rgba(204, 15, 53, 0.22);
+}
