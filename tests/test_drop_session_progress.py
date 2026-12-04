@@ -1584,6 +1584,43 @@ def test_light_pass_completion_of_a_local_drop_below_the_inventorys_requirement_
     assert loop.twitch.finished_drops_to_save() is None
 
 
+def test_light_pass_completion_of_a_local_drop_the_inventory_lists_is_recorded(
+    monkeypatch,
+):
+    loop = SyncLoop(monkeypatch)
+    campaign = Campaign(progress_campaign(99))
+    campaign.drops[0].update(progress_campaign(99)["timeBasedDrops"][0]["self"])
+    loop.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(99)]}
+    )
+    loop.report = session(100)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    entries, _version = loop.twitch.finished_drops_to_save()
+    assert set(entries) == {"drop-1"}
+
+
+def test_light_pass_completion_of_a_local_drop_the_inventory_left_out_is_not_recorded(
+    monkeypatch,
+):
+    # The last Inventory left the drop out of its in-progress rows (its
+    # preconditions unmet there), so its requirement is unknown.
+    loop = SyncLoop(monkeypatch)
+    details = progress_campaign(50)
+    details["timeBasedDrops"][0]["requiredMinutesWatched"] = 60
+    campaign = Campaign(details)
+    campaign.drops[0].update(details["timeBasedDrops"][0]["self"])
+    loop.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(50, eligible=False)]}
+    )
+    loop.report = session(60, required=60)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    assert loop.twitch.finished_drops_to_save() is None
+
+
 def test_light_pass_completion_of_an_unknown_drop_is_not_recorded(monkeypatch):
     loop = SyncLoop(monkeypatch)
     loop.report = session(100)

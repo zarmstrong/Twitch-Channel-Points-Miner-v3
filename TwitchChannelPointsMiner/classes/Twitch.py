@@ -15098,10 +15098,14 @@ class Twitch(object):
                     # By the session's and the last Inventory's requirements
                     # too, should either be higher (campaign details don't
                     # update it): a saved drop stays finished after a restart.
+                    # Only while that Inventory lists it in progress: one that
+                    # left it out for unmet preconditions or a missing
+                    # subscription is recorded once an Inventory read says so.
+                    cached_required = self.__cached_inventory_requirement(drop_id)
                     if (
                         current >= (required or 0)
-                        and current
-                        >= (self.__cached_inventory_requirement(drop_id) or 0)
+                        and cached_required is not None
+                        and current >= cached_required
                         and drop.has_preconditions_met is not False
                         and drop.needs_subscription() is False
                     ):
@@ -15134,7 +15138,8 @@ class Twitch(object):
 
     def __cached_inventory_requirement(self, drop_id):
         """The highest minutes the last Inventory read required for this
-        drop, or None when that read didn't list it."""
+        drop, or None when it didn't list it in progress: watchable, its
+        preconditions met and no subscription missing."""
         required = [
             row[5]
             for rows in (getattr(self, "drop_inventory_progress", None) or {}).values()

@@ -2906,10 +2906,16 @@ class TwitchChannelPointsMiner:
         A previous session's finished drops can keep every category out of
         discovery, so no channel starts that worker. One of them may still
         be fully watched and unclaimed, its campaign missing from an
-        inventory read, and only that worker's claim pass claims it."""
+        inventory read, and only that worker's claim pass claims it. Only
+        while category channels claim drops: that pass claims for the whole
+        account."""
         return bool(
             drops_enabled
             and (categories or wildcard_categories)
+            and getattr(
+                getattr(Settings, "streamer_settings", None), "claim_drops", None
+            )
+            is True
             and getattr(self.twitch, "restored_finished_drop_ids", None)
         )
 

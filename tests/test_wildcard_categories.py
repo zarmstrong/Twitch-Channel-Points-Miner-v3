@@ -2356,9 +2356,10 @@ def test_startup_failed_campaign_lookup_keeps_wildcard_discovery_off():
     assert streamers == []
 
 
+@pytest.mark.parametrize("claim_drops", [True, False])
 @pytest.mark.parametrize("restored", [frozenset(), frozenset({"finished-drop"})])
 def test_restored_finished_drops_start_the_claim_worker_with_no_channel_added(
-    monkeypatch, restored
+    monkeypatch, restored, claim_drops
 ):
     # A previous session's finished drops kept the category out of discovery,
     # so no channel starts the worker whose claim pass claims an unclaimed
@@ -2366,6 +2367,8 @@ def test_restored_finished_drops_start_the_claim_worker_with_no_channel_added(
     twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
     twitch.restored_finished_drop_ids = restored
     miner = _bare_miner(twitch)
+    # Its claim pass claims for the whole account: not with claiming off.
+    Settings.streamer_settings.claim_drops = claim_drops
     miner.sync_campaigns_thread = None
     started = []
 
@@ -2393,4 +2396,4 @@ def test_restored_finished_drops_start_the_claim_worker_with_no_channel_added(
     )
 
     assert miner.streamers == []
-    assert (started == [twitch.sync_campaigns]) is bool(restored)
+    assert (started == [twitch.sync_campaigns]) is (bool(restored) and claim_drops)
