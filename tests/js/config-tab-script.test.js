@@ -583,6 +583,7 @@ function configTab() {
     scriptStatement('var sourceSettingsSortable = null;', '\n'),
     scriptStatement('var SOURCE_LABELS = {', '\n};\n'),
     scriptStatement('var CONFIG_REQUEST_TIMEOUT_MS', '\n'),
+    scriptStatement('var CONFIG_RELOAD_DELAY_MS', '\n'),
     scriptStatement('var configRequests = createConfigRequests({', '\n});\n'),
     ...TAB_FUNCTIONS.map(scriptFunction),
   ].join('\n'), context);
@@ -666,6 +667,22 @@ async function loadedTab() {
   return tab;
 }
 
+// After a request with no answer, the tab waits before reloading: the miner
+// may still write it. Fires that wait, checking the reload is sent only then.
+async function fireReloadDelay(tab) {
+  const sentBefore = tab.sent.length;
+  // The last request is still the one that got no answer.
+  assert.notEqual(tab.sent[sentBefore - 1].payload, null);
+  const delay = tab.timers[tab.timers.length - 1];
+  assert.equal(delay.ms, 2000);
+  await tab.settle();
+  assert.equal(tab.sent.length, sentBefore);
+  delay.callback();
+  await tab.settle();
+  assert.equal(tab.sent.length, sentBefore + 1);
+  assert.equal(tab.sent[sentBefore].payload, null);
+}
+
 const STREAMER_POINTS = '.config-streamer[data-username="alice"] [data-setting="points_limit"]';
 const TOKEN = '.notification-config[data-provider="telegram"] [data-field="token"]';
 
@@ -745,8 +762,9 @@ test('a failed save keeps every edit and reloads the tab', async () => {
   tab.submit('logging-settings-form', 'saveLoggingSettings');
   await tab.fail({ status: 400, responseJSON: { error: 'refused' } });
   assert.deepEqual(tab.messages, [{ message: 'refused', isError: true }]);
-  // The resync.
+  // The resync, right away: the miner answered.
   assert.equal(tab.sent[2].payload, null);
+  assert.ok(tab.timers.every((timer) => timer.ms !== 2000));
   await tab.answer(configReply({
     logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
   }));
@@ -789,7 +807,8 @@ test('a save with no answer reloads instead of reporting a failure', async () =>
 
   assert.equal(tab.sent[1].aborted, true);
   assert.match(tab.messages[0].message, /may or may not have been saved/);
-  // config.py did get carol: the reload shows her.
+  // config.py did get carol: the reload, after a short wait, shows her.
+  await fireReloadDelay(tab);
   assert.equal(tab.sent[2].payload, null);
   await tab.answer(configReply({
     streamers: [
@@ -810,6 +829,7 @@ test('a section save with no answer reloads and keeps its edits', async () => {
   assert.equal(tab.sent[1].aborted, true);
   assert.deepEqual(tab.messages.map((item) => item.isError), [true]);
   assert.match(tab.messages[0].message, /may or may not have been saved/);
+  await fireReloadDelay(tab);
   assert.equal(tab.sent[2].payload, null);
   await tab.answer(configReply({
     logging: { console_level: 'ERROR', file_level: 'WARNING', daily_report: false, daily_report_time: '09:00' },
@@ -1054,7 +1074,8 @@ test('a reorder waiting behind an add whose answer was lost includes the added s
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
   assert.match(tab.messages[0].message, /may or may not have been saved/);
-  // config.py is read again before the reorder is sent.
+  // config.py is read again, after a short wait, before the reorder is sent.
+  await fireReloadDelay(tab);
   assert.equal(tab.sent[2].payload, null);
   const withDave = ['alice', 'bob', 'carol', 'dave'].map((username) => ({ username, settings: {} }));
   await tab.answer(configReply({ streamers: withDave }));
@@ -1177,4 +1198,58 @@ test('a restart waits for the saves made before it', async () => {
   await tab.answer(configReply({ updates: { enabled: true, interval_hours: 48, startup_only: false } }));
   assert.equal(tab.sent.length, 4);
   assert.equal(tab.sent[3].url, '/config/restart');
+});
+
+test('a section that cannot be drawn leaves the others drawn from the reply', async () => {
+  const tab = await loadedTab();
+  tab.change(STREAMER_POINTS, '250');
+  tab.change(TOKEN, 'typed-secret');
+  tab.change('#console-log-level', 'ERROR');
+  // An edit of a field no longer on the tab, which keep() drops.
+  tab.context.configEdits.mark('gone-field');
+  const typedPoints = tab.field(STREAMER_POINTS);
+  const drawStreamers = tab.context.renderConfiguredStreamers;
+  const broken = new Error('streamer rows broke');
+  let throws = 1;
+  tab.context.renderConfiguredStreamers = function (...items) {
+    if (throws > 0) {
+      throws -= 1;
+      throw broken;
+    }
+    return drawStreamers.apply(this, items);
+  };
+
+  tab.submit('category-settings-form', 'saveCategorySettings');
+  await tab.answer(configReply({
+    streamers: [{ username: 'bob', settings: {} }],
+    categories: ['Art'],
+    category: { limit: 42, sort: 'VIEWERS_DESC', refresh_interval_hours: 6, drops_enabled: false },
+    logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+    notifications: {
+      telegram: { enabled: false, fields: { chat_id: 456, events: [] }, secrets: { token: true }, test_available: false },
+    },
+  }));
+
+  // The streamer rows keep what they showed, with the user's edit.
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['alice']);
+  assert.equal(tab.field(STREAMER_POINTS), typedPoints);
+  assert.equal(typedPoints.value, '250');
+  // The other sections are drawn from the reply.
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art']);
+  assert.equal(tab.field('#category-limit').value, '42');
+  assert.equal(tab.field('#file-log-level').value, 'INFO');
+  assert.equal(tab.field('#console-log-level').value, 'ERROR');
+  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
+  assert.equal(tab.field(TOKEN).value, 'typed-secret');
+  assert.equal(tab.field(TOKEN).getAttribute('placeholder'), 'Configured — leave blank to keep');
+  // keep() ran: edits of fields on the tab stay, the gone one is dropped.
+  assert.equal(tab.context.configEdits.isEdited(typedPoints.getAttribute('data-edit-key')), true);
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+  assert.equal(tab.context.configEdits.isEdited('gone-field'), false);
+  // The save is reported, and so is the error.
+  assert.equal(tab.messages[0].isError, false);
+  assert.match(tab.messages[1].message, /could not be fully redrawn/);
+  assert.equal(tab.messages[1].isError, true);
+  assert.equal(tab.errors.length, 1);
+  assert.equal(tab.errors[0][1], broken);
 });

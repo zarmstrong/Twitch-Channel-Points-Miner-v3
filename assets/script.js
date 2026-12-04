@@ -141,9 +141,16 @@ var pendingOrders = createPendingOrders();
 // Sends /config requests one at a time (createConfigRequests() in
 // config_edits.js), so an older reply never draws over a newer one.
 var CONFIG_REQUEST_TIMEOUT_MS = 60 * 1000;
+// How long to wait before reloading the tab after an action that got no
+// answer: the miner may still be about to write it. This narrows the race
+// with that write, it doesn't close it.
+var CONFIG_RELOAD_DELAY_MS = 2000;
 var configRequests = createConfigRequests({
     edits: configEdits,
     timeoutMs: CONFIG_REQUEST_TIMEOUT_MS,
+    reloadDelayMs: function (error) {
+        return configOutcomeUnknown(error) ? CONFIG_RELOAD_DELAY_MS : 0;
+    },
     send: function (payload) {
         if (payload === null) {
             return $.ajax({ url: '/config', dataType: 'json' });
@@ -1475,45 +1482,84 @@ function reopenConfigRows(container, name, open) {
 
 // Redraws the Config tab from config, the settings as config.py holds them.
 // Fields the user changed since they were last drawn keep what they entered.
+// Each section is drawn on its own: one that throws keeps what it showed,
+// the others are still drawn from config, and the first error is thrown
+// once they all are.
 function renderWebConfig(config) {
     webConfigState = config;
-    keepConfigFocus($('#configured-streamers'), function () {
-        renderConfiguredStreamers(config.streamers || []);
-    });
-    renderConfiguredCategories(config.categories || []);
-    showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
-    showConfigValue('#category-sort', function (field) { field.val(config.category.sort); });
-    showConfigValue('#category-refresh', function (field) { field.val(config.category.refresh_interval_hours); });
-    showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
-    keepConfigFocus($('#source-settings-list'), function () {
-        renderSourceSettings(config, config.source_order || []);
-    });
-    if (config.sources_editable === false) {
-        // Read-only: it shows what config.py holds.
-        configEdits.forget('category-drops-override-streamers');
+    var failed = false;
+    var firstError;
+    function draw(section) {
+        try {
+            section();
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
     }
-    showConfigValue('#category-drops-override-streamers', function (field) {
-        field.prop('checked', config.category_drops_override_streamers === true);
+    draw(function () {
+        keepConfigFocus($('#configured-streamers'), function () {
+            renderConfiguredStreamers(config.streamers || []);
+        });
     });
-    showConfigValue('#console-log-level', function (field) { field.val(config.logging.console_level); });
-    showConfigValue('#file-log-level', function (field) { field.val(config.logging.file_level); });
-    showConfigValue('#daily-report-enabled', function (field) { field.prop('checked', config.logging.daily_report); });
-    showConfigValue('#daily-report-time', function (field) { field.val(config.logging.daily_report_time); });
-    showConfigValue('#update-check-enabled', function (field) { field.prop('checked', config.updates.enabled); });
-    showConfigValue('#update-check-interval', function (field) { field.val(config.updates.interval_hours); });
-    showConfigValue('#update-check-startup-only', function (field) { field.prop('checked', config.updates.startup_only); });
-    showConfigValue('#android-login-enabled', function (field) {
-        field.prop('checked', Boolean(config.login && config.login.android));
+    draw(function () {
+        renderConfiguredCategories(config.categories || []);
     });
-    renderHistorySettings(config.history);
-    toggleUpdateInterval();
-    keepConfigFocus($('#notification-settings'), function () {
-        renderNotificationSettings(config);
+    draw(function () {
+        showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
+        showConfigValue('#category-sort', function (field) { field.val(config.category.sort); });
+        showConfigValue('#category-refresh', function (field) { field.val(config.category.refresh_interval_hours); });
+        showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
+    });
+    draw(function () {
+        keepConfigFocus($('#source-settings-list'), function () {
+            renderSourceSettings(config, config.source_order || []);
+        });
+    });
+    draw(function () {
+        if (config.sources_editable === false) {
+            // Read-only: it shows what config.py holds.
+            configEdits.forget('category-drops-override-streamers');
+        }
+        showConfigValue('#category-drops-override-streamers', function (field) {
+            field.prop('checked', config.category_drops_override_streamers === true);
+        });
+    });
+    draw(function () {
+        showConfigValue('#console-log-level', function (field) { field.val(config.logging.console_level); });
+        showConfigValue('#file-log-level', function (field) { field.val(config.logging.file_level); });
+        showConfigValue('#daily-report-enabled', function (field) { field.prop('checked', config.logging.daily_report); });
+        showConfigValue('#daily-report-time', function (field) { field.val(config.logging.daily_report_time); });
+    });
+    draw(function () {
+        showConfigValue('#update-check-enabled', function (field) { field.prop('checked', config.updates.enabled); });
+        showConfigValue('#update-check-interval', function (field) { field.val(config.updates.interval_hours); });
+        showConfigValue('#update-check-startup-only', function (field) { field.prop('checked', config.updates.startup_only); });
+    });
+    draw(function () {
+        showConfigValue('#android-login-enabled', function (field) {
+            field.prop('checked', Boolean(config.login && config.login.android));
+        });
+    });
+    draw(function () {
+        renderHistorySettings(config.history);
+    });
+    draw(toggleUpdateInterval);
+    draw(function () {
+        keepConfigFocus($('#notification-settings'), function () {
+            renderNotificationSettings(config);
+        });
     });
     // Edits of fields no longer on the tab (a removed streamer's) are dropped.
-    configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
-        return configEditKey(this);
-    }).get());
+    // A section that failed shows its old fields, so their edits stay.
+    draw(function () {
+        configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
+            return configEditKey(this);
+        }).get());
+    });
+    if (failed) throw firstError;
 }
 
 // The names of config.py's streamers or categories, as the latest reply
@@ -1805,7 +1851,8 @@ function showConfigMessage(message, isError) {
 }
 
 // A /config request worked, but its reply couldn't be drawn (a bug in a row's
-// drawing, say): the rows that failed keep what they showed before.
+// drawing, say): the section that failed keeps what it showed before, and the
+// other sections are still drawn from the reply.
 function reportConfigRenderError(result) {
     if (!result.renderError) return;
     console.error('The Config tab could not be redrawn:', result.renderError);
