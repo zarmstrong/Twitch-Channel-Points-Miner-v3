@@ -1374,6 +1374,44 @@ test('a dialog save checks the global defaults as the tab has them at save time'
   assert.match(tab.field('#streamer-settings-error').textContent, /set a points limit of 1000/);
 });
 
+test('a global filter set since the dialog opened refuses the save and leaves the filter fields alone', async () => {
+  const filter = { by: 'TOTAL_USERS', where: 'LTE', value: 800 };
+  const defaults = (condition) => ({ streamer_defaults: { points_limit: null, bet: { filter_condition: condition } } });
+  const tab = await dialogTab(aliceWith({}, defaults(null)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  const filterFields = ['filter_enabled', 'filter_by', 'filter_where', 'filter_value'];
+  const shown = () => filterFields.map((name) => {
+    const node = dialogField(tab, name);
+    return { name, value: node.value, checked: node.props.checked, indeterminate: node.props.indeterminate, disabled: node.props.disabled };
+  });
+  const before = shown();
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, false);
+  // The global streamer_settings now set a filter, which is on for alice too.
+  await reloadBehindDialog(tab, aliceWith({}, defaults(filter)));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /Close the dialog and open it again/);
+  assert.deepEqual(shown(), before);
+  // Trying again in the same dialog is refused the same way.
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.deepEqual(shown(), before);
+
+  // Opened again, the dialog shows the global filter, and a save leaves it out.
+  tab.click('#streamer-settings-close');
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  assert.equal(dialogField(tab, 'filter_enabled').props.disabled, true);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { favorite: true });
+});
+
 test('a dialog save reads its changes against the unknown settings it opened with', async () => {
   const tab = await dialogTab(aliceWith({ unknown: ['favorite'] }));
   tab.click(`${ALICE_ROW} .configure-streamer`);

@@ -1937,6 +1937,11 @@ function openStreamerSettings(row, opener) {
     });
     $('#streamer-settings-username').text(username);
     writeStreamerSettingsForm(values);
+    // A global filter is on for every streamer. Set here, not when the
+    // controls are redrawn, so a redraw never changes what a field holds.
+    if (streamerSettingsDialog.filterLocked) {
+        $('#streamer-settings-form').find('[name="filter_enabled"]').prop('checked', true).prop('indeterminate', false);
+    }
     showStreamerSettingsError(null);
     showStreamerSettingsBusy(false);
     showStreamerSettingsControls();
@@ -2037,7 +2042,6 @@ function showStreamerSettingsControls() {
     };
     streamerSettingsFields().each(function () { off($(this).attr('name'), false); });
     var locked = dialog.filterLocked;
-    if (locked) field('filter_enabled').prop('checked', true).prop('indeterminate', false);
     off('filter_enabled', locked);
     $('#streamer-settings-filter-locked').prop('hidden', !locked);
     $('#streamer-settings-filter-unknown').prop('hidden', !dialog.filterMaybeLocked);
@@ -2119,7 +2123,17 @@ function saveStreamerSettingsDialog(event) {
         return;
     }
     var raw = readStreamerSettingsForm();
-    Object.assign(dialog, streamerSettingsAccess($(row)));
+    var access = streamerSettingsAccess($(row));
+    // The fields were drawn for what the dashboard could change then. If
+    // that has changed, the user's entries can't be read against it: leave
+    // the form as it is and have the dialog drawn again.
+    if (['filterLocked', 'filterMaybeLocked', 'allLocked'].some(function (name) { return access[name] !== dialog[name]; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and what the dashboard can change for this streamer is now different. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    Object.assign(dialog, access);
+    // Only enables and disables fields: it never changes their values.
     showStreamerSettingsControls();
     // Changes are read against what the dialog opened with, and checked
     // against what config.py has now.
