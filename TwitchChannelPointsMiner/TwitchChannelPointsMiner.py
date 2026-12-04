@@ -1476,9 +1476,10 @@ class TwitchChannelPointsMiner:
 
             # If we have at least one streamer with settings = claim_drops True
             # Spawn a thread for sync inventory and dashboard
-            if (
-                at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
-                is True
+            if at_least_one_value_in_settings_is(
+                self.streamers, "claim_drops", True
+            ) is True or self.__restored_drops_need_claim_worker(
+                category_drops_enabled, categories, self.wildcard_categories
             ):
                 self.sync_campaigns_thread = threading.Thread(
                     target=self.twitch.sync_campaigns,
@@ -2897,6 +2898,21 @@ class TwitchChannelPointsMiner:
                 )
         return added
 
+    def __restored_drops_need_claim_worker(
+        self, drops_enabled, categories, wildcard_categories
+    ):
+        """Whether to start the inventory claim worker with no channel added.
+
+        A previous session's finished drops can keep every category out of
+        discovery, so no channel starts that worker. One of them may still
+        be fully watched and unclaimed, its campaign missing from an
+        inventory read, and only that worker's claim pass claims it."""
+        return bool(
+            drops_enabled
+            and (categories or wildcard_categories)
+            and getattr(self.twitch, "restored_finished_drop_ids", None)
+        )
+
     def __refresh_category_streamers(
         self,
         categories,
@@ -3130,7 +3146,12 @@ class TwitchChannelPointsMiner:
                 wildcard_discovered_usernames, wildcard=True
             )
 
-        if added > 0 and self.sync_campaigns_thread is None:
+        if (
+            added > 0
+            or self.__restored_drops_need_claim_worker(
+                drops_enabled, categories, wildcard_categories
+            )
+        ) and self.sync_campaigns_thread is None:
             self.sync_campaigns_thread = threading.Thread(
                 target=self.twitch.sync_campaigns,
                 args=(self.streamers,),
