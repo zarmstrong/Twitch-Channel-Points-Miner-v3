@@ -107,6 +107,22 @@ def test_malformed_claimed_drop_entries_are_skipped(tmp_path):
     assert load_finished_drops(path) == {"ok": future}
 
 
+def test_oversized_integer_expiry_is_skipped_not_raised(tmp_path):
+    path = tmp_path / "finished_drops.json"
+    future = time.time() + 3600
+    path.write_text(
+        '{"version": %d, "drops": {"ok": %r, "huge": 1%s}}'
+        % (FINISHED_DROPS_STATE_VERSION, future, "0" * 400),
+        encoding="utf-8",
+    )
+
+    loaded = read_finished_drops(path, warn=False)
+
+    assert loaded.drops == {"ok": future}
+    assert loaded.stale is True
+    assert loaded.writable is True
+
+
 def test_failed_claimed_drops_save_returns_false_and_leaves_no_temp_file(tmp_path):
     path = tmp_path / "finished_drops.json"
     with patch(

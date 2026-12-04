@@ -29,9 +29,13 @@ FINISHED_DROPS_STATE_VERSION = 1
 def _expiry(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        # A JSON integer too large for a float (10**400) overflows both.
+        if not math.isfinite(value):
+            return None
+        return float(value)
+    except OverflowError:
         return None
-    return float(value)
 
 
 class FinishedDropsLoad(NamedTuple):
