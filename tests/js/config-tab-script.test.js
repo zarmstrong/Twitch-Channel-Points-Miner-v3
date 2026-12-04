@@ -508,6 +508,7 @@ function streamerSettingsDialogPage() {
       ...fields,
       element('span', { id: 'streamer-settings-delay-label' }),
       element('span', { id: 'streamer-settings-filter-locked' }),
+      element('span', { id: 'streamer-settings-filter-unknown' }),
       element('p', { id: 'streamer-settings-error' }),
       element('button', { id: 'streamer-settings-cancel', type: 'button' }),
       element('button', { id: 'streamer-settings-save', type: 'submit' }),
@@ -1359,6 +1360,33 @@ test('the page behind the open dialog is inert, and the dialog keeps the focus w
   tab.click('#streamer-settings-close');
   assert.equal(panel.inert, false);
   assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
+});
+
+test('a global filter the dashboard can\'t read leaves the filter unknown, and it can\'t be turned off', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['bet.filter_condition'] }, {
+    streamer_defaults: { points_limit: null, bet: { filter_condition: null } },
+    streamer_defaults_unknown: ['bet.filter_condition'],
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, false);
+  assert.equal(dialogField(tab, 'filter_enabled').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-filter-unknown').props.hidden, false);
+  assert.equal(tab.field('#streamer-settings-filter-locked').props.hidden, true);
+
+  setDialogField(tab, 'filter_enabled', true);
+  setDialogField(tab, 'filter_enabled', false);
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /can't be turned off/);
+
+  setDialogField(tab, 'filter_enabled', true);
+  setDialogField(tab, 'filter_by', 'ODDS');
+  setDialogField(tab, 'filter_where', 'LT');
+  setDialogField(tab, 'filter_value', '3');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { by: 'ODDS', where: 'LT', value: 3 } } });
 });
 
 test('a value a box can\'t show is left alone unless the user edits it', async () => {

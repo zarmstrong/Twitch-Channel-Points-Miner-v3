@@ -33,7 +33,8 @@ limit that `streamer_settings` sets for every streamer, because a streamer's
 that global setting in `config.py` instead.
 
 A setting `config.py` gives through a variable or another expression the
-dashboard can't read shows as unknown: an indeterminate checkbox, an empty
+dashboard can't read, or as a value of another type (say
+`points_limit="1000"`), shows as unknown: an indeterminate checkbox, an empty
 box, or an **Unknown** choice. It is saved only once you fill it in. A
 setting written that way in the streamer's own entry is shown disabled,
 because the dashboard can't change it without losing what `config.py` says;

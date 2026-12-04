@@ -610,7 +610,8 @@
                         <input class="input" type="number" name="bet_delay" min="0" step="any" required>
                     </label>
                     <label class="checkbox streamer-settings-wide"><input type="checkbox" name="filter_enabled"> Predict only when
-                        <span id="streamer-settings-filter-locked" class="help" hidden>The global <code>streamer_settings</code> in config.py sets a filter, so it can be changed here but not turned off.</span></label>
+                        <span id="streamer-settings-filter-locked" class="help" hidden>The global <code>streamer_settings</code> in config.py sets a filter, so it can be changed here but not turned off.</span>
+                        <span id="streamer-settings-filter-unknown" class="help" hidden>The global <code>streamer_settings</code> in config.py may set a filter the dashboard can't read, so it can't be turned off here.</span></label>
                     <div class="streamer-settings-filter streamer-settings-wide">
                         <span class="select"><select name="filter_by" aria-label="Value the filter compares"></select></span>
                         <span class="select"><select name="filter_where" aria-label="Comparison"></select></span>

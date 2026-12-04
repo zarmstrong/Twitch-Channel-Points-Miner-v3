@@ -351,6 +351,11 @@ function combinationError(settings, context) {
     }
     var bet = settings.bet || {};
     var has = function (name) { return Object.prototype.hasOwnProperty.call(bet, name); };
+    if (has('filter_condition') && bet.filter_condition === null
+        && streamerFilterLocked(context.defaults, context.defaultsUnknown)) {
+        // A streamer's filter of None takes the global one.
+        return ['filter_enabled', 'The global streamer_settings in config.py set a filter, or may, so it can\'t be turned off for one streamer. Change that filter in config.py instead.'];
+    }
     if (has('delay') && !has('delay_mode') && listed(context.unknown, 'bet.delay_mode')) {
         return ['bet_delay_mode', 'The delay mode in config.py can\'t be read here, so choose one to go with the delay.'];
     }

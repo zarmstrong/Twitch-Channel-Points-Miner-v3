@@ -1889,9 +1889,10 @@ function openStreamerSettings(row, opener) {
     var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
     var access = row.data('streamer-access') || {};
     var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown);
-    var filterLocked = streamerFilterLocked(defaults, defaultsUnknown);
-    // A filter that can't be turned off is on, whatever its values are.
-    if (filterLocked && values.filter_enabled === null) values.filter_enabled = true;
+    // A global filter is on for every streamer; one config.py sets in a
+    // way the dashboard can't read may be.
+    var filterLocked = streamerFilterLocked(defaults);
+    var filterMaybeLocked = !filterLocked && streamerFilterLocked(defaults, defaultsUnknown);
     var lockedFields = streamerSettingsFieldsOf(access.locked);
     streamerSettingsDialog = {
         username: username,
@@ -1903,6 +1904,7 @@ function openStreamerSettings(row, opener) {
             return lockedFields.indexOf($(node).attr('name')) !== -1;
         }),
         filterLocked: filterLocked,
+        filterMaybeLocked: filterMaybeLocked,
         pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown),
         opener: opener,
         saving: false,
@@ -2015,6 +2017,7 @@ function showStreamerSettingsControls() {
     if (locked) field('filter_enabled').prop('checked', true).prop('indeterminate', false);
     off('filter_enabled', locked);
     $('#streamer-settings-filter-locked').prop('hidden', !locked);
+    $('#streamer-settings-filter-unknown').prop('hidden', !dialog.filterMaybeLocked);
     var filtering = field('filter_enabled').prop('checked') === true;
     ['filter_by', 'filter_where', 'filter_value'].forEach(function (name) {
         off(name, !filtering);

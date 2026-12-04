@@ -208,6 +208,23 @@ test('a filter in the global settings locks the filter on', () => {
   assert.equal(streamerFilterLocked({ bet: { filter_condition: null } }, ['bet.delay']), false);
 });
 
+test('a filter can\'t be turned off while the global settings set one or may', () => {
+  const filtered = settings({}, { filter_condition: { by: 'ODDS', where: 'GT', value: 1 } });
+  const off = (values) => {
+    values.filter_enabled = false;
+  };
+  assert.equal(changesAfter(filtered, off, {
+    defaults: { bet: { filter_condition: { by: 'ODDS', where: 'GT', value: 1 } } },
+  }).error.field, 'filter_enabled');
+  assert.equal(changesAfter(filtered, off, {
+    defaults: { bet: { filter_condition: null } },
+    defaultsUnknown: ['bet.filter_condition'],
+  }).error.field, 'filter_enabled');
+  assert.deepEqual(changesAfter(filtered, off, {
+    defaults: { bet: { filter_condition: null } },
+  }), { settings: { bet: { filter_condition: null } } });
+});
+
 test('a setting the dashboard can\'t read opens unknown', () => {
   assert.deepEqual(
     streamerSettingsFieldsOf(['favorite', 'bet.delay', 'bet.filter_condition', 'streak_only']).sort(),

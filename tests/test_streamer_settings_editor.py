@@ -2,6 +2,7 @@
 setting, the bet settings included (config_editor.update_streamer)."""
 
 import ast
+import json
 
 import pytest
 
@@ -916,3 +917,131 @@ def test_a_gift_sub_message_the_miner_fills_is_saved(tmp_path, message):
     assert format_gift_sub_message(message, "Gifter", "chan", "Tier 1") != (
         format_gift_sub_message("{", "Gifter", "chan", "Tier 1")
     )
+
+
+def test_a_filter_argument_change_keeps_the_comments_inside_it(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                filter_condition=FilterCondition(
+                    by=OutcomeKeys.ODDS_PERCENTAGE,
+                    where=Condition.GT,
+                    value=-(
+                        # explanation
+                        1
+                    ),
+                ),
+            ),
+        ),
+    ),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+    condition = {"by": "ODDS_PERCENTAGE", "where": "GT", "value": -2}
+
+    update(config, "one", {"bet": {"filter_condition": condition}})
+
+    assert """                filter_condition=FilterCondition(
+                    by=OutcomeKeys.ODDS_PERCENTAGE,
+                    where=Condition.GT,
+                    # explanation
+                    value=-2,
+                ),""" in streamers_source(config)
+    assert loaded_settings(config, "one").bet.filter_condition.value == -2
+
+
+def test_a_positional_filter_argument_change_that_would_lose_comments_is_refused(
+    tmp_path,
+):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                filter_condition=FilterCondition(
+                    OutcomeKeys.ODDS,
+                    Condition.GT,
+                    -(
+                        # explanation
+                        1
+                    ),
+                ),
+            ),
+        ),
+    ),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError, match="comments inside it"):
+        update(
+            config,
+            "one",
+            {"bet": {"filter_condition": {"by": "ODDS", "where": "GT", "value": 2}}},
+        )
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_numbers_json_cant_hold_are_unknown_and_the_reply_is_valid_json(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer("one", settings=StreamerSettings(points_limit=1e999, bet=BetSettings(
+        percentage=1e999, delay=-1e999
+    ))),
+    "two",
+]""",
+        defaults="StreamerSettings(bet=BetSettings(filter_condition=FilterCondition("
+        "by=OutcomeKeys.ODDS, where=Condition.GT, value=1e999)))",
+        header=HEADER + BET_IMPORT,
+    )
+
+    result = read_managed_web_config(config)
+
+    json.dumps(result, allow_nan=False)
+    assert result["streamer_defaults_unknown"] == ["bet.filter_condition"]
+    one = streamer_of(config, "one")
+    assert {"points_limit", "bet.percentage", "bet.delay"} <= set(one["unknown"])
+    assert {"bet.percentage", "bet.delay"} <= set(one["locked"])
+    # A literal can be replaced without losing anything.
+    assert "points_limit" not in one["locked"]
+    update(config, "one", {"points_limit": 300})
+    assert loaded_settings(config, "one").points_limit == 300
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"1000"', "-5", "True", "2.5"],
+)
+def test_a_points_limit_the_dialog_cant_show_as_written_is_unknown(tmp_path, value):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        f'[Streamer("one", settings=StreamerSettings(points_limit={value})), "two"]',
+        defaults=f"StreamerSettings(points_limit={value})",
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["streamer_defaults_unknown"] == ["points_limit"]
+    assert result["streamer_defaults"]["points_limit"] is None
+    one = streamer_of(config, "one")
+    assert one["unknown"] == ["points_limit"]
+    assert one["locked"] == []
+    assert streamer_of(config, "two")["unknown"] == ["points_limit"]
+    # Emptying it would inherit a global limit the dashboard can't read.
+    with pytest.raises(ConfigEditError, match="points limit can't be removed"):
+        update(config, "two", {"points_limit": None})
+    update(config, "one", {"points_limit": 500})
+    assert loaded_settings(config, "one").points_limit == 500
+    assert "points_limit=500))" in streamers_source(config)

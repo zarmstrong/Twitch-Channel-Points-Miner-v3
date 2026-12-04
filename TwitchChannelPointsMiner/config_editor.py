@@ -549,6 +549,20 @@ def read_config_literal(source, assignment_name, key=None, default=None):
         return default
 
 
+def _forget_unknown(settings, unknown, stand_ins):
+    """Give the settings the dashboard can't read the values of stand_ins
+    (a settings dict) instead of what was read: the dialog shows them as
+    unknown anyway, and a literal such as 1e999 would make the reply
+    invalid JSON."""
+    settings["bet"] = dict(settings["bet"])
+    for key in unknown:
+        if key.startswith("bet."):
+            field = key[len("bet.") :]
+            settings["bet"][field] = stand_ins["bet"][field]
+        else:
+            settings[key] = stand_ins[key]
+
+
 def _streamer_bet_node(node):
     """The bet argument of a Streamer(...) entry's StreamerSettings(...), or
     None. Read without refusing anything, for display."""
@@ -582,6 +596,7 @@ def _base_web_config(config_path):
             and global_streamer_settings[name] is not None
         }
     )
+    inherited_unknown = _inherited_unknown_keys(tree)
     # The bet's fields are inherited one by one (copy_values_if_none), so it
     # is read from the source rather than as a single value.
     defaults_node = _streamer_defaults_node(tree, require_readable=False)
@@ -593,8 +608,10 @@ def _base_web_config(config_path):
             else {}
         ),
     }
-    inherited_unknown = _inherited_unknown_keys(tree)
     streamers_readable = _streamers_readable(tree)
+    _forget_unknown(
+        effective_streamer_defaults, inherited_unknown, STREAMER_SETTING_DEFAULTS
+    )
     logger_settings = miner.get("logger_settings") or {}
     update_interval = miner.get("update_check_interval_hours", 24)
     startup_only = update_interval == "inf" or (
@@ -634,6 +651,7 @@ def _base_web_config(config_path):
             unknown, locked = _streamer_access(node, inherited_unknown)
         else:
             unknown = locked = _setting_keys()
+        _forget_unknown(settings, unknown, effective_streamer_defaults)
         streamers.append(
             {
                 "username": username,
@@ -2080,6 +2098,8 @@ def _number(node):
         isinstance(node, ast.Constant)
         and isinstance(node.value, (int, float))
         and not isinstance(node.value, bool)
+        # 1e999 is a float Python reads as infinity, which JSON can't hold.
+        and math.isfinite(node.value)
     ):
         return sign * node.value
     return _UNREADABLE
@@ -2179,20 +2199,53 @@ def _read_bet(node):
     return fields
 
 
-def _readable_setting(value, name):
-    """Whether the dashboard shows this StreamerSettings value as written."""
+def _editable_setting(value, name):
+    """Whether the dashboard can replace this StreamerSettings value without
+    losing what config.py says: a literal or a ChatPresence member."""
     if name == "bet":
         keywords = _bet_keywords(value)
         return keywords is not _UNREADABLE and all(
             _read_bet_field(field, node) is not _UNREADABLE
             for field, node in (keywords or {}).items()
         )
-    if isinstance(value, ast.Constant):
+    if isinstance(value, ast.Constant) or _number(value) is not _UNREADABLE:
         return True
     return (
         name == "chat"
         and _enum_member(value, "ChatPresence", CHAT_PRESENCES) is not _UNREADABLE
     )
+
+
+def _readable_setting(value, name):
+    """Whether the dashboard reads this StreamerSettings value as the miner
+    uses it: None (inherited) or a value of the type the dialog shows.
+
+    A literal of another type, such as points_limit="1000" (which the miner
+    converts) or 1e999, is shown as unknown, but can still be replaced
+    (_editable_setting).
+    """
+    if name == "bet":
+        return _editable_setting(value, name)
+    if _is_none(value):
+        return True
+    if name == "chat":
+        return _enum_member(value, "ChatPresence", CHAT_PRESENCES) is not _UNREADABLE
+    constant = value.value if isinstance(value, ast.Constant) else _UNREADABLE
+    if name in STREAMER_BOOLEAN_SETTINGS:
+        return isinstance(constant, bool)
+    if name == "streak_only":
+        return isinstance(constant, bool) or (
+            isinstance(constant, int) and constant > 0
+        )
+    if name == "points_limit":
+        return (
+            isinstance(constant, int)
+            and not isinstance(constant, bool)
+            and constant >= 0
+        )
+    if name == "gift_sub_message":
+        return isinstance(constant, str)
+    return False
 
 
 _DYNAMIC_NAMES = {"globals", "vars", "locals", "exec", "eval", "setattr", "delattr"}
@@ -2469,8 +2522,9 @@ def _streamer_access(node, inherited_unknown):
             continue
         if not _readable_setting(keyword.value, name):
             unknown.add(name)
-            locked.add(name)
             explicit.add(name)
+            if not _editable_setting(keyword.value, name):
+                locked.add(name)
         elif not _is_none(keyword.value):
             explicit.add(name)
     unknown |= set(inherited_unknown) - explicit
@@ -2551,7 +2605,7 @@ def _require_editable_settings(config_path, username, names):
                     _streamer_value(node), keyword.value, bet_fields
                 )
                 continue
-            if not _readable_setting(keyword.value, name):
+            if not _editable_setting(keyword.value, name):
                 raise ConfigEditError(
                     f"{name} for {_streamer_value(node)} in config.py isn't a "
                     "plain value, so the dashboard can't change it safely. "
@@ -2641,17 +2695,25 @@ def _splice_filter_condition(encoded, node, value, used_names):
     that differ from value, keeping the rest of it as written."""
     current = _read_filter_condition(node)
     arguments = _filter_arguments(node)
-    encoded_lines = encoded.splitlines(keepends=True)
-    spans = []
-    for part in FILTER_CONDITION_FIELDS:
-        if _same_setting(current[part], value[part]):
-            continue
-        start, end = _node_span(encoded_lines, arguments[part])
-        spans.append(
-            (start, end, _render_filter_argument(part, value[part], used_names))
+    keywords = {keyword.arg: keyword for keyword in node.keywords}
+    changed = [
+        part
+        for part in FILTER_CONDITION_FIELDS
+        if not _same_setting(current[part], value[part])
+    ]
+    # Last in the file first, so the earlier ones stay where they were.
+    for part in sorted(
+        changed,
+        key=lambda part: (arguments[part].lineno, arguments[part].col_offset),
+        reverse=True,
+    ):
+        encoded = _replace_value(
+            encoded,
+            arguments[part],
+            _render_filter_argument(part, value[part], used_names),
+            keyword=keywords.get(part),
+            label=f"bet filter's {part}",
         )
-    for start, end, rendered in sorted(spans, reverse=True):
-        encoded = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
     return encoded
 
 
