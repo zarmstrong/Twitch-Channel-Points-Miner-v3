@@ -3496,7 +3496,9 @@ def _validate_streamer_settings(settings, partial_filter=False):
                 "streak_only must be true, false, or a positive integer "
                 "number of minutes."
             )
-    if "chat" in settings and settings["chat"] not in CHAT_PRESENCES:
+    if "chat" in settings and (
+        not isinstance(settings["chat"], str) or settings["chat"] not in CHAT_PRESENCES
+    ):
         raise ConfigEditError("Invalid chat presence.")
     points_limit = settings.get("points_limit")
     if points_limit is not None and (not _is_integer(points_limit) or points_limit < 0):
@@ -3578,7 +3580,7 @@ def _validate_bet_settings(bet, partial_filter=False):
     if not isinstance(bet, dict) or set(bet) - BET_SETTING_NAMES:
         raise ConfigEditError("Unsupported bet setting.")
     for name, (_enum_name, members) in BET_ENUM_FIELDS.items():
-        if name in bet and bet[name] not in members:
+        if name in bet and (not isinstance(bet[name], str) or bet[name] not in members):
             raise ConfigEditError(f"Invalid bet {name.replace('_', ' ')}.")
     for name in ("percentage", "percentage_gap"):
         if name in bet and (not _is_integer(bet[name]) or not 0 <= bet[name] <= 100):
@@ -3608,9 +3610,15 @@ def _validate_bet_settings(bet, partial_filter=False):
             raise ConfigEditError(
                 "The bet filter needs by, where and value, or null for none."
             )
-        if "by" in condition and condition["by"] not in FILTER_OUTCOME_KEYS:
+        if "by" in condition and (
+            not isinstance(condition["by"], str)
+            or condition["by"] not in FILTER_OUTCOME_KEYS
+        ):
             raise ConfigEditError("Invalid bet filter value to compare.")
-        if "where" in condition and condition["where"] not in FILTER_CONDITIONS:
+        if "where" in condition and (
+            not isinstance(condition["where"], str)
+            or condition["where"] not in FILTER_CONDITIONS
+        ):
             raise ConfigEditError("Invalid bet filter comparison.")
         if "value" in condition and not _is_number(condition["value"]):
             raise ConfigEditError("The bet filter value must be a number.")
@@ -3743,6 +3751,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
     if not isinstance(payload, dict):
         raise ConfigEditError("The configuration update must be a JSON object.")
     action = payload.get("action")
+    if not isinstance(action, str):
+        # Unhashable values would fail the set lookups below.
+        raise ConfigEditError("Unsupported configuration action.")
     current = read_managed_web_config(config_path)
 
     if action in {"add", "remove"}:
@@ -3756,7 +3767,11 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 else _valid_managed_category(value) if kind == "categories" else False
             )
         else:
-            valid = bool(value) and kind in {"streamers", "categories"}
+            valid = (
+                bool(value)
+                and isinstance(kind, str)
+                and kind in {"streamers", "categories"}
+            )
         if not valid:
             raise ConfigEditError("Invalid streamer username or category value.")
         items = list(current[kind])
@@ -3862,7 +3877,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             or not 1 <= values["limit"] <= 100
         ):
             raise ConfigEditError("Category limit must be between 1 and 100.")
-        if "sort" in values and values["sort"] not in CATEGORY_SORTS:
+        if "sort" in values and (
+            not isinstance(values["sort"], str) or values["sort"] not in CATEGORY_SORTS
+        ):
             raise ConfigEditError("Invalid category sort.")
         if "refresh_interval_hours" in values and (
             not isinstance(values["refresh_interval_hours"], (int, float))
@@ -3917,7 +3934,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             )
         order = payload.get("order")
         if order is not None and (
-            not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
+            not isinstance(order, list)
+            or any(not isinstance(name, str) for name in order)
+            or sorted(order) != sorted(SOURCE_NAMES)
         ):
             raise ConfigEditError("Invalid stream source order.")
         if order is not None:
@@ -4086,7 +4105,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         if not isinstance(values, dict) or set(values) - allowed:
             raise ConfigEditError("Unsupported logging setting.")
         for name in ("console_level", "file_level"):
-            if name in values and values[name] not in LOG_LEVELS:
+            if name in values and (
+                not isinstance(values[name], str) or values[name] not in LOG_LEVELS
+            ):
                 raise ConfigEditError("Invalid logging level.")
         if "daily_report" in values and not isinstance(values["daily_report"], bool):
             raise ConfigEditError("Daily report must be true or false.")
@@ -4146,7 +4167,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         _set_dict_items(config_path, "ANALYTICS_CONFIG", rendered)
     elif action == "update_notification":
         provider = payload.get("provider")
-        schema = NOTIFICATION_SCHEMAS.get(provider)
+        schema = (
+            NOTIFICATION_SCHEMAS.get(provider) if isinstance(provider, str) else None
+        )
         values = payload.get("values") or {}
         if schema is None or not isinstance(values, dict):
             raise ConfigEditError("Invalid notification provider.")

@@ -144,6 +144,37 @@ def test_managed_web_config_rejects_invalid_login_settings(tmp_path, values):
     assert config.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"action": ["add"]},
+        {"action": {"add": 1}},
+        {"action": "remove", "kind": ["streamers"], "value": "one"},
+        {"action": "update_category", "values": {"sort": ["RANDOM"]}},
+        {"action": "update_category", "values": {"sort": {"RANDOM": 1}}},
+        {"action": "update_logging", "values": {"console_level": ["INFO"]}},
+        {"action": "update_logging", "values": {"file_level": {"DEBUG": 1}}},
+        {"action": "update_notification", "provider": ["discord"], "values": {}},
+        {
+            "action": "update_sources",
+            "values": {},
+            "order": [["streamers"], "followers", "categories", "badges", 1],
+        },
+    ],
+)
+def test_managed_web_config_refuses_unhashable_choices(tmp_path, payload):
+    # A list or dict where a name is expected is refused with a message
+    # rather than a TypeError from a set or dict lookup (an HTTP 500).
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError):
+        update_managed_web_config(config, payload)
+
+    assert config.read_text(encoding="utf-8") == before
+
+
 def test_managed_web_config_updates_release_check_settings(tmp_path):
     config = tmp_path / "config.py"
     write_config(config)
@@ -1628,6 +1659,29 @@ def test_config_endpoint_never_returns_notification_secrets(tmp_path, monkeypatc
     assert response.get_json()["notifications"]["discord"]["secrets"] == {
         "webhook_api": True
     }
+
+
+def test_config_endpoint_refuses_an_unhashable_chat_presence(tmp_path, monkeypatch):
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_text(encoding="utf-8")
+    monkeypatch.setattr(Settings, "config_path", str(tmp_path), raising=False)
+    app = Flask(__name__)
+
+    with app.test_request_context(
+        "/config",
+        method="POST",
+        json={
+            "action": "update_streamer",
+            "username": "one",
+            "settings": {"chat": ["ALWAYS"]},
+        },
+    ):
+        response = web_config()
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Invalid chat presence."}
+    assert config.read_text(encoding="utf-8") == before
 
 
 def test_config_endpoint_does_not_expose_filesystem_errors(tmp_path, monkeypatch):

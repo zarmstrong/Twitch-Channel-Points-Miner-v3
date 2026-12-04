@@ -1879,6 +1879,36 @@ function setupStreamerSettingsDialog() {
     $('#streamer-settings-modal').on('keydown', keepStreamerSettingsFocus);
 }
 
+// The Streamers list's rows for username, in order.
+function streamerRows(username) {
+    return $('#configured-streamers .config-streamer').filter(function () {
+        return $(this).attr('data-username') === username;
+    });
+}
+
+// What the dialog may change for the streamer of row and what the global
+// defaults allow, as the tab shows them now.
+function streamerSettingsAccess(row) {
+    var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
+    var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
+    var access = row.data('streamer-access') || {};
+    // A global filter is on for every streamer; one config.py sets in a
+    // way the dashboard can't read may be.
+    var filterLocked = streamerFilterLocked(defaults);
+    var lockedFields = streamerSettingsFieldsOf(access.locked);
+    return {
+        context: { unknown: access.unknown || [], defaults: defaults, defaultsUnknown: defaultsUnknown },
+        unknownFields: streamerSettingsFieldsOf(access.unknown),
+        lockedFields: lockedFields,
+        allLocked: streamerSettingsFields().get().every(function (node) {
+            return lockedFields.indexOf($(node).attr('name')) !== -1;
+        }),
+        filterLocked: filterLocked,
+        filterMaybeLocked: !filterLocked && streamerFilterLocked(defaults, defaultsUnknown),
+        pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown)
+    };
+}
+
 // Opens the dialog for the streamer of row, a .config-streamer, with the
 // settings that row was drawn with. opener gets the focus back on close.
 function openStreamerSettings(row, opener) {
@@ -1891,31 +1921,17 @@ function openStreamerSettings(row, opener) {
         return;
     }
     var username = row.attr('data-username');
-    var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
-    var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
     var access = row.data('streamer-access') || {};
     var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown);
-    // A global filter is on for every streamer; one config.py sets in a
-    // way the dashboard can't read may be.
-    var filterLocked = streamerFilterLocked(defaults);
-    var filterMaybeLocked = !filterLocked && streamerFilterLocked(defaults, defaultsUnknown);
-    var lockedFields = streamerSettingsFieldsOf(access.locked);
-    streamerSettingsDialog = {
+    streamerSettingsDialog = Object.assign(streamerSettingsAccess(row), {
         username: username,
+        // Which entry of a username listed more than once.
+        entry: streamerRows(username).get().indexOf(row[0]),
         initial: values,
-        context: { unknown: access.unknown || [], defaults: defaults, defaultsUnknown: defaultsUnknown },
-        unknownFields: streamerSettingsFieldsOf(access.unknown),
-        lockedFields: lockedFields,
-        allLocked: streamerSettingsFields().get().every(function (node) {
-            return lockedFields.indexOf($(node).attr('name')) !== -1;
-        }),
-        filterLocked: filterLocked,
-        filterMaybeLocked: filterMaybeLocked,
-        pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown),
         opener: opener,
         saving: false,
         inert: []
-    };
+    });
     $('#streamer-settings-username').text(username);
     writeStreamerSettingsForm(values);
     showStreamerSettingsError(null);
@@ -2091,7 +2107,25 @@ function saveStreamerSettingsDialog(event) {
     event.preventDefault();
     var dialog = streamerSettingsDialog;
     if (!dialog || dialog.saving) return;
-    var changes = streamerSettingsChanges(dialog.initial, readStreamerSettingsForm(), dialog.context);
+    // A reload or another save may have redrawn the rows since the dialog
+    // opened: check against what config.py has now.
+    var row = streamerRows(dialog.username).get()[dialog.entry];
+    if (!row) {
+        showStreamerSettingsError({ message: `${dialog.username} is no longer in the Streamers list, so the settings can't be saved. Close the dialog.` });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    var raw = readStreamerSettingsForm();
+    Object.assign(dialog, streamerSettingsAccess($(row)));
+    showStreamerSettingsControls();
+    var changes = streamerSettingsChanges(dialog.initial, raw, dialog.context);
+    var changedKeys = Object.keys(changes.settings || {}).filter(function (name) { return name !== 'bet'; })
+        .concat(Object.keys((changes.settings && changes.settings.bet) || {}).map(function (name) { return `bet.${name}`; }));
+    if (streamerSettingsFieldsOf(changedKeys).some(function (name) { return dialog.lockedFields.indexOf(name) !== -1; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and a setting you changed is now one the dashboard can\'t change. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
     if (changes.error) {
         showStreamerSettingsError(changes.error);
         $('#streamer-settings-form').find(`[name="${changes.error.field}"]`).focus();

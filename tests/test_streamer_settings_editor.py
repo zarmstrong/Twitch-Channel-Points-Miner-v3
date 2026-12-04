@@ -2,6 +2,7 @@
 setting, the bet settings included (config_editor.update_streamer)."""
 
 import ast
+import codecs
 import json
 from types import SimpleNamespace
 
@@ -241,7 +242,12 @@ def test_a_bet_change_gives_a_plain_entry_bet_settings_with_only_that(tmp_path):
     assert settings_of(config, "one")["bet"]["percentage"] == 7
 
 
-def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
+@pytest.mark.parametrize(
+    "newline, bom",
+    [("\n", b""), ("\r\n", b""), ("\r\n", codecs.BOM_UTF8)],
+    ids=["lf", "crlf", "bom-crlf"],
+)
+def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path, newline, bom):
     config = tmp_path / "config.py"
     write(
         config,
@@ -254,7 +260,11 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
                 strategy=Strategy.SMART,  # the usual
                 max_points=234,
                 filter_condition=FilterCondition(
-                    by=OutcomeKeys.TOTAL_USERS, where=Condition.LTE, value=800
+                    by=OutcomeKeys.TOTAL_USERS, where=Condition.LTE,
+                    value=-(
+                        # how many
+                        800
+                    ),
                 ),  # few users
             ),
         ),
@@ -262,6 +272,7 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
 ]""",
         header=HEADER + BET_IMPORT,
     )
+    config.write_bytes(bom + config.read_bytes().replace(b"\n", newline.encode()))
 
     update(
         config,
@@ -284,7 +295,9 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
                 strategy=Strategy.HIGH_ODDS,  # the usual
                 max_points=234,
                 filter_condition=FilterCondition(
-                    by=OutcomeKeys.ODDS, where=Condition.GTE, value=1.5
+                    by=OutcomeKeys.ODDS, where=Condition.GTE,
+                    # how many
+                    value=1.5,
                 ),  # few users
                 stealth_mode=True,
             ),
@@ -294,6 +307,32 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
 """
     # Everything was imported already.
     assert config.read_text(encoding="utf-8").count("import") == 3
+    # The file keeps its BOM and its line breaks, on the moved comment and
+    # the inserted setting too.
+    raw = config.read_bytes()
+    assert raw.startswith(bom)
+    body = raw[len(bom) :]
+    assert not body.startswith(codecs.BOM_UTF8)
+    if newline == "\r\n":
+        assert b"\r\r" not in body
+        assert body.count(b"\n") == body.count(b"\r\n")
+        assert b"\r" not in body.replace(b"\r\n", b"")
+    else:
+        assert b"\r" not in body
+    for line in (
+        "                strategy=Strategy.HIGH_ODDS,  # the usual",
+        "                    # how many",
+        "                    value=1.5,",
+        "                ),  # few users",
+        "                stealth_mode=True,",
+    ):
+        assert (line + newline).encode("utf-8") in body
+    bet = settings_of(config, "one")["bet"]
+    assert bet["strategy"] == "HIGH_ODDS"
+    assert bet["max_points"] == 234
+    assert bet["stealth_mode"] is True
+    assert bet["filter_condition"] == {"by": "ODDS", "where": "GTE", "value": 1.5}
+    # Last: loading the config drops a BOM from the file.
     settings = loaded_settings(config, "one")
     assert settings.bet.max_points == 234
     assert settings.bet.stealth_mode is True
@@ -464,6 +503,13 @@ def test_an_unreadable_bet_field_left_alone_doesnt_block_other_fields(tmp_path):
         {"bet": {"filter_condition": {"by": "ODDS", "where": "NE", "value": 1}}},
         {"bet": {"filter_condition": {"by": "ODDS", "where": "GT", "value": "1"}}},
         {"bet": {"filter_condition": "ODDS > 1"}},
+        # Unhashable values are refused, not a TypeError from a set lookup.
+        {"chat": ["ALWAYS"]},
+        {"chat": {"ALWAYS": 1}},
+        {"bet": {"strategy": ["SMART"]}},
+        {"bet": {"delay_mode": {"FROM_START": 1}}},
+        {"bet": {"filter_condition": {"by": ["ODDS"], "where": "GT", "value": 1}}},
+        {"bet": {"filter_condition": {"by": "ODDS", "where": {"GT": 1}, "value": 1}}},
     ],
 )
 def test_invalid_settings_are_refused(tmp_path, settings):

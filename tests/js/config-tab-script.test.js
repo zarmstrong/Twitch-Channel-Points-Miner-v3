@@ -577,6 +577,8 @@ const TAB_FUNCTIONS = [
   'saveCategorySettings',
   'saveLoggingSettings',
   'setupStreamerSettingsDialog',
+  'streamerRows',
+  'streamerSettingsAccess',
   'openStreamerSettings',
   'closeStreamerSettings',
   'streamerSettingsFields',
@@ -1333,6 +1335,73 @@ test('an unknown points limit can be removed with No limit', async () => {
   submitDialog(tab);
   await tab.settle();
   assert.deepEqual(tab.sent[1].payload.settings, { points_limit: null });
+});
+
+// The tab reloads while the dialog is open, and redraws the rows from reply.
+async function reloadBehindDialog(tab, reply) {
+  tab.context.loadWebConfig();
+  await tab.answer(reply);
+  assert.equal(dialogOpen(tab), true);
+}
+
+test('a dialog save checks the streamer\'s access as the tab has it at save time', async () => {
+  const tab = await dialogTab(aliceWith({}));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'points_limit', '250');
+  setDialogField(tab, 'favorite', true);
+  // config.py now writes alice's points limit in a way the dashboard can't change.
+  await reloadBehindDialog(tab, aliceWith({ unknown: ['points_limit'], locked: ['points_limit'] }));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /now one the dashboard can't change/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  assert.equal(tab.field('#streamer-settings-locked').props.hidden, false);
+});
+
+test('a dialog save checks the global defaults as the tab has them at save time', async () => {
+  const defaults = (limit) => ({ streamer_defaults: { points_limit: limit, bet: { filter_condition: null } } });
+  const tab = await dialogTab(aliceWith({}, defaults(null)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'no_points_limit', true);
+  // The global streamer_settings now set a limit, which a None would take.
+  await reloadBehindDialog(tab, aliceWith({}, defaults(1000)));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /set a points limit of 1000/);
+});
+
+test('a dialog save is refused once the streamer is gone from the list', async () => {
+  const tab = await dialogTab(aliceWith({}));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  await reloadBehindDialog(tab, configReply({ streamers: [] }));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /alice is no longer in the Streamers list/);
+});
+
+test('a dialog save checks the entry it opened for a username listed twice', async () => {
+  const entries = (locked) => configReply({
+    streamers: [
+      { username: 'alice', settings: aliceSettings(), unknown: [], locked: [] },
+      { username: 'alice', settings: aliceSettings(), unknown: locked, locked },
+    ],
+  });
+  const tab = await dialogTab(entries([]));
+  const opened = () => select([tab.root], `${ALICE_ROW} .configure-streamer`);
+  opened()[0].handlers.find((item) => item.events.includes('click')).handler.call(opened()[0], {});
+  setDialogField(tab, 'favorite', true);
+  // Only the second entry's favorite is locked now: the first's saves.
+  await reloadBehindDialog(tab, entries(['favorite']));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { favorite: true });
 });
 
 test('unfinished number text is refused rather than read as an empty box', async () => {
