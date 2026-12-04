@@ -353,6 +353,43 @@ def test_watcher_row_stored_after_the_claim_does_not_replace_it_when_written_fir
     assert read_rows(tmp_path)["d"] == row
 
 
+def test_captured_row_restored_from_an_earlier_session_is_replaced_by_progress(
+    tmp_path, twitch
+):
+    # Repeat numbers start over after a restart: a repeat claimed as "#1"
+    # last session can come under the same key as a new repeat's progress.
+    save_claim(twitch, drop("d", minutes=60))
+    snapshot = twitch.drop_report_snapshot()
+
+    restarted = object.__new__(Twitch)
+    restarted.analytics_mutex = threading.RLock()
+    restarted.drops_report_file_lock = threading.RLock()
+    restarted.drop_report_state = {}
+    restarted.track_drop_item_art = False
+    restarted.restore_drop_report_state(snapshot)
+    save_progress(restarted, drop("d", minutes=5), streamer="new repeat")
+
+    row = memory_row(restarted, "d")
+    assert (row["status"], row["streamer"]) == ("in_progress", "new repeat")
+    assert row["current_minutes_watched"] == 5
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_row_finished_as_earned_is_not_put_back_in_progress_by_a_later_write(
+    tmp_path, twitch
+):
+    # A quest row a record showed earned is captured in this session, like a
+    # claim: a later write of an older copy of it doesn't put it back.
+    save_progress(twitch, drop("d", minutes=59), streamer="watcher")
+    twitch.watch_reward_earned_rows = frozenset({("d", True)})
+    twitch._Twitch__finish_earned_reward_rows({}, {})
+    save_progress(twitch, drop("d", minutes=58), streamer="older")
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "watcher")
+    assert read_rows(tmp_path)["d"] == row
+
+
 def newer_write_during(monkeypatch, tmp_path, twitch, repair):
     """Run `repair` with its file write stalled, and meanwhile write a newer
     row of drop "d" from another source. Returns the row in memory and in

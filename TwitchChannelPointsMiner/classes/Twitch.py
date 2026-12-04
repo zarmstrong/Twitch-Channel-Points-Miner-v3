@@ -390,6 +390,7 @@ class Twitch(object):
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
+        "drop_report_captured_keys",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "drop_progress_events",
@@ -559,6 +560,9 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
+        # The drop_report_state keys whose captured row this session stored
+        # (see __save_drop_claim_analytics). Under analytics_mutex.
+        self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
         self.drop_inventory_minutes_by_drop_id = {}
@@ -10842,8 +10846,15 @@ class Twitch(object):
 
                 if pending:
                     with mutex:
-                        for row in list(state.values()):
-                            finish(row)
+                        captured_keys = getattr(self, "drop_report_captured_keys", None)
+                        if captured_keys is None:
+                            captured_keys = self.drop_report_captured_keys = set()
+                        for key, row in list(state.items()):
+                            if finish(row) and row.get("status") == "captured":
+                                # Captured in this session: kept over a
+                                # later write of the drop as anything else
+                                # (see __save_drop_claim_analytics).
+                                captured_keys.add(key)
                     self.__finish_report_file_rows(finish)
                     with mutex:
                         self.watch_reward_finished_rows = frozenset(finished | pending)
@@ -13196,22 +13207,32 @@ class Twitch(object):
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
             stored = self.drop_report_state.get(report_key)
-            # A captured row is never put back to in progress or failed. It
-            # is only written once Twitch accepted the claim or a record
-            # showed the reward earned, and a write of the drop as anything
-            # else after that is from an older copy: a game drop is not a
-            # quest, so __reward_snapshot_is_stale lets the minute watcher's
-            # copy of it through after its claim. The file write below takes
-            # the row from here, so the file keeps captured as well.
-            # No new instance of the drop comes under the same key: a claimed
-            # drop is done for the session (accepted_drop_ids only grows), a
-            # repeat earned is followed by one with a higher number (see
-            # __keep_repeat_drop_ids), and a quest window that starts over
-            # was never earned (see __forget_snapshots_of_restarted_drops).
-            if not (
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
+            # A row captured in this session is never put back to in progress
+            # or failed. It is only written once Twitch accepted the claim or
+            # a record showed the reward earned, and a write of the drop as
+            # anything else after that is from an older copy: a game drop is
+            # not a quest, so __reward_snapshot_is_stale lets the minute
+            # watcher's copy of it through after its claim. The file write
+            # below takes the row from here, so the file keeps captured too.
+            # Within a session no new instance of the drop comes under the
+            # same key: a claimed drop is done for the session
+            # (accepted_drop_ids only grows), a repeat earned is followed by
+            # one with a higher number (see __keep_repeat_drop_ids), and a
+            # quest window that starts over was never earned (see
+            # __forget_snapshots_of_restarted_drops). A captured row restored
+            # from an earlier session (restore_drop_report_state) is not
+            # kept: repeat numbers start over after a restart, so a new
+            # repeat can come under the key of one captured before it.
+            if payload["status"] == "captured":
+                self.drop_report_state[report_key] = payload.copy()
+                captured_keys.add(report_key)
+            elif not (
                 isinstance(stored, dict)
                 and stored.get("status") == "captured"
-                and payload["status"] != "captured"
+                and report_key in captured_keys
             ):
                 self.drop_report_state[report_key] = payload.copy()
 
