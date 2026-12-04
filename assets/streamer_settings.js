@@ -8,9 +8,16 @@
 // defaults. Its "bet" holds the prediction settings the same way, field by
 // field.
 //
+// Each streamer also lists its "unknown" settings, whose value config.py
+// sets in a way the dashboard can't read (a variable, say), and its
+// "locked" ones, which the dashboard can't change either.
+// "streamer_defaults_unknown" lists those of the global defaults. A setting
+// is named as in config.py, a bet field as "bet.<field>".
+//
 // The dialog works on the form's raw values: { name: value }, a checkbox's
-// value being whether it is ticked and any other field's its text. A save
-// sends only the settings the user changed, so a setting config.py changed
+// value being whether it is ticked (null when it shows an unknown value)
+// and any other field's its text ('' for an unknown value). A save sends
+// only the settings the user changed, so a setting config.py changed
 // meanwhile, or one the streamer inherits, is left as it is.
 
 var STREAMER_CHAT_PRESENCES = [
@@ -25,7 +32,7 @@ var BET_STRATEGIES = [
     ['MOST_VOTED', 'MOST_VOTED: the outcome most users picked'],
     ['HIGH_ODDS', 'HIGH_ODDS: the outcome with the highest odds'],
     ['PERCENTAGE', 'PERCENTAGE: the outcome with the highest percentage'],
-    ['SMART_MONEY', 'SMART_MONEY: the outcome with the most points'],
+    ['SMART_MONEY', 'SMART_MONEY: the outcome with the largest single prediction'],
     ['NUMBER_1', 'NUMBER_1: always the 1st outcome (blue)'],
     ['NUMBER_2', 'NUMBER_2: always the 2nd outcome (pink)'],
     ['NUMBER_3', 'NUMBER_3: always the 3rd outcome'],
@@ -161,7 +168,8 @@ function parseFilter(raw) {
 // the form fields it is read from (the first is the one an error points
 // at), and how to read it. Only the fields' own form values are read, plus
 // bet_delay_mode for the delay, so a change to another field doesn't make a
-// setting count as changed.
+// setting count as changed. own, when given, are the fields that show the
+// setting itself; the others only change how it is read.
 var STREAMER_SETTING_FORM = [
     { name: 'favorite', fields: ['favorite'], parse: parseBoolean },
     { name: 'watch_streak', fields: ['watch_streak'], parse: parseBoolean },
@@ -182,7 +190,7 @@ var STREAMER_SETTING_FORM = [
     { bet: 'minimum_points', fields: ['bet_minimum_points'], parse: parseWhole('The minimum balance', 0) },
     { bet: 'stealth_mode', fields: ['bet_stealth_mode'], parse: parseBoolean },
     { bet: 'delay_mode', fields: ['bet_delay_mode'], parse: parseChoice(BET_DELAY_MODES, 'delay mode') },
-    { bet: 'delay', fields: ['bet_delay', 'bet_delay_mode'], parse: parseDelay },
+    { bet: 'delay', fields: ['bet_delay', 'bet_delay_mode'], own: ['bet_delay'], parse: parseDelay },
     {
         bet: 'filter_condition',
         fields: ['filter_enabled', 'filter_by', 'filter_where', 'filter_value'],
@@ -190,12 +198,43 @@ var STREAMER_SETTING_FORM = [
     }
 ];
 
+function settingKey(setting) {
+    return setting.bet ? `bet.${setting.bet}` : setting.name;
+}
+
+function ownFields(setting) {
+    return setting.own || setting.fields;
+}
+
+function listed(list, item) {
+    return Array.isArray(list) && list.indexOf(item) !== -1;
+}
+
+// The form fields that show the settings keys names (a streamer's
+// "unknown" or "locked" list).
+function streamerSettingsFieldsOf(keys) {
+    var fields = [];
+    STREAMER_SETTING_FORM.forEach(function (setting) {
+        if (listed(keys, settingKey(setting))) fields = fields.concat(ownFields(setting));
+    });
+    return fields;
+}
+
 function numberText(value) {
     return typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
 }
 
-// The form's raw values for a streamer's settings, as GET /config gives them.
-function streamerSettingsFormValues(settings) {
+// The form's raw values for a streamer's settings, as GET /config gives
+// them, with those of the settings unknown names left unknown.
+function streamerSettingsFormValues(settings, unknown) {
+    var values = knownFormValues(settings);
+    streamerSettingsFieldsOf(unknown).forEach(function (field) {
+        values[field] = typeof values[field] === 'boolean' ? null : '';
+    });
+    return values;
+}
+
+function knownFormValues(settings) {
     settings = settings && typeof settings === 'object' ? settings : {};
     var bet = settings.bet && typeof settings.bet === 'object' ? settings.bet : {};
     var streak = settings.streak_only;
@@ -231,10 +270,20 @@ function streamerSettingsFormValues(settings) {
 }
 
 // Whether the bet filter can't be turned off for one streamer: a streamer's
-// filter of None takes the one MINER_CONFIG["streamer_settings"] sets.
-function streamerFilterLocked(defaults) {
+// filter of None takes the one MINER_CONFIG["streamer_settings"] sets (or
+// may set, when the dashboard can't read it).
+function streamerFilterLocked(defaults, defaultsUnknown) {
     var bet = defaults && typeof defaults === 'object' && defaults.bet;
-    return Boolean(bet && typeof bet === 'object' && bet.filter_condition);
+    return Boolean(bet && typeof bet === 'object' && bet.filter_condition)
+        || listed(defaultsUnknown, 'bet.filter_condition');
+}
+
+// The points limit a streamer gets when its own is None: a number, null for
+// none, or undefined when the dashboard can't read it.
+function streamerInheritedPointsLimit(defaults, defaultsUnknown) {
+    if (listed(defaultsUnknown, 'points_limit')) return undefined;
+    var limit = defaults && typeof defaults === 'object' ? defaults.points_limit : null;
+    return typeof limit === 'number' ? limit : null;
 }
 
 function sameSetting(first, second) {
@@ -244,18 +293,23 @@ function sameSetting(first, second) {
 // What a save sends for the form's values, raw, given those it opened with,
 // initial: { settings } with the settings the user changed (the bet ones in
 // settings.bet), or { error: { field, message } } for the first changed
-// setting that isn't valid.
-function streamerSettingsChanges(initial, raw) {
+// setting that isn't valid. context: the streamer's unknown settings and
+// the global defaults ({ unknown, defaults, defaultsUnknown }).
+function streamerSettingsChanges(initial, raw, context) {
+    context = context || {};
     var settings = {};
     for (var index = 0; index < STREAMER_SETTING_FORM.length; index += 1) {
         var setting = STREAMER_SETTING_FORM[index];
-        var touched = setting.fields.some(function (field) {
+        var unknown = listed(context.unknown, settingKey(setting));
+        // An unknown value has nothing to be read against: it changes only
+        // when the user fills in its own fields.
+        var touched = (unknown ? ownFields(setting) : setting.fields).some(function (field) {
             return !sameSetting(initial[field], raw[field]);
         });
         if (!touched) continue;
         var parsed = setting.parse(raw, setting.fields[0]);
         if (parsed.error) return parsed;
-        var before = setting.parse(initial, setting.fields[0]);
+        var before = unknown ? { error: true } : setting.parse(initial, setting.fields[0]);
         // A value config.py holds that the dialog can't read the same way
         // (say a percentage over 100) counts as changed once it is touched.
         if (!before.error && sameSetting(before.value, parsed.value)) continue;
@@ -266,7 +320,30 @@ function streamerSettingsChanges(initial, raw) {
             settings[setting.name] = parsed.value;
         }
     }
-    return { settings: settings };
+    var error = combinationError(settings, context);
+    return error ? settingError(error[0], error[1]) : { settings: settings };
+}
+
+// The [field, message] of a change that the rest of the settings don't
+// allow, or null.
+function combinationError(settings, context) {
+    var inherited = streamerInheritedPointsLimit(context.defaults, context.defaultsUnknown);
+    if (Object.prototype.hasOwnProperty.call(settings, 'points_limit')
+        && settings.points_limit === null && inherited !== null) {
+        // A streamer's limit of None takes the global one.
+        return ['points_limit', inherited === undefined
+            ? 'The global streamer_settings in config.py may set a points limit, so it can\'t be removed for one streamer. Enter a limit instead.'
+            : `The global streamer_settings in config.py set a points limit of ${inherited}, so it can't be removed for one streamer. Enter a limit instead.`];
+    }
+    var bet = settings.bet || {};
+    var has = function (name) { return Object.prototype.hasOwnProperty.call(bet, name); };
+    if (has('delay') && !has('delay_mode') && listed(context.unknown, 'bet.delay_mode')) {
+        return ['bet_delay_mode', 'The delay mode in config.py can\'t be read here, so choose one to go with the delay.'];
+    }
+    if (bet.delay_mode === 'PERCENTAGE' && !has('delay') && listed(context.unknown, 'bet.delay')) {
+        return ['bet_delay', 'The delay in config.py can\'t be read here, so enter a share of the window from 0 to 1 to go with the PERCENTAGE delay mode.'];
+    }
+    return null;
 }
 
 if (typeof module === 'object' && module.exports) {
@@ -278,7 +355,9 @@ if (typeof module === 'object' && module.exports) {
         STREAMER_CHAT_PRESENCES: STREAMER_CHAT_PRESENCES,
         STREAMER_SETTING_FORM: STREAMER_SETTING_FORM,
         streamerFilterLocked: streamerFilterLocked,
+        streamerInheritedPointsLimit: streamerInheritedPointsLimit,
         streamerSettingsChanges: streamerSettingsChanges,
+        streamerSettingsFieldsOf: streamerSettingsFieldsOf,
         streamerSettingsFormValues: streamerSettingsFormValues
     };
 }

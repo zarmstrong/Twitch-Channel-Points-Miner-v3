@@ -66,6 +66,11 @@ def settings_of(path, username):
     )
 
 
+def streamer_of(path, username):
+    result = read_managed_web_config(path)
+    return next(item for item in result["streamers"] if item["username"] == username)
+
+
 def loaded_settings(path, username):
     streamer = next(
         item
@@ -275,7 +280,9 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path):
             bet=BetSettings(
                 strategy=Strategy.HIGH_ODDS,  # the usual
                 max_points=234,
-                filter_condition=FilterCondition(by=OutcomeKeys.ODDS, where=Condition.GTE, value=1.5),  # few users
+                filter_condition=FilterCondition(
+                    by=OutcomeKeys.ODDS, where=Condition.GTE, value=1.5
+                ),  # few users
                 stealth_mode=True,
             ),
         ),
@@ -360,8 +367,9 @@ def test_an_unreadable_inherited_bet_field_is_written_even_when_it_looks_unchang
         header=HEADER + BET_IMPORT + "PERCENT = 9\n",
     )
 
-    # The dashboard shows the built-in 5 for the percentage it can't read.
-    assert settings_of(config, "one")["bet"]["percentage"] == 5
+    # The dashboard marks the percentage it can't read as unknown.
+    assert streamer_of(config, "one")["unknown"] == ["bet.percentage"]
+    assert streamer_of(config, "one")["locked"] == []
     update(config, "one", {"bet": {"percentage": 5}})
 
     assert loaded_settings(config, "one").bet.percentage == 5
@@ -515,3 +523,244 @@ def test_written_settings_parse_as_the_values_sent(tmp_path):
     assert settings.gift_sub_message == 'It\'s "quoted" {gifter} \\ done'
     assert settings.bet.delay == 1e-05
     assert settings.bet.max_points == 10**12
+
+
+def test_settings_the_dashboard_cant_read_are_reported_unknown_or_locked(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    "plain",
+    Streamer(
+        "custom",
+        settings=StreamerSettings(
+            points_limit=LIMIT, bet=BetSettings(percentage=3)
+        ),
+    ),
+    Streamer("variable", SETTINGS),
+    Streamer("whole_bet", settings=StreamerSettings(favorite=True, bet=BET)),
+]""",
+        defaults="StreamerSettings(chat=CHAT, bet=BetSettings(percentage=PERCENT))",
+        header=HEADER
+        + BET_IMPORT
+        + "PERCENT = 9\nLIMIT = 5\nCHAT = ChatPresence.NEVER\n"
+        + "SETTINGS = StreamerSettings()\nBET = BetSettings()\n",
+    )
+
+    result = read_managed_web_config(config)
+    bet_keys = sorted(f"bet.{field}" for field in config_editor.BET_SETTING_NAMES)
+    every_key = sorted(
+        [name for name in config_editor.STREAMER_SETTING_NAMES if name != "bet"]
+        + bet_keys
+    )
+
+    assert result["streamer_defaults_unknown"] == ["bet.percentage", "chat"]
+    assert streamer_of(config, "plain")["unknown"] == ["bet.percentage", "chat"]
+    assert streamer_of(config, "plain")["locked"] == []
+    # Its own percentage is read; its own limit isn't, and can't be changed.
+    assert streamer_of(config, "custom")["unknown"] == ["chat", "points_limit"]
+    assert streamer_of(config, "custom")["locked"] == ["points_limit"]
+    assert streamer_of(config, "variable")["unknown"] == every_key
+    assert streamer_of(config, "variable")["locked"] == every_key
+    assert streamer_of(config, "whole_bet")["unknown"] == bet_keys + ["chat"]
+    assert streamer_of(config, "whole_bet")["locked"] == bet_keys
+
+
+def test_positional_bet_settings_are_read_and_changed_in_place(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(Strategy.HIGH_ODDS, 10, filter_condition=None)
+        ),
+    ),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    bet = settings_of(config, "one")["bet"]
+    assert bet["strategy"] == "HIGH_ODDS"
+    assert bet["percentage"] == 10
+    assert streamer_of(config, "one")["unknown"] == []
+
+    update(config, "one", {"bet": {"percentage": 12, "stealth_mode": True}})
+
+    assert (
+        "bet=BetSettings(Strategy.HIGH_ODDS, 12, filter_condition=None, "
+        "stealth_mode=True)"
+    ) in streamers_source(config)
+    settings = loaded_settings(config, "one")
+    assert settings.bet.strategy is Strategy.HIGH_ODDS
+    assert settings.bet.percentage == 12
+    assert settings.bet.stealth_mode is True
+
+
+@pytest.mark.parametrize(
+    "bet",
+    [
+        "BetSettings(Strategy.SMART, 1, 2, 3, 4, False, None, 6, DelayMode.FROM_END, 9)",
+        "BetSettings(Strategy.SMART, strategy=Strategy.SMART)",
+    ],
+    ids=["too-many", "repeated"],
+)
+def test_bet_settings_python_would_refuse_are_unknown(tmp_path, bet):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        f'[Streamer("one", settings=StreamerSettings(bet={bet}))]',
+        header=HEADER + BET_IMPORT,
+    )
+
+    assert "bet.strategy" in streamer_of(config, "one")["locked"]
+    with pytest.raises(ConfigEditError, match="BetSettings"):
+        update(config, "one", {"bet": {"percentage": 8}})
+
+
+def test_a_negative_filter_value_round_trips(tmp_path):
+    config = tmp_path / "config.py"
+    write(config, '["one"]')
+    condition = {"by": "ODDS_PERCENTAGE", "where": "GT", "value": -1}
+
+    update(config, "one", {"bet": {"filter_condition": condition}})
+    assert settings_of(config, "one")["bet"]["filter_condition"] == condition
+    assert streamer_of(config, "one")["unknown"] == []
+
+    update(config, "one", {"bet": {"filter_condition": {**condition, "value": -2.5}}})
+    assert "value=-2.5)" in streamers_source(config)
+    assert settings_of(config, "one")["bet"]["filter_condition"]["value"] == -2.5
+    assert loaded_settings(config, "one").bet.filter_condition.value == -2.5
+
+    update(config, "one", {"bet": {"filter_condition": None}})
+    assert settings_of(config, "one")["bet"]["filter_condition"] is None
+    assert loaded_settings(config, "one").bet.filter_condition is None
+
+
+def test_a_filter_change_keeps_the_rest_of_the_filter_as_written(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                filter_condition=FilterCondition(
+                    "total_users",  # who bets
+                    Condition.LTE,  # at most
+                    800,  # people
+                    decision="ignored",
+                ),
+            ),
+        ),
+    ),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(
+        config,
+        "one",
+        {
+            "bet": {
+                "filter_condition": {"by": "TOTAL_USERS", "where": "LTE", "value": 900}
+            }
+        },
+    )
+
+    assert """                filter_condition=FilterCondition(
+                    "total_users",  # who bets
+                    Condition.LTE,  # at most
+                    900,  # people
+                    decision="ignored",
+                ),""" in streamers_source(config)
+
+    update(
+        config,
+        "one",
+        {"bet": {"filter_condition": {"by": "ODDS", "where": "GT", "value": 900}}},
+    )
+
+    assert """                filter_condition=FilterCondition(
+                    OutcomeKeys.ODDS,  # who bets
+                    Condition.GT,  # at most
+                    900,  # people
+                    decision="ignored",
+                ),""" in streamers_source(config)
+    condition = loaded_settings(config, "one").bet.filter_condition
+    assert condition.by == OutcomeKeys.ODDS
+    assert condition.where is Condition.GT
+
+
+@pytest.mark.parametrize(
+    "defaults, header",
+    [
+        ("StreamerSettings(points_limit=1000)", ""),
+        ("StreamerSettings(points_limit=LIMIT)", "LIMIT = 1000\n"),
+    ],
+    ids=["global", "unreadable-global"],
+)
+def test_a_points_limit_cant_be_removed_while_the_global_one_is_set(
+    tmp_path, defaults, header
+):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(points_limit=50))]',
+        defaults=defaults,
+        header=HEADER + header,
+    )
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError, match="points limit can't be removed"):
+        update(config, "one", {"points_limit": None})
+    assert config.read_text(encoding="utf-8") == before
+    update(config, "one", {"points_limit": 2000})
+    assert loaded_settings(config, "one").points_limit == 2000
+
+
+def test_a_points_limit_is_removed_when_no_global_one_is_set(tmp_path):
+    config = tmp_path / "config.py"
+    write(config, '[Streamer("one", settings=StreamerSettings(points_limit=50))]')
+
+    update(config, "one", {"points_limit": None})
+
+    assert settings_of(config, "one")["points_limit"] is None
+    assert loaded_settings(config, "one").points_limit is None
+
+
+@pytest.mark.parametrize(
+    "bet, refused, accepted",
+    [
+        (
+            "BetSettings(delay_mode=MODE)",
+            {"delay": 3},
+            {"delay": 0.5, "delay_mode": "PERCENTAGE"},
+        ),
+        (
+            "BetSettings(delay=DELAY)",
+            {"delay_mode": "PERCENTAGE"},
+            {"delay_mode": "PERCENTAGE", "delay": 0.5},
+        ),
+    ],
+    ids=["mode-unknown", "delay-unknown"],
+)
+def test_a_delay_needs_its_mode_when_the_other_cant_be_read(
+    tmp_path, bet, refused, accepted
+):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '["one"]',
+        defaults=f"StreamerSettings(bet={bet})",
+        header=HEADER + BET_IMPORT + "MODE = DelayMode.PERCENTAGE\nDELAY = 6\n",
+    )
+
+    with pytest.raises(ConfigEditError, match="choose it too"):
+        update(config, "one", {"bet": refused})
+    update(config, "one", {"bet": accepted})
+    settings = loaded_settings(config, "one")
+    assert settings.bet.delay == 0.5
+    assert settings.bet.delay_mode is DelayMode.PERCENTAGE

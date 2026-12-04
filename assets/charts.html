@@ -532,12 +532,13 @@
          open, so unsaved changes aren't lost by accident. -->
     <div id="streamer-settings-modal" class="analytics-modal streamer-settings-modal" role="dialog" aria-modal="true"
         aria-labelledby="streamer-settings-title" aria-describedby="streamer-settings-intro" aria-hidden="true">
-        <form id="streamer-settings-form" class="analytics-modal-card streamer-settings-card" novalidate>
+        <form id="streamer-settings-form" class="analytics-modal-card streamer-settings-card" tabindex="-1" novalidate>
             <div class="streamer-settings-header">
                 <h2 id="streamer-settings-title" class="analytics-modal-title">Configure <span id="streamer-settings-username"></span></h2>
                 <button id="streamer-settings-close" class="delete is-medium" type="button" aria-label="Close without saving"></button>
             </div>
             <p id="streamer-settings-intro" class="config-help">Settings this streamer's entry in config.py doesn't set come from <code>streamer_settings</code> in <code>MINER_CONFIG</code>. Saving writes only what you change. Restart the miner to apply the changes.</p>
+            <p id="streamer-settings-locked" class="streamer-settings-note" hidden></p>
 
             <fieldset class="streamer-settings-section">
                 <legend>Watching</legend>
@@ -560,6 +561,7 @@
                     <label class="label">Points limit
                         <input class="input" type="number" name="points_limit" min="0" step="1" placeholder="No limit">
                         <span class="help">Stop watching at this balance, except for a pending watch streak.</span>
+                        <span id="streamer-settings-points-limit-note" class="help" hidden></span>
                     </label>
                 </div>
             </fieldset>

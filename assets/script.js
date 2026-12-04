@@ -1606,7 +1606,8 @@ function buildConfiguredStreamers(container, streamers) {
         var item = $('<div>').addClass('config-item config-streamer')
             .attr('data-username', streamer.username)
             // The settings this row's dialog opens with: this reply's.
-            .data('streamer-settings', streamer.settings || {});
+            .data('streamer-settings', streamer.settings || {})
+            .data('streamer-access', { unknown: streamer.unknown || [], locked: streamer.locked || [] });
         item.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
         item.append($('<strong>').addClass('config-item-name').text(streamer.username));
         var actions = $('<div>').addClass('config-item-actions');
@@ -1865,6 +1866,10 @@ function setupStreamerSettingsDialog() {
             select.append($('<option>').val(option[0]).text(option[1]));
         });
     });
+    // The hints the page gives, for fields that don't show an unknown value.
+    form.find('input[name]').each(function () {
+        $(this).data('placeholder', $(this).attr('placeholder') || '');
+    });
     $('#streamer-settings-close').on('click', closeStreamerSettings);
     $('#streamer-settings-cancel').on('click', closeStreamerSettings);
     form.on('submit', saveStreamerSettingsDialog);
@@ -1877,29 +1882,54 @@ function setupStreamerSettingsDialog() {
 // Opens the dialog for the streamer of row, a .config-streamer, with the
 // settings that row was drawn with. opener gets the focus back on close.
 function openStreamerSettings(row, opener) {
+    // One at a time: the page behind an open dialog is inert anyway.
+    if (streamerSettingsDialog) return;
     var username = row.attr('data-username');
     var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
-    var values = streamerSettingsFormValues(row.data('streamer-settings'));
+    var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
+    var access = row.data('streamer-access') || {};
+    var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown);
+    var filterLocked = streamerFilterLocked(defaults, defaultsUnknown);
+    // A filter that can't be turned off is on, whatever its values are.
+    if (filterLocked && values.filter_enabled === null) values.filter_enabled = true;
+    var lockedFields = streamerSettingsFieldsOf(access.locked);
     streamerSettingsDialog = {
         username: username,
         initial: values,
-        filterLocked: streamerFilterLocked(defaults),
+        context: { unknown: access.unknown || [], defaults: defaults, defaultsUnknown: defaultsUnknown },
+        unknownFields: streamerSettingsFieldsOf(access.unknown),
+        lockedFields: lockedFields,
+        allLocked: streamerSettingsFields().get().every(function (node) {
+            return lockedFields.indexOf($(node).attr('name')) !== -1;
+        }),
+        filterLocked: filterLocked,
+        pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown),
         opener: opener,
-        saving: false
+        saving: false,
+        inert: []
     };
     $('#streamer-settings-username').text(username);
     writeStreamerSettingsForm(values);
     showStreamerSettingsError(null);
     showStreamerSettingsBusy(false);
     showStreamerSettingsControls();
-    $('#streamer-settings-modal').addClass('is-active').attr('aria-hidden', 'false');
-    $('#streamer-settings-form').find('input, select').first().focus();
+    var modal = $('#streamer-settings-modal').addClass('is-active').attr('aria-hidden', 'false');
+    // The page behind takes no clicks, focus or keys until the dialog
+    // closes; the toasts stay readable.
+    streamerSettingsDialog.inert = $(document.body).children().filter(function () {
+        return this !== modal[0] && this.id !== 'toast-container' && !this.inert;
+    }).get();
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = true; });
+    var first = streamerSettingsFields().filter(function () { return !this.disabled; }).first();
+    if (first.length) first.focus();
+    else $('#streamer-settings-form').focus();
 }
 
 function closeStreamerSettings() {
     if (!streamerSettingsDialog || streamerSettingsDialog.saving) return;
     var opener = streamerSettingsDialog.opener;
     var username = streamerSettingsDialog.username;
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = false; });
     streamerSettingsDialog = null;
     $('#streamer-settings-modal').removeClass('is-active').attr('aria-hidden', 'true');
     showStreamerSettingsError(null);
@@ -1916,13 +1946,32 @@ function streamerSettingsFields() {
     return $('#streamer-settings-form').find('input[name], select[name]');
 }
 
+// A field showing a value config.py sets in a way the dashboard can't
+// read: an indeterminate checkbox, an empty box saying so, or a list on its
+// Unknown choice.
+var STREAMER_SETTING_UNKNOWN = 'Unknown: set in config.py';
+
 function writeStreamerSettingsForm(values) {
+    var dialog = streamerSettingsDialog;
     streamerSettingsFields().each(function () {
         var field = $(this);
         var name = field.attr('name');
         if (!Object.prototype.hasOwnProperty.call(values, name)) return;
-        if (field.attr('type') === 'checkbox') field.prop('checked', values[name] === true);
-        else field.val(values[name]);
+        var unknown = dialog.unknownFields.indexOf(name) !== -1;
+        if (field.attr('type') === 'checkbox') {
+            field.prop('checked', values[name] === true).prop('indeterminate', values[name] === null);
+            return;
+        }
+        if (field.is('select')) {
+            field.find('option[value=""]').remove();
+            if (unknown) field.prepend($('<option>').val('').text(STREAMER_SETTING_UNKNOWN));
+        } else {
+            var placeholder = field.data('placeholder') || '';
+            // Empty is no limit only when nothing else sets one.
+            if (name === 'points_limit' && dialog.pointsLimit !== null) placeholder = '';
+            field.attr('placeholder', unknown ? STREAMER_SETTING_UNKNOWN : placeholder);
+        }
+        field.val(values[name]);
     });
 }
 
@@ -1930,9 +1979,17 @@ function readStreamerSettingsForm() {
     var values = {};
     streamerSettingsFields().each(function () {
         var field = $(this);
-        values[field.attr('name')] = field.attr('type') === 'checkbox'
-            ? field.prop('checked') === true
-            : field.val();
+        var value;
+        if (field.attr('type') === 'checkbox') {
+            value = field.prop('indeterminate') === true ? null : field.prop('checked') === true;
+        } else if (this.validity && this.validity.badInput) {
+            // A number box reads unfinished text such as "-" as empty:
+            // give the checks text that isn't a number instead.
+            value = 'not a number';
+        } else {
+            value = field.val();
+        }
+        values[field.attr('name')] = value;
     });
     return values;
 }
@@ -1941,16 +1998,33 @@ function readStreamerSettingsForm() {
 function showStreamerSettingsControls() {
     if (!streamerSettingsDialog) return;
     var form = $('#streamer-settings-form');
+    var dialog = streamerSettingsDialog;
     var field = function (name) { return form.find(`[name="${name}"]`); };
-    var locked = streamerSettingsDialog.filterLocked;
-    if (locked) field('filter_enabled').prop('checked', true);
-    field('filter_enabled').prop('disabled', locked || streamerSettingsDialog.saving);
+    // Fields config.py writes in a way the dashboard can't change stay off.
+    var off = function (name, condition) {
+        field(name).prop('disabled', Boolean(condition) || dialog.saving || dialog.lockedFields.indexOf(name) !== -1);
+    };
+    streamerSettingsFields().each(function () { off($(this).attr('name'), false); });
+    var locked = dialog.filterLocked;
+    if (locked) field('filter_enabled').prop('checked', true).prop('indeterminate', false);
+    off('filter_enabled', locked);
     $('#streamer-settings-filter-locked').prop('hidden', !locked);
     var filtering = field('filter_enabled').prop('checked') === true;
     ['filter_by', 'filter_where', 'filter_value'].forEach(function (name) {
-        field(name).prop('disabled', !filtering || streamerSettingsDialog.saving);
+        off(name, !filtering);
     });
-    field('streak_only_minutes').prop('disabled', field('streak_only').prop('checked') !== true || streamerSettingsDialog.saving);
+    off('streak_only_minutes', field('streak_only').prop('checked') !== true);
+    $('#streamer-settings-points-limit-note')
+        .text(dialog.pointsLimit === undefined
+            ? 'The global streamer_settings in config.py may set a limit, which an empty box keeps.'
+            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}, which an empty box keeps.`)
+        .prop('hidden', dialog.pointsLimit === null);
+    $('#streamer-settings-locked')
+        .text(dialog.allLocked
+            ? 'config.py sets this streamer\'s settings in a way the dashboard can\'t change. Edit them in config.py.'
+            : 'The settings shown disabled are set in config.py in a way the dashboard can\'t change. Edit them in config.py.')
+        .prop('hidden', !dialog.lockedFields.length);
+    $('#streamer-settings-save').prop('disabled', dialog.saving || dialog.allLocked);
     var share = field('bet_delay_mode').val() === 'PERCENTAGE';
     $('#streamer-settings-delay-label').text(share ? 'Delay (share of the window, 0 to 1)' : 'Delay (seconds)');
     field('bet_delay').attr('max', share ? 1 : null);
@@ -1964,6 +2038,8 @@ function showStreamerSettingsError(error) {
 // so what the reply reports is what the dialog shows.
 function showStreamerSettingsBusy(saving) {
     if (streamerSettingsDialog) streamerSettingsDialog.saving = saving;
+    // The card keeps the focus while every control in it is disabled.
+    if (saving) $('#streamer-settings-form').focus();
     streamerSettingsFields().prop('disabled', saving);
     $('#streamer-settings-close, #streamer-settings-cancel').prop('disabled', saving);
     $('#streamer-settings-save').prop('disabled', saving).toggleClass('is-loading', saving);
@@ -1976,7 +2052,11 @@ function keepStreamerSettingsFocus(event) {
     var focusable = $('#streamer-settings-modal').find('input, select, button').filter(function () {
         return !this.disabled && this.offsetParent !== null;
     }).get();
-    if (!focusable.length) return;
+    if (!focusable.length) {
+        event.preventDefault();
+        $('#streamer-settings-form').focus();
+        return;
+    }
     var first = focusable[0];
     var last = focusable[focusable.length - 1];
     if (event.shiftKey && document.activeElement === first) {
@@ -1992,7 +2072,7 @@ function saveStreamerSettingsDialog(event) {
     event.preventDefault();
     var dialog = streamerSettingsDialog;
     if (!dialog || dialog.saving) return;
-    var changes = streamerSettingsChanges(dialog.initial, readStreamerSettingsForm());
+    var changes = streamerSettingsChanges(dialog.initial, readStreamerSettingsForm(), dialog.context);
     if (changes.error) {
         showStreamerSettingsError(changes.error);
         $('#streamer-settings-form').find(`[name="${changes.error.field}"]`).focus();
@@ -2023,6 +2103,7 @@ function saveStreamerSettingsDialog(event) {
             message = xhr.responseJSON.error;
         }
         showStreamerSettingsError({ message: message });
+        $('#streamer-settings-save').focus();
     });
 }
 

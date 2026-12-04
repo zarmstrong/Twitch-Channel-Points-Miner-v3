@@ -15,7 +15,9 @@ const {
   STREAMER_CHAT_PRESENCES,
   STREAMER_SETTING_FORM,
   streamerFilterLocked,
+  streamerInheritedPointsLimit,
   streamerSettingsChanges,
+  streamerSettingsFieldsOf,
   streamerSettingsFormValues,
 } = require(path.join(__dirname, '..', '..', 'assets', 'streamer_settings.js'));
 
@@ -50,11 +52,12 @@ function settings(changes = {}, betChanges = {}) {
 }
 
 // The changes a save sends after edit(values) changes the opened form.
-function changesAfter(opened, edit) {
-  const initial = streamerSettingsFormValues(opened);
+// context: the streamer's unknown settings and the global defaults.
+function changesAfter(opened, edit, context = {}) {
+  const initial = streamerSettingsFormValues(opened, context.unknown);
   const values = { ...initial };
   edit(values);
-  return streamerSettingsChanges(initial, values);
+  return streamerSettingsChanges(initial, values, context);
 }
 
 const optionNames = (options) => options.map((option) => option[0]);
@@ -72,6 +75,8 @@ test('the choices match the miner\'s enums and the config editor\'s lists', () =
     'TOP_POINTS', 'TOTAL_POINTS', 'TOTAL_USERS',
   ]);
   assert.deepEqual(optionNames(STREAMER_CHAT_PRESENCES).sort(), ['ALWAYS', 'NEVER', 'OFFLINE', 'ONLINE']);
+  // Bet.calculate() compares OutcomeKeys.TOP_POINTS for SMART_MONEY.
+  assert.match(BET_STRATEGIES.find((option) => option[0] === 'SMART_MONEY')[1], /largest single prediction/);
 });
 
 test('the form covers every streamer and bet setting', () => {
@@ -123,10 +128,26 @@ test('each changed setting is sent with its type, and only those', () => {
   });
 });
 
-test('an emptied points limit means no limit', () => {
-  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), (values) => {
+test('an emptied points limit means no limit unless the global settings set one', () => {
+  const empty = (values) => {
     values.points_limit = '';
+  };
+  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), empty), { settings: { points_limit: null } });
+  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), empty, {
+    defaults: { points_limit: null },
   }), { settings: { points_limit: null } });
+  // A streamer's limit of None takes the global one.
+  const withGlobal = changesAfter(settings({ points_limit: 400 }), empty, { defaults: { points_limit: 1000 } });
+  assert.equal(withGlobal.error.field, 'points_limit');
+  assert.match(withGlobal.error.message, /limit of 1000/);
+  const unreadable = changesAfter(settings({ points_limit: 400 }), empty, {
+    defaults: { points_limit: null },
+    defaultsUnknown: ['points_limit'],
+  });
+  assert.match(unreadable.error.message, /may set a points limit/);
+  assert.equal(streamerInheritedPointsLimit({ points_limit: 5 }, []), 5);
+  assert.equal(streamerInheritedPointsLimit({ points_limit: null }, []), null);
+  assert.equal(streamerInheritedPointsLimit({}, ['points_limit']), undefined);
 });
 
 test('streak only is false, true, or the minutes typed', () => {
@@ -182,6 +203,79 @@ test('a filter in the global settings locks the filter on', () => {
   assert.equal(streamerFilterLocked({}), false);
   assert.equal(streamerFilterLocked(null), false);
   assert.equal(streamerFilterLocked({ bet: { filter_condition: { by: 'ODDS', where: 'GT', value: 1 } } }), true);
+  // One config.py sets in a way the dashboard can't read may be on.
+  assert.equal(streamerFilterLocked({ bet: { filter_condition: null } }, ['bet.filter_condition']), true);
+  assert.equal(streamerFilterLocked({ bet: { filter_condition: null } }, ['bet.delay']), false);
+});
+
+test('a setting the dashboard can\'t read opens unknown', () => {
+  assert.deepEqual(
+    streamerSettingsFieldsOf(['favorite', 'bet.delay', 'bet.filter_condition', 'streak_only']).sort(),
+    ['bet_delay', 'favorite', 'filter_by', 'filter_enabled', 'filter_value', 'filter_where', 'streak_only', 'streak_only_minutes'],
+  );
+  const values = streamerSettingsFormValues(settings({ points_limit: 5 }, { filter_condition: { by: 'ODDS', where: 'GT', value: 1 } }), [
+    'favorite', 'points_limit', 'chat', 'bet.delay', 'bet.filter_condition',
+  ]);
+  assert.equal(values.favorite, null);
+  assert.equal(values.points_limit, '');
+  assert.equal(values.chat, '');
+  assert.equal(values.bet_delay, '');
+  // The delay mode is read on its own.
+  assert.equal(values.bet_delay_mode, 'FROM_END');
+  assert.equal(values.filter_enabled, null);
+  assert.equal(values.filter_by, '');
+  assert.equal(values.filter_value, '');
+  assert.equal(values.watch_streak, true);
+});
+
+test('an unknown setting is sent once filled in, even with the value shown for it', () => {
+  const context = { unknown: ['favorite', 'bet.percentage', 'chat'] };
+  // Untouched: nothing is sent for it.
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.watch_streak = false;
+  }, context), { settings: { watch_streak: false } });
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.favorite = false;
+    values.bet_percentage = '5';
+    values.chat = 'ONLINE';
+  }, context), { settings: { favorite: false, chat: 'ONLINE', bet: { percentage: 5 } } });
+  // Emptied again, it is left alone.
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_percentage = '';
+  }, context), { settings: {} });
+});
+
+test('a delay or delay mode config.py sets unreadably needs the other one chosen with it', () => {
+  const modeUnknown = { unknown: ['bet.delay_mode'] };
+  assert.equal(changesAfter(settings(), (values) => {
+    values.bet_delay = '3';
+  }, modeUnknown).error.field, 'bet_delay_mode');
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_delay = '3';
+    values.bet_delay_mode = 'FROM_START';
+  }, modeUnknown), { settings: { bet: { delay_mode: 'FROM_START', delay: 3 } } });
+
+  const delayUnknown = { unknown: ['bet.delay'] };
+  // Another mode leaves the unknown delay alone.
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_delay_mode = 'FROM_START';
+  }, delayUnknown), { settings: { bet: { delay_mode: 'FROM_START' } } });
+  assert.equal(changesAfter(settings(), (values) => {
+    values.bet_delay_mode = 'PERCENTAGE';
+  }, delayUnknown).error.field, 'bet_delay');
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_delay_mode = 'PERCENTAGE';
+    values.bet_delay = '0.5';
+  }, delayUnknown), { settings: { bet: { delay_mode: 'PERCENTAGE', delay: 0.5 } } });
+});
+
+test('a negative filter value is a number', () => {
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.filter_enabled = true;
+    values.filter_by = 'ODDS_PERCENTAGE';
+    values.filter_where = 'GT';
+    values.filter_value = '-1.5';
+  }), { settings: { bet: { filter_condition: { by: 'ODDS_PERCENTAGE', where: 'GT', value: -1.5 } } } });
 });
 
 test('out-of-range and unfinished numbers are refused with the field to fix', () => {

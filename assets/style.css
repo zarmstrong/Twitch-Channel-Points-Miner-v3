@@ -846,6 +846,18 @@ input[type="date"].input::-webkit-calendar-picker-indicator {
     gap: 8px;
 }
 
+.streamer-settings-card:focus {
+    outline: none;
+}
+
+.streamer-settings-note {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    color: #946c00;
+    background: #fffaeb;
+}
+
 .streamer-settings-error {
     margin-top: 16px;
     padding: 10px 12px;
