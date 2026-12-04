@@ -11,7 +11,11 @@ from TwitchChannelPointsMiner.FinishedDropsState import (
 )
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 from TwitchChannelPointsMiner.classes.Settings import Settings
-from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.Twitch import (
+    FINISHED_DROP_EXPIRY_GRACE,
+    FINISHED_DROP_UNKNOWN_END_SECONDS,
+    Twitch,
+)
 
 
 def test_saved_claimed_drops_load_back_without_expired_ones(tmp_path):
@@ -134,7 +138,10 @@ def test_accepted_claim_is_recorded_with_its_end():
     entries, _version = twitch.finished_drops_to_save()
 
     assert entries == {
-        "drop-1": datetime(2099, 1, 3, 3, 4, 5, tzinfo=timezone.utc).timestamp()
+        "drop-1": (
+            datetime(2099, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+            + FINISHED_DROP_EXPIRY_GRACE
+        ).timestamp()
     }
 
 
@@ -159,8 +166,8 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
     now = time.time()
     day = 24 * 60 * 60
     # A row has its drop's end but not its campaign's, which a channel listing
-    # uses for the drop: kept 90 days from the capture, or past the drop's end.
-    ends_soon = datetime.now(timezone.utc) + timedelta(days=10)
+    # uses for the drop: kept a year from the capture, or past the drop's end.
+    ended_lately = datetime.now(timezone.utc) - timedelta(days=5)
     ends_late = datetime.now(timezone.utc) + timedelta(days=200)
     twitch.restore_captured_drops(
         {
@@ -168,7 +175,7 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
                 "x": round((now - 2 * day) * 1000),
                 "drop_id": "won",
                 "status": "captured",
-                "drop_end_at": ends_soon.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "drop_end_at": ended_lately.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
             "long": {
                 "x": round(now * 1000),
@@ -177,7 +184,7 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
                 "drop_end_at": ends_late.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
             "ended": {
-                "x": round((now - 100 * day) * 1000),
+                "x": round((now - 400 * day) * 1000),
                 "drop_id": "old",
                 "status": "captured",
                 "drop_end_at": "2020-01-01T00:00:00Z",
@@ -189,8 +196,10 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
 
     entries, _version = twitch.finished_drops_to_save(now=now)
     assert set(entries) == {"won", "long"}
-    assert abs(entries["won"] - (now - 2 * day + 90 * day)) < 1
-    assert abs(entries["long"] - (ends_late + timedelta(days=1)).timestamp()) < 1
+    assert abs(entries["won"] - (now - 2 * day + FINISHED_DROP_UNKNOWN_END_SECONDS)) < 1
+    assert (
+        abs(entries["long"] - (ends_late + FINISHED_DROP_EXPIRY_GRACE).timestamp()) < 1
+    )
     assert twitch.restored_finished_drop_ids == frozenset({"won", "long"})
 
 
@@ -226,7 +235,10 @@ def test_finished_drop_is_kept_until_its_campaign_ends_not_its_own_end(
     )
 
     entries, _version = twitch.finished_drops_to_save()
-    assert abs(entries["early"] - (campaign_end + timedelta(days=1)).timestamp()) < 1
+    assert (
+        abs(entries["early"] - (campaign_end + FINISHED_DROP_EXPIRY_GRACE).timestamp())
+        < 1
+    )
 
 
 def test_record_lock_is_reentrant_for_a_signal_handler_save():
@@ -246,6 +258,68 @@ def test_record_lock_is_reentrant_for_a_signal_handler_save():
 
     assert not worker.is_alive()
     assert result and result[0] is not None
+
+
+def test_claim_thread_records_its_drop_while_an_interrupted_thread_holds_the_lock(
+    monkeypatch,
+):
+    # end() interrupts the main thread while it holds the record lock and then
+    # waits for the claim threads: a claim thread must not wait for that lock.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    monkeypatch.setattr(twitch_module, "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS", 0.05)
+    twitch = _twitch()
+    lock = twitch._Twitch__finished_drop_record_lock()
+    lock.acquire()
+    try:
+        claim = threading.Thread(
+            target=twitch._Twitch__mark_drop_accepted,
+            args=(SimpleNamespace(id="claimed", end_at=None, name="Drop"),),
+            daemon=True,
+        )
+        claim.start()
+        claim.join(timeout=5)
+        assert not claim.is_alive()
+        entries, _version = twitch.finished_drops_to_save()
+    finally:
+        lock.release()
+
+    assert set(entries) == {"claimed"}
+
+
+def test_finished_drop_outlives_its_campaign_end_for_an_extension(tmp_path):
+    # Twitch can extend a campaign while the miner is stopped; a restart a few
+    # days after the end the drop was recorded with must still know it.
+    from datetime import datetime, timedelta, timezone
+
+    twitch = _twitch()
+    campaign_end = datetime.now(timezone.utc) + timedelta(days=2)
+    twitch._Twitch__cache_drop_inventory_progress(
+        {
+            "dropCampaignsInProgress": [
+                {
+                    "id": "campaign",
+                    "name": "Campaign",
+                    "game": {"displayName": "Example Game"},
+                    "endAt": campaign_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "timeBasedDrops": [
+                        {
+                            "id": "won",
+                            "requiredMinutesWatched": 60,
+                            "endAt": campaign_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "self": {"isClaimed": True},
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    path = tmp_path / "finished_drops.someone.json"
+    entries, _version = twitch.finished_drops_to_save()
+    assert save_finished_drops(path, entries)
+
+    a_week_after_the_end = (campaign_end + timedelta(days=7)).timestamp()
+    assert set(load_finished_drops(path, now=a_week_after_the_end)) == {"won"}
 
 
 def _miner(tmp_path, twitch):

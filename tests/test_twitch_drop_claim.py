@@ -14,6 +14,7 @@ from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
+    FINISHED_DROP_EXPIRY_GRACE,
     Twitch,
 )
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -2058,8 +2059,10 @@ def test_claimed_drop_is_kept_until_its_own_end_not_for_a_fixed_week(
 
     eight_days_later = time.time() + 8 * 24 * 60 * 60
     assert set(load_finished_drops(path, now=eight_days_later)) == {"daily-drop"}
-    a_day_after_end = time.time() + 21 * 24 * 60 * 60 + 60
-    assert load_finished_drops(path, now=a_day_after_end) == {}
+    past_the_grace = (
+        ends_at + FINISHED_DROP_EXPIRY_GRACE + timedelta(minutes=1)
+    ).timestamp()
+    assert load_finished_drops(path, now=past_the_grace) == {}
 
 
 def test_channel_advertising_an_extended_campaign_extends_its_finished_drop(
@@ -2079,7 +2082,9 @@ def test_channel_advertising_an_extended_campaign_extends_its_finished_drop(
     campaign_end = datetime.strptime(campaign["endAt"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
-    assert entries["daily-drop"] == (campaign_end + timedelta(days=1)).timestamp()
+    assert (
+        entries["daily-drop"] == (campaign_end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+    )
 
 
 def test_discovery_extends_a_finished_drop_of_an_extended_campaign(monkeypatch):
@@ -2113,7 +2118,12 @@ def test_discovery_extends_a_finished_drop_of_an_extended_campaign(monkeypatch):
 
     assert "example-game" not in deadlines
     entries, _version = twitch.finished_drops_to_save()
-    assert entries["drop-1"] == (datetime(2099, 1, 2, tzinfo=timezone.utc).timestamp())
+    assert (
+        entries["drop-1"]
+        == (
+            datetime(2099, 1, 1, tzinfo=timezone.utc) + FINISHED_DROP_EXPIRY_GRACE
+        ).timestamp()
+    )
 
 
 def test_channel_never_records_a_drop_that_was_not_finished(monkeypatch):

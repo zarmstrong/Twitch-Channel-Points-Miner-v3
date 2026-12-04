@@ -147,10 +147,16 @@ DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
 DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
 # A finished drop is kept across restarts until this long after its campaign
-# ends (clock skew), or for FINISHED_DROP_UNKNOWN_END_SECONDS from when it was
-# recorded when that end is unknown.
-FINISHED_DROP_EXPIRY_GRACE = timedelta(days=1)
-FINISHED_DROP_UNKNOWN_END_SECONDS = 90 * 24 * 60 * 60
+# ends, or for FINISHED_DROP_UNKNOWN_END_SECONDS from when it was recorded when
+# that end is unknown. Long, as keeping one costs only a line: Twitch can
+# extend a campaign while the miner is stopped, past the end it was recorded
+# with, and an ID already dropped can't be extended back.
+FINISHED_DROP_EXPIRY_GRACE = timedelta(days=365)
+FINISHED_DROP_UNKNOWN_END_SECONDS = 365 * 24 * 60 * 60
+# How long a change to the record waits for its lock before it goes ahead
+# without it. Held for no more than a dict copy, the lock is only held longer
+# by a thread a signal handler interrupted, which exits once it is done.
+FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -13669,7 +13675,12 @@ class Twitch(object):
         if not expiries:
             return
         changed = False
-        with self.__finished_drop_record_lock():
+        lock = self.__finished_drop_record_lock()
+        # A claim thread must not wait here for a thread end() interrupted
+        # holding the lock: shutdown waits for that claim thread and would
+        # save without its drop. That thread never resumes after end().
+        locked = lock.acquire(timeout=FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS)
+        try:
             record, version = self.__finished_drop_state()
             record = dict(record)
             for drop_id, expires_at in expiries.items():
@@ -13680,6 +13691,9 @@ class Twitch(object):
                 # One assignment: a signal handler's save between two would
                 # see the new record as already saved, or the old one as new.
                 self.finished_drop_state = (record, version + 1)
+        finally:
+            if locked:
+                lock.release()
         # Outside the record lock. The miner's listener only wakes its saver,
         # so callers holding the inventory or claim lock never wait on disk.
         listener = getattr(self, "finished_drops_listener", None)

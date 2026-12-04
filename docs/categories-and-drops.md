@@ -55,8 +55,8 @@ last reward is claimed, while channels keep advertising it until it ends. So
 that a restart doesn't make such a campaign look unwatched, the miner saves the
 Drops it has seen finished (claimed, or fully watched and ready to claim) per
 account in `logs/.state/finished_drops.<username>.json`. Each one is kept until
-a day after its campaign ends, or for 90 days when the miner doesn't know that
-date.
+a year after its campaign ends (Twitch can extend a campaign), or for a year
+when the miner doesn't know that date.
 
 Discovered category channels use the miner's default `StreamerSettings`, except
 that `category_chat` can override their chat presence. The blacklist also applies
