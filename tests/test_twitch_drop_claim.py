@@ -2082,6 +2082,40 @@ def test_channel_advertising_an_extended_campaign_extends_its_finished_drop(
     assert entries["daily-drop"] == (campaign_end + timedelta(days=1)).timestamp()
 
 
+def test_discovery_extends_a_finished_drop_of_an_extended_campaign(monkeypatch):
+    # Discovery leaves a campaign with every drop finished out, so no channel
+    # check may ever see it: discovery itself extends the record.
+    from datetime import timezone
+
+    twitch = bare_twitch(monkeypatch)
+    recorded_until = time.time() + 60
+    twitch.restore_finished_drops({"drop-1": recorded_until})
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status="OPEN": [campaign_data()],
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_campaigns_details",
+        lambda self, campaigns, **kwargs: campaigns,
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__awarded_benefits", lambda self, inventory: (set(), set())
+    )
+
+    deadlines, _games = twitch._Twitch__active_drop_category_slugs_from_campaigns(
+        {"dropCampaignsInProgress": []}, {"example-game"}
+    )
+
+    assert "example-game" not in deadlines
+    entries, _version = twitch.finished_drops_to_save()
+    assert entries["drop-1"] == (datetime(2099, 1, 2, tzinfo=timezone.utc).timestamp())
+
+
 def test_channel_never_records_a_drop_that_was_not_finished(monkeypatch):
     twitch, _campaign = _finished_daily_campaign_twitch(monkeypatch)
 

@@ -1548,6 +1548,21 @@ def test_light_pass_completion_of_a_drop_known_only_to_the_cache_is_recorded(
     assert set(entries) == {"drop-1"}
 
 
+def test_light_pass_completion_below_the_inventorys_requirement_is_not_recorded(
+    monkeypatch,
+):
+    # The session says 60 of 60, the inventory 60 of 100.
+    loop = SyncLoop(monkeypatch)
+    loop.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(50)]}
+    )
+    loop.report = session(60, required=60)
+
+    loop.twitch._Twitch__light_drop_progress([], loop.streamers, [], loop.now)
+
+    assert loop.twitch.finished_drops_to_save() is None
+
+
 def test_light_pass_completion_of_an_unknown_drop_is_not_recorded(monkeypatch):
     loop = SyncLoop(monkeypatch)
     loop.report = session(100)

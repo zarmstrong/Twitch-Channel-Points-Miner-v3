@@ -3795,6 +3795,10 @@ class Twitch(object):
         for campaign_id, campaign in inventory_campaigns.items():
             if campaign_id not in campaigns_by_id:
                 campaigns_by_id[campaign_id] = campaign
+        # A campaign Twitch extended keeps its finished drops recorded for
+        # longer, though this evaluation leaves it out and no channel check
+        # may ever see it.
+        self.__extend_finished_drops(campaigns_by_id.values())
         completed_drop_ids = self.__completed_drop_ids_from_inventory(inventory)
         # Completed campaigns can disappear from both the dashboard and the
         # in-progress inventory immediately after their final reward is claimed.
@@ -15023,9 +15027,16 @@ class Twitch(object):
                     self.__update_pending_drop_claim(drop_id)
                     # Its progress row says its preconditions were met and no
                     # subscription is missing; its campaign's end is unknown.
-                    if drop_id in (
-                        getattr(self, "drop_inventory_minutes_by_drop_id", None) or {}
-                    ):
+                    # Its requirement must be met too, should it be higher.
+                    cached_required = [
+                        row[5]
+                        for rows in (
+                            getattr(self, "drop_inventory_progress", None) or {}
+                        ).values()
+                        for row in rows
+                        if row[2] == drop_id
+                    ]
+                    if cached_required and current >= max(cached_required):
                         self.__record_finished_drops(
                             {drop_id: self.__finished_drop_expiry(None)}
                         )
