@@ -65,6 +65,22 @@ _STREAMER_TABLES = (
     "drops",
 )
 
+# When each of _STREAMER_TABLES last saw a streamer, for ``all_streamers``:
+# (table, an epoch time column or None, a ``YYYY-MM-DD`` day column or None).
+# A table with neither only proves the streamer has History.
+_STREAMER_LAST_SEEN = (
+    ("points", "MAX(ts)", None),
+    ("events", "MAX(ts)", None),
+    ("watch_sessions", "MAX(MAX(last_seen_at, COALESCE(ended_at, 0)))", None),
+    ("streams", "MAX(MAX(last_seen_at, COALESCE(ended_at, 0)))", None),
+    ("daily_stats", "MAX(COALESCE(last_seen, first_seen))", "MAX(day)"),
+    ("points_keys", None, None),
+    ("spend_keys", None, None),
+    ("counted_broadcasts", None, "MAX(day)"),
+    ("daily_game_stats", None, "MAX(day)"),
+    ("drops", "MAX(ts)", None),
+)
+
 
 def utc_day(timestamp):
     """Return the UTC calendar day for ``timestamp`` as ``YYYY-MM-DD``."""
@@ -1255,6 +1271,50 @@ class HistoryStore(object):
                 item["last_seen"] = max(observed)
             result.append(item)
         return result
+
+    def all_streamers(self):
+        """Every streamer with any History row, whatever its age.
+
+        The tables are those a delete clears (``_STREAMER_TABLES``), so a
+        streamer listed here is one ``delete_streamer`` has rows to remove
+        for, and one it has removed is not listed.  ``last_seen`` is the
+        newest time any of them records (the start of the newest day for a
+        table that keeps only days), or None when none records a time.
+        Newest first; streamers with no time last, by name."""
+
+        seen = {}
+        with self._read_connection() as connection:
+            for table, time_column, day_column in _STREAMER_LAST_SEEN:
+                columns = ", ".join(
+                    column or "NULL" for column in (time_column, day_column)
+                )
+                query = f"""
+                    SELECT streamer, {columns} FROM {table}
+                    WHERE streamer IS NOT NULL AND streamer != ''
+                    GROUP BY streamer
+                    """
+                for row in connection.execute(query):
+                    times = [seen.get(row[0])]
+                    if isinstance(row[1], (int, float)):
+                        times.append(float(row[1]))
+                    if row[2]:
+                        try:
+                            times.append(day_start(row[2]))
+                        except (TypeError, ValueError):
+                            pass
+                    times = [value for value in times if value is not None]
+                    seen[row[0]] = max(times) if times else None
+        return [
+            {"streamer": streamer, "last_seen": last_seen}
+            for streamer, last_seen in sorted(
+                seen.items(),
+                key=lambda item: (
+                    item[1] is None,
+                    -(item[1] or 0.0),
+                    item[0],
+                ),
+            )
+        ]
 
     @staticmethod
     def _idle_streamer_summary(connection, streamer, active, live):
