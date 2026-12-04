@@ -94,11 +94,11 @@ function parseBoolean(raw, field) {
     return { value: raw[field] === true };
 }
 
-// A whole number from min to max (no max: unbounded) typed in field.
+// A whole number from min to max (no max: unbounded) typed in field, in any
+// form a number box takes (1e3 and 1000.0 are 1000).
 function parseWhole(label, min, max) {
     return function (raw, field) {
-        var text = String(raw[field] == null ? '' : raw[field]).trim();
-        var value = /^\d+$/.test(text) ? Number(text) : NaN;
+        var value = parseNumberText(raw[field]);
         if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
             return settingError(field, max === undefined
                 ? `${label} must be a whole number of at least ${min}.`
@@ -133,7 +133,8 @@ function parseStreakOnly(raw) {
 function parseGiftSubMessage(raw, field) {
     var message = String(raw[field] == null ? '' : raw[field]);
     if (!message.trim()) return settingError(field, 'The gift sub message can\'t be empty.');
-    if (message.length > GIFT_SUB_MESSAGE_MAX_LENGTH) {
+    // Characters as Python counts them: an emoji is one, not two.
+    if (Array.from(message).length > GIFT_SUB_MESSAGE_MAX_LENGTH) {
         return settingError(field, `The gift sub message can be at most ${GIFT_SUB_MESSAGE_MAX_LENGTH} characters.`);
     }
     // The same characters the server refuses (_validate_gift_sub_message).
@@ -153,7 +154,12 @@ function fillableTemplate(message) {
     var parts = message.match(/\{\{|\}\}|\{[^{}]*\}|[{}]/g) || [];
     return parts.every(function (part) {
         if (part === '{{' || part === '}}') return true;
-        return /^\{[\p{L}_][\p{L}\p{N}_]*(?:![rsa])?(?::[^{}]*)?\}$/u.test(part);
+        if (!/^\{[\p{L}_][\p{L}\p{N}_]*(?:![rsa])?(?::[^{}]*)?\}$/u.test(part)) return false;
+        // No width or precision past the message's own length.
+        var spec = part.indexOf(':') === -1 ? '' : part.slice(part.indexOf(':'));
+        return (spec.match(/\d+/g) || []).every(function (number) {
+            return Number(number) <= GIFT_SUB_MESSAGE_MAX_LENGTH;
+        });
     });
 }
 

@@ -1206,3 +1206,24 @@ def test_bet_literals_the_dialog_cant_show_are_unknown_but_replaceable(tmp_path)
     settings = loaded_settings(config, "one")
     assert settings.bet.strategy is Strategy.SMART
     assert settings.bet.max_points == 1000
+
+
+@pytest.mark.parametrize(
+    "message", ["{gifter:1000000}", "{gifter:>501}", "{gifter:.1000}", "{tier:x^9999}"]
+)
+def test_a_gift_sub_message_with_a_width_past_a_message_is_refused(tmp_path, message):
+    config = tmp_path / "config.py"
+    write(config, '["one"]')
+
+    with pytest.raises(ConfigEditError, match="can't fill"):
+        update(config, "one", {"gift_sub_message": message})
+
+
+def test_a_gift_sub_message_counts_characters_as_python_does(tmp_path):
+    config = tmp_path / "config.py"
+    write(config, '["one"]')
+
+    update(config, "one", {"gift_sub_message": "😀" * 500})
+    assert loaded_settings(config, "one").gift_sub_message == "😀" * 500
+    with pytest.raises(ConfigEditError, match="at most 500"):
+        update(config, "one", {"gift_sub_message": "😀" * 501})

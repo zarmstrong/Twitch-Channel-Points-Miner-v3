@@ -321,7 +321,9 @@ test('out-of-range and unfinished numbers are refused with the field to fix', ()
   // What a browser's number box reads for unfinished text.
   assert.equal(errorFor('bet_percentage', '').field, 'bet_percentage');
   assert.equal(errorFor('bet_percentage_gap', '-1').field, 'bet_percentage_gap');
-  assert.equal(errorFor('bet_max_points', '1e3').field, 'bet_max_points');
+  assert.equal(errorFor('bet_max_points', '1e3.5').field, 'bet_max_points');
+  assert.equal(errorFor('bet_max_points', '1.5e2'), undefined);
+  assert.equal(errorFor('bet_minimum_points', '1e-1').field, 'bet_minimum_points');
   assert.equal(errorFor('bet_minimum_points', 'abc').field, 'bet_minimum_points');
   assert.equal(errorFor('points_limit', '-5').field, 'points_limit');
   assert.equal(errorFor('bet_delay', '-1').field, 'bet_delay');
@@ -349,6 +351,17 @@ test('the gift sub message must be one line that isn\'t empty', () => {
   assert.equal(errorFor('a b').field, 'gift_sub_message');
   assert.equal(errorFor('x'.repeat(501)).field, 'gift_sub_message');
   assert.equal(errorFor('x'.repeat(500)), undefined);
+  // Characters as Python counts them: each emoji is one.
+  assert.equal(errorFor('😀'.repeat(500)), undefined);
+  assert.equal(errorFor('😀'.repeat(501)).field, 'gift_sub_message');
+});
+
+test('a whole number may be typed in any form a number box takes', () => {
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.points_limit = '1e3';
+    values.bet_max_points = '2000.0';
+    values.bet_percentage = '1E1';
+  }), { settings: { points_limit: 1000, bet: { percentage: 10, max_points: 2000 } } });
 });
 
 test('the gift sub message\'s placeholders must be ones the miner fills', () => {
@@ -357,7 +370,9 @@ test('the gift sub message\'s placeholders must be ones the miner fills', () => 
   }).error;
   ['Thanks {', 'Thanks }', '{gifter[name]}', '{gifter.upper}', '{0}', '{}', '{{gifter}', '{gifter}}', '{gifter!x}']
     .forEach((message) => assert.match(errorFor(message).message, /can't fill/, message));
-  ['Thanks {gifter}!', '{{literal}} {channel} {tier}', 'Hi {unknown}', '{gifter:>12}', '{gifter!r}', '{gifté}']
+  ['{gifter:1000}', '{gifter:>501}', '{gifter:.1000}', '{tier:x^9999}']
+    .forEach((message) => assert.match(errorFor(message).message, /can't fill/, message));
+  ['Thanks {gifter}!', '{{literal}} {channel} {tier}', 'Hi {unknown}', '{gifter:>12}', '{gifter!r}', '{gifté}', '{gifter:>500}']
     .forEach((message) => assert.equal(errorFor(message), undefined, message));
 });
 

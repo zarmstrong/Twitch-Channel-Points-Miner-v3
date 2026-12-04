@@ -3542,6 +3542,13 @@ def _fillable_gift_sub_message(message):
                 continue
             if not name.isidentifier() or "{" in (spec or ""):
                 return False
+            # A width or precision past a chat message's length only pads
+            # or cuts, and a huge one would build a huge string.
+            if any(
+                int(number) > MAX_GIFT_SUB_MESSAGE_LENGTH
+                for number in re.findall(r"\d+", spec or "")
+            ):
+                return False
         message.format_map(
             _SamplePlaceholders(gifter="gifter", channel="channel", tier="Tier 1")
         )
