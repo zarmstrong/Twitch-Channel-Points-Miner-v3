@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -287,6 +288,63 @@ def test_claim_thread_records_its_drop_while_an_interrupted_thread_holds_the_loc
     assert set(entries) == {"claimed"}
 
 
+def test_changes_made_without_the_record_lock_are_all_kept_and_saved(
+    monkeypatch,
+):
+    # With the lock held by an interrupted thread, two changes go ahead
+    # without it: neither may overwrite the other or look already saved.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    monkeypatch.setattr(twitch_module, "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS", 0.01)
+    twitch = _twitch()
+    expires = time.time() + 3600
+    twitch._Twitch__record_finished_drops({"saved": expires})
+    _entries, version = twitch.finished_drops_to_save()
+    twitch.finished_drops_saved(version)
+
+    holding = threading.Event()
+    release = threading.Event()
+
+    def interrupted():
+        with twitch._Twitch__finished_drop_record_lock():
+            holding.set()
+            release.wait(timeout=5)
+
+    holder = threading.Thread(target=interrupted, daemon=True)
+    holder.start()
+    try:
+        assert holding.wait(timeout=5)
+        # The other writer runs right after the first reads the record, as
+        # a thread switch there would let it.
+        read_state = Twitch._Twitch__finished_drop_state
+        switched = []
+
+        def read_then_switch(self):
+            state = read_state(self)
+            if not switched:
+                switched.append(True)
+                self._Twitch__record_finished_drops({"second": expires})
+            return state
+
+        with patch.object(Twitch, "_Twitch__finished_drop_state", read_then_switch):
+            twitch._Twitch__record_finished_drops({"first": expires})
+        assert switched
+        pending = twitch.finished_drops_to_save()
+    finally:
+        release.set()
+        holder.join(timeout=5)
+
+    assert pending is not None
+    entries, version = pending
+    assert set(entries) == {"saved", "first", "second"}
+    twitch.finished_drops_saved(version)
+    assert twitch.finished_drops_to_save() is None
+    # A later change under the lock keeps them.
+    twitch._Twitch__record_finished_drops({"third": expires})
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"saved", "first", "second", "third"}
+
+
 def test_finished_drop_outlives_its_campaign_end_for_an_extension(tmp_path):
     # Twitch can extend a campaign while the miner is stopped; a restart a few
     # days after the end the drop was recorded with must still know it.
@@ -343,25 +401,111 @@ def test_miner_saves_claimed_drops_with_the_daily_report_off(tmp_path):
     assert twitch.finished_drops_to_save() is None
 
 
-def test_failed_miner_save_warns_once_and_retries(tmp_path):
+def test_failed_miner_save_warns_once_and_retries(tmp_path, caplog):
     twitch = _twitch()
     twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
     miner = _miner(tmp_path, twitch)
-    save = MagicMock(return_value=False)
+    target = miner.finished_drops_state_path
+    # A file where the state's folder should be: the write fails for real.
+    blocker = tmp_path / "blocked"
+    blocker.write_text("")
+    miner.finished_drops_state_path = str(blocker / "finished_drops.json")
 
-    with patch(
-        "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops",
-        save,
-    ):
+    with caplog.at_level("WARNING"):
         miner.save_finished_drops()
         miner.save_finished_drops()
 
-    assert [call.kwargs["warn"] for call in save.call_args_list] == [True, False]
+    warnings = [
+        record
+        for record in caplog.records
+        if "Unable to save the finished Drops state" in record.getMessage()
+    ]
+    assert len(warnings) == 1
     # Still pending: the next pass writes it.
     assert twitch.finished_drops_to_save() is not None
+    miner.finished_drops_state_path = target
     miner.save_finished_drops()
     assert miner.finished_drops_save_failing is False
     assert twitch.finished_drops_to_save() is None
+
+
+def test_failed_save_logs_only_after_releasing_the_save_lock(tmp_path):
+    # A logging handler's lock may be held by the thread end() interrupted,
+    # and end() then waits for the save lock: never log while holding it.
+    twitch = _twitch()
+    twitch._Twitch__record_finished_drops({"drop": time.time() + 3600})
+    miner = _miner(tmp_path, twitch)
+    miner.finished_drops_save_lock = threading.RLock()
+    blocker = tmp_path / "blocked"
+    blocker.write_text("")
+    miner.finished_drops_state_path = str(blocker / "finished_drops.json")
+    held_while_logging = []
+
+    class Probe(logging.Handler):
+        def emit(self, record):
+            # Another thread can take the RLock only if this one doesn't own it.
+            taken = []
+
+            def try_lock():
+                lock = miner.finished_drops_save_lock
+                if lock.acquire(blocking=False):
+                    lock.release()
+                    taken.append(True)
+                else:
+                    taken.append(False)
+
+            other = threading.Thread(target=try_lock)
+            other.start()
+            other.join(timeout=5)
+            held_while_logging.append(taken != [True])
+
+    probe = Probe(level=logging.WARNING)
+    root = logging.getLogger()
+    root.addHandler(probe)
+    try:
+        miner.save_finished_drops()
+    finally:
+        root.removeHandler(probe)
+
+    assert held_while_logging == [False]
+
+
+def test_report_state_is_held_until_migrated_rows_are_saved(tmp_path):
+    # The daily-report write leaves out captured rows past 7 days, which may
+    # be the only copy until the finished Drops state is first saved.
+    twitch = _twitch()
+    twitch._Twitch__record_finished_drops({"migrated": time.time() + 3600})
+    miner = _miner(tmp_path, twitch)
+    target = miner.finished_drops_state_path
+    blocker = tmp_path / "blocked"
+    blocker.write_text("")
+    miner.finished_drops_state_path = str(blocker / "finished_drops.json")
+    miner.finished_drops_migration_unsaved = True
+    miner.daily_report_lock = threading.RLock()
+    miner.daily_report_state_path = str(tmp_path / "daily_report.json")
+    miner.daily_report_save_failing = False
+    miner.daily_report_state_dirty = False
+    miner.daily_report_date = None
+    miner.daily_report_streamers = {}
+    miner.daily_report_drop_progress = {}
+    miner.daily_report_drop_progress_latest = {}
+    miner.daily_report_retired_streamers = {}
+    save_state = miner._TwitchChannelPointsMiner__save_daily_report_state
+
+    with patch(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner._save_daily_report_state",
+        return_value=True,
+    ) as report_write:
+        save_state()
+        assert not report_write.called
+        assert miner.daily_report_state_dirty is True
+
+        miner.finished_drops_state_path = target
+        save_state()
+
+    assert report_write.called
+    assert load_finished_drops(target).keys() == {"migrated"}
+    assert miner.finished_drops_migration_unsaved is False
 
 
 def test_save_interrupted_by_a_newer_save_is_written_again(tmp_path):
@@ -375,12 +519,12 @@ def test_save_interrupted_by_a_newer_save_is_written_again(tmp_path):
     real_save = save_finished_drops
     calls = []
 
-    def save(path, entries, warn=True):
+    def save(path, entries, warn=True, errors=None):
         calls.append(set(entries))
         if len(calls) == 1:
             twitch._Twitch__record_finished_drops({"second": expires})
             miner.save_finished_drops()
-        return real_save(path, entries, warn=warn)
+        return real_save(path, entries, warn=warn, errors=errors)
 
     with patch(
         "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops", save
@@ -403,11 +547,11 @@ def test_concurrent_saves_never_leave_an_older_snapshot(tmp_path):
     first_writing = threading.Event()
     release_first = threading.Event()
 
-    def save(path, entries, warn=True):
+    def save(path, entries, warn=True, errors=None):
         if set(entries) == {"first"} and not first_writing.is_set():
             first_writing.set()
             release_first.wait(timeout=5)
-        return real_save(path, entries, warn=warn)
+        return real_save(path, entries, warn=warn, errors=errors)
 
     twitch._Twitch__record_finished_drops({"first": expires})
     with patch(

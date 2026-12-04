@@ -500,6 +500,7 @@ class TwitchChannelPointsMiner:
         "daily_report_state_path",
         "finished_drops_state_path",
         "finished_drops_save_failing",
+        "finished_drops_migration_unsaved",
         "finished_drops_save_lock",
         "finished_drops_saver",
         "finished_drops_saver_lock",
@@ -785,7 +786,12 @@ class TwitchChannelPointsMiner:
         self.finished_drops_saver_stopped = False
         self.twitch.finished_drops_listener = self._finished_drops_changed
         # Now, before run() rewrites the daily-report state without the rows
-        # past its 7 days: the captured ones above may be the only copy.
+        # past its 7 days: the captured ones above may be the only copy, so
+        # that state isn't written until they are saved (see
+        # __save_daily_report_state).
+        self.finished_drops_migration_unsaved = (
+            self.twitch.finished_drops_to_save() is not None
+        )
         self.save_finished_drops()
 
         logger.info(f"Twitch Channel Points Miner - {__version__}")
@@ -1935,6 +1941,15 @@ class TwitchChannelPointsMiner:
 
     def __save_daily_report_state(self):
         with self.daily_report_lock:
+            # Its captured rows may be the only copy of drops finished in
+            # earlier sessions until the finished Drops state is first saved
+            # (see __init__), and this write leaves out those past 7 days.
+            # Held, and retried with it, until that save succeeds.
+            if getattr(self, "finished_drops_migration_unsaved", False):
+                self.save_finished_drops()
+                if self.finished_drops_migration_unsaved:
+                    self.daily_report_state_dirty = True
+                    return
             # A failed write stays pending, so the main loop's next pass (or
             # the exit save) retries it; only the first failure in a row warns.
             saved = _save_daily_report_state(
@@ -3563,26 +3578,36 @@ class TwitchChannelPointsMiner:
             # Reading and marking the record's version take no Twitch lock,
             # so a save holding this one never waits on another thread.
             lock = getattr(self, "finished_drops_save_lock", None)
+            # Logged once the lock is released: a handler's lock may be held
+            # by a thread end() interrupted, and end() then waits for this one.
+            errors = []
+            warn = not getattr(self, "finished_drops_save_failing", False)
             if lock is not None:
                 lock.acquire()
             try:
                 for _attempt in range(3):
                     pending = twitch.finished_drops_to_save()
                     if pending is None:
-                        return
+                        break
                     entries, version = pending
                     saved = save_finished_drops(
-                        path,
-                        entries,
-                        warn=not getattr(self, "finished_drops_save_failing", False),
+                        path, entries, warn=False, errors=errors
                     )
                     self.finished_drops_save_failing = not saved
                     if not saved:
-                        return
+                        break
                     twitch.finished_drops_saved(version)
+                    # Every save holds the whole record, so the rows migrated
+                    # from the daily-report state too.
+                    self.finished_drops_migration_unsaved = False
             finally:
                 if lock is not None:
                     lock.release()
+            if errors and warn:
+                logger.warning(
+                    f"Unable to save the finished Drops state to {path}: "
+                    f"{errors[-1]}"
+                )
         except Exception:
             logger.warning("Unable to save the finished Drops state", exc_info=True)
 

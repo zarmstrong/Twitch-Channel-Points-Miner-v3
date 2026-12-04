@@ -67,8 +67,11 @@ def load_finished_drops(path, now=None):
     return drops
 
 
-def save_finished_drops(path, drops, warn=True):
-    """Replace the state file with these entries; False when it could not."""
+def save_finished_drops(path, drops, warn=True, errors=None):
+    """Replace the state file with these entries; False when it could not.
+
+    With warn False nothing is logged; the error is appended to errors, if
+    given, for the caller to log once it holds no lock."""
     target = Path(path)
     payload = {"version": FINISHED_DROPS_STATE_VERSION, "drops": dict(drops)}
     temporary = None
@@ -89,6 +92,8 @@ def save_finished_drops(path, drops, warn=True):
         os.replace(temporary, target)
         return True
     except (OSError, TypeError, ValueError) as error:
+        if errors is not None:
+            errors.append(error)
         if warn:
             logger.warning(
                 f"Unable to save the finished Drops state to {target}: {error}"

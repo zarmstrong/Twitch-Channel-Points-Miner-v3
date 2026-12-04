@@ -153,9 +153,9 @@ DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
 # with, and an ID already dropped can't be extended back.
 FINISHED_DROP_EXPIRY_GRACE = timedelta(days=365)
 FINISHED_DROP_UNKNOWN_END_SECONDS = 365 * 24 * 60 * 60
-# How long a change to the record waits for its lock before it goes ahead
-# without it. Held for no more than a dict copy, the lock is only held longer
-# by a thread a signal handler interrupted, which exits once it is done.
+# How long a change to the record waits for its lock before it is appended to
+# the unlocked updates instead. Held for no more than a dict copy, the lock is
+# only held longer by a thread a signal handler interrupted.
 FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
@@ -400,6 +400,7 @@ class Twitch(object):
         "finished_drop_state",
         "finished_drop_record_saved_version",
         "finished_drop_record_lock",
+        "finished_drop_unlocked_updates",
         "finished_drops_listener",
         "accepted_drop_ids",
         "drop_watch_health",
@@ -568,6 +569,9 @@ class Twitch(object):
         self.finished_drop_state = ({}, 0)
         self.finished_drop_record_saved_version = 0
         self.finished_drop_record_lock = RLock()
+        # Changes made without the record lock (see __record_finished_drops),
+        # appended to only, and folded into every save.
+        self.finished_drop_unlocked_updates = []
         # Called after the record changes; the miner sets it to wake its saver.
         self.finished_drops_listener = None
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
@@ -13607,7 +13611,7 @@ class Twitch(object):
         """Keep a recorded finished drop for as long as a channel advertises
         its campaign: Twitch can extend one it no longer lists in the
         inventory, past the end the drop was recorded with."""
-        record, _version = self.__finished_drop_state()
+        record, _version = self.__finished_drop_entries()
         if not record:
             return
         extended = {}
@@ -13661,6 +13665,20 @@ class Twitch(object):
         state = getattr(self, "finished_drop_state", None)
         return state if isinstance(state, tuple) else ({}, 0)
 
+    def __finished_drop_entries(self):
+        """(record, version) with the unlocked updates folded in. The version
+        then also counts them, so a save sees one as a change."""
+        record, version = self.__finished_drop_state()
+        updates = tuple(getattr(self, "finished_drop_unlocked_updates", None) or ())
+        if not updates:
+            return record, version
+        record = dict(record)
+        for expiries in updates:
+            for drop_id, expires_at in expiries.items():
+                if record.get(drop_id, float("-inf")) < expires_at:
+                    record[drop_id] = expires_at
+        return record, (version, len(updates))
+
     def __record_finished_drops(self, expiries):
         """Add finished drops to the record saved across restarts, keeping
         the later expiry of an ID already there.
@@ -13678,22 +13696,35 @@ class Twitch(object):
         lock = self.__finished_drop_record_lock()
         # A claim thread must not wait here for a thread end() interrupted
         # holding the lock: shutdown waits for that claim thread and would
-        # save without its drop. That thread never resumes after end().
-        locked = lock.acquire(timeout=FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS)
-        try:
-            record, version = self.__finished_drop_state()
-            record = dict(record)
-            for drop_id, expires_at in expiries.items():
-                if record.get(drop_id, float("-inf")) < expires_at:
-                    record[drop_id] = expires_at
-                    changed = True
-            if changed:
-                # One assignment: a signal handler's save between two would
-                # see the new record as already saved, or the old one as new.
-                self.finished_drop_state = (record, version + 1)
-        finally:
-            if locked:
+        # save without its drop.
+        if lock.acquire(timeout=FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS):
+            try:
+                record, version = self.__finished_drop_state()
+                record = dict(record)
+                for drop_id, expires_at in expiries.items():
+                    if record.get(drop_id, float("-inf")) < expires_at:
+                        record[drop_id] = expires_at
+                        changed = True
+                if changed:
+                    # One assignment: a signal handler's save between two
+                    # would see the new record as already saved, or the old
+                    # one as new.
+                    self.finished_drop_state = (record, version + 1)
+            finally:
                 lock.release()
+        else:
+            # Appended, never replaced, so two such changes can't overwrite
+            # each other or one made under the lock; every save folds them in.
+            record, _version = self.__finished_drop_entries()
+            changed = any(
+                record.get(drop_id, float("-inf")) < expires_at
+                for drop_id, expires_at in expiries.items()
+            )
+            if changed:
+                updates = getattr(self, "finished_drop_unlocked_updates", None)
+                if updates is None:
+                    updates = self.finished_drop_unlocked_updates = []
+                updates.append(expiries)
         # Outside the record lock. The miner's listener only wakes its saver,
         # so callers holding the inventory or claim lock never wait on disk.
         listener = getattr(self, "finished_drops_listener", None)
@@ -13775,7 +13806,7 @@ class Twitch(object):
         handler, possibly on a thread interrupted while holding the record
         lock, and the saver must not wait on that thread either."""
         now = time.time() if now is None else now
-        record, version = self.__finished_drop_state()
+        record, version = self.__finished_drop_entries()
         if version == getattr(self, "finished_drop_record_saved_version", 0):
             return None
         return (
