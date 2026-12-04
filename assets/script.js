@@ -1981,8 +1981,6 @@ function writeStreamerSettingsForm(values) {
             if (unknown) field.prepend($('<option>').val('').text(STREAMER_SETTING_UNKNOWN));
         } else {
             var placeholder = field.data('placeholder') || '';
-            // Empty is no limit only when nothing else sets one.
-            if (name === 'points_limit' && dialog.pointsLimit !== null) placeholder = '';
             field.attr('placeholder', unknown ? STREAMER_SETTING_UNKNOWN : placeholder);
         }
         field.val(values[name]);
@@ -2029,10 +2027,14 @@ function showStreamerSettingsControls() {
         off(name, !filtering);
     });
     off('streak_only_minutes', field('streak_only').prop('checked') !== true);
+    off('points_limit', field('no_points_limit').prop('checked') === true);
+    // A streamer's limit of None takes the global one, so No limit is only
+    // a choice when none is set there.
+    off('no_points_limit', dialog.pointsLimit !== null && field('no_points_limit').prop('checked') !== true);
     $('#streamer-settings-points-limit-note')
         .text(dialog.pointsLimit === undefined
-            ? 'The global streamer_settings in config.py may set a limit. This streamer can have its own, but the box can\'t be left empty.'
-            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}. This streamer can have its own, but the box can't be left empty.`)
+            ? 'The global streamer_settings in config.py may set a limit, so this streamer can have its own limit but not none.'
+            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}, so this streamer can have its own limit but not none.`)
         .prop('hidden', dialog.pointsLimit === null);
     $('#streamer-settings-locked')
         .text(dialog.allLocked

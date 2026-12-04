@@ -27,7 +27,8 @@ you changed into that entry, so the others stay inherited. The dialog stays
 open until you save or click **Close**: a click outside it or Escape doesn't
 close it, and **Close** discards unsaved changes. A save that is refused
 keeps the dialog open with the reason. Restart the miner to apply saved
-streamer settings. A streamer can't turn off a bet filter or remove a points
+streamer settings. **No limit** removes a streamer's points limit (an empty
+limit box isn't saved). A streamer can't turn off a bet filter or remove a points
 limit that `streamer_settings` sets for every streamer, because a streamer's
 `filter_condition=None` or `points_limit=None` inherits it; change or remove
 that global setting in `config.py` instead.

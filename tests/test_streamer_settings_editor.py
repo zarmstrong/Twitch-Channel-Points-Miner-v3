@@ -3,6 +3,7 @@ setting, the bet settings included (config_editor.update_streamer)."""
 
 import ast
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from TwitchChannelPointsMiner.classes.entities.Bet import (
     Strategy,
 )
 from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.config_editor import (
     ConfigEditError,
     read_managed_web_config,
@@ -491,8 +493,12 @@ def test_a_streak_window_of_one_minute_is_not_true(tmp_path):
 
     update(config, "one", {"streak_only": 1})
 
-    assert loaded_settings(config, "one").streak_only == 1
-    assert loaded_settings(config, "one").streak_only is not True
+    settings = loaded_settings(config, "one")
+    # The miner takes a custom window only from an int (1.0 would be
+    # the default window).
+    assert type(settings.streak_only) is int
+    assert settings.streak_only == 1
+    assert Twitch._streak_only_watch_window(SimpleNamespace(settings=settings)) == 1
 
 
 def test_a_bet_import_is_refused_when_config_binds_the_name_itself(tmp_path):
@@ -1227,3 +1233,87 @@ def test_a_gift_sub_message_counts_characters_as_python_does(tmp_path):
     assert loaded_settings(config, "one").gift_sub_message == "😀" * 500
     with pytest.raises(ConfigEditError, match="at most 500"):
         update(config, "one", {"gift_sub_message": "😀" * 501})
+
+
+def test_a_filter_change_keeps_parts_config_py_changed_since(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "filter_condition=FilterCondition(by=OutcomeKeys.TOTAL_USERS, "
+        "where=Condition.GT, value=100))))]",
+        header=HEADER + BET_IMPORT,
+    )
+    # The dialog opened with TOTAL_USERS; config.py changes it meanwhile.
+    config.write_text(
+        config.read_text(encoding="utf-8").replace("TOTAL_USERS", "TOTAL_POINTS"),
+        encoding="utf-8",
+    )
+
+    update(config, "one", {"bet": {"filter_condition": {"value": 5}}})
+
+    assert settings_of(config, "one")["bet"]["filter_condition"] == {
+        "by": "TOTAL_POINTS",
+        "where": "GT",
+        "value": 5,
+    }
+
+
+def test_a_filter_change_to_an_inherited_filter_writes_it_whole(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '["one"]',
+        defaults="StreamerSettings(bet=BetSettings(filter_condition=FilterCondition("
+        "by=OutcomeKeys.ODDS, where=Condition.GTE, value=1.5)))",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"filter_condition": {"where": "LT"}}})
+
+    condition = loaded_settings(config, "one").bet.filter_condition
+    assert condition.by == OutcomeKeys.ODDS
+    assert condition.where is Condition.LT
+    assert condition.value == 1.5
+
+
+@pytest.mark.parametrize(
+    "streamer, header",
+    [
+        ('"one"', ""),
+        (
+            'Streamer("one", settings=StreamerSettings(bet=BetSettings('
+            "filter_condition=FILTER)))",
+            "FILTER = None\n",
+        ),
+    ],
+    ids=["off", "unreadable"],
+)
+def test_a_filter_change_is_refused_when_the_filter_is_off_or_unknown(
+    tmp_path, streamer, header
+):
+    config = tmp_path / "config.py"
+    write(config, f"[{streamer}]", header=HEADER + BET_IMPORT + header)
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError):
+        update(config, "one", {"bet": {"filter_condition": {"value": 5}}})
+    assert config.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [{}, {"value": "5"}, {"by": "odds"}, {"value": 1, "extra": 2}],
+)
+def test_invalid_filter_parts_are_refused(tmp_path, condition):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "filter_condition=FilterCondition(by=OutcomeKeys.TOTAL_USERS, "
+        "where=Condition.GT, value=100))))]",
+        header=HEADER + BET_IMPORT,
+    )
+
+    with pytest.raises(ConfigEditError):
+        update(config, "one", {"bet": {"filter_condition": condition}})

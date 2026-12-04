@@ -117,8 +117,10 @@ function parseNumberText(text) {
     return Number.isFinite(value) ? value : null;
 }
 
+// No limit is its own box: an empty limit box is a mistake, and one that
+// shows an unknown limit is left alone.
 function parsePointsLimit(raw, field) {
-    if (String(raw[field] == null ? '' : raw[field]).trim() === '') return { value: null };
+    if (raw.no_points_limit === true) return { value: null };
     return parseWhole('The points limit', 0)(raw, field);
 }
 
@@ -197,7 +199,7 @@ var STREAMER_SETTING_FORM = [
     { name: 'favorite', fields: ['favorite'], parse: parseBoolean },
     { name: 'watch_streak', fields: ['watch_streak'], parse: parseBoolean },
     { name: 'streak_only', fields: ['streak_only', 'streak_only_minutes'], parse: parseStreakOnly },
-    { name: 'points_limit', fields: ['points_limit'], parse: parsePointsLimit },
+    { name: 'points_limit', fields: ['points_limit', 'no_points_limit'], parse: parsePointsLimit },
     { name: 'claim_drops', fields: ['claim_drops'], parse: parseBoolean },
     { name: 'claim_moments', fields: ['claim_moments'], parse: parseBoolean },
     { name: 'follow_raid', fields: ['follow_raid'], parse: parseBoolean },
@@ -269,6 +271,7 @@ function knownFormValues(settings) {
         streak_only: streak === true || customWindow,
         streak_only_minutes: customWindow ? String(streak) : '',
         points_limit: numberText(settings.points_limit),
+        no_points_limit: settings.points_limit === null || settings.points_limit === undefined,
         claim_drops: settings.claim_drops === true,
         claim_moments: settings.claim_moments === true,
         follow_raid: settings.follow_raid === true,
@@ -309,6 +312,14 @@ function streamerInheritedPointsLimit(defaults, defaultsUnknown) {
     return typeof limit === 'number' ? limit : null;
 }
 
+function changedParts(before, after) {
+    var parts = {};
+    Object.keys(after).forEach(function (part) {
+        if (!sameSetting(before[part], after[part])) parts[part] = after[part];
+    });
+    return parts;
+}
+
 function sameSetting(first, second) {
     return JSON.stringify(first) === JSON.stringify(second);
 }
@@ -336,6 +347,11 @@ function streamerSettingsChanges(initial, raw, context) {
         // A value config.py holds that the dialog can't read the same way
         // (say a percentage over 100) counts as changed once it is touched.
         if (!before.error && sameSetting(before.value, parsed.value)) continue;
+        if (setting.bet === 'filter_condition' && !before.error && before.value && parsed.value) {
+            // Only the parts changed: the server keeps the others as
+            // config.py has them when it saves.
+            parsed = { value: changedParts(before.value, parsed.value) };
+        }
         if (setting.bet) {
             settings.bet = settings.bet || {};
             settings.bet[setting.bet] = parsed.value;
@@ -354,7 +370,7 @@ function combinationError(settings, context) {
     if (Object.prototype.hasOwnProperty.call(settings, 'points_limit')
         && settings.points_limit === null && inherited !== null) {
         // A streamer's limit of None takes the global one.
-        return ['points_limit', inherited === undefined
+        return ['no_points_limit', inherited === undefined
             ? 'The global streamer_settings in config.py may set a points limit, so it can\'t be removed for one streamer. Enter a limit instead.'
             : `The global streamer_settings in config.py set a points limit of ${inherited}, so it can't be removed for one streamer. Enter a limit instead.`];
     }

@@ -3473,7 +3473,9 @@ def _is_number(value):
     )
 
 
-def _validate_streamer_settings(settings):
+def _validate_streamer_settings(settings, partial_filter=False):
+    """Check submitted settings. With partial_filter, a bet filter may give
+    only the parts that change (update_streamer merges in the rest)."""
     if not isinstance(settings, dict) or set(settings) - STREAMER_SETTING_NAMES:
         raise ConfigEditError("Unsupported per-streamer setting.")
     if not _exact_numbers(settings):
@@ -3502,7 +3504,7 @@ def _validate_streamer_settings(settings):
     if "gift_sub_message" in settings:
         _validate_gift_sub_message(settings["gift_sub_message"])
     if "bet" in settings:
-        _validate_bet_settings(settings["bet"])
+        _validate_bet_settings(settings["bet"], partial_filter)
 
 
 def _validate_gift_sub_message(message):
@@ -3570,7 +3572,7 @@ def _single_line(message):
     ) and not ("\u2028" in message or "\u2029" in message)
 
 
-def _validate_bet_settings(bet):
+def _validate_bet_settings(bet, partial_filter=False):
     """Check the submitted bet fields on their own; _validate_bet_combination
     checks them against the rest of the streamer's bet."""
     if not isinstance(bet, dict) or set(bet) - BET_SETTING_NAMES:
@@ -3598,17 +3600,19 @@ def _validate_bet_settings(bet):
         condition = bet["filter_condition"]
         if condition is None:
             return
-        if not isinstance(condition, dict) or set(condition) != set(
-            FILTER_CONDITION_FIELDS
+        parts = set(condition) if isinstance(condition, dict) else None
+        if parts is None or (
+            parts != set(FILTER_CONDITION_FIELDS)
+            and not (partial_filter and parts and parts < set(FILTER_CONDITION_FIELDS))
         ):
             raise ConfigEditError(
                 "The bet filter needs by, where and value, or null for none."
             )
-        if condition["by"] not in FILTER_OUTCOME_KEYS:
+        if "by" in condition and condition["by"] not in FILTER_OUTCOME_KEYS:
             raise ConfigEditError("Invalid bet filter value to compare.")
-        if condition["where"] not in FILTER_CONDITIONS:
+        if "where" in condition and condition["where"] not in FILTER_CONDITIONS:
             raise ConfigEditError("Invalid bet filter comparison.")
-        if not _is_number(condition["value"]):
+        if "value" in condition and not _is_number(condition["value"]):
             raise ConfigEditError("The bet filter value must be a number.")
 
 
@@ -3658,6 +3662,31 @@ def _validate_bet_combination(
             "global streamer_settings in config.py sets one. Change that "
             "filter instead."
         )
+
+
+def _merged_filter(settings, streamer):
+    """settings with a bet filter that gives only the parts that change
+    completed from the streamer's filter in config.py now, so a part the
+    user left alone keeps what config.py says even if it changed since the
+    dialog opened."""
+    condition = (settings.get("bet") or {}).get("filter_condition")
+    if not isinstance(condition, dict) or set(condition) == set(
+        FILTER_CONDITION_FIELDS
+    ):
+        return settings
+    current = streamer["settings"]["bet"]["filter_condition"]
+    if not isinstance(current, dict) or "bet.filter_condition" in streamer.get(
+        "unknown", ()
+    ):
+        raise ConfigEditError(
+            "The bet filter in config.py is off now, or can't be read, so "
+            "the change can't be applied to it. Close the dialog and open it "
+            "again."
+        )
+    return {
+        **settings,
+        "bet": {**settings["bet"], "filter_condition": {**current, **condition}},
+    }
 
 
 def _valid_managed_category(value):
@@ -3783,7 +3812,7 @@ def _update_managed_web_config(config_path, payload, migrating=False):
     elif action == "update_streamer":
         username = str(payload.get("username", "")).lower().strip()
         settings = payload.get("settings")
-        _validate_streamer_settings(settings)
+        _validate_streamer_settings(settings, partial_filter=True)
         _require_streamers_readable(ast.parse(_read_config_bytes(config_path)))
         unknown = _require_editable_settings(config_path, username, settings)
         defaults_unknown = set(current.get("streamer_defaults_unknown", ()))
@@ -3804,6 +3833,7 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         streamers = list(current["streamers"])
         for streamer in streamers:
             if streamer["username"].lower() == username:
+                settings = _merged_filter(settings, streamer)
                 if "bet" in settings:
                     _validate_bet_combination(
                         {**streamer["settings"]["bet"], **settings["bet"]},

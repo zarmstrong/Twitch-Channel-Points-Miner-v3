@@ -33,7 +33,7 @@ function settings(changes = {}, betChanges = {}) {
     chat: 'ONLINE',
     gift_sub_thanks: false,
     gift_sub_message: 'Thanks for the sub!',
-    points_limit: null,
+    points_limit: 500,
     streak_only: false,
     bet: {
       strategy: 'SMART',
@@ -128,19 +128,35 @@ test('each changed setting is sent with its type, and only those', () => {
   });
 });
 
-test('an emptied points limit means no limit unless the global settings set one', () => {
-  const empty = (values) => {
-    values.points_limit = '';
+test('no limit is its own choice, refused while the global settings set a limit', () => {
+  const noLimit = (values) => {
+    values.no_points_limit = true;
   };
-  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), empty), { settings: { points_limit: null } });
-  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), empty, {
+  assert.equal(streamerSettingsFormValues(settings({ points_limit: null })).no_points_limit, true);
+  assert.equal(streamerSettingsFormValues(settings({ points_limit: 400 })).no_points_limit, false);
+  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), noLimit), { settings: { points_limit: null } });
+  assert.deepEqual(changesAfter(settings({ points_limit: 400 }), noLimit, {
     defaults: { points_limit: null },
   }), { settings: { points_limit: null } });
+  // An emptied box is a mistake, not no limit.
+  assert.equal(changesAfter(settings({ points_limit: 400 }), (values) => {
+    values.points_limit = '';
+  }).error.field, 'points_limit');
+  // A limit typed after No limit is unticked.
+  assert.deepEqual(changesAfter(settings({ points_limit: null }), (values) => {
+    values.no_points_limit = false;
+    values.points_limit = '50';
+  }), { settings: { points_limit: 50 } });
+  // An unknown limit can be removed, and is left alone untouched.
+  assert.deepEqual(changesAfter(settings(), noLimit, { unknown: ['points_limit'] }), { settings: { points_limit: null } });
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.favorite = true;
+  }, { unknown: ['points_limit'] }), { settings: { favorite: true } });
   // A streamer's limit of None takes the global one.
-  const withGlobal = changesAfter(settings({ points_limit: 400 }), empty, { defaults: { points_limit: 1000 } });
-  assert.equal(withGlobal.error.field, 'points_limit');
+  const withGlobal = changesAfter(settings({ points_limit: 400 }), noLimit, { defaults: { points_limit: 1000 } });
+  assert.equal(withGlobal.error.field, 'no_points_limit');
   assert.match(withGlobal.error.message, /limit of 1000/);
-  const unreadable = changesAfter(settings({ points_limit: 400 }), empty, {
+  const unreadable = changesAfter(settings({ points_limit: 400 }), noLimit, {
     defaults: { points_limit: null },
     defaultsUnknown: ['points_limit'],
   });
@@ -174,7 +190,7 @@ test('streak only is false, true, or the minutes typed', () => {
   }).error.field, 'streak_only_minutes');
 });
 
-test('the bet filter is sent whole, or null when it is turned off', () => {
+test('a new bet filter is sent whole, a changed one by its changed parts, and null once off', () => {
   assert.deepEqual(changesAfter(settings(), (values) => {
     values.filter_enabled = true;
     values.filter_by = 'TOP_POINTS';
@@ -187,7 +203,7 @@ test('the bet filter is sent whole, or null when it is turned off', () => {
   }), { settings: { bet: { filter_condition: null } } });
   assert.deepEqual(changesAfter(filtered, (values) => {
     values.filter_where = 'GT';
-  }), { settings: { bet: { filter_condition: { by: 'ODDS', where: 'GT', value: 1.3 } } } });
+  }), { settings: { bet: { filter_condition: { where: 'GT' } } } });
   // Fields of a filter that is off change nothing.
   assert.deepEqual(changesAfter(settings(), (values) => {
     values.filter_by = 'ODDS';
@@ -235,6 +251,7 @@ test('a setting the dashboard can\'t read opens unknown', () => {
   ]);
   assert.equal(values.favorite, null);
   assert.equal(values.points_limit, '');
+  assert.equal(values.no_points_limit, null);
   assert.equal(values.chat, '');
   assert.equal(values.bet_delay, '');
   // The delay mode is read on its own.

@@ -481,7 +481,7 @@ function configPage() {
 function streamerSettingsDialogPage() {
   const checkboxes = new Set([
     'favorite', 'watch_streak', 'streak_only', 'claim_drops', 'claim_moments', 'follow_raid',
-    'community_goals', 'gift_sub_thanks', 'make_predictions', 'bet_stealth_mode', 'filter_enabled',
+    'community_goals', 'gift_sub_thanks', 'make_predictions', 'bet_stealth_mode', 'filter_enabled', 'no_points_limit',
   ]);
   const selects = new Set(['chat', 'bet_strategy', 'bet_delay_mode', 'filter_by', 'filter_where']);
   const numbers = new Set([
@@ -492,7 +492,7 @@ function streamerSettingsDialogPage() {
   const fields = names.map((name) => {
     if (selects.has(name)) return element('select', { name });
     if (checkboxes.has(name)) return element('input', { name, type: 'checkbox' });
-    const placeholders = { points_limit: 'No limit', streak_only_minutes: 'Default (about 10)' };
+    const placeholders = { streak_only_minutes: 'Default (about 10)' };
     return element('input', {
       name,
       type: numbers.has(name) ? 'number' : 'text',
@@ -1170,7 +1170,8 @@ test('a filter the global streamer settings set can\'t be turned off in the dial
   setDialogField(tab, 'filter_value', '500');
   submitDialog(tab);
   await tab.settle();
-  assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { by: 'TOTAL_USERS', where: 'LTE', value: 500 } } });
+  // Only the part changed: the server keeps the rest as config.py has it.
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { value: 500 } } });
 });
 
 test('each entry of a username listed twice opens its own settings', async () => {
@@ -1290,31 +1291,45 @@ test('settings the dashboard can\'t change are disabled, and all of them make th
   assert.equal(dialogOpen(tab), false);
 });
 
-test('a points limit can\'t be emptied while the global streamer settings set one', async () => {
+test('no limit can\'t be chosen while the global streamer settings set a limit', async () => {
   const defaults = (limit) => ({ streamer_defaults: { points_limit: limit, bet: { filter_condition: null } } });
   let tab = await dialogTab(aliceWith({}, defaults(1000)));
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  assert.equal(dialogField(tab, 'points_limit').getAttribute('placeholder'), '');
+  assert.equal(dialogField(tab, 'no_points_limit').props.checked, false);
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, true);
   assert.equal(tab.field('#streamer-settings-points-limit-note').props.hidden, false);
-  assert.match(tab.field('#streamer-settings-points-limit-note').textContent, /limit of 1000/);
+  assert.match(tab.field('#streamer-settings-points-limit-note').textContent, /limit of 1000, so this streamer can have its own limit but not none/);
+  // An emptied box is a mistake, not no limit.
   setDialogField(tab, 'points_limit', '');
   submitDialog(tab);
   assert.equal(tab.sent.length, 1);
-  assert.match(tab.field('#streamer-settings-error').textContent, /limit of 1000, so it can't be removed/);
+  assert.match(tab.field('#streamer-settings-error').textContent, /points limit must be a whole number/);
 
   tab = await dialogTab(aliceWith({}, { ...defaults(null), streamer_defaults_unknown: ['points_limit'] }));
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  setDialogField(tab, 'points_limit', '');
-  submitDialog(tab);
-  assert.equal(tab.sent.length, 1);
-  assert.match(tab.field('#streamer-settings-error').textContent, /may set a points limit/);
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, true);
+  assert.match(tab.field('#streamer-settings-points-limit-note').textContent, /may set a limit/);
 
-  // With none set globally, an empty box is no limit.
+  // With none set globally, No limit is a choice, and it turns the box off.
   tab = await dialogTab(aliceWith({}, defaults(null)));
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  assert.equal(dialogField(tab, 'points_limit').getAttribute('placeholder'), 'No limit');
   assert.equal(tab.field('#streamer-settings-points-limit-note').props.hidden, true);
-  setDialogField(tab, 'points_limit', '');
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, false);
+  setDialogField(tab, 'no_points_limit', true);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { points_limit: null });
+});
+
+test('an unknown points limit can be removed with No limit', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['points_limit'] }, {
+    streamer_defaults: { points_limit: null, bet: { filter_condition: null } },
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'no_points_limit').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  setDialogField(tab, 'no_points_limit', true);
   submitDialog(tab);
   await tab.settle();
   assert.deepEqual(tab.sent[1].payload.settings, { points_limit: null });
