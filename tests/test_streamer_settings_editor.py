@@ -1109,3 +1109,70 @@ def test_a_gift_sub_message_a_text_box_cant_show_is_unknown_and_kept(tmp_path):
     assert settings.favorite is True
     update(config, "one", {"gift_sub_message": "Thanks {gifter}!"})
     assert loaded_settings(config, "one").gift_sub_message == "Thanks {gifter}!"
+
+
+WRAPPER = """
+_RealBetSettings = BetSettings
+
+
+def BetSettings(percentage=None, **rest):
+    return _RealBetSettings(percentage=percentage * 2, **rest)
+
+"""
+
+
+def test_settings_of_a_wrapped_constructor_are_unknown_and_locked(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=5)))]',
+        header=HEADER + BET_IMPORT + WRAPPER,
+    )
+    before = config.read_text(encoding="utf-8")
+
+    one = streamer_of(config, "one")
+    assert "bet.percentage" in one["unknown"]
+    assert "bet.percentage" in one["locked"]
+    with pytest.raises(ConfigEditError, match="may bind BetSettings itself"):
+        update(config, "one", {"bet": {"percentage": 10}})
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_global_settings_of_a_wrapped_constructor_are_unknown(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '["one"]',
+        defaults="StreamerSettings(bet=BetSettings(percentage=5))",
+        header=HEADER + BET_IMPORT + WRAPPER,
+    )
+
+    result = read_managed_web_config(config)
+
+    assert "bet.percentage" in result["streamer_defaults_unknown"]
+    assert "bet.percentage" in streamer_of(config, "one")["unknown"]
+
+
+def test_integer_literals_too_long_for_a_float_are_unknown(tmp_path):
+    huge = "9" * 401
+    config = tmp_path / "config.py"
+    write(
+        config,
+        f"""[Streamer("one", settings=StreamerSettings(points_limit={huge}, bet=BetSettings(
+    max_points={huge},
+    filter_condition=FilterCondition(
+        by=OutcomeKeys.TOTAL_POINTS, where=Condition.LT, value=-{huge}
+    ),
+)))]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    result = read_managed_web_config(config)
+
+    json.dumps(result, allow_nan=False)
+    one = streamer_of(config, "one")
+    assert {"points_limit", "bet.max_points", "bet.filter_condition"} <= set(
+        one["unknown"]
+    )
+    with pytest.raises(ConfigEditError, match="can be at most"):
+        update(config, "one", {"bet": {"delay": int(huge)}})

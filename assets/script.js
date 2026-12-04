@@ -1934,8 +1934,8 @@ function openStreamerSettings(row, opener) {
     // The toasts stay readable, but their buttons are hidden (style.css).
     $(document.body).addClass('streamer-settings-open');
     var first = streamerSettingsFields().filter(function () { return !this.disabled; }).first();
-    if (first.length) first.focus();
-    else $('#streamer-settings-form').focus();
+    // Read-only, it can only be closed.
+    (first.length ? first : $('#streamer-settings-cancel')).focus();
 }
 
 function closeStreamerSettings() {
@@ -2031,8 +2031,8 @@ function showStreamerSettingsControls() {
     off('streak_only_minutes', field('streak_only').prop('checked') !== true);
     $('#streamer-settings-points-limit-note')
         .text(dialog.pointsLimit === undefined
-            ? 'The global streamer_settings in config.py may set a limit, which an empty box keeps.'
-            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}, which an empty box keeps.`)
+            ? 'The global streamer_settings in config.py may set a limit. This streamer can have its own, but the box can\'t be left empty.'
+            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}. This streamer can have its own, but the box can't be left empty.`)
         .prop('hidden', dialog.pointsLimit === null);
     $('#streamer-settings-locked')
         .text(dialog.allLocked
@@ -2074,7 +2074,9 @@ function keepStreamerSettingsFocus(event) {
     }
     var first = focusable[0];
     var last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
+    var card = $('#streamer-settings-form')[0];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === card)) {
+        // From the card itself (focused during a save), back is the last.
         event.preventDefault();
         last.focus();
     } else if (!event.shiftKey && document.activeElement === last) {

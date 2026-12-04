@@ -1268,7 +1268,24 @@ test('settings the dashboard can\'t change are disabled, and all of them make th
   assert.ok(select([tab.root], '#streamer-settings-form [name]').every((node) => node.props.disabled === true));
   assert.equal(tab.field('#streamer-settings-save').props.disabled, true);
   assert.match(tab.field('#streamer-settings-locked').textContent, /Edit them in config\.py/);
-  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-form'));
+  // Read-only, it opens on its Close button, and the keys stay inside.
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  const modal = tab.field(DIALOG);
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  const press = (shiftKey) => {
+    let prevented = false;
+    keydown.handler.call(modal, { key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  // Close (×) and Close are its only controls.
+  assert.equal(press(false), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-close'));
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  // From the card itself, Shift+Tab goes to the last control, not out.
+  tab.context.document.focused = tab.field('#streamer-settings-form');
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
   tab.click('#streamer-settings-close');
   assert.equal(dialogOpen(tab), false);
 });

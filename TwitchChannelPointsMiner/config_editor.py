@@ -132,6 +132,8 @@ FILTER_OUTCOME_KEYS = (
 FILTER_CONDITIONS = ("GT", "LT", "GTE", "LTE")
 FILTER_CONDITION_FIELDS = ("by", "where", "value")
 BET_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.entities.Bet"
+STREAMER_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.entities.Streamer"
+CHAT_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.Chat"
 BET_IMPORT_NAMES = (
     "BetSettings",
     "Condition",
@@ -608,7 +610,9 @@ def _base_web_config(config_path):
             else {}
         ),
     }
-    streamers_readable = _streamers_readable(tree)
+    streamers_readable = _streamers_readable(tree) and _settings_names_trusted(
+        tree, _assignment(tree, "STREAMERS"), ("STREAMERS",)
+    )
     _forget_unknown(
         effective_streamer_defaults, inherited_unknown, STREAMER_SETTING_DEFAULTS
     )
@@ -2098,9 +2102,10 @@ def _number(node):
         isinstance(node, ast.Constant)
         and isinstance(node.value, (int, float))
         and not isinstance(node.value, bool)
-        # 1e999 is a float Python reads as infinity, which JSON can't hold.
-        and math.isfinite(node.value)
         and _exact_in_javascript(node.value)
+        # 1e999 is a float Python reads as infinity, which JSON can't hold.
+        # (math.isfinite() of a huge int raises, so only floats get there.)
+        and (isinstance(node.value, int) or math.isfinite(node.value))
     ):
         return sign * node.value
     return _UNREADABLE
@@ -2433,6 +2438,47 @@ def _require_streamers_readable(tree):
             "once), so the dashboard can't tell which settings the miner "
             "gets. Edit the streamer settings in config.py instead."
         )
+    _require_settings_names_trusted(
+        tree, _assignment(tree, "STREAMERS"), ("STREAMERS",)
+    )
+
+
+def _settings_import_module(name):
+    """The module config.py imports a name the settings use from, or None
+    for another name."""
+    if name in BET_IMPORT_NAMES:
+        return BET_IMPORT_MODULE
+    if name in ("Streamer", "StreamerSettings"):
+        return STREAMER_IMPORT_MODULE
+    if name == "ChatPresence":
+        return CHAT_IMPORT_MODULE
+    return None
+
+
+def _require_settings_names_trusted(tree, node, used_in):
+    """Refuse reading node's settings when config.py may bind a name they
+    use (BetSettings, Strategy, ...) to something other than the miner's
+    own, such as a wrapper that changes the values: the dashboard reads
+    BetSettings(percentage=5) as a percentage of 5."""
+    names = sorted(
+        {
+            item.id
+            for item in ast.walk(node)
+            if isinstance(item, ast.Name) and _settings_import_module(item.id)
+        }
+    )
+    for name in names:
+        _require_import_unshadowed(
+            tree, f"from {_settings_import_module(name)} import {name}", used_in
+        )
+
+
+def _settings_names_trusted(tree, node, used_in):
+    try:
+        _require_settings_names_trusted(tree, node, used_in)
+    except ConfigEditError:
+        return False
+    return True
 
 
 def _inherited_setting_unknown(tree, name):
@@ -2555,6 +2601,10 @@ def _streamer_defaults_node(tree, require_readable=True):
     defaults = _dict_item(_assignment(tree, "MINER_CONFIG"), "streamer_settings")
     if defaults is None or _is_none(defaults):
         return None
+    if require_readable and not _settings_names_trusted(
+        tree, defaults, ("MINER_CONFIG",)
+    ):
+        return _UNREADABLE
     if isinstance(defaults, ast.Dict):
         return _UNREADABLE if None in defaults.keys else defaults
     if (
@@ -3401,7 +3451,7 @@ def _is_number(value):
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
-        and math.isfinite(value)
+        and (isinstance(value, int) or math.isfinite(value))
     )
 
 
