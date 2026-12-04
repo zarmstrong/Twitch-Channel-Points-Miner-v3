@@ -1209,9 +1209,7 @@ class Twitch(object):
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
-                finished_drops.update(
-                    self.__finished_inventory_drops(campaign, light_patched)
-                )
+                finished_drops.update(self.__finished_inventory_drops(campaign))
                 game = campaign.get("game") or {}
                 game_name = (game.get("displayName") or game.get("name") or "").strip()
                 game_slug = self.__slugify(game_name)
@@ -9554,6 +9552,7 @@ class Twitch(object):
             # already passed the account-wide evaluation, which stored them
             # in active_drop_campaigns, so only completion is checked here.
             gist_open_extra_ids = sorted(gist_open_ids - set(advertised_ids))
+            self.__extend_finished_drops(advertised_campaigns)
             if is_drop_discovered(streamer):
                 completed_drop_ids = self.__finished_drop_ids()
                 (
@@ -9816,6 +9815,7 @@ class Twitch(object):
                 is not None
             }
             if full_campaigns:
+                self.__extend_finished_drops(full_campaigns.values())
                 finished_drop_ids = self.__finished_drop_ids()
                 (
                     awarded_benefit_ids,
@@ -13552,7 +13552,7 @@ class Twitch(object):
             )
         return expires_at
 
-    def __finished_inventory_drops(self, campaign, newer_minutes=None) -> dict:
+    def __finished_inventory_drops(self, campaign) -> dict:
         """{drop_id: expires_at} for an inventory campaign's drops with
         nothing left to watch: claimed (or with an accepted claim), or fully
         watched. Neither can become unwatched again, and the next session may
@@ -13561,10 +13561,9 @@ class Twitch(object):
 
         Fully watched counts as the daily report counts it captured, with no
         claim instance needed (#470): the saved report already makes such a
-        drop finished after a restart, and this keeps the two in step. Its
-        minutes are the newer of the reply's and newer_minutes, those a
-        light pass published after the Inventory request was sent."""
-        newer_minutes = newer_minutes or {}
+        drop finished after a restart, and this keeps the two in step. The
+        reply's own minutes only: a light pass's newer ones are recorded by
+        the light pass, against the requirement its session reported."""
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         campaign_end = self.__parse_twitch_datetime(campaign.get("endAt"))
@@ -13578,10 +13577,7 @@ class Twitch(object):
                 drop_self = {}
             instance_id = drop_self.get("dropInstanceID")
             required = drop.get("requiredMinutesWatched") or 0
-            current = max(
-                drop_self.get("currentMinutesWatched") or 0,
-                newer_minutes.get(drop_id) or 0,
-            )
+            current = drop_self.get("currentMinutesWatched") or 0
             if (
                 drop_self.get("isClaimed") is True
                 or (instance_id and instance_id in accepted_claims)
@@ -13596,6 +13592,31 @@ class Twitch(object):
                     self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
                 )
         return finished
+
+    def __extend_finished_drops(self, campaigns):
+        """Keep a recorded finished drop for as long as a channel advertises
+        its campaign: Twitch can extend one it no longer lists in the
+        inventory, past the end the drop was recorded with."""
+        record, _version = self.__finished_drop_state()
+        if not record:
+            return
+        extended = {}
+        for campaign in campaigns or ():
+            if not isinstance(campaign, dict):
+                continue
+            campaign_end = self.__parse_twitch_datetime(
+                campaign.get("endAt") or campaign.get("endsAt")
+            )
+            if campaign_end is None:
+                continue
+            for drop in campaign.get("timeBasedDrops") or []:
+                drop_id = str(drop.get("id") or "") if isinstance(drop, dict) else ""
+                if drop_id in record:
+                    extended[drop_id] = self.__finished_drop_expiry(
+                        self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
+                    )
+        # Only ever later: the record keeps the later expiry of an ID.
+        self.__record_finished_drops(extended)
 
     def __finished_reward_drops(self, campaigns, finished_ids) -> dict:
         """{drop_id: expires_at} for the stored reward campaigns' drops among
@@ -15000,6 +15021,14 @@ class Twitch(object):
                 cache_only[drop_id] = current
                 if required is not None and current >= required:
                     self.__update_pending_drop_claim(drop_id)
+                    # Its progress row says its preconditions were met and no
+                    # subscription is missing; its campaign's end is unknown.
+                    if drop_id in (
+                        getattr(self, "drop_inventory_minutes_by_drop_id", None) or {}
+                    ):
+                        self.__record_finished_drops(
+                            {drop_id: self.__finished_drop_expiry(None)}
+                        )
                 if self.__drop_progress_escalation_due("unknown_drop", drop_id, now):
                     reason = "unknown_drop"
                 continue

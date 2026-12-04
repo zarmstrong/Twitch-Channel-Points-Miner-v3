@@ -2062,6 +2062,34 @@ def test_claimed_drop_is_kept_until_its_own_end_not_for_a_fixed_week(
     assert load_finished_drops(path, now=a_day_after_end) == {}
 
 
+def test_channel_advertising_an_extended_campaign_extends_its_finished_drop(
+    monkeypatch,
+):
+    # Twitch extended the campaign past the end the drop was recorded with,
+    # while no longer listing it in the inventory.
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    recorded_until = time.time() + 60
+    twitch.restore_finished_drops({"daily-drop": recorded_until})
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    from datetime import timezone
+
+    entries, _version = twitch.finished_drops_to_save()
+    campaign_end = datetime.strptime(campaign["endAt"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    assert entries["daily-drop"] == (campaign_end + timedelta(days=1)).timestamp()
+
+
+def test_channel_never_records_a_drop_that_was_not_finished(monkeypatch):
+    twitch, _campaign = _finished_daily_campaign_twitch(monkeypatch)
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.finished_drops_to_save() is None
+
+
 def test_fully_watched_unclaimed_drop_is_kept_across_a_restart(monkeypatch):
     # The reward can be claimed on Twitch while the miner is stopped, and
     # Twitch then stops listing the campaign: the next session would never
