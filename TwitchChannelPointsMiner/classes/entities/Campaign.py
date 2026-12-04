@@ -12,7 +12,13 @@ from TwitchChannelPointsMiner.classes.Settings import Settings
 
 # The reward group statuses that say the account has watched all a group
 # asks for: its reward is claimable, or already claimed.
-FINISHED_GROUP_STATUSES = frozenset(["CLAIMABLE", "CLAIMED", "FULFILLED"])
+CLAIMABLE_GROUP_STATUS = "CLAIMABLE"
+CLAIMED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
+FINISHED_GROUP_STATUSES = CLAIMED_GROUP_STATUSES | {CLAIMABLE_GROUP_STATUS}
+# The reward distribution types Twitch holds until a game account is linked.
+# A claimable reward of any other type that reports no linked account is
+# left to the inventory and its claim.
+LINK_GATED_DISTRIBUTION_TYPES = frozenset(["CODE"])
 # Marks a drop converted from such a group. Its value is a dict:
 # {"status": the group's status, "account_link_url": where to link the game
 # account when a claimable reward needs one that isn't linked, else None}.
@@ -187,12 +193,14 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
         if group_status in FINISHED_GROUP_STATUSES:
             # Only a reward still to be claimed can be waiting for a link:
             # Twitch reports claimed rewards, a delivered badge among them,
-            # as not connected too.
+            # as not connected too. And only one of a type Twitch holds for
+            # a link (LINK_GATED_DISTRIBUTION_TYPES).
             link_urls = [
                 reward.get("accountLinkURL")
                 for reward in rewards
-                if group_status == "CLAIMABLE"
+                if group_status == CLAIMABLE_GROUP_STATUS
                 and isinstance(reward, dict)
+                and reward.get("distributionType") in LINK_GATED_DISTRIBUTION_TYPES
                 and reward.get("isAccountConnected") is False
                 and isinstance(reward.get("accountLinkURL"), str)
                 and reward.get("accountLinkURL")

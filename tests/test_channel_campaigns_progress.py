@@ -248,6 +248,28 @@ def test_unlinked_reward_without_a_link_url_is_marked_without_one():
     }
 
 
+def test_unlinked_reward_of_a_type_not_held_for_a_link_has_no_link():
+    # Only a CODE reward waits for a game account link. A claimable reward
+    # of any other type (or none) is a claim in progress, left to the
+    # inventory, whatever it says about the account.
+    campaign = _game_wide_campaign()
+    direct = _finished_group("CLAIMABLE", connected=False)
+    direct["rewards"][0]["distributionType"] = "DIRECT_ENTITLEMENT"
+    unknown = _finished_group("CLAIMABLE", connected=False)
+    unknown["id"] = "group-unknown"
+    unknown["rewards"][0]["distributionType"] = "SOMETHING_NEW"
+    missing = _finished_group("CLAIMABLE", connected=False)
+    missing["id"] = "group-missing"
+    del missing["rewards"][0]["distributionType"]
+    campaign["rewardGroups"] = [direct, unknown, missing]
+
+    drops = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert [drop[FINISHED_GROUP_KEY] for drop in drops] == [
+        {"status": "CLAIMABLE", "account_link_url": None}
+    ] * 3
+
+
 def test_in_progress_and_unknown_statuses_are_not_marked_finished():
     # IN_PROGRESS says nothing reliable (unstarted campaigns report it with
     # null minutes), even with the minutes in.
