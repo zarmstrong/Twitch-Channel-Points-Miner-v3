@@ -391,11 +391,11 @@ def test_an_unreadable_inherited_bet_field_is_written_even_when_it_looks_unchang
         ),
         (
             'Streamer("one", settings=StreamerSettings(bet=BetSettings('
-            'strategy="SMART")))',
+            "strategy=Strategy.SMART if True else None)))",
             "strategy for one",
         ),
     ],
-    ids=["variable", "unpacked", "variable-field", "string-enum"],
+    ids=["variable", "unpacked", "variable-field", "expression"],
 )
 def test_bet_settings_the_dashboard_cant_read_are_refused(tmp_path, streamer, message):
     config = tmp_path / "config.py"
@@ -1012,11 +1012,11 @@ def test_numbers_json_cant_hold_are_unknown_and_the_reply_is_valid_json(tmp_path
     assert result["streamer_defaults_unknown"] == ["bet.filter_condition"]
     one = streamer_of(config, "one")
     assert {"points_limit", "bet.percentage", "bet.delay"} <= set(one["unknown"])
-    assert {"bet.percentage", "bet.delay"} <= set(one["locked"])
     # A literal can be replaced without losing anything.
-    assert "points_limit" not in one["locked"]
-    update(config, "one", {"points_limit": 300})
+    assert one["locked"] == []
+    update(config, "one", {"points_limit": 300, "bet": {"percentage": 7}})
     assert loaded_settings(config, "one").points_limit == 300
+    assert loaded_settings(config, "one").bet.percentage == 7
 
 
 @pytest.mark.parametrize(
@@ -1176,3 +1176,33 @@ def test_integer_literals_too_long_for_a_float_are_unknown(tmp_path):
     )
     with pytest.raises(ConfigEditError, match="can be at most"):
         update(config, "one", {"bet": {"delay": int(huge)}})
+
+
+def test_bet_literals_the_dialog_cant_show_are_unknown_but_replaceable(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        'strategy="SMART", max_points=9007199254740992, stealth_mode=1, '
+        "delay=-(5))))]",
+        header=HEADER + BET_IMPORT,
+    )
+
+    one = streamer_of(config, "one")
+    assert {"bet.strategy", "bet.max_points", "bet.stealth_mode"} <= set(one["unknown"])
+    assert one["locked"] == []
+    # The values shown in their place are written too when chosen.
+    assert settings_of(config, "one")["bet"]["strategy"] == "SMART"
+    update(
+        config,
+        "one",
+        {"bet": {"strategy": "SMART", "max_points": 1000, "stealth_mode": False}},
+    )
+
+    assert (
+        "bet=BetSettings(strategy=Strategy.SMART, max_points=1000, "
+        "stealth_mode=False, delay=-(5))"
+    ) in streamers_source(config)
+    settings = loaded_settings(config, "one")
+    assert settings.bet.strategy is Strategy.SMART
+    assert settings.bet.max_points == 1000

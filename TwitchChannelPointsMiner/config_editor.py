@@ -2179,6 +2179,17 @@ def _read_bet_field(name, node):
     return _number(node)
 
 
+def _editable_bet_field(name, node):
+    """Whether the dashboard can replace a bet field's value without losing
+    what config.py says: one it reads, or a plain literal it can't show
+    (max_points=2**53 written out, strategy="SMART")."""
+    if _read_bet_field(name, node) is not _UNREADABLE:
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant)
+
+
 def _bet_keywords(node):
     """The argument nodes of a bet setting, by field.
 
@@ -2571,8 +2582,9 @@ def _streamer_access(node, inherited_unknown):
                 key = f"bet.{field}"
                 if _read_bet_field(field, value) is _UNREADABLE:
                     unknown.add(key)
-                    locked.add(key)
                     explicit.add(key)
+                    if not _editable_bet_field(field, value):
+                        locked.add(key)
                 elif not _is_none(value):
                     explicit.add(key)
             continue
@@ -2664,9 +2676,10 @@ def _require_editable_settings(config_path, username, names):
             if keyword is None:
                 continue
             if name == "bet":
-                explicit_bet = _require_editable_bet(
+                explicit_bet, forced_bet = _require_editable_bet(
                     _streamer_value(node), keyword.value, bet_fields
                 )
+                forced.update(f"bet.{field}" for field in forced_bet)
                 continue
             if not _editable_setting(keyword.value, name):
                 raise ConfigEditError(
@@ -2698,7 +2711,9 @@ def _require_editable_settings(config_path, username, names):
 
 def _require_editable_bet(username, node, fields):
     """Refuse changing the bet fields of a streamer's bet setting, node, that
-    the dashboard can't read. Returns the fields it sets itself."""
+    the dashboard can't replace. Returns the fields it sets itself, and
+    those of them it can't read, which are written even when the value
+    submitted equals the one shown in their place."""
     keywords = _bet_keywords(node)
     if keywords is _UNREADABLE:
         raise ConfigEditError(
@@ -2707,11 +2722,12 @@ def _require_editable_bet(username, node, fields):
             "them without losing settings. Edit them in config.py instead."
         )
     explicit = set()
+    forced = set()
     for field in fields:
         value = (keywords or {}).get(field)
         if value is None:
             continue
-        if _read_bet_field(field, value) is _UNREADABLE:
+        if not _editable_bet_field(field, value):
             raise ConfigEditError(
                 f"The bet {field} for {username} in config.py isn't a plain "
                 "value, so the dashboard can't change it safely. Edit it in "
@@ -2719,7 +2735,9 @@ def _require_editable_bet(username, node, fields):
             )
         if not _is_none(value):
             explicit.add(field)
-    return explicit
+            if _read_bet_field(field, value) is _UNREADABLE:
+                forced.add(field)
+    return explicit, forced
 
 
 def _render_setting(name, value):
