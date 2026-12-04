@@ -35,6 +35,7 @@ class Stream(object):
         "campaigns_ids",
         "channel_campaign_ids",
         "campaigns_ids_game_slug",
+        "closed_quest_refresh_ids",
         "viewers_count",
         "spade_url",
         "payload",
@@ -68,6 +69,10 @@ class Stream(object):
         self.channel_campaign_ids = []
         # The category campaigns_ids were resolved for.
         self.campaigns_ids_game_slug = None
+        # The closed quests a refresh was already requested for on this
+        # broadcast (see Twitch.__category_drops_condition). A frozenset,
+        # replaced whole, never changed in place.
+        self.closed_quest_refresh_ids = frozenset()
 
         self.viewers_count = 0
         self.__last_update = 0
@@ -120,6 +125,7 @@ class Stream(object):
                 # What Twitch advertised on the last broadcast proves nothing
                 # about this one.
                 self.channel_campaign_ids = []
+                self.closed_quest_refresh_ids = frozenset()
             self.title = title.strip()
             self.game = game
             self.tags = tags

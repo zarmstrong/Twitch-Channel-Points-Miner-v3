@@ -2077,6 +2077,132 @@ def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched()
     assert refreshes == [True]
 
 
+@pytest.mark.parametrize("counted_by", ["the channel's check", "discovery"])
+def test_closed_quest_asks_for_one_refresh_per_broadcast(monkeypatch, counted_by):
+    # The channel's last check counted the quest with another campaign (and
+    # a failed check since kept its ID), or discovery counted the category's
+    # campaigns with no check since. Asking on every evaluation would fetch
+    # stream info every cycle: Stream.update clears the request each time,
+    # whether or not the channel check after it answers.
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+
+    requests = []
+    real_request = Stream.request_refresh
+
+    def counting_request(self):
+        requests.append(True)
+        real_request(self)
+
+    monkeypatch.setattr(Stream, "request_refresh", counting_request)
+    game = {"id": "777", "name": "Example Game", "displayName": "Example Game"}
+    stream = Stream()
+    stream.update("broadcast-1", "Title", game, [], 10)
+    by_check = counted_by == "the channel's check"
+    stream.campaigns_ids = ["quest-1", "quest-2", "drop-campaign"] if by_check else []
+    stream.campaigns_ids_game_slug = "example-game"
+    streamer = quest_channel()
+    streamer.stream = stream
+    twitch = bare_twitch()
+    twitch.active_drop_campaigns = {
+        "example-game": [
+            {"id": quest, "name": "Launch Celebration", "all_channels": True}
+            for quest in ("quest-1", "quest-2")
+        ]
+    }
+    twitch.category_campaign_eligibility = {("example-game", "quest-channel"): (2, 3)}
+    name_closed(twitch, "quest-1")
+
+    for _ in range(3):
+        assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert requests == [True]
+    assert stream.refresh_requested() is True
+
+    # The stream-info fetch clears the request; the channel check after it
+    # fails, or answers with a count that still includes the quest.
+    stream.update("broadcast-1", "Title", game, [], 10)
+    assert stream.refresh_requested() is False
+    for _ in range(3):
+        assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert requests == [True]
+    assert stream.refresh_requested() is False
+
+    # Another quest the channel counted is named closed: one more request.
+    name_closed(twitch, "quest-2")
+    for _ in range(3):
+        assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert requests == [True, True]
+
+    # A new broadcast: what was asked for on the last one counts for nothing.
+    stream.update("broadcast-2", "Title", game, [], 10)
+    for _ in range(3):
+        assert twitch._Twitch__category_drops_condition(streamer) is True
+    assert requests == [True, True, True]
+
+
+def test_listing_words_on_long_ended_campaigns_are_dropped(monkeypatch):
+    clock = [utc_now().replace(microsecond=0)]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    start = clock[0]
+    long_ended = stamp(start - timedelta(days=2))
+    twitch = bare_twitch()
+    # Known as a quest from the reward-group lookup.
+    twitch.watch_reward_unwatchable = {"stored-quest": {"groups": None}}
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [
+            # Tagged as a quest by the listing alone.
+            listing(id="tagged-quest", endsAt=long_ended),
+            # Among Drop campaigns: nothing tells it from one.
+            listing(id="untagged", endsAt=long_ended, _is_reward_campaign=False),
+            listing(id="still-listed", endsAt=long_ended),
+            listing(id="stored-quest", endsAt=long_ended),
+            # Closed early; its end date is a little later, within the
+            # grace at the next listing.
+            listing(
+                id="recent-quest",
+                status="EXPIRED",
+                endsAt=stamp(start + timedelta(hours=2)),
+            ),
+            listing(id="open-untagged", _is_reward_campaign=False),
+            listing(id="no-end", endsAt=None),
+        ],
+    )
+    words = twitch.watch_reward_listing_word
+    assert set(words) == {
+        "tagged-quest",
+        "untagged",
+        "still-listed",
+        "stored-quest",
+        "recent-quest",
+        "open-untagged",
+        "no-end",
+    }
+    # A listing that names an ended campaign keeps its word for now.
+    assert twitch._Twitch__quest_named_closed("tagged-quest")
+
+    clock[0] = start + timedelta(hours=25)
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [listing(id="still-listed", endsAt=long_ended)],
+    )
+
+    assert set(twitch.watch_reward_listing_word) == {
+        # Still returned by the listings.
+        "still-listed",
+        # Has a stored record.
+        "stored-quest",
+        # Ended 23 hours ago.
+        "recent-quest",
+        # Has not ended: counts once the campaign is known as a quest.
+        "open-untagged",
+        # No end date.
+        "no-end",
+    }
+    assert not twitch._Twitch__quest_named_closed("tagged-quest")
+    assert twitch._Twitch__quest_named_closed("stored-quest")
+    assert twitch._Twitch__quest_named_closed("recent-quest")
+
+
 def test_startup_listings_say_which_quests_are_closed(monkeypatch):
     # The open campaigns logged at startup come from the same two listings.
     twitch = drops_listing_twitch(failing_progress_query)
