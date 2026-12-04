@@ -12174,9 +12174,10 @@ class Twitch(object):
 
         Each word keeps the campaign's end date and when a listing last
         named it, so that the record doesn't grow with every campaign any
-        listing ever returned: a write drops the words on campaigns that
-        ended more than WATCH_REWARD_LISTING_WORD_GRACE ago, that no listing
-        has named for as long, and that have no stored record (in
+        listing ever returned: each listing, even one that is empty or names
+        only campaigns that have not started, drops the words on campaigns
+        that ended more than WATCH_REWARD_LISTING_WORD_GRACE ago, that no
+        listing has named for as long, and that have no stored record (in
         watch_reward_campaigns or watch_reward_unwatchable). A campaign the
         listings still return keeps its word, so the two listings' writes
         don't drop and restore it in turn. A word with no end date is kept,
@@ -12202,6 +12203,18 @@ class Twitch(object):
                 ),
             )
         if not named:
+            # Nothing to record, but the stale words still go: a listing
+            # that is empty, or names only campaigns that have not started,
+            # would otherwise keep them for as long as no other listing
+            # names a started campaign. Replaced only when one goes.
+            with _watch_reward_lock(self):
+                current = getattr(self, "watch_reward_listing_word", None) or {}
+                stale = self.__stale_listing_words(current, now)
+                if stale:
+                    words = dict(current)
+                    for campaign_id in stale:
+                        del words[campaign_id]
+                    self.watch_reward_listing_word = words
             return
         changed = []
         with _watch_reward_lock(self):
@@ -12247,26 +12260,31 @@ class Twitch(object):
                 # minutes off.
                 self.__publish_watch_reward_progress(campaign_id)
 
-    def __prune_listing_words(self, words, now):
-        """Drop from `words` (a listing-word dict being rebuilt under the
-        watch_reward lock) the words on campaigns that ended more than
+    def __stale_listing_words(self, words, now) -> list:
+        """The IDs in `words` (a listing-word dict, read under the
+        watch_reward lock) of campaigns that ended more than
         WATCH_REWARD_LISTING_WORD_GRACE before `now`, that no listing has
         named for as long, and that have no stored record: Twitch ended
         them, by their end date if not before, and no record of the miner
-        reads them any more. A word with no end date stays."""
+        reads them any more. A word with no end date is never stale."""
         cutoff = now - WATCH_REWARD_LISTING_WORD_GRACE
         records = [
             getattr(self, "watch_reward_campaigns", None) or {},
             getattr(self, "watch_reward_unwatchable", None) or {},
         ]
-        for campaign_id in [
+        return [
             campaign_id
             for campaign_id, word in words.items()
             if word[4] is not None
             and word[4] < cutoff
             and word[5] < cutoff
             and not any(campaign_id in stored for stored in records)
-        ]:
+        ]
+
+    def __prune_listing_words(self, words, now):
+        """Drop from `words` (a listing-word dict being rebuilt under the
+        watch_reward lock) the stale words (see __stale_listing_words)."""
+        for campaign_id in self.__stale_listing_words(words, now):
             del words[campaign_id]
 
     def __word_is_on_a_quest(self, campaign_id, word) -> bool:

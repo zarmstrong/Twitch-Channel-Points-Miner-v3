@@ -2203,6 +2203,49 @@ def test_listing_words_on_long_ended_campaigns_are_dropped(monkeypatch):
     assert twitch._Twitch__quest_named_closed("recent-quest")
 
 
+@pytest.mark.parametrize("later_listing", ["empty", "not started"])
+def test_listing_words_are_dropped_by_a_listing_naming_no_started_campaign(
+    monkeypatch, later_listing
+):
+    # A later listing that records nothing still drops the stale words:
+    # otherwise they'd stay until some listing named a started campaign.
+    clock = [utc_now().replace(microsecond=0)]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    start = clock[0]
+    long_ended = stamp(start - timedelta(days=2))
+    twitch = bare_twitch()
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [
+            listing(id="tagged-quest", endsAt=long_ended),
+            listing(id="no-end", endsAt=None),
+        ],
+    )
+    assert set(twitch.watch_reward_listing_word) == {"tagged-quest", "no-end"}
+    assert twitch._Twitch__quest_named_closed("tagged-quest")
+
+    clock[0] = start + timedelta(hours=25)
+    later = (
+        []
+        if later_listing == "empty"
+        else [
+            listing(
+                id="future-quest",
+                startsAt=stamp(clock[0] + timedelta(days=1)),
+                endsAt=stamp(clock[0] + timedelta(days=8)),
+            )
+        ]
+    )
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER), later
+    )
+
+    # Long ended, unrecorded and not named since: dropped. No end date: kept.
+    # The campaign that has not started is not recorded.
+    assert set(twitch.watch_reward_listing_word) == {"no-end"}
+    assert not twitch._Twitch__quest_named_closed("tagged-quest")
+
+
 def test_startup_listings_say_which_quests_are_closed(monkeypatch):
     # The open campaigns logged at startup come from the same two listings.
     twitch = drops_listing_twitch(failing_progress_query)
