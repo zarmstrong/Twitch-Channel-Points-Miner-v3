@@ -939,6 +939,60 @@ def test_unreadable_state_is_not_overwritten_until_it_reads(tmp_path, monkeypatc
     assert "old" in miner.twitch.restored_finished_drop_ids
 
 
+def test_state_read_late_starts_the_claim_worker_once(tmp_path, monkeypatch):
+    # Unreadable at startup, so startup restored no drops and did not start
+    # the inventory claim worker; no channel is added and no category refresh
+    # runs afterwards, so only the main loop's save can start it.
+    import inspect
+    import sys
+
+    path = tmp_path / "logs" / ".state" / "finished_drops.someone.json"
+    expires = time.time() + 3600
+    assert save_finished_drops(path, {"old": expires})
+    allow_reading = _deny_reading(monkeypatch, path)
+
+    miner = _construct_miner(tmp_path, monkeypatch)
+    miner.twitch.finished_drops_listener = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    assert miner.sync_campaigns_thread is None
+    started = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), **kwargs):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    monkeypatch.setattr(miner_module.threading, "Thread", RecordingThread)
+    after_save = (
+        miner._TwitchChannelPointsMiner__start_claim_worker_for_late_restored_drops
+    )
+
+    miner.save_finished_drops()
+    after_save(True, ["finished-game"])
+    assert started == []
+
+    allow_reading()
+    miner.save_finished_drops()
+    after_save(True, ["finished-game"])
+    assert started == [miner.twitch.sync_campaigns]
+
+    miner.save_finished_drops()
+    after_save(True, ["finished-game"])
+    assert started == [miner.twitch.sync_campaigns]
+
+    # The main loop makes that check right after its save.
+    loop = inspect.getsource(TwitchChannelPointsMiner.run).split(
+        "if self.__wait_for_next_pass():", 1
+    )[1]
+    saved = loop.index("self.save_finished_drops()")
+    assert loop.index(
+        "self.__start_claim_worker_for_late_restored_drops("
+    ) == loop.index("self.", saved + 1)
+
+
 def test_blocked_save_warns_once_and_keeps_migrated_rows_unsaved(
     tmp_path, monkeypatch, caplog
 ):

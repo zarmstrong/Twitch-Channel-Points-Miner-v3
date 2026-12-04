@@ -1615,6 +1615,9 @@ class TwitchChannelPointsMiner:
                     )
                 self.__save_daily_report_state_safely()
                 self.save_finished_drops()
+                self.__start_claim_worker_for_late_restored_drops(
+                    category_drops_enabled, categories
+                )
                 try:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
@@ -2923,6 +2926,31 @@ class TwitchChannelPointsMiner:
             is True
             and getattr(self.twitch, "restored_finished_drop_ids", None)
         )
+
+    def __start_claim_worker_for_late_restored_drops(self, drops_enabled, categories):
+        """Start the inventory claim worker for finished drops restored late.
+
+        A finished-drops file unreadable at startup restores its drops on a
+        later save, after startup and possibly every category refresh have
+        decided not to start that worker. Called from the main loop; the
+        config watcher's category refresh starts it under config_reload_lock,
+        so it is checked again under that lock before starting."""
+        if not (
+            self.sync_campaigns_thread is None
+            and self.__restored_drops_need_claim_worker(
+                drops_enabled, categories, self.wildcard_categories
+            )
+        ):
+            return
+        with self.config_reload_lock:
+            if self.sync_campaigns_thread is not None:
+                return
+            self.sync_campaigns_thread = threading.Thread(
+                target=self.twitch.sync_campaigns,
+                args=(self.streamers,),
+            )
+            self.sync_campaigns_thread.name = "Sync campaigns/inventory"
+            self.sync_campaigns_thread.start()
 
     def __refresh_category_streamers(
         self,
