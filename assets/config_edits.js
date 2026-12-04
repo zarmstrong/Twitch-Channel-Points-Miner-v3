@@ -139,8 +139,9 @@ function elementFields(elements) {
 // tracker. A request that hasn't answered after options.timeoutMs is aborted
 // (when it has abort()) and fails, so it can't hold up the ones after it;
 // options.setTimeout and options.clearTimeout default to the global ones.
-// options.reloaded(result) is told how the reload after a failed action went
-// (see save()).
+// options.reloaded(result) is told how the reload after a failed action went,
+// and options.reloadDelayMs(error) says how long to wait before it (see
+// save()).
 function createConfigRequests(options) {
     var edits = options.edits;
     var tail = Promise.resolve();
@@ -200,6 +201,21 @@ function createConfigRequests(options) {
         });
     }
 
+    // Resolves after options.reloadDelayMs(error) milliseconds, or right away
+    // when it gives none (or throws, so the reload still happens).
+    function waitBeforeReload(error) {
+        var ms = 0;
+        try {
+            ms = options.reloadDelayMs ? options.reloadDelayMs(error) : 0;
+        } catch (ignored) {
+            ms = 0;
+        }
+        if (!ms) return Promise.resolve();
+        return new Promise(function (resolve) {
+            startTimer(resolve, ms);
+        });
+    }
+
     // Redraws the tab from config.py, keeping the user's edits. Resolves with
     // { ok: true, config }, plus renderError when the tab couldn't be drawn,
     // or { ok: false, error }.
@@ -218,6 +234,12 @@ function createConfigRequests(options) {
     // from config.py before the next request is sent: requests built when
     // they are sent build on what config.py holds. options.reloaded(result)
     // gets that reload's result, like load()'s.
+    //
+    // options.reloadDelayMs(error) is how long to wait before that reload,
+    // in milliseconds (0 or none: right away). An action that got no answer
+    // may still be waiting on the server, and a reload sent right away could
+    // be answered before it is written. The next request waits for the delay
+    // too.
     function save(payload, keys) {
         var point = edits.savePoint(keys);
         return new Promise(function (resolve) {
@@ -227,7 +249,7 @@ function createConfigRequests(options) {
                     resolve(drawn(config));
                 }, function (error) {
                     resolve({ ok: false, error: error });
-                    return reload().then(function (result) {
+                    return waitBeforeReload(error).then(reload).then(function (result) {
                         if (options.reloaded) options.reloaded(result);
                     });
                 });

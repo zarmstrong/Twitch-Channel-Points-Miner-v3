@@ -580,6 +580,71 @@ test('a request that never answers times out, is aborted, and frees the queue', 
   assert.equal(clock.timers.size, 0);
 });
 
+test('a failure with a reload delay waits for it, and the next save waits for the reload', async () => {
+  const edits = createConfigEdits();
+  const clock = fakeTimers();
+  const server = fakeServer();
+  const reloads = [];
+  const delayedFor = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    reloadDelayMs: (error) => {
+      delayedFor.push(error);
+      return 2000;
+    },
+    reloaded: (result) => reloads.push(result),
+  });
+  const adding = requests.save({ action: 'add', value: 'dave' }, []);
+  const next = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0, statusText: 'timeout' });
+  assert.equal((await adding).ok, false);
+  await settle();
+  assert.deepEqual(delayedFor, [{ status: 0, statusText: 'timeout' }]);
+  // Nothing is sent until the delay is over.
+  assert.equal(server.sent.length, 1);
+  assert.deepEqual([...clock.timers.values()].map((timer) => timer.ms), [2000]);
+  clock.fire();
+  await settle();
+  assert.equal(server.sent.length, 2);
+  assert.equal(server.sent[1].payload, null);
+  // The next save still waits for the reload.
+  await settle();
+  assert.equal(server.sent.length, 2);
+  server.sent[1].answer({ names: ['alice', 'dave'] });
+  await settle();
+  assert.deepEqual(reloads, [{ ok: true, config: { names: ['alice', 'dave'] } }]);
+  assert.deepEqual(server.sent[2].payload, { action: 'update_logging' });
+  server.sent[2].answer({ names: ['alice', 'dave'] });
+  assert.equal((await next).ok, true);
+});
+
+test('a failure with no reload delay reloads straight away', async () => {
+  const edits = createConfigEdits();
+  const clock = fakeTimers();
+  const server = fakeServer();
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    reloadDelayMs: () => 0,
+  });
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 400 });
+  await saving;
+  await settle();
+  assert.equal(clock.timers.size, 0);
+  assert.equal(server.sent.length, 2);
+  assert.equal(server.sent[1].payload, null);
+});
+
 test('without a timeout the request is used as it is', async () => {
   const edits = createConfigEdits();
   const requests = createConfigRequests({
