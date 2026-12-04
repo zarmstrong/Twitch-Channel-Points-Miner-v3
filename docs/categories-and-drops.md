@@ -56,7 +56,24 @@ that a restart doesn't make such a campaign look unwatched, the miner saves the
 Drops it has seen finished (claimed, or fully watched and ready to claim) per
 account in `logs/.state/finished_drops.<username>.json`. Each one is kept until
 a year after its campaign ends (Twitch can extend a campaign), or for a year
-when the miner doesn't know that date.
+when the miner doesn't know that date. Expired entries are dropped when the
+miner starts and whenever the file is next written.
+
+If the file exists but can't be read (for example, another program has it
+locked), the miner starts without it and doesn't write it until a later read
+succeeds, so the Drops it holds aren't lost. A file that can't be parsed is
+renamed to `finished_drops.<username>.json.corrupt` and a new one is started.
+
+Known gaps:
+
+- A drop fully watched but not yet claimed is saved as finished, as the daily
+  report counts it captured, so its channel isn't watched for it again. Its
+  claim is still sent from the inventory: a saved drop is not taken as an
+  accepted claim.
+- Repeats of a repeating reward group (IDs ending in `#N`) are not saved: their
+  numbering is per session and can name a different repeat after a restart.
+  After a restart, a finished repeat is known again only once Twitch lists the
+  group's progress.
 
 Discovered category channels use the miner's default `StreamerSettings`, except
 that `category_chat` can override their chat presence. The blacklist also applies

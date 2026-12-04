@@ -157,6 +157,11 @@ FINISHED_DROP_UNKNOWN_END_SECONDS = 365 * 24 * 60 * 60
 # the unlocked updates instead. Held for no more than a dict copy, the lock is
 # only held longer by a thread a signal handler interrupted.
 FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
+# How much later a recorded finished drop's new expiry must be to count as a
+# change. A drop whose campaign end is unknown is stamped a year from now each
+# time it is seen (every light pass, for one), which would otherwise rewrite
+# the file every pass. A shorter extension is lost to a year's grace.
+FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS = 24 * 60 * 60
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -570,7 +575,8 @@ class Twitch(object):
         self.finished_drop_record_saved_version = 0
         self.finished_drop_record_lock = RLock()
         # Changes made without the record lock (see __record_finished_drops),
-        # appended to only, and folded into every save.
+        # read by every save, and moved into the record (then removed from
+        # here) by the next change made with the lock.
         self.finished_drop_unlocked_updates = []
         # Called after the record changes; the miner sets it to wake its saver.
         self.finished_drops_listener = None
@@ -13629,7 +13635,9 @@ class Twitch(object):
                     extended[drop_id] = self.__finished_drop_expiry(
                         self.__parse_twitch_datetime(drop.get("endAt")), campaign_end
                     )
-        # Only ever later: the record keeps the later expiry of an ID.
+        # Only ever later: the record takes an ID's expiry when it is more
+        # than FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS later, and keeps a
+        # drop a year past its campaign's end anyway.
         self.__record_finished_drops(extended)
 
     def __finished_reward_drops(self, campaigns, finished_ids) -> dict:
@@ -13666,10 +13674,15 @@ class Twitch(object):
         return state if isinstance(state, tuple) else ({}, 0)
 
     def __finished_drop_entries(self):
-        """(record, version) with the unlocked updates folded in. The version
-        then also counts them, so a save sees one as a change."""
-        record, version = self.__finished_drop_state()
+        """(record, version) with the unlocked updates merged in. The version
+        then also holds them, so a save sees one as a change, and two reads
+        with the same version hold the same entries.
+
+        The updates are read before the record: a fold assigns the record
+        before it removes the updates it took, so read in this order each is
+        in one or the other (or both, which merges to the same entries)."""
         updates = tuple(getattr(self, "finished_drop_unlocked_updates", None) or ())
+        record, version = self.__finished_drop_state()
         if not updates:
             return record, version
         record = dict(record)
@@ -13677,11 +13690,75 @@ class Twitch(object):
             for drop_id, expires_at in expiries.items():
                 if record.get(drop_id, float("-inf")) < expires_at:
                     record[drop_id] = expires_at
-        return record, (version, len(updates))
+        return record, (version, updates)
+
+    def __update_finished_drop_state(self, expiries, adds_count=True, changed=False):
+        """With the record lock held: merge expiries into the record, fold
+        the unlocked updates in, and drop the expired entries. Returns
+        whether the version changed.
+
+        A new ID counts as a change when adds_count; an ID already there only
+        when its expiry is more than FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS
+        later (a shorter extension is not kept). Anything folded or dropped,
+        or changed True, counts too. With adds_count False the expiries are
+        merged keeping the later one of an ID, as restored from the file."""
+        updates = getattr(self, "finished_drop_unlocked_updates", None)
+        while True:
+            state = getattr(self, "finished_drop_state", None)
+            # Only these: others may be appended meanwhile, and stay for later.
+            taken = list(updates or ())
+            record, version = self.__finished_drop_state()
+            record = dict(record)
+            for pending in taken:
+                for drop_id, expires_at in pending.items():
+                    if record.get(drop_id, float("-inf")) < expires_at:
+                        record[drop_id] = expires_at
+            update_changed = changed
+            for drop_id, expires_at in expiries.items():
+                known = record.get(drop_id)
+                if known is None:
+                    record[drop_id] = expires_at
+                    update_changed = update_changed or adds_count
+                elif not adds_count:
+                    record[drop_id] = max(known, expires_at)
+                elif expires_at > known + FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS:
+                    record[drop_id] = expires_at
+                    update_changed = True
+            now = time.time()
+            expired = [
+                drop_id for drop_id, expires_at in record.items() if expires_at <= now
+            ]
+            for drop_id in expired:
+                del record[drop_id]
+            # The lock is reentrant: a signal handler's save on this thread
+            # may have folded and saved meanwhile (see restore_finished_drops).
+            # Assigning this record would undo that, so start again from it.
+            if getattr(self, "finished_drop_state", None) is not state:
+                continue
+            if not (update_changed or taken or expired):
+                if not adds_count:
+                    # Restored from the file, so already in it: no new version.
+                    self.finished_drop_state = (record, version)
+                return False
+            # One assignment, before the folded updates are removed: a signal
+            # handler's save between two would see the new record as already
+            # saved, or miss the folded updates. Versions only grow, so the
+            # new one was never saved with other entries.
+            self.finished_drop_state = (record, version + 1)
+            for pending in taken:
+                # By value, one at a time: a handler's fold may have removed
+                # it already, and one with the same entries is folded too.
+                try:
+                    updates.remove(pending)
+                except ValueError:
+                    pass
+            return True
 
     def __record_finished_drops(self, expiries):
-        """Add finished drops to the record saved across restarts, keeping
-        the later expiry of an ID already there.
+        """Add finished drops to the record saved across restarts. An ID
+        already there takes a new expiry only when it is more than
+        FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS later, so a drop stamped
+        a year from now each time it is seen doesn't rewrite the file.
 
         A repeat of a reward group is left out: its "#N" ID is numbered by
         this session and can name another repeat after a restart."""
@@ -13692,32 +13769,24 @@ class Twitch(object):
         }
         if not expiries:
             return
-        changed = False
         lock = self.__finished_drop_record_lock()
         # A claim thread must not wait here for a thread end() interrupted
         # holding the lock: shutdown waits for that claim thread and would
         # save without its drop.
         if lock.acquire(timeout=FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS):
             try:
-                record, version = self.__finished_drop_state()
-                record = dict(record)
-                for drop_id, expires_at in expiries.items():
-                    if record.get(drop_id, float("-inf")) < expires_at:
-                        record[drop_id] = expires_at
-                        changed = True
-                if changed:
-                    # One assignment: a signal handler's save between two
-                    # would see the new record as already saved, or the old
-                    # one as new.
-                    self.finished_drop_state = (record, version + 1)
+                changed = self.__update_finished_drop_state(expiries)
             finally:
                 lock.release()
         else:
             # Appended, never replaced, so two such changes can't overwrite
-            # each other or one made under the lock; every save folds them in.
+            # each other or one made under the lock; every save reads them,
+            # and the next change made with the lock folds them in.
             record, _version = self.__finished_drop_entries()
             changed = any(
-                record.get(drop_id, float("-inf")) < expires_at
+                drop_id not in record
+                or expires_at
+                > record[drop_id] + FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS
                 for drop_id, expires_at in expiries.items()
             )
             if changed:
@@ -13736,31 +13805,41 @@ class Twitch(object):
                     "Unable to schedule the finished Drops save", exc_info=True
                 )
 
-    def restore_finished_drops(self, entries):
+    def restore_finished_drops(self, entries, changed=False, wait=True):
         """Take the finished drops a previous session saved: they count as
         finished in channel checks and category discovery, though Twitch may
         no longer list their campaign. They are not accepted claims, so a
-        claim the previous session never got accepted can still be sent."""
+        claim the previous session never got accepted can still be sent.
+
+        They are already in the file, so they make no new version to save
+        unless changed is True (the file also held entries to leave out).
+        With wait False the record lock is waited for only as long as a
+        change waits for it, and False is returned when it wasn't taken: the
+        miner's save calls this, and must not wait on a thread end()
+        interrupted holding it."""
         if not isinstance(entries, dict):
-            return
+            entries = {}
         entries = {
             str(drop_id): expires_at
             for drop_id, expires_at in entries.items()
             if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
         }
-        if not entries:
-            return
-        with self.__finished_drop_record_lock():
-            record, version = self.__finished_drop_state()
-            record = dict(record)
-            for drop_id, expires_at in entries.items():
-                if record.get(drop_id, float("-inf")) < expires_at:
-                    record[drop_id] = expires_at
-            # Already in the file: no new version to save.
-            self.finished_drop_state = (record, version)
-            self.restored_finished_drop_ids = frozenset(
-                getattr(self, "restored_finished_drop_ids", None) or ()
-            ) | frozenset(entries)
+        lock = self.__finished_drop_record_lock()
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            self.__update_finished_drop_state(
+                entries, adds_count=False, changed=changed
+            )
+            if entries:
+                self.restored_finished_drop_ids = frozenset(
+                    getattr(self, "restored_finished_drop_ids", None) or ()
+                ) | frozenset(entries)
+        finally:
+            lock.release()
+        return True
 
     def restore_captured_drops(self, snapshot, now=None):
         """Take the drops a saved daily-report snapshot shows captured as

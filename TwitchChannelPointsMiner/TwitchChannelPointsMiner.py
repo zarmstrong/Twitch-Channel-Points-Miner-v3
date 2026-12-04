@@ -59,7 +59,7 @@ from TwitchChannelPointsMiner.data_migration import (
     migrate_analytics_directory,
 )
 from TwitchChannelPointsMiner.FinishedDropsState import (
-    load_finished_drops,
+    read_finished_drops,
     save_finished_drops,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
@@ -500,6 +500,7 @@ class TwitchChannelPointsMiner:
         "daily_report_state_path",
         "finished_drops_state_path",
         "finished_drops_save_failing",
+        "finished_drops_save_blocked",
         "finished_drops_migration_unsaved",
         "finished_drops_save_lock",
         "finished_drops_saver",
@@ -767,11 +768,15 @@ class TwitchChannelPointsMiner:
             ".state",
             f"finished_drops.{self.username.lower()}.json",
         )
-        self.finished_drops_save_failing = False
         self.finished_drops_save_lock = threading.RLock()
-        self.twitch.restore_finished_drops(
-            load_finished_drops(self.finished_drops_state_path)
-        )
+        loaded = read_finished_drops(self.finished_drops_state_path)
+        # A file that exists but can't be read now (locked by another
+        # program, say) isn't replaced until a read succeeds: every save
+        # retries it first (see save_finished_drops). Already warned.
+        self.finished_drops_save_blocked = not loaded.writable
+        self.finished_drops_save_failing = not loaded.writable
+        # Expired or malformed entries left out: rewritten without them.
+        self.twitch.restore_finished_drops(loaded.drops, changed=loaded.stale)
         # A drop recorded finished is saved at once, by a thread started on
         # the first one, rather than at the main loop's next pass: a crash or
         # a restart in between would lose it, and Twitch may no longer list
@@ -3596,23 +3601,49 @@ class TwitchChannelPointsMiner:
         replace the file last. Reentrant, as end() saves as a signal handler
         on the main thread, which may be in the middle of a save; the
         interrupted save then puts an older version back, so a save repeats
-        while the record is newer than what it wrote."""
+        while the record is newer than what it wrote.
+
+        While the file couldn't be read, it isn't written: replacing it would
+        lose the drops it holds. Each save reads it again first, and once it
+        reads, merges its drops into the record and saves both."""
         try:
             twitch = getattr(self, "twitch", None)
             path = getattr(self, "finished_drops_state_path", None)
             if twitch is None or path is None:
                 return
             # Reading and marking the record's version take no Twitch lock,
-            # so a save holding this one never waits on another thread.
+            # and merging a file read late waits for the record lock no longer
+            # than a change does, so a save holding this one never waits on
+            # another thread.
             lock = getattr(self, "finished_drops_save_lock", None)
             # Logged once the lock is released: a handler's lock may be held
             # by a thread end() interrupted, and end() then waits for this one.
             errors = []
+            notices = []
             warn = not getattr(self, "finished_drops_save_failing", False)
             if lock is not None:
                 lock.acquire()
             try:
+                if getattr(self, "finished_drops_save_blocked", False):
+                    loaded = read_finished_drops(path, warn=False)
+                    if not loaded.writable:
+                        # Pending until it reads; warned once in a row.
+                        if warn and loaded.warning:
+                            notices.append(loaded.warning)
+                        self.finished_drops_save_failing = True
+                    else:
+                        if loaded.warning:
+                            # Moved aside: worth a warning each time.
+                            notices.append(loaded.warning)
+                        if twitch.restore_finished_drops(
+                            loaded.drops, changed=loaded.stale, wait=False
+                        ):
+                            self.finished_drops_save_blocked = False
+                            self.finished_drops_save_failing = False
+                            warn = True
                 for _attempt in range(3):
+                    if getattr(self, "finished_drops_save_blocked", False):
+                        break
                     pending = twitch.finished_drops_to_save()
                     if pending is None:
                         break
@@ -3630,6 +3661,8 @@ class TwitchChannelPointsMiner:
             finally:
                 if lock is not None:
                     lock.release()
+            for notice in notices:
+                logger.warning(notice)
             if errors and warn:
                 logger.warning(
                     f"Unable to save the finished Drops state to {path}: "

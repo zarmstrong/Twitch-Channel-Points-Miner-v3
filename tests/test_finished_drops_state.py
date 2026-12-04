@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -8,12 +9,14 @@ from unittest.mock import MagicMock, patch
 from TwitchChannelPointsMiner.FinishedDropsState import (
     FINISHED_DROPS_STATE_VERSION,
     load_finished_drops,
+    read_finished_drops,
     save_finished_drops,
 )
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.Twitch import (
     FINISHED_DROP_EXPIRY_GRACE,
+    FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS,
     FINISHED_DROP_UNKNOWN_END_SECONDS,
     Twitch,
 )
@@ -32,8 +35,11 @@ def test_missing_claimed_drops_state_loads_empty(tmp_path):
     assert load_finished_drops(tmp_path / "missing.json") == {}
 
 
-def test_unreadable_or_foreign_claimed_drops_state_loads_empty(tmp_path):
+def test_malformed_or_foreign_claimed_drops_state_loads_empty_and_moves_aside(
+    tmp_path,
+):
     path = tmp_path / "finished_drops.json"
+    aside = tmp_path / "finished_drops.json.corrupt"
     for content in (
         "not json",
         "[]",
@@ -41,7 +47,42 @@ def test_unreadable_or_foreign_claimed_drops_state_loads_empty(tmp_path):
         json.dumps({"version": FINISHED_DROPS_STATE_VERSION, "drops": []}),
     ):
         path.write_text(content, encoding="utf-8")
-        assert load_finished_drops(path) == {}
+        loaded = read_finished_drops(path, warn=False)
+        assert loaded.drops == {}
+        # The next save may start a fresh file; the old one is kept aside.
+        assert loaded.writable is True
+        assert not path.exists()
+        assert aside.read_text(encoding="utf-8") == content
+
+
+def test_unreadable_claimed_drops_state_blocks_saves(tmp_path):
+    path = tmp_path / "finished_drops.json"
+    path.write_text("{}", encoding="utf-8")
+    with patch(
+        "TwitchChannelPointsMiner.FinishedDropsState.open",
+        side_effect=PermissionError("sharing violation"),
+        create=True,
+    ):
+        loaded = read_finished_drops(path, warn=False)
+
+    assert loaded.drops == {}
+    assert loaded.writable is False
+    assert "sharing violation" in loaded.warning
+    # Left where it is.
+    assert path.read_text(encoding="utf-8") == "{}"
+
+
+def test_malformed_state_that_cannot_be_moved_aside_blocks_saves(tmp_path):
+    path = tmp_path / "finished_drops.json"
+    path.write_text("not json", encoding="utf-8")
+    with patch(
+        "TwitchChannelPointsMiner.FinishedDropsState.os.replace",
+        side_effect=PermissionError("locked"),
+    ):
+        loaded = read_finished_drops(path, warn=False)
+
+    assert loaded.writable is False
+    assert path.read_text(encoding="utf-8") == "not json"
 
 
 def test_malformed_claimed_drop_entries_are_skipped(tmp_path):
@@ -95,9 +136,12 @@ def test_claimed_drop_record_saves_only_new_versions():
     # Seen again with the same end: nothing new to write.
     twitch._Twitch__record_finished_drops({"drop": expires})
     assert twitch.finished_drops_to_save() is None
-    # A later end extends it.
+    # A later end extends it, when it is more than a day later.
     twitch._Twitch__record_finished_drops({"drop": expires + 60})
-    assert twitch.finished_drops_to_save()[0] == {"drop": expires + 60}
+    assert twitch.finished_drops_to_save() is None
+    later = expires + FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS + 60
+    twitch._Twitch__record_finished_drops({"drop": later})
+    assert twitch.finished_drops_to_save()[0] == {"drop": later}
 
 
 def test_record_changed_during_a_save_is_saved_again():
@@ -825,3 +869,241 @@ def test_miner_restores_claimed_drops_without_the_daily_report(tmp_path, monkeyp
         "long-ago",
     }
     assert not miner.twitch.accepted_drop_ids
+
+
+def _deny_reading(monkeypatch, path):
+    # A sharing violation or an antivirus lock on the state file only.
+    import builtins
+
+    import TwitchChannelPointsMiner.FinishedDropsState as state_module
+
+    real_open = builtins.open
+    target = os.path.realpath(path)
+
+    def deny(file, mode="r", *args, **kwargs):
+        if os.path.realpath(file) == target and "r" in mode:
+            raise PermissionError(13, "Permission denied", target)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(state_module, "open", deny, raising=False)
+    return lambda: monkeypatch.delattr(state_module, "open")
+
+
+def _drops_on_disk(path):
+    # Read past _deny_reading, which patches only the state module's open.
+    with open(path, "r", encoding="utf-8") as state_file:
+        payload = json.load(state_file)
+    assert payload["version"] == FINISHED_DROPS_STATE_VERSION
+    return payload["drops"]
+
+
+def test_unreadable_state_is_not_overwritten_until_it_reads(tmp_path, monkeypatch):
+    path = tmp_path / "logs" / ".state" / "finished_drops.someone.json"
+    expires = time.time() + 3600
+    assert save_finished_drops(path, {"old": expires})
+    allow_reading = _deny_reading(monkeypatch, path)
+
+    miner = _construct_miner(tmp_path, monkeypatch)
+    # Saved by this test, not by the saver thread.
+    miner.twitch.finished_drops_listener = None
+    assert miner.finished_drops_save_blocked is True
+    miner.twitch._Twitch__record_finished_drops({"new": expires})
+    miner.save_finished_drops()
+
+    # Not replaced with only the new drop: the old one would be lost.
+    assert _drops_on_disk(path) == {"old": expires}
+    assert miner.twitch.finished_drops_to_save() is not None
+
+    allow_reading()
+    miner.save_finished_drops()
+
+    assert miner.finished_drops_save_blocked is False
+    assert load_finished_drops(path) == {"old": expires, "new": expires}
+    assert miner.twitch.finished_drops_to_save() is None
+    assert "old" in miner.twitch.restored_finished_drop_ids
+
+
+def test_blocked_save_warns_once_and_keeps_migrated_rows_unsaved(
+    tmp_path, monkeypatch, caplog
+):
+    twitch = _twitch()
+    expires = time.time() + 3600
+    miner = _miner(tmp_path, twitch)
+    path = miner.finished_drops_state_path
+    assert save_finished_drops(path, {"old": expires})
+    twitch._Twitch__record_finished_drops({"migrated": expires})
+    miner.finished_drops_save_blocked = True
+    miner.finished_drops_migration_unsaved = True
+    allow_reading = _deny_reading(monkeypatch, path)
+
+    with caplog.at_level("WARNING"):
+        miner.save_finished_drops()
+        miner.save_finished_drops()
+
+    warnings = [
+        record
+        for record in caplog.records
+        if "Unable to read the finished Drops state" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert miner.finished_drops_migration_unsaved is True
+    assert _drops_on_disk(path) == {"old": expires}
+
+    allow_reading()
+    miner.save_finished_drops()
+
+    assert miner.finished_drops_migration_unsaved is False
+    assert miner.finished_drops_save_failing is False
+    assert load_finished_drops(path) == {"old": expires, "migrated": expires}
+
+
+def test_corrupt_state_is_moved_aside_and_a_fresh_file_saved(tmp_path, monkeypatch):
+    path = tmp_path / "logs" / ".state" / "finished_drops.someone.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    miner = _construct_miner(tmp_path, monkeypatch)
+    miner.twitch.finished_drops_listener = None
+    assert miner.finished_drops_save_blocked is False
+    expires = time.time() + 3600
+    miner.twitch._Twitch__record_finished_drops({"new": expires})
+    miner.save_finished_drops()
+
+    assert load_finished_drops(path) == {"new": expires}
+    aside = path.with_name(path.name + ".corrupt")
+    assert aside.read_text(encoding="utf-8") == "{not json"
+
+
+def test_expired_entries_on_load_are_rewritten_without_them(tmp_path):
+    now = time.time()
+    path = tmp_path / "finished_drops.someone.json"
+    assert save_finished_drops(path, {"kept": now + 3600, "gone": now - 1})
+    loaded = read_finished_drops(path, now=now)
+    assert loaded.stale is True
+    twitch = _twitch()
+    twitch.restore_finished_drops(loaded.drops, changed=loaded.stale)
+    miner = _miner(tmp_path, twitch)
+    miner.finished_drops_state_path = path
+
+    miner.save_finished_drops()
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert set(payload["drops"]) == {"kept"}
+
+
+def test_unchanged_unknown_end_drop_is_not_saved_again(monkeypatch):
+    # A light pass stamps a cache-only drop a year from now every 20-60 s.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    clock = [time.time()]
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock[0])
+    twitch = _twitch()
+    woken = []
+    twitch.finished_drops_listener = lambda: woken.append(True)
+
+    def record():
+        twitch._Twitch__record_finished_drops(
+            {"cache-only": Twitch._Twitch__finished_drop_expiry(None)}
+        )
+
+    record()
+    _entries, version = twitch.finished_drops_to_save()
+    twitch.finished_drops_saved(version)
+    assert len(woken) == 1
+
+    clock[0] += 30
+    record()
+    assert twitch.finished_drops_to_save() is None
+    assert len(woken) == 1
+
+    clock[0] += FINISHED_DROP_EXPIRY_MIN_EXTENSION_SECONDS + 60
+    record()
+    entries, _version = twitch.finished_drops_to_save()
+    assert entries["cache-only"] == clock[0] + FINISHED_DROP_UNKNOWN_END_SECONDS
+    assert len(woken) == 2
+
+
+def test_unlocked_updates_are_folded_by_the_next_locked_change(tmp_path, monkeypatch):
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    monkeypatch.setattr(twitch_module, "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS", 0.01)
+    clock = [time.time()]
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock[0])
+    twitch = _twitch()
+    twitch._Twitch__record_finished_drops({"soon": clock[0] + 60})
+    holding = threading.Event()
+    release = threading.Event()
+
+    def interrupted():
+        with twitch._Twitch__finished_drop_record_lock():
+            holding.set()
+            release.wait(timeout=5)
+
+    holder = threading.Thread(target=interrupted, daemon=True)
+    holder.start()
+    try:
+        assert holding.wait(timeout=5)
+        twitch._Twitch__record_finished_drops({"unlocked": clock[0] + 3600})
+    finally:
+        release.set()
+        holder.join(timeout=5)
+    assert not holder.is_alive()
+    assert len(twitch.finished_drop_unlocked_updates) == 1
+    _entries, version = twitch.finished_drops_to_save()
+    twitch.finished_drops_saved(version)
+
+    clock[0] += 120
+    twitch._Twitch__record_finished_drops({"locked": clock[0] + 3600})
+
+    assert twitch.finished_drop_unlocked_updates == []
+    record, _version = twitch.finished_drop_state
+    # Folded in, and the expired one pruned.
+    assert set(record) == {"unlocked", "locked"}
+    miner = _miner(tmp_path, twitch)
+    miner.save_finished_drops()
+    assert set(load_finished_drops(miner.finished_drops_state_path)) == {
+        "unlocked",
+        "locked",
+    }
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_fold_alone_makes_a_new_version_to_save(monkeypatch):
+    # A fold with nothing new of its own still clears the unlocked updates,
+    # and a later unlocked update never looks already saved.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    monkeypatch.setattr(twitch_module, "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS", 0.01)
+    twitch = _twitch()
+    expires = time.time() + 3600
+    lock = twitch._Twitch__finished_drop_record_lock()
+    blocked = threading.Event()
+    done = threading.Event()
+
+    def holder():
+        with lock:
+            blocked.set()
+            done.wait(timeout=5)
+
+    def unlocked(entries):
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        try:
+            assert blocked.wait(timeout=5)
+            twitch._Twitch__record_finished_drops(entries)
+        finally:
+            done.set()
+            thread.join(timeout=5)
+            blocked.clear()
+            done.clear()
+
+    unlocked({"a": expires})
+    _entries, saved_version = twitch.finished_drops_to_save()
+    twitch.finished_drops_saved(saved_version)
+    # Folded with nothing new of its own.
+    twitch.restore_finished_drops({})
+    assert twitch.finished_drop_unlocked_updates == []
+    # One new unlocked update, as many as were pending when it was saved.
+    unlocked({"b": expires})
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"a", "b"}
