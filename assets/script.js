@@ -1913,13 +1913,18 @@ function openStreamerSettings(row, opener) {
     showStreamerSettingsError(null);
     showStreamerSettingsBusy(false);
     showStreamerSettingsControls();
+    // What the fields hold now: a box drops what it can't show (a line
+    // break in a text box, say), and that isn't a change the user made.
+    streamerSettingsDialog.initial = readStreamerSettingsForm();
     var modal = $('#streamer-settings-modal').addClass('is-active').attr('aria-hidden', 'false');
     // The page behind takes no clicks, focus or keys until the dialog
-    // closes; the toasts stay readable.
+    // closes; the toasts stay readable and announced.
     streamerSettingsDialog.inert = $(document.body).children().filter(function () {
         return this !== modal[0] && this.id !== 'toast-container' && !this.inert;
     }).get();
     streamerSettingsDialog.inert.forEach(function (node) { node.inert = true; });
+    // The toasts stay readable, but their buttons are hidden (style.css).
+    $(document.body).addClass('streamer-settings-open');
     var first = streamerSettingsFields().filter(function () { return !this.disabled; }).first();
     if (first.length) first.focus();
     else $('#streamer-settings-form').focus();
@@ -1930,6 +1935,7 @@ function closeStreamerSettings() {
     var opener = streamerSettingsDialog.opener;
     var username = streamerSettingsDialog.username;
     streamerSettingsDialog.inert.forEach(function (node) { node.inert = false; });
+    $(document.body).removeClass('streamer-settings-open');
     streamerSettingsDialog = null;
     $('#streamer-settings-modal').removeClass('is-active').attr('aria-hidden', 'true');
     showStreamerSettingsError(null);

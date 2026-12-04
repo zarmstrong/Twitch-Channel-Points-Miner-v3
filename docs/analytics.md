@@ -37,7 +37,10 @@ dashboard can't read shows as unknown: an indeterminate checkbox, an empty
 box, or an **Unknown** choice. It is saved only once you fill it in. A
 setting written that way in the streamer's own entry is shown disabled,
 because the dashboard can't change it without losing what `config.py` says;
-edit it in `config.py`.
+edit it in `config.py`. When `config.py` uses `STREAMERS` again after setting
+it (for example `STREAMERS[0].settings.favorite = True`, or a loop over it),
+the dialog can't tell what the miner ends up with, so it shows every setting
+as unknown and read-only.
 
 Dashboard changes are written directly to their canonical `STREAMERS`,
 `MINER_CONFIG`, `MINE_CONFIG`, and `ANALYTICS_CONFIG` values in `config.py`; unrelated source and

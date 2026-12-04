@@ -846,6 +846,12 @@ input[type="date"].input::-webkit-calendar-picker-indicator {
     gap: 8px;
 }
 
+/* The toasts stay visible over the open dialog, but only its own controls
+   take the focus. */
+body.streamer-settings-open #toast-container .toast-close {
+    visibility: hidden;
+}
+
 .streamer-settings-card:focus {
     outline: none;
 }

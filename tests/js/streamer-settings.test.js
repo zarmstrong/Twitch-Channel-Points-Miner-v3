@@ -317,6 +317,16 @@ test('the gift sub message must be one line that isn\'t empty', () => {
   assert.equal(errorFor('x'.repeat(500)), undefined);
 });
 
+test('the gift sub message\'s placeholders must be ones the miner fills', () => {
+  const errorFor = (message) => changesAfter(settings(), (values) => {
+    values.gift_sub_message = message;
+  }).error;
+  ['Thanks {', 'Thanks }', '{gifter[name]}', '{gifter.upper}', '{0}', '{}', '{{gifter}', '{gifter}}', '{gifter!x}']
+    .forEach((message) => assert.match(errorFor(message).message, /can't fill/, message));
+  ['Thanks {gifter}!', '{{literal}} {channel} {tier}', 'Hi {unknown}', '{gifter:>12}', '{gifter!r}', '{gifté}']
+    .forEach((message) => assert.equal(errorFor(message), undefined, message));
+});
+
 test('a value config.py holds that the form can\'t check is left alone unless touched', () => {
   // Say config.py sets percentage=150: a change elsewhere doesn't send it.
   const opened = settings({}, { percentage: 150 });

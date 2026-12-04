@@ -137,7 +137,21 @@ function parseGiftSubMessage(raw, field) {
     if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(message)) {
         return settingError(field, 'The gift sub message must be a single line.');
     }
+    if (!fillableTemplate(message)) {
+        return settingError(field, 'The gift sub message has a { or } the miner can\'t fill. Use {gifter}, {channel} or {tier}, and {{ or }} for a brace.');
+    }
     return { value: message };
+}
+
+// Whether the miner's str.format fills the template rather than sending the
+// default message: only plain {name} placeholders, with {{ and }} for
+// braces. The server checks the rest (a format spec Python refuses, say).
+function fillableTemplate(message) {
+    var parts = message.match(/\{\{|\}\}|\{[^{}]*\}|[{}]/g) || [];
+    return parts.every(function (part) {
+        if (part === '{{' || part === '}}') return true;
+        return /^\{[\p{L}_][\p{L}\p{N}_]*(?:![rsa])?(?::[^{}]*)?\}$/u.test(part);
+    });
 }
 
 function parseDelay(raw, field) {

@@ -764,3 +764,155 @@ def test_a_delay_needs_its_mode_when_the_other_cant_be_read(
     settings = loaded_settings(config, "one")
     assert settings.bet.delay == 0.5
     assert settings.bet.delay_mode is DelayMode.PERCENTAGE
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        "STREAMERS[0].settings.bet.percentage = 25\n",
+        "for streamer in STREAMERS:\n    streamer.settings.favorite = True\n",
+        "ALIAS = STREAMERS\n",
+        "STREAMERS += []\n",
+        'globals()["STREAMERS"][0].settings.favorite = True\n',
+        'exec("STREAMERS[0].settings.favorite = True")\n',
+        "from somewhere import *\n",
+    ],
+    ids=["item", "loop", "alias", "augmented", "globals", "exec", "star-import"],
+)
+def test_settings_are_unknown_and_locked_when_streamers_changes_later(tmp_path, later):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=5)))]',
+        header=HEADER + BET_IMPORT,
+    )
+    config.write_text(config.read_text(encoding="utf-8") + later, encoding="utf-8")
+    before = config.read_text(encoding="utf-8")
+
+    streamer = streamer_of(config, "one")
+    assert "bet.percentage" in streamer["unknown"]
+    assert "bet.percentage" in streamer["locked"]
+    assert "favorite" in streamer["locked"]
+    with pytest.raises(ConfigEditError, match="uses STREAMERS after setting it"):
+        update(config, "one", {"bet": {"percentage": 10}})
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_other_names_and_an_earlier_star_import_leave_streamers_readable(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=5)))]',
+        header="from TwitchChannelPointsMiner.classes.entities.Streamer import *\n"
+        + HEADER
+        + BET_IMPORT
+        + "from TwitchChannelPointsMiner.classes.Settings import StreamerSource\n",
+    )
+    config.write_text(
+        config.read_text(encoding="utf-8")
+        + "SOURCE = StreamerSource.STREAMERS\n"
+        + 'globals()["MINER_CONFIG"]["username"] = "example"\n',
+        encoding="utf-8",
+    )
+
+    assert streamer_of(config, "one")["locked"] == []
+    update(config, "one", {"bet": {"percentage": 10}})
+    assert loaded_settings(config, "one").bet.percentage == 10
+
+
+def test_turning_a_filter_off_keeps_the_comments_inside_it(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                filter_condition=FilterCondition(
+                    by=OutcomeKeys.TOTAL_USERS,  # who bets
+                    where=Condition.LTE,  # at most
+                    value=800,  # people
+                ),  # few users
+            ),
+        ),
+    ),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"filter_condition": None}})
+
+    assert """            bet=BetSettings(
+                # who bets
+                # at most
+                # people
+                filter_condition=None,  # few users
+            ),""" in streamers_source(config)
+    assert loaded_settings(config, "one").bet.filter_condition is None
+
+
+def test_a_change_that_would_lose_comments_inside_a_value_is_refused(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer("one", settings=StreamerSettings(bet=BetSettings(filter_condition=FilterCondition(
+        by=OutcomeKeys.TOTAL_USERS,  # who bets
+        where=Condition.LTE,
+        value=800,
+    )))),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError, match="comments inside it"):
+        update(config, "one", {"bet": {"filter_condition": None}})
+    assert config.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Thanks {",
+        "Thanks }",
+        "{gifter[name]}",
+        "{gifter.upper}",
+        "{0}",
+        "{}",
+        "{gifter:d}",
+        "{gifter!x}",
+        "{gifter:{tier}}",
+    ],
+)
+def test_a_gift_sub_message_the_miner_cant_fill_is_refused(tmp_path, message):
+    config = tmp_path / "config.py"
+    write(config, '["one"]')
+
+    with pytest.raises(ConfigEditError, match="can't fill"):
+        update(config, "one", {"gift_sub_message": message})
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Thanks {gifter}!",
+        "{{literal}} {channel} {tier}",
+        "Hi {unknown}",
+        "{gifter:>12}",
+        "{gifter!r}",
+    ],
+)
+def test_a_gift_sub_message_the_miner_fills_is_saved(tmp_path, message):
+    from TwitchChannelPointsMiner.classes.Chat import format_gift_sub_message
+
+    config = tmp_path / "config.py"
+    write(config, '["one"]')
+
+    update(config, "one", {"gift_sub_message": message})
+
+    assert loaded_settings(config, "one").gift_sub_message == message
+    assert format_gift_sub_message(message, "Gifter", "chan", "Tier 1") != (
+        format_gift_sub_message("{", "Gifter", "chan", "Tier 1")
+    )

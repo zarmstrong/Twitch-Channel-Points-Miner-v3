@@ -86,7 +86,9 @@ class Node {
   }
 
   set value(text) {
-    this.display = String(text);
+    // A text box drops line breaks, as a browser's does.
+    const textBox = this.tag === 'input' && [null, 'text'].includes(this.getAttribute('type'));
+    this.display = textBox ? String(text).replace(/[\r\n]/g, '') : String(text);
     this.valueWrites += 1;
   }
 
@@ -1332,7 +1334,9 @@ test('the page behind the open dialog is inert, and the dialog keeps the focus w
   tab.click(`${ALICE_ROW} .configure-streamer`);
   assert.equal(panel.inert, true);
   assert.notEqual(tab.field(DIALOG).inert, true);
+  // The toasts stay readable; style.css hides their buttons meanwhile.
   assert.notEqual(tab.field('#toast-container').inert, true);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), true);
   // Another streamer's dialog doesn't replace an open one.
   tab.click('.config-streamer[data-username="bob"] .configure-streamer');
   assert.equal(tab.field('#streamer-settings-username').textContent, 'alice');
@@ -1354,6 +1358,17 @@ test('the page behind the open dialog is inert, and the dialog keeps the focus w
   assert.equal(panel.inert, true);
   tab.click('#streamer-settings-close');
   assert.equal(panel.inert, false);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
+});
+
+test('a value a box can\'t show is left alone unless the user edits it', async () => {
+  const tab = await dialogTab(aliceReply({ gift_sub_message: 'Thanks\n{gifter}!' }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks{gifter}!');
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
 });
 
 const SOURCE_ROW = (row) => row.getAttribute('data-source-row');

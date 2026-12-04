@@ -14,6 +14,7 @@ import math
 import os
 import re
 import stat
+import string
 import tempfile
 import threading
 import tokenize
@@ -593,6 +594,7 @@ def _base_web_config(config_path):
         ),
     }
     inherited_unknown = _inherited_unknown_keys(tree)
+    streamers_readable = _streamers_readable(tree)
     logger_settings = miner.get("logger_settings") or {}
     update_interval = miner.get("update_check_interval_hours", 24)
     startup_only = update_interval == "inf" or (
@@ -628,7 +630,10 @@ def _base_web_config(config_path):
             **effective_streamer_defaults["bet"],
             **_read_bet(_streamer_bet_node(node)),
         }
-        unknown, locked = _streamer_access(node, inherited_unknown)
+        if streamers_readable:
+            unknown, locked = _streamer_access(node, inherited_unknown)
+        else:
+            unknown = locked = _setting_keys()
         streamers.append(
             {
                 "username": username,
@@ -1830,14 +1835,7 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
 
 def _comments(encoded):
     """(line, text) for every comment in encoded."""
-    # BytesIO.readline splits only at LF, so a file with CR line breaks
-    # would read as one line. bytes.splitlines() breaks where Python does.
-    lines = iter(encoded.splitlines(keepends=True))
-    return [
-        (token.start[0], token.string)
-        for token in tokenize.tokenize(lambda: next(lines, b""))
-        if token.type == tokenize.COMMENT
-    ]
+    return [(line, text) for line, (_column, text) in _comments_with_columns(encoded)]
 
 
 def _remove_list_item(encoded, container, index):
@@ -2285,6 +2283,93 @@ def _miner_config_readable(tree):
     return bindings == 1
 
 
+def _streamers_readable(tree):
+    """Whether STREAMERS is exactly its literal list when the miner runs.
+
+    That holds when it's bound once, to a list literal no walrus names a
+    part of, and nothing else in the file uses the name: a later
+    STREAMERS[0].settings.bet.percentage = 25, a loop over it, an alias,
+    globals() or exec may change the settings in ways the dashboard can't
+    follow.
+    """
+    streamers = _assignment(tree, "STREAMERS")
+    if not isinstance(streamers, ast.List):
+        return False
+    statement = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign) and node.value is streamers
+    )
+    if len(statement.targets) != 1 or any(
+        isinstance(node, ast.NamedExpr) for node in ast.walk(streamers)
+    ):
+        return False
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    bindings = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and _names_other_global(node, parents):
+            # globals()["MINER_CONFIG"]: another name's value.
+            continue
+        if (
+            (isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMES)
+            or (isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_NAMES)
+            or (isinstance(node, ast.alias) and node.name in _DYNAMIC_NAMES)
+        ):
+            return False
+        if (
+            isinstance(node, ast.alias)
+            and node.name == "*"
+            and parents[node].lineno > statement.lineno
+        ):
+            # A star import after STREAMERS = [...] may bind it again.
+            return False
+        if isinstance(node, ast.Name) and node.id == "STREAMERS":
+            if isinstance(node.ctx, ast.Load):
+                return False
+            bindings += 1
+            continue
+        # StreamerSource.STREAMERS is another object's attribute; any other
+        # node naming STREAMERS binds or declares it (an import alias, def,
+        # argument, global, ...).
+        if not isinstance(node, (ast.Name, ast.Constant, ast.Attribute)) and any(
+            value == "STREAMERS" or (isinstance(value, list) and "STREAMERS" in value)
+            for _field, value in ast.iter_fields(node)
+        ):
+            return False
+    return bindings == 1
+
+
+def _names_other_global(node, parents):
+    """Whether node is globals() (or vars(), locals()) in
+    globals()["NAME"] for a NAME other than STREAMERS."""
+    call = parents.get(node)
+    subscript = parents.get(call)
+    return (
+        node.id in ("globals", "vars", "locals")
+        and isinstance(call, ast.Call)
+        and call.func is node
+        and not call.args
+        and not call.keywords
+        and isinstance(subscript, ast.Subscript)
+        and subscript.value is call
+        and isinstance(subscript.slice, ast.Constant)
+        and isinstance(subscript.slice.value, str)
+        and subscript.slice.value != "STREAMERS"
+    )
+
+
+def _require_streamers_readable(tree):
+    if not _streamers_readable(tree):
+        raise ConfigEditError(
+            "config.py uses STREAMERS after setting it (or sets it more than "
+            "once), so the dashboard can't tell which settings the miner "
+            "gets. Edit the streamer settings in config.py instead."
+        )
+
+
 def _inherited_setting_unknown(tree, name):
     """Whether the global default for a streamer setting can't be read.
 
@@ -2570,6 +2655,68 @@ def _splice_filter_condition(encoded, node, value, used_names):
     return encoded
 
 
+def _comments_inside(encoded, start, end):
+    """The comments between byte offsets start and end, in order."""
+    encoded_lines = encoded.splitlines(keepends=True)
+    found = []
+    for lineno, text in _comments_with_columns(encoded):
+        line = encoded_lines[lineno - 1]
+        if lineno == 1 and line.startswith(codecs.BOM_UTF8):
+            line = line[len(codecs.BOM_UTF8) :]
+        column, text = text
+        # tokenize counts characters; ast and the offsets here count bytes.
+        offset = _byte_offset(
+            encoded_lines,
+            lineno,
+            len(line.decode("utf-8", "replace")[:column].encode("utf-8")),
+        )
+        if start <= offset < end:
+            found.append(text)
+    return found
+
+
+def _comments_with_columns(encoded):
+    """(line, (column, text)) for every comment in encoded; the column
+    counts characters."""
+    # BytesIO.readline splits only at LF, so a file with CR line breaks
+    # would read as one line. bytes.splitlines() breaks where Python does.
+    lines = iter(encoded.splitlines(keepends=True))
+    return [
+        (token.start[0], (token.start[1], token.string))
+        for token in tokenize.tokenize(lambda: next(lines, b""))
+        if token.type == tokenize.COMMENT
+    ]
+
+
+def _replace_value(encoded, value, rendered, keyword=None, label="setting"):
+    """Replace the node value with the source text rendered.
+
+    Comments inside the old value move to their own lines above keyword,
+    the keyword argument it is the value of. Without a keyword starting its
+    own line to put them above, an edit that would lose them is refused.
+    """
+    encoded_lines = encoded.splitlines(keepends=True)
+    start, end = _node_span(encoded_lines, value)
+    comments = _comments_inside(encoded, start, end)
+    updated = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
+    if not comments:
+        return updated
+    if keyword is not None:
+        line_start = _byte_offset(encoded_lines, keyword.lineno, 0)
+        keyword_start = _byte_offset(encoded_lines, keyword.lineno, keyword.col_offset)
+        indent = encoded[line_start:keyword_start]
+        if not indent.strip():
+            newline = _newline(encoded).encode("utf-8")
+            moved = b"".join(
+                indent + comment.encode("utf-8") + newline for comment in comments
+            )
+            return updated[:line_start] + moved + updated[line_start:]
+    raise ConfigEditError(
+        f"The {label} in config.py has comments inside it that the dashboard "
+        "would lose. Edit it in config.py instead."
+    )
+
+
 def _set_streamer_settings(encoded, key, changed, used_names=None):
     """Write changed settings into the streamer's entry. used_names collects
     the Bet names the written text refers to."""
@@ -2630,8 +2777,13 @@ def _set_bet_settings(encoded, key, changed, used_names):
         rendered = _render_bet_field(field, changed[field], used_names)
         if current is not None:
             # A keyword's value or a positional argument alike.
-            start, end = _node_span(encoded.splitlines(keepends=True), current)
-            encoded = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
+            encoded = _replace_value(
+                encoded,
+                current,
+                rendered,
+                keyword=_call_keyword(bet, field),
+                label=f"bet {field} for {_streamer_value(node)}",
+            )
         else:
             encoded = _insert_item_bytes(
                 encoded, bet, f"{field}={rendered}", inline=True
@@ -2674,8 +2826,13 @@ def _set_streamer_setting(encoded, key, name, rendered):
         return encoded
     keyword = _call_keyword(settings, name)
     if keyword is not None:
-        start, end = _node_span(encoded_lines, keyword.value)
-        encoded = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
+        encoded = _replace_value(
+            encoded,
+            keyword.value,
+            rendered,
+            keyword=keyword,
+            label=f"{name} for {_streamer_value(node)}",
+        )
     else:
         encoded = _insert_item_bytes(
             encoded, settings, f"{name}={rendered}", inline=True
@@ -3209,6 +3366,37 @@ def _validate_gift_sub_message(message):
         raise ConfigEditError(
             "The gift sub message must be a single line without control " "characters."
         )
+    if not _fillable_gift_sub_message(message):
+        # format_gift_sub_message() would send the default message instead.
+        raise ConfigEditError(
+            "The gift sub message has a { or } the miner can't fill. Use "
+            "{gifter}, {channel} or {tier}, and {{ or }} for a brace."
+        )
+
+
+class _SamplePlaceholders(dict):
+    # As Chat._KeepUnknownPlaceholders: an unknown {name} stays as typed.
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def _fillable_gift_sub_message(message):
+    """Whether Chat.format_gift_sub_message() fills the template rather than
+    falling back to the default: only plain {name} placeholders, which it
+    fills with text whatever the gifter's name."""
+    try:
+        fields = list(string.Formatter().parse(message))
+        for _literal, name, spec, _conversion in fields:
+            if name is None:
+                continue
+            if not name.isidentifier() or "{" in (spec or ""):
+                return False
+        message.format_map(
+            _SamplePlaceholders(gifter="gifter", channel="channel", tier="Tier 1")
+        )
+    except Exception:
+        return False
+    return True
 
 
 def _validate_bet_settings(bet):
@@ -3425,6 +3613,7 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         username = str(payload.get("username", "")).lower().strip()
         settings = payload.get("settings")
         _validate_streamer_settings(settings)
+        _require_streamers_readable(ast.parse(_read_config_bytes(config_path)))
         unknown = _require_editable_settings(config_path, username, settings)
         defaults_unknown = set(current.get("streamer_defaults_unknown", ()))
         if (
