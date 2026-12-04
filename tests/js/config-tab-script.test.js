@@ -1390,13 +1390,67 @@ test('a global filter the dashboard can\'t read leaves the filter unknown, and i
 });
 
 test('a value a box can\'t show is left alone unless the user edits it', async () => {
-  const tab = await dialogTab(aliceReply({ gift_sub_message: 'Thanks\n{gifter}!' }));
+  // The server reports a message with a line break as unknown.
+  let tab = await dialogTab(aliceWith({ settings: aliceSettings({ gift_sub_message: 'Thanks\n{gifter}!' }), unknown: ['gift_sub_message'] }));
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks{gifter}!');
+  assert.equal(dialogField(tab, 'gift_sub_message').value, '');
+  assert.equal(dialogField(tab, 'gift_sub_message').getAttribute('placeholder'), 'Unknown: set in config.py');
   setDialogField(tab, 'favorite', true);
   submitDialog(tab);
   await tab.settle();
   assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+
+  // Without that, the box's own value is where the dialog starts from.
+  tab = await dialogTab(aliceReply({ gift_sub_message: 'Thanks\n{gifter}!' }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+});
+
+test('Configure waits while a restart is pending', async () => {
+  const tab = await dialogTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.context.restartMiner();
+  assert.equal(tab.field('#restart-miner').props.disabled, true);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogOpen(tab), false);
+  assert.match(tab.messages[tab.messages.length - 1].message, /restarting/);
+});
+
+test('Tab and Shift+Tab move through the dialog\'s enabled controls and wrap around', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  const modal = tab.field(DIALOG);
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  const press = (shiftKey) => {
+    let prevented = false;
+    keydown.handler.call(modal, { key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  const focusable = select([modal], 'input, select, button').filter((node) => !node.disabled);
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  assert.equal(last, tab.field('#streamer-settings-save'));
+  // Disabled controls are skipped: the filter's value is off.
+  assert.ok(!focusable.includes(dialogField(tab, 'filter_value')));
+
+  // Inside the dialog, Tab is the browser's.
+  tab.context.document.focused = focusable[1];
+  assert.equal(press(false), false);
+  assert.equal(press(true), false);
+  assert.equal(tab.context.document.activeElement, focusable[1]);
+  // From the last control Tab wraps to the first, and back with Shift+Tab.
+  tab.context.document.focused = last;
+  assert.equal(press(false), true);
+  assert.equal(tab.context.document.activeElement, first);
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, last);
+  // Another key does nothing.
+  let prevented = false;
+  keydown.handler.call(modal, { key: 'a', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
 });
 
 const SOURCE_ROW = (row) => row.getAttribute('data-source-row');

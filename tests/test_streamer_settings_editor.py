@@ -1045,3 +1045,67 @@ def test_a_points_limit_the_dialog_cant_show_as_written_is_unknown(tmp_path, val
     update(config, "one", {"points_limit": 500})
     assert loaded_settings(config, "one").points_limit == 500
     assert "points_limit=500))" in streamers_source(config)
+
+
+def test_a_value_equal_to_the_stand_in_of_an_unknown_one_is_still_written(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(points_limit=2.5))]',
+        defaults="StreamerSettings(points_limit=1000)",
+    )
+    # Shown unknown, with the inherited 1000 standing in for it.
+    assert streamer_of(config, "one")["unknown"] == ["points_limit"]
+    assert settings_of(config, "one")["points_limit"] == 1000
+
+    update(config, "one", {"points_limit": 1000})
+
+    assert "points_limit=1000))" in streamers_source(config)
+    assert loaded_settings(config, "one").points_limit == 1000
+
+
+def test_integers_javascript_would_round_are_unknown_and_refused(tmp_path):
+    big = 2**53 + 1
+    config = tmp_path / "config.py"
+    write(
+        config,
+        f"""[Streamer("one", settings=StreamerSettings(
+    points_limit={big},
+    bet=BetSettings(filter_condition=FilterCondition(
+        by=OutcomeKeys.TOTAL_POINTS, where=Condition.LT, value={big}
+    )),
+))]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    one = streamer_of(config, "one")
+    assert {"points_limit", "bet.filter_condition"} <= set(one["unknown"])
+    assert "bet.filter_condition" in one["locked"]
+    assert "points_limit" not in one["locked"]
+    for settings in (
+        {"points_limit": big},
+        {"bet": {"max_points": big}},
+        {"bet": {"filter_condition": {"by": "ODDS", "where": "GT", "value": -big}}},
+    ):
+        with pytest.raises(ConfigEditError, match="can be at most"):
+            update(config, "one", settings)
+    update(config, "one", {"points_limit": 2**53 - 1})
+    assert loaded_settings(config, "one").points_limit == 2**53 - 1
+
+
+def test_a_gift_sub_message_a_text_box_cant_show_is_unknown_and_kept(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(gift_sub_message="Thanks\\n{gifter}!"))]',
+    )
+
+    one = streamer_of(config, "one")
+    assert one["unknown"] == ["gift_sub_message"]
+    assert one["locked"] == []
+    update(config, "one", {"favorite": True})
+    settings = loaded_settings(config, "one")
+    assert settings.gift_sub_message == "Thanks\n{gifter}!"
+    assert settings.favorite is True
+    update(config, "one", {"gift_sub_message": "Thanks {gifter}!"})
+    assert loaded_settings(config, "one").gift_sub_message == "Thanks {gifter}!"

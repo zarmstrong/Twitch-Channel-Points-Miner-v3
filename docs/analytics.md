@@ -35,10 +35,11 @@ that global setting in `config.py` instead.
 A setting `config.py` gives through a variable or another expression the
 dashboard can't read, or as a value of another type (say
 `points_limit="1000"`), shows as unknown: an indeterminate checkbox, an empty
-box, or an **Unknown** choice. It is saved only once you fill it in. A
-setting written that way in the streamer's own entry is shown disabled,
-because the dashboard can't change it without losing what `config.py` says;
-edit it in `config.py`. When `config.py` uses `STREAMERS` again after setting
+box, or an **Unknown** choice. It is saved only once you fill it in. A value
+in the streamer's own entry that isn't a plain literal (a variable or
+another expression) is also shown disabled, because the dashboard can't
+change it without losing what `config.py` says; edit it in `config.py`. A
+literal of another type can be replaced. When `config.py` uses `STREAMERS` again after setting
 it (for example `STREAMERS[0].settings.favorite = True`, or a loop over it),
 the dialog can't tell what the miner ends up with, so it shows every setting
 as unknown and read-only.

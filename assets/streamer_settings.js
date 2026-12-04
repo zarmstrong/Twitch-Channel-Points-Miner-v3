@@ -111,6 +111,9 @@ function parseWhole(label, min, max) {
 function parseNumberText(text) {
     text = String(text == null ? '' : text).trim();
     var value = STREAMER_NUMBER_TEXT.test(text) ? Number(text) : NaN;
+    // A whole number past 2^53 is already rounded: config.py would get
+    // another number than the one typed.
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) return null;
     return Number.isFinite(value) ? value : null;
 }
 

@@ -1884,6 +1884,12 @@ function setupStreamerSettingsDialog() {
 function openStreamerSettings(row, opener) {
     // One at a time: the page behind an open dialog is inert anyway.
     if (streamerSettingsDialog) return;
+    // The Restart button is disabled while a restart is pending, and the
+    // page reloads when the miner is back, which would drop the dialog.
+    if ($('#restart-miner').prop('disabled') === true) {
+        showConfigMessage('The miner is restarting. Configure the streamer once this page reloads.', true);
+        return;
+    }
     var username = row.attr('data-username');
     var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
     var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];

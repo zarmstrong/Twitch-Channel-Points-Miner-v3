@@ -2100,9 +2100,19 @@ def _number(node):
         and not isinstance(node.value, bool)
         # 1e999 is a float Python reads as infinity, which JSON can't hold.
         and math.isfinite(node.value)
+        and _exact_in_javascript(node.value)
     ):
         return sign * node.value
     return _UNREADABLE
+
+
+# The largest integer a JavaScript number holds exactly: the dashboard would
+# round a larger one and write it back changed.
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _exact_in_javascript(value):
+    return not isinstance(value, int) or abs(value) <= MAX_SAFE_INTEGER
 
 
 def _read_filter_condition(node):
@@ -2235,16 +2245,18 @@ def _readable_setting(value, name):
         return isinstance(constant, bool)
     if name == "streak_only":
         return isinstance(constant, bool) or (
-            isinstance(constant, int) and constant > 0
+            isinstance(constant, int) and 0 < constant <= MAX_SAFE_INTEGER
         )
     if name == "points_limit":
         return (
             isinstance(constant, int)
             and not isinstance(constant, bool)
-            and constant >= 0
+            and 0 <= constant <= MAX_SAFE_INTEGER
         )
     if name == "gift_sub_message":
-        return isinstance(constant, str)
+        # A line break or another character a text box can't show would be
+        # shown changed.
+        return isinstance(constant, str) and _single_line(constant)
     return False
 
 
@@ -2595,6 +2607,7 @@ def _require_editable_settings(config_path, username, names):
     )
     explicit = set()
     explicit_bet = set()
+    forced = set()
     if isinstance(settings, ast.Call):
         for name in names:
             keyword = _call_keyword(settings, name)
@@ -2613,6 +2626,10 @@ def _require_editable_settings(config_path, username, names):
                 )
             if not _is_none(keyword.value):
                 explicit.add(name)
+                if not _readable_setting(keyword.value, name):
+                    # Shown with a stand-in (points_limit="1000"), so a
+                    # submitted value equal to that must still be written.
+                    forced.add(name)
     # A streamer the edit adds, or a setting its entry leaves out, inherits.
     unknown = {
         name
@@ -2626,7 +2643,7 @@ def _require_editable_settings(config_path, username, names):
         for field in bet_fields
         if field not in explicit_bet and _inherited_bet_field_unknown(tree, field)
     )
-    return unknown
+    return unknown | forced
 
 
 def _require_editable_bet(username, node, fields):
@@ -3391,6 +3408,12 @@ def _is_number(value):
 def _validate_streamer_settings(settings):
     if not isinstance(settings, dict) or set(settings) - STREAMER_SETTING_NAMES:
         raise ConfigEditError("Unsupported per-streamer setting.")
+    if not _exact_numbers(settings):
+        # The dashboard would show it rounded, and write that back.
+        raise ConfigEditError(
+            f"Whole numbers in the streamer settings can be at most "
+            f"{MAX_SAFE_INTEGER}."
+        )
     for name in STREAMER_BOOLEAN_SETTINGS:
         if name in settings and not isinstance(settings[name], bool):
             raise ConfigEditError(f"{name} must be true or false.")
@@ -3422,9 +3445,7 @@ def _validate_gift_sub_message(message):
             "The gift sub message can be at most "
             f"{MAX_GIFT_SUB_MESSAGE_LENGTH} characters."
         )
-    if any(
-        ord(character) < 32 or 0x7F <= ord(character) <= 0x9F for character in message
-    ) or ("\u2028" in message or "\u2029" in message):
+    if not _single_line(message):
         raise ConfigEditError(
             "The gift sub message must be a single line without control " "characters."
         )
@@ -3459,6 +3480,19 @@ def _fillable_gift_sub_message(message):
     except Exception:
         return False
     return True
+
+
+def _exact_numbers(value):
+    """Whether every integer in value is one JavaScript holds exactly."""
+    if isinstance(value, dict):
+        return all(_exact_numbers(item) for item in value.values())
+    return _exact_in_javascript(value) or isinstance(value, bool)
+
+
+def _single_line(message):
+    return not any(
+        ord(character) < 32 or 0x7F <= ord(character) <= 0x9F for character in message
+    ) and not ("\u2028" in message or "\u2029" in message)
 
 
 def _validate_bet_settings(bet):

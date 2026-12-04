@@ -286,6 +286,23 @@ test('a delay or delay mode config.py sets unreadably needs the other one chosen
   }, delayUnknown), { settings: { bet: { delay_mode: 'PERCENTAGE', delay: 0.5 } } });
 });
 
+test('a whole number JavaScript can\'t hold exactly is refused', () => {
+  const errorFor = (field, value) => changesAfter(settings(), (values) => {
+    if (field.startsWith('filter_')) {
+      values.filter_enabled = true;
+      values.filter_by = 'TOTAL_POINTS';
+      values.filter_where = 'LT';
+    }
+    values[field] = value;
+  }).error;
+  assert.equal(errorFor('filter_value', '9007199254740993').field, 'filter_value');
+  assert.equal(errorFor('filter_value', '1e20').field, 'filter_value');
+  assert.equal(errorFor('bet_delay', '9007199254740993').field, 'bet_delay');
+  assert.equal(errorFor('points_limit', '9007199254740993').field, 'points_limit');
+  assert.equal(errorFor('filter_value', '9007199254740991'), undefined);
+  assert.equal(errorFor('filter_value', '1e15'), undefined);
+});
+
 test('a negative filter value is a number', () => {
   assert.deepEqual(changesAfter(settings(), (values) => {
     values.filter_enabled = true;
