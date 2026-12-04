@@ -328,13 +328,17 @@ function sameSetting(first, second) {
 // initial: { settings } with the settings the user changed (the bet ones in
 // settings.bet), or { error: { field, message } } for the first changed
 // setting that isn't valid. context: the streamer's unknown settings and
-// the global defaults ({ unknown, defaults, defaultsUnknown }).
+// the global defaults ({ unknown, defaults, defaultsUnknown }), and
+// optionally initialUnknown, the unknown settings initial was read with
+// when config.py has changed since (unknown then checks the save).
 function streamerSettingsChanges(initial, raw, context) {
     context = context || {};
+    var initialUnknown = context.initialUnknown || context.unknown;
     var settings = {};
     for (var index = 0; index < STREAMER_SETTING_FORM.length; index += 1) {
         var setting = STREAMER_SETTING_FORM[index];
-        var unknown = listed(context.unknown, settingKey(setting));
+        // What initial holds depends on what was unknown when it was read.
+        var unknown = listed(initialUnknown, settingKey(setting));
         // An unknown value has nothing to be read against: it changes only
         // when the user fills in its own fields.
         var touched = (unknown ? ownFields(setting) : setting.fields).some(function (field) {

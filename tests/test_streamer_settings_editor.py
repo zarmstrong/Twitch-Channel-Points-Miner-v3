@@ -272,7 +272,9 @@ def test_bet_fields_are_changed_in_place_keeping_comments(tmp_path, newline, bom
 ]""",
         header=HEADER + BET_IMPORT,
     )
-    config.write_bytes(bom + config.read_bytes().replace(b"\n", newline.encode()))
+    # write() may already have written CRLF (on Windows): start from LF.
+    text = config.read_bytes().replace(b"\r\n", b"\n")
+    config.write_bytes(bom + text.replace(b"\n", newline.encode()))
 
     update(
         config,

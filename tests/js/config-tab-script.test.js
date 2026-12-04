@@ -1374,6 +1374,18 @@ test('a dialog save checks the global defaults as the tab has them at save time'
   assert.match(tab.field('#streamer-settings-error').textContent, /set a points limit of 1000/);
 });
 
+test('a dialog save reads its changes against the unknown settings it opened with', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['favorite'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'favorite').props.indeterminate, true);
+  setDialogField(tab, 'favorite', false);
+  // config.py now writes alice's favorite in a way the dashboard can read.
+  await reloadBehindDialog(tab, aliceWith({ settings: aliceSettings({ favorite: true }) }));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { favorite: false });
+});
+
 test('a dialog save is refused once the streamer is gone from the list', async () => {
   const tab = await dialogTab(aliceWith({}));
   tab.click(`${ALICE_ROW} .configure-streamer`);

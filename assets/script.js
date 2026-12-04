@@ -1928,6 +1928,9 @@ function openStreamerSettings(row, opener) {
         // Which entry of a username listed more than once.
         entry: streamerRows(username).get().indexOf(row[0]),
         initial: values,
+        // The unknown settings initial was read with: a reload behind the
+        // dialog doesn't change what its fields started from.
+        initialUnknown: access.unknown || [],
         opener: opener,
         saving: false,
         inert: []
@@ -2118,7 +2121,10 @@ function saveStreamerSettingsDialog(event) {
     var raw = readStreamerSettingsForm();
     Object.assign(dialog, streamerSettingsAccess($(row)));
     showStreamerSettingsControls();
-    var changes = streamerSettingsChanges(dialog.initial, raw, dialog.context);
+    // Changes are read against what the dialog opened with, and checked
+    // against what config.py has now.
+    var changes = streamerSettingsChanges(dialog.initial, raw,
+        Object.assign({}, dialog.context, { initialUnknown: dialog.initialUnknown }));
     var changedKeys = Object.keys(changes.settings || {}).filter(function (name) { return name !== 'bet'; })
         .concat(Object.keys((changes.settings && changes.settings.bet) || {}).map(function (name) { return `bet.${name}`; }));
     if (streamerSettingsFieldsOf(changedKeys).some(function (name) { return dialog.lockedFields.indexOf(name) !== -1; })) {
