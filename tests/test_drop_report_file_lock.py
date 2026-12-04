@@ -213,13 +213,22 @@ class GatedFileLock:
         return False
 
 
-def write_late(twitch, the_drop, **kwargs):
-    """Store the drop's row in memory, and hold its file write back until
-    the returned thread's `finish` is called."""
+def save_claim(twitch, the_drop, streamer="claim"):
+    twitch._Twitch__save_drop_claim_analytics(
+        the_drop,
+        streamer_username=streamer,
+        campaign_name_override="Campaign",
+        category_name_override="Example Game",
+    )
+
+
+def write_late(twitch, the_drop, save=save_progress, **kwargs):
+    """Store the drop's row in memory with `save`, and hold its file write
+    back until the returned thread's `finish` is called."""
     gate = GatedFileLock()
     twitch.drops_report_file_lock = gate
     writer = threading.Thread(
-        target=save_progress, args=(twitch, the_drop), kwargs=kwargs, name="late"
+        target=save, args=(twitch, the_drop), kwargs=kwargs, name="late"
     )
     writer.daemon = True
     writer.start()
@@ -273,6 +282,77 @@ def test_row_read_after_another_write_of_its_drop_still_replaces_it(tmp_path, tw
     assert read_rows(tmp_path)["d"]["current_minutes_watched"] == 20
 
 
+def test_claimed_row_is_not_put_back_in_progress_by_a_later_write(tmp_path, twitch):
+    # The claim is captured; a write of the drop in progress after it comes
+    # from an older copy of the drop.
+    save_claim(twitch, drop("d", minutes=60))
+    save_progress(twitch, drop("d", minutes=59), streamer="watcher")
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "claim")
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_claimed_row_is_not_put_back_failed_by_a_later_write(tmp_path, twitch):
+    save_claim(twitch, drop("d", minutes=60))
+    twitch._Twitch__save_drop_claim_analytics(
+        drop("d", minutes=59),
+        streamer_username="sync",
+        status="in_progress",
+        status_override="failed",
+        campaign_name_override="Campaign",
+        category_name_override="Example Game",
+    )
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "claim")
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_claimed_row_is_still_replaced_by_a_later_captured_write(tmp_path, twitch):
+    save_claim(twitch, drop("d", minutes=60))
+    save_claim(twitch, drop("d", minutes=60), streamer="second claim")
+
+    assert memory_row(twitch, "d")["streamer"] == "second claim"
+    assert read_rows(tmp_path)["d"]["streamer"] == "second claim"
+
+
+def test_watcher_row_stored_after_the_claim_does_not_replace_it_when_written_first(
+    tmp_path, twitch
+):
+    # A game drop is not a quest, so the minute watcher's copy of it, still
+    # short of its minutes, is saved after the claim was stored. Its file
+    # write runs first and the claim's runs last: the claim's write takes
+    # the drop's row from memory, which must still be the captured one.
+    twitch.drop_report_order_lock = threading.RLock()
+    twitch.watch_reward_lock = threading.RLock()
+    twitch.drop_progress_last_saved = {}
+    finish = write_late(twitch, drop("d", minutes=60), save=save_claim)
+
+    watched = drop("d", minutes=59)
+    try:
+        saved_before = twitch._Twitch__save_watched_drop_progress_if_new(
+            watched,
+            lambda: twitch._Twitch__save_drop_progress_analytics(
+                watched,
+                streamer_username="watcher",
+                campaign_name_override="Campaign",
+                category_name_override="Example Game",
+            ),
+        )
+        watcher_wrote = read_rows(tmp_path)["d"]
+    finally:
+        finish()
+
+    # The watcher's save went through: only the row it stored is kept back.
+    assert saved_before == -1
+    assert twitch.drop_progress_last_saved == {"d": 59}
+    assert watcher_wrote["status"] == "captured"
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "claim")
+    assert read_rows(tmp_path)["d"] == row
+
+
 def newer_write_during(monkeypatch, tmp_path, twitch, repair):
     """Run `repair` with its file write stalled, and meanwhile write a newer
     row of drop "d" from another source. Returns the row in memory and in
@@ -321,17 +401,27 @@ def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
     monkeypatch, tmp_path, twitch
 ):
     save_progress(twitch, drop("d", minutes=10))
+    save_progress(twitch, drop("e", minutes=10))
     inventory = {
         "gameEventDrops": [
-            {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
+            {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"},
+            {"name": "Reward e", "lastAwardedAt": "2026-12-01T00:00:00Z"},
         ]
     }
+    results = []
 
     in_memory, in_file = newer_write_during(
         monkeypatch,
         tmp_path,
         twitch,
-        lambda: twitch._Twitch__reconcile_awarded_game_event_drops(inventory),
+        lambda: results.append(
+            twitch._Twitch__reconcile_awarded_game_event_drops(inventory)
+        ),
     )
 
+    assert results == [2]
     assert in_memory["streamer"] == in_file["streamer"] == "newer"
+    assert in_memory["status"] == in_file["status"] == "captured"
+    # The newer write read the file after the reconcile replaced it: the
+    # other drop it marked captured is still so.
+    assert read_rows(tmp_path)["e"]["status"] == "captured"

@@ -13195,7 +13195,25 @@ class Twitch(object):
 
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
-            self.drop_report_state[report_key] = payload.copy()
+            stored = self.drop_report_state.get(report_key)
+            # A captured row is never put back to in progress or failed. It
+            # is only written once Twitch accepted the claim or a record
+            # showed the reward earned, and a write of the drop as anything
+            # else after that is from an older copy: a game drop is not a
+            # quest, so __reward_snapshot_is_stale lets the minute watcher's
+            # copy of it through after its claim. The file write below takes
+            # the row from here, so the file keeps captured as well.
+            # No new instance of the drop comes under the same key: a claimed
+            # drop is done for the session (accepted_drop_ids only grows), a
+            # repeat earned is followed by one with a higher number (see
+            # __keep_repeat_drop_ids), and a quest window that starts over
+            # was never earned (see __forget_snapshots_of_restarted_drops).
+            if not (
+                isinstance(stored, dict)
+                and stored.get("status") == "captured"
+                and payload["status"] != "captured"
+            ):
+                self.drop_report_state[report_key] = payload.copy()
 
         if Settings.enable_analytics is not True:
             return
