@@ -15073,15 +15073,8 @@ class Twitch(object):
                     # Its progress row says its preconditions were met and no
                     # subscription is missing; its campaign's end is unknown.
                     # Its requirement must be met too, should it be higher.
-                    cached_required = [
-                        row[5]
-                        for rows in (
-                            getattr(self, "drop_inventory_progress", None) or {}
-                        ).values()
-                        for row in rows
-                        if row[2] == drop_id
-                    ]
-                    if cached_required and current >= max(cached_required):
+                    cached_required = self.__cached_inventory_requirement(drop_id)
+                    if cached_required is not None and current >= cached_required:
                         self.__record_finished_drops(
                             {drop_id: self.__finished_drop_expiry(None)}
                         )
@@ -15102,10 +15095,13 @@ class Twitch(object):
                     # Finished as the report counts it captured: an Inventory
                     # read after this pass can still lag behind it, and the
                     # miner can stop before one catches up (#473).
-                    # By the session's requirement too, should it be the
-                    # higher: a saved drop stays finished after a restart.
+                    # By the session's and the last Inventory's requirements
+                    # too, should either be higher (campaign details don't
+                    # update it): a saved drop stays finished after a restart.
                     if (
                         current >= (required or 0)
+                        and current
+                        >= (self.__cached_inventory_requirement(drop_id) or 0)
                         and drop.has_preconditions_met is not False
                         and drop.needs_subscription() is False
                     ):
@@ -15135,6 +15131,17 @@ class Twitch(object):
         if request_failed:
             return "light_unavailable"
         return reason or self.__pending_drop_progress_reason(campaigns, now)
+
+    def __cached_inventory_requirement(self, drop_id):
+        """The highest minutes the last Inventory read required for this
+        drop, or None when that read didn't list it."""
+        required = [
+            row[5]
+            for rows in (getattr(self, "drop_inventory_progress", None) or {}).values()
+            for row in rows
+            if row[2] == drop_id
+        ]
+        return max(required) if required else None
 
     def __sync_drop_progress(
         self, campaigns, streamers, campaign_refresh, last_full_success, previous_step

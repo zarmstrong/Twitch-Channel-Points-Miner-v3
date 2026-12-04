@@ -1563,6 +1563,27 @@ def test_light_pass_completion_below_the_inventorys_requirement_is_not_recorded(
     assert loop.twitch.finished_drops_to_save() is None
 
 
+def test_light_pass_completion_of_a_local_drop_below_the_inventorys_requirement_is_not_recorded(
+    monkeypatch,
+):
+    # Campaign details made the local drop 60 minutes; the inventory since
+    # says 100, which the details don't update. The session says 60 of 60.
+    loop = SyncLoop(monkeypatch)
+    details = progress_campaign(50)
+    details["timeBasedDrops"][0]["requiredMinutesWatched"] = 60
+    campaign = Campaign(details)
+    campaign.drops[0].update(details["timeBasedDrops"][0]["self"])
+    loop.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": [progress_campaign(50)]}
+    )
+    loop.report = session(60, required=60)
+
+    loop.twitch._Twitch__light_drop_progress([campaign], loop.streamers, [], loop.now)
+
+    assert campaign.drops[0].current_minutes_watched == 60
+    assert loop.twitch.finished_drops_to_save() is None
+
+
 def test_light_pass_completion_of_an_unknown_drop_is_not_recorded(monkeypatch):
     loop = SyncLoop(monkeypatch)
     loop.report = session(100)
