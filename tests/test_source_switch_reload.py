@@ -227,6 +227,34 @@ def test_a_channel_listed_again_gets_its_configured_watch_streak(configured, str
     assert shared.watch_streak is (not streak)
 
 
+def test_a_channel_leaving_streamers_with_streak_one_gets_the_followers_streak():
+    # watch_streak=1 isn't on (the streak checks read `is True`); kept as a
+    # followed channel, it gets the Followers streak, as startup builds it.
+    twitch = _followers_twitch()
+    listed = Streamer("kept", settings=StreamerSettings(watch_streak=1))
+    listed.explicitly_configured = True
+    miner = _miner(twitch, [listed], followers=True)
+    miner.followed_usernames = frozenset({"kept"})
+    Settings.streamer_settings.watch_streak = True
+
+    miner.remove_streamers(["kept"])
+
+    assert listed.from_followers is True
+    assert listed.settings.watch_streak is True
+
+
+def test_a_followed_channel_listed_with_streak_one_gets_that_setting():
+    twitch = _followers_twitch()
+    kept = _followed("kept")
+    miner = _miner(twitch, [kept], followers=True)
+
+    miner.add_streamers([Streamer("kept", settings=StreamerSettings(watch_streak=1))])
+
+    assert kept.explicitly_configured is True
+    assert kept.settings.watch_streak == 1
+    assert kept.settings.watch_streak is not True
+
+
 def _badge_miner(enabled, catalog=True):
     twitch = BadgeTwitch()
     miner = _miner(twitch)

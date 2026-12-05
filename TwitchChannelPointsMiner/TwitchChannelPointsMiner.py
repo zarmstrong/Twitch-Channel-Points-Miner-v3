@@ -290,7 +290,11 @@ def _set_watch_streak(streamer, watch_streak):
     other entries there, so it gets its own copy first.
     """
     settings = getattr(streamer, "settings", None)
-    if settings is None or getattr(settings, "watch_streak", None) == watch_streak:
+    if settings is None:
+        return
+    current = getattr(settings, "watch_streak", None)
+    # With its type: the streak checks read it with `is True`, so 1 isn't on.
+    if type(current) is type(watch_streak) and current == watch_streak:
         return
     settings = copy.deepcopy(settings)
     settings.watch_streak = watch_streak
