@@ -547,7 +547,6 @@ function configReply(changes = {}) {
 }
 
 const TAB_FUNCTIONS = [
-  'configEditKey',
   'showConfigValue',
   'configFields',
   'rebuildConfigRows',
@@ -557,10 +556,10 @@ const TAB_FUNCTIONS = [
   'reopenConfigRows',
   'renderWebConfig',
   'configuredNames',
-  'sameName',
   'makeSortable',
   'renderConfiguredStreamers',
   'renderConfiguredCategories',
+  'buildConfiguredCategories',
   'renderSourceSettings',
   'buildConfiguredStreamers',
   'renderHistorySettings',
@@ -1916,6 +1915,99 @@ test('a restart waits for the saves made before it', async () => {
   assert.equal(tab.sent[3].url, '/config/restart');
 });
 
+const WAITING_TO_RESTART = "Waiting for the Config tab's saves to finish before restarting...";
+
+test('a restart behind a save in flight says it is waiting for it', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  const messagesBefore = tab.messages.length;
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.deepEqual(tab.messages.slice(messagesBefore), [{ message: WAITING_TO_RESTART, isError: false }]);
+  // The restart is not sent until the save is answered.
+  assert.deepEqual(tab.sent.map((request) => request.url), ['/config', '/config']);
+  await tab.answer(configReply());
+  assert.equal(tab.sent.length, 3);
+  assert.equal(tab.sent[2].url, '/config/restart');
+});
+
+test('a restart with no Config requests waiting is sent without a waiting message', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  await tab.settle();
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.deepEqual(tab.messages.filter((item) => item.message === WAITING_TO_RESTART), []);
+  assert.equal(tab.sent.length, 2);
+  assert.equal(tab.sent[1].url, '/config/restart');
+});
+
+// The restart was accepted, or got no answer at all (status 0).
+for (const [outcome, settleRestart] of [
+  ['accepted', (tab) => tab.answer({ ok: true })],
+  ['unanswered', (tab) => tab.fail({ status: 0 })],
+]) {
+  test(`a save made after a restart waits until the restart is ${outcome}`, async () => {
+    const tab = await loadedTab();
+    tab.context.showConfirmDialog = (options) => options.onConfirm();
+    const probes = [];
+    tab.context.minerInstanceOf = () => 'accepting-instance';
+    tab.context.waitForMinerRestart = (previousInstance) => probes.push(previousInstance);
+    tab.context.restartMiner();
+    await tab.settle();
+    assert.deepEqual(tab.sent.map((request) => request.url), ['/config', '/config/restart']);
+    tab.submit('logging-settings-form', 'saveLoggingSettings');
+    await tab.settle();
+    // The save is not sent while the restart is unanswered.
+    assert.equal(tab.sent.length, 2);
+    await settleRestart(tab);
+    assert.equal(probes.length, 1);
+    assert.equal(tab.sent.length, 3);
+    assert.equal(tab.sent[2].payload.action, 'update_logging');
+  });
+}
+
+test('a restart that never answers lets the saves after it go after the request timeout', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.equal(tab.sent[1].url, '/config/restart');
+  const timer = tab.timers[tab.timers.length - 1];
+  assert.equal(timer.ms, 60 * 1000);
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  assert.equal(tab.sent.length, 2);
+  const messagesBefore = tab.messages.length;
+  timer.callback();
+  await tab.settle();
+  assert.equal(tab.sent.length, 3);
+  assert.equal(tab.sent[2].payload.action, 'update_logging');
+  // The restart itself is still waited for: nothing is reported, and the
+  // button stays disabled.
+  assert.deepEqual(tab.messages.slice(messagesBefore), []);
+  assert.equal(tab.field('#restart-miner').props.disabled, true);
+});
+
+test('a restart that throws re-enables the button and lets the saves after it go', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  const ajax = tab.$.ajax;
+  tab.$.ajax = () => {
+    throw new Error('no ajax');
+  };
+  tab.context.restartMiner();
+  await tab.settle();
+  tab.$.ajax = ajax;
+  assert.equal(tab.field('#restart-miner').props.disabled, false);
+  assert.deepEqual(tab.messages[tab.messages.length - 1], { message: 'Unable to request a restart.', isError: true });
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  assert.equal(tab.sent[tab.sent.length - 1].payload.action, 'update_logging');
+});
+
 test('a section that cannot be drawn leaves the others drawn from the reply', async () => {
   const tab = await loadedTab();
   tab.change(TOKEN, 'typed-secret');
@@ -1965,4 +2057,144 @@ test('a section that cannot be drawn leaves the others drawn from the reply', as
   assert.equal(tab.messages[1].isError, true);
   assert.equal(tab.errors.length, 1);
   assert.equal(tab.errors[0][1], broken);
+});
+
+// The row of #configured-categories that shows name.
+function categoryRow(tab, name) {
+  const rows = tab.field('#configured-categories').children.filter((row) => CATEGORY_ROW(row) === name);
+  assert.equal(rows.length, 1, name);
+  return rows[0];
+}
+
+// The user clicks the Remove button of the category row that shows name;
+// returns the dialogs it opened.
+function clickRemoveCategory(tab, name) {
+  const dialogs = [];
+  tab.context.showConfirmDialog = (options) => dialogs.push(options);
+  const button = categoryRow(tab, name).descendants().find((node) => node.matches('.remove-category'));
+  const handlers = button.handlers.filter((item) => item.events.includes('click'));
+  assert.equal(handlers.length, 1, `the Remove button of ${name} has one click handler`);
+  handlers[0].handler.call(button, {});
+  return dialogs;
+}
+
+// A reply with categories and other sections changed, to check they are drawn.
+function changedReply(categories) {
+  return configReply({
+    streamers: [{ username: 'bob', settings: {} }],
+    categories,
+    logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+    history: { retention_days: 60, import_analytics: true, retention_max_days: 3650 },
+    notifications: {
+      telegram: { enabled: false, fields: { chat_id: 456, events: [] }, secrets: { token: false }, test_available: false },
+    },
+  });
+}
+
+function assertOtherSectionsDrawn(tab) {
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['bob']);
+  assert.equal(tab.field('#console-log-level').value, 'WARNING');
+  assert.equal(tab.field('#history-retention-days').value, '60');
+  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
+  assert.deepEqual(tab.rowNames('source-settings-list', (row) => row.getAttribute('data-source-row')),
+    ['streamers', 'followers', 'categories', 'badges', 'wildcard_categories']);
+}
+
+test('category rows that cannot be redrawn keep the old rows and their Remove buttons', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess', 'Art'] }));
+  const oldRows = tab.field('#configured-categories').children.slice();
+  assert.equal(oldRows.length, 2);
+
+  // Drawing the second new row throws, after the first one was drawn.
+  const wrapped = Object.getPrototypeOf(tab.$('#config-panel'));
+  const text = wrapped.text;
+  const broken = new Error('category row broke');
+  wrapped.text = function (...set) {
+    if (set[0] === 'Broken') throw broken;
+    return text.apply(this, set);
+  };
+  try {
+    assert.throws(() => tab.context.renderWebConfig(changedReply(['Music', 'Broken'])), (error) => error === broken);
+  } finally {
+    wrapped.text = text;
+  }
+
+  // The old rows are back, the same elements, and none of the new ones.
+  assert.deepEqual(tab.field('#configured-categories').children, oldRows);
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess', 'Art']);
+  assertOtherSectionsDrawn(tab);
+  // Their Remove buttons still work.
+  const dialogs = clickRemoveCategory(tab, 'Chess');
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0].message, /Remove Chess /);
+
+  // The next redraw draws the rows, and their Remove buttons work.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Music', 'Art'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Art']);
+  assert.equal(oldRows.some((row) => tab.field('#configured-categories').children.includes(row)), false);
+  assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
+  assert.match(clickRemoveCategory(tab, 'Art')[0].message, /Remove Art /);
+  assert.equal(tab.errors.length, 0);
+});
+
+test('category rows keep the old rows when their Sortable cannot be created', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess'] }));
+  const oldRows = tab.field('#configured-categories').children.slice();
+  // As on a first draw: the Sortable is created now, and that throws.
+  tab.context.configuredCategoriesSortable = null;
+  const create = tab.context.Sortable.create;
+  const broken = new Error('no Sortable');
+  tab.context.Sortable.create = (container, options) => {
+    if (container.id === 'configured-categories') throw broken;
+    return create(container, options);
+  };
+
+  tab.context.loadWebConfig();
+  await tab.answer(changedReply(['Art']));
+  assert.deepEqual(tab.field('#configured-categories').children, oldRows);
+  assertOtherSectionsDrawn(tab);
+  assert.match(clickRemoveCategory(tab, 'Chess')[0].message, /Remove Chess /);
+  assert.equal(tab.context.configuredCategoriesSortable, null);
+  // The failure is reported like any redraw error.
+  assert.equal(tab.errors.length, 1);
+  assert.equal(tab.errors[0][1], broken);
+  assert.match(tab.messages[tab.messages.length - 1].message, /could not be fully redrawn/);
+
+  // Once the Sortable can be created, the rows are drawn and can be dragged.
+  tab.context.Sortable.create = create;
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Art', 'Music'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Music']);
+  assert.notEqual(tab.context.configuredCategoriesSortable, null);
+  assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
+  tab.drag('configured-categories', ['Music', 'Art'], CATEGORY_ROW);
+  await tab.settle();
+  assert.deepEqual([...tab.sent[tab.sent.length - 1].payload.categories], ['Music', 'Art']);
+});
+
+test('no categories after a failed category redraw shows the empty note', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess'] }));
+  tab.context.configuredCategoriesSortable = null;
+  const create = tab.context.Sortable.create;
+  tab.context.Sortable.create = () => {
+    throw new Error('no Sortable');
+  };
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: [] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess']);
+
+  tab.context.Sortable.create = create;
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: [] }));
+  const shown = tab.field('#configured-categories').children;
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].getAttribute('class'), 'config-empty');
+  assert.equal(shown[0].textContent, 'No categories configured.');
 });

@@ -655,6 +655,112 @@ test('without a timeout the request is used as it is', async () => {
   assert.deepEqual(await requests.load(), { ok: true, config: { ok: 1 } });
 });
 
+test('pending() is false with nothing queued and true while a request is out', async () => {
+  const { server, requests } = setup();
+  assert.equal(requests.pending(), false);
+  const saving = requests.save({ action: 'update_logging' }, []);
+  // Queued, not sent yet.
+  assert.equal(requests.pending(), true);
+  await settle();
+  assert.equal(server.sent.length, 1);
+  assert.equal(requests.pending(), true);
+  server.sent[0].answer({ ok: 1 });
+  assert.equal((await saving).ok, true);
+  await settle();
+  assert.equal(requests.pending(), false);
+});
+
+test('pending() counts every queued load, save and after() job', async () => {
+  const { server, requests } = setup();
+  const loading = requests.load();
+  const saving = requests.save({ action: 'update_logging' }, []);
+  let finish;
+  const waiting = requests.after(() => new Promise((resolve) => {
+    finish = resolve;
+  }));
+  await settle();
+  server.sent[0].answer({ ok: 1 });
+  await loading;
+  await settle();
+  // The save and the after() job are still queued.
+  assert.equal(requests.pending(), true);
+  server.sent[1].answer({ ok: 2 });
+  await saving;
+  await settle();
+  assert.equal(requests.pending(), true);
+  finish();
+  await waiting;
+  await settle();
+  assert.equal(requests.pending(), false);
+});
+
+test('pending() stays true through the reload delay after a failed save', async () => {
+  const edits = createConfigEdits();
+  const clock = fakeTimers();
+  const server = fakeServer();
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    reloadDelayMs: () => 2000,
+  });
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0, statusText: 'timeout' });
+  assert.equal((await saving).ok, false);
+  await settle();
+  // Answered, but the reload is waiting for its delay.
+  assert.equal(clock.timers.size, 1);
+  assert.equal(requests.pending(), true);
+  clock.fire();
+  await settle();
+  assert.equal(server.sent[1].payload, null);
+  assert.equal(requests.pending(), true);
+  server.sent[1].answer({ ok: 1 });
+  await settle();
+  assert.equal(requests.pending(), false);
+});
+
+test('pending() goes back to false after a failed load and an after() job that throws', async () => {
+  const { server, requests } = setup();
+  const loading = requests.load();
+  await settle();
+  server.sent[0].refuse({ status: 400 });
+  assert.equal((await loading).ok, false);
+  await settle();
+  assert.equal(requests.pending(), false);
+
+  const broken = new Error('job failed');
+  const throwing = requests.after(() => {
+    throw broken;
+  });
+  assert.equal(requests.pending(), true);
+  await assert.rejects(throwing, broken);
+  await settle();
+  assert.equal(requests.pending(), false);
+
+  const rejecting = requests.after(() => Promise.reject(broken));
+  await assert.rejects(rejecting, broken);
+  await settle();
+  assert.equal(requests.pending(), false);
+});
+
+test('pending() goes back to false after a save whose payload function throws', async () => {
+  const { server, requests } = setup();
+  const saving = requests.save(() => {
+    throw new Error('cannot build');
+  }, []);
+  assert.equal((await saving).ok, false);
+  await settle();
+  // The reload after the failure is still out.
+  assert.equal(requests.pending(), true);
+  server.sent[0].answer({ ok: 1 });
+  await settle();
+  assert.equal(requests.pending(), false);
+});
+
 // Just enough of a DOM element for elementFields() and putBackElement():
 // attributes, an id, disabled, a value, and a parent.
 class FakeElement {

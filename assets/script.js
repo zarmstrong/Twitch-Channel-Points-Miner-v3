@@ -424,7 +424,7 @@ $(document).ready(function () {
     // edited, so redrawing the tab after another section's save keeps it.
     $('#config-panel').on('input change', 'input, select', function () {
         if (!$(this).closest('.config-add-form').length) {
-            configEdits.mark(configEditKey(this));
+            configEdits.mark(editKeyOf(this));
         }
     });
     $('#config-panel').on('change', '[data-notification-enabled]', function () {
@@ -1382,16 +1382,11 @@ function escapeHtml(text) {
         .replace(/'/g, '&#039;');
 }
 
-// A Config tab field's key in configEdits: its data-edit-key, or its id.
-function configEditKey(element) {
-    return editKeyOf(element);
-}
-
 // Draws config.py's value in the field with show(field), unless the user
 // changed the field since it was last drawn.
 function showConfigValue(selector, show) {
     var field = $(selector);
-    configEdits.show(configEditKey(field[0]), function () { show(field); });
+    configEdits.show(editKeyOf(field[0]), function () { show(field); });
 }
 
 // The [data-edit-key] fields inside container (elementFields() in
@@ -1400,13 +1395,15 @@ function configFields(container) {
     return elementFields($(container).find('[data-edit-key]').get());
 }
 
-// Empties container and draws its rows again with build(edited), where
+// Takes container's rows out and draws them again with build(edited), where
 // edited holds the user's own elements for the fields they changed, by key
 // (rebuildRows() in config_edits.js). Those elements go back into the rebuilt
 // rows, keeping what the user entered; a field that can't be changed any more
 // shows what config.py holds instead. The old rows are detached rather than
-// emptied, so the user's elements keep their data, and if build() throws they
-// are put back as they were.
+// emptied, so the user's elements keep their data and handlers, and if
+// build() throws they are put back as they were (and whatever build() drew
+// is dropped). Every Config tab list is redrawn this way, so a list whose
+// redraw throws keeps showing its old rows.
 function rebuildConfigRows(container, build) {
     rebuildRows(configEdits, {
         fields: function () {
@@ -1429,7 +1426,7 @@ function rebuildConfigRows(container, build) {
 function keepConfigFocus(container, rebuild) {
     var focused = document.activeElement;
     var inside = Boolean(focused && container[0] && $.contains(container[0], focused));
-    var key = inside ? configEditKey(focused) : '';
+    var key = inside ? editKeyOf(focused) : '';
     var selection = null;
     if (inside) {
         try {
@@ -1452,7 +1449,7 @@ function refocusConfigField(container, focused, key, selection) {
     var target = document.body.contains(focused)
         ? focused
         : (key ? container.find('[data-edit-key]').filter(function () {
-            return configEditKey(this) === key;
+            return editKeyOf(this) === key;
         })[0] : null);
     if (!target) return;
     target.focus();
@@ -1483,9 +1480,10 @@ function reopenConfigRows(container, name, open) {
 
 // Redraws the Config tab from config, the settings as config.py holds them.
 // Fields the user changed since they were last drawn keep what they entered.
-// Each section is drawn on its own: one that throws keeps what it showed,
-// the others are still drawn from config, and the first error is thrown
-// once they all are.
+// Each section is drawn on its own: one that throws keeps what it showed
+// (the lists' rows are rebuilt with rebuildConfigRows(), which puts the old
+// rows back), the others are still drawn from config, and the first error is
+// thrown once they all are.
 function renderWebConfig(config) {
     webConfigState = config;
     var failed = false;
@@ -1557,7 +1555,7 @@ function renderWebConfig(config) {
     // A section that failed shows its old fields, so their edits stay.
     draw(function () {
         configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
-            return configEditKey(this);
+            return editKeyOf(this);
         }).get());
     });
     if (failed) throw firstError;
@@ -1570,10 +1568,6 @@ function configuredNames(list) {
     return items.map(function (item) {
         return list === 'streamers' ? item.username : item;
     });
-}
-
-function sameName(name) {
-    return name;
 }
 
 var configuredStreamersSortable = null;
@@ -1637,7 +1631,7 @@ function buildConfiguredStreamers(container, streamers) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_streamers',
-                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), sameName)
+                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), function (name) { return name; })
                 };
             }, 'Streamer order was updated.').then(function () {
                 pendingOrders.finish('streamers', token);
@@ -1668,11 +1662,22 @@ function buildConfiguredStreamers(container, streamers) {
     });
 }
 
+// The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
+// rows shown before are put back, with their Remove buttons still working.
 function renderConfiguredCategories(categories) {
     categories = pendingOrders.arrange('categories', categories, function (category) {
         return category;
     });
-    var container = $('#configured-categories').empty();
+    var container = $('#configured-categories');
+    rebuildConfigRows(container, function () {
+        buildConfiguredCategories(container, categories);
+    });
+}
+
+// Draws the categories' rows into the emptied container and wires their
+// Remove buttons. Only the new rows' buttons are wired, so the old rows keep
+// theirs until the new rows have been drawn in full.
+function buildConfiguredCategories(container, categories) {
     if (!configuredCategoriesSortable) {
         configuredCategoriesSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-categories .config-item-name').map(function () {
@@ -1683,7 +1688,7 @@ function renderConfiguredCategories(categories) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_categories',
-                    categories: pendingOrders.arrange('categories', configuredNames('categories'), sameName)
+                    categories: pendingOrders.arrange('categories', configuredNames('categories'), function (name) { return name; })
                 };
             }, 'Category order was updated.').then(function () {
                 pendingOrders.finish('categories', token);
@@ -1703,7 +1708,7 @@ function renderConfiguredCategories(categories) {
         row.append(actions);
         container.append(row);
     });
-    $('.remove-category').off('click').on('click', function () {
+    container.find('.remove-category').on('click', function () {
         var category = $(this).closest('.config-category').find('.config-item-name').text();
         showConfirmDialog({
             title: 'Remove category?',
@@ -1868,7 +1873,7 @@ function updateWebConfig(payload, successMessage, button, section) {
     var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').filter(function () {
         return !this.disabled;
     }).map(function () {
-        return configEditKey(this);
+        return editKeyOf(this);
     }).get() : [];
     return configRequests.save(payload, keys).then(function (result) {
         if (button) button.prop('disabled', false);
@@ -2385,9 +2390,14 @@ function restartMiner() {
         onConfirm: function () {
             var button = $('#restart-miner').prop('disabled', true);
             // Sent once the Config tab's saves made before it are answered,
-            // so the miner restarts with them written.
+            // so the miner restarts with them written. A save can take up to
+            // its timeout (and the reload after it), so say why nothing
+            // happens yet.
+            if (typeof configRequests.pending === 'function' && configRequests.pending()) {
+                showConfigMessage("Waiting for the Config tab's saves to finish before restarting...", false);
+            }
             configRequests.after(function () {
-                sendRestartRequest(button, restartRequested);
+                return sendRestartRequest(button, restartRequested);
             }).then(null, function (error) {
                 console.error('The restart could not be requested:', error);
                 button.prop('disabled', false);
@@ -2398,15 +2408,35 @@ function restartMiner() {
 }
 
 // Asks the miner to restart; restartRequested(acceptedBy) runs once it has
-// accepted (see restartMiner()).
+// accepted (see restartMiner()). Returns a promise that resolves once the
+// request is answered (or fails), or after CONFIG_REQUEST_TIMEOUT_MS if it
+// never is, so the Config tab's saves made after it wait for it without
+// being held up for good. It never rejects: the handlers below report the
+// outcome.
 function sendRestartRequest(button, restartRequested) {
+    var finished = false;
+    var timer = null;
+    var resolveSettled;
+    var settled = new Promise(function (resolve) {
+        resolveSettled = resolve;
+    });
+    function settle() {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clearTimeout(timer);
+        resolveSettled();
+    }
     $.ajax({
         url: '/config/restart',
         method: 'POST',
+        // Each handler settles first, so a handler that throws still lets
+        // the saves after the restart go.
         success: function (data, status, xhr) {
+            settle();
             restartRequested(minerInstanceOf(xhr, data));
         },
         error: function (xhr) {
+            settle();
             if (xhr.status === 0) {
                 // No answer at all: the request may never have
                 // reached the miner, or the response was lost after
@@ -2428,6 +2458,14 @@ function sendRestartRequest(button, restartRequested) {
                 ? xhr.responseJSON.error : 'Unable to request a restart.', true);
         }
     });
+    // Not started when the request was answered at once.
+    if (!finished) {
+        timer = setTimeout(function () {
+            timer = null;
+            settle();
+        }, CONFIG_REQUEST_TIMEOUT_MS);
+    }
+    return settled;
 }
 
 function saveSourceSettings(event) {
@@ -2562,7 +2600,7 @@ function renderNotificationSettings(config) {
         var selected = capsule.attr('aria-pressed') !== 'true';
         capsule.attr('aria-pressed', selected ? 'true' : 'false');
         capsule.toggleClass('is-link', selected);
-        configEdits.mark(configEditKey(capsule.closest('.event-capsules')[0]));
+        configEdits.mark(editKeyOf(capsule.closest('.event-capsules')[0]));
     });
 }
 
