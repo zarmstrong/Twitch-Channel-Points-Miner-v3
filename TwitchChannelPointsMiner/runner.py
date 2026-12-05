@@ -390,6 +390,18 @@ def _watch_config(path, miner, initial_config, interval):
                     )
                 live_hot_reload_settings = updated_hot_reload_settings
                 miner.refresh_categories(initial_config.MINE_CONFIG)
+            elif removals and (
+                (
+                    initial_config.MINE_CONFIG.get("categories_enabled", True) is True
+                    and live_categories
+                )
+                or initial_config.MINE_CONFIG.get("wildcard_categories") is True
+            ):
+                # A channel that left STREAMERS (or whose source was turned
+                # off) may still be live in a mined category. Startup would
+                # load it from there, so look again now instead of waiting
+                # for the next scheduled refresh.
+                miner.refresh_categories(initial_config.MINE_CONFIG)
 
             updated_restart_snapshot = {
                 "miner": _freeze(updated.MINER_CONFIG),

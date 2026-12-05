@@ -1160,6 +1160,46 @@ def test_reload_turns_the_streamers_source_off_and_on(monkeypatch, caplog):
     assert "require a restart" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    "mine",
+    [
+        {"categories": ["rust"]},
+        {"categories": [], "wildcard_categories": True},
+    ],
+)
+def test_turning_streamers_off_looks_for_them_in_the_mined_categories(
+    monkeypatch, mine
+):
+    # Startup builds a channel in STREAMERS without from_category even when a
+    # mined category also finds it, so the removal must be followed by a
+    # category refresh, as a restart with the same settings would load it.
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded(mine),
+        _loaded({**mine, "streamers_enabled": False}),
+    )
+
+    assert calls == [("remove", ["one", "two"]), ("refresh", True)]
+
+
+def test_turning_streamers_off_needs_no_refresh_without_mined_categories(
+    monkeypatch,
+):
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({"categories": ["rust"], "categories_enabled": False}),
+        _loaded(
+            {
+                "categories": ["rust"],
+                "categories_enabled": False,
+                "streamers_enabled": False,
+            }
+        ),
+    )
+
+    assert calls == [("remove", ["one", "two"])]
+
+
 def test_reload_starts_streamers_that_were_off_at_startup(monkeypatch):
     calls = _watch_reloads(
         monkeypatch,

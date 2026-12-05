@@ -236,8 +236,10 @@ mark, still stops, because that change is saved first.
 - `streamers_enabled`, `categories_enabled` and `wildcard_categories` are
   applied without a restart. Turning `streamers_enabled` off works like
   removing every entry from `STREAMERS`, and turning it on like adding them
-  back. Turning `categories_enabled` off works like emptying
-  `MINE_CONFIG["categories"]`.
+  back. After a channel leaves `STREAMERS` this way, the miner looks for it in
+  the mined categories straight away, so a channel that is live in one of
+  them stays loaded from there. Turning `categories_enabled` off works like
+  emptying `MINE_CONFIG["categories"]`.
 - `followers`, `followers_watch_streak`, `auto_mine_badge_drops` and the
   order in `streamer_source_priority` apply after a restart.
 - Changes to existing streamer settings, `MINER_CONFIG`, `ANALYTICS_CONFIG`, and
