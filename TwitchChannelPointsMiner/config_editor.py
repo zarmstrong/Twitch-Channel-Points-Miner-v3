@@ -2307,6 +2307,27 @@ def _update_sources(config_path, payload):
                 mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY
             )
             mine_values[FOLLOWERS_WATCH_STREAK_KEY] = "False"
+        elif (
+            not followers_on
+            and _followers_watch_streak_unset(mine_node)
+            and _followers_unlisted(priority_node)
+        ):
+            # The list decides, and Followers is off. Writing a setting here
+            # would change what a later save keeps: "False" would keep the
+            # streaks off after the dashboard turns Followers on (that save
+            # writes "True" only while it is unset), and "True" would turn
+            # them on after a hand edit turns it on. So the list keeps leaving
+            # Followers out, and both still go as they did before the setting.
+            # Its place matters only once it runs, so it is kept where the
+            # miner can still run it, when it can (see
+            # _order_without_followers).
+            new_priority = _order_without_followers(order)
+            if _runs_in(new_priority) == [
+                SOURCE_ENUM_BY_NAME[name] for name in _source_order(priority_node)
+            ]:
+                # Only Followers moved, and it can't run there: the list as
+                # written already gives this order.
+                new_priority = None
     if (
         followers_on
         and not followers_was_on
@@ -2323,6 +2344,33 @@ def _update_sources(config_path, payload):
         _write_source_priority(config_path, new_priority)
     if mine_values:
         _set_dict_items(config_path, "MINE_CONFIG", mine_values)
+
+
+def _order_without_followers(order):
+    """A non-empty streamer_source_priority without StreamerSource.FOLLOWERS
+    for a posted order (UI names).
+
+    The miner runs the sources a list leaves out after the listed ones, in
+    the default order. The shortest start of the order without Followers
+    that runs in the posted order is written, so Followers keeps its place;
+    when none does (it was dragged first, or before a source the default
+    order puts ahead of it), all the other sources are written and Followers
+    runs last.
+    """
+    members = [SOURCE_ENUM_BY_NAME[name] for name in order if name != "followers"]
+    wanted = [SOURCE_ENUM_BY_NAME[name] for name in order]
+    for size in range(1, len(members) + 1):
+        if _runs_in(members[:size]) == wanted:
+            return members[:size]
+    return members
+
+
+def _runs_in(members):
+    """The StreamerSource members, in the order the miner runs a list of
+    distinct members: the listed ones, then the rest in the default order."""
+    return members + [
+        item for item in SOURCE_ENUM_BY_NAME.values() if item not in members
+    ]
 
 
 def _migrate_legacy_sources(config_path, payload):
@@ -2406,12 +2454,16 @@ def _legacy_followers_watch_streak(tree, priority, followers_on=True):
     The schema migration leaves the setting out while such a save is pending
     (it changes the list the value is read from), so it is read here from
     the list the save leaves, as the miner read it before the setting: on
-    unless a non-empty list leaves StreamerSource.FOLLOWERS out. That rule
-    only showed while Followers was on (turning it on in the dashboard added
-    it to the list), so with Followers off after the save it is on. None when
-    config.py already has the setting, which is kept, or when the miner might
-    get other dicts than the literal ones; the miner then still reads the
-    list itself.
+    unless a non-empty list leaves StreamerSource.FOLLOWERS out.
+
+    For such a list it is written ("False") only while Followers is on after
+    the save. With Followers off (or unreadable) it is left out, so the list
+    keeps deciding: a later hand edit that turns Followers on keeps the
+    streaks off, as it did, and turning it on in the dashboard writes "True"
+    (see _update_sources), as adding it to the list did. None also when
+    config.py already has the setting, which is kept, or when the miner
+    might get other dicts than the literal ones; the miner then still reads
+    the list itself.
     """
     mine_node = _assignment(tree, "MINE_CONFIG")
     if not isinstance(mine_node, ast.Dict) or FOLLOWERS_WATCH_STREAK_KEY in {
@@ -2426,10 +2478,8 @@ def _legacy_followers_watch_streak(tree, priority, followers_on=True):
         return None
     if not priority or "FOLLOWERS" in priority:
         return "True"
-    if followers_on is None:
-        # Whether Followers runs can't be read: the list keeps deciding.
-        return None
-    return repr(followers_on is not True)
+    # Off or unreadable: the list keeps deciding.
+    return "False" if followers_on is True else None
 
 
 def _write_logger_settings(config_path, values):

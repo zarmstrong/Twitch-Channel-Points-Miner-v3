@@ -626,11 +626,13 @@ def test_version_thirteen_migration_leaves_a_list_of_a_rebound_enum():
 @pytest.mark.parametrize(
     "followers, setting",
     [
-        # The list's rule only showed while Followers ran (klept0's #482
-        # review): with Followers off, turning it on later brings streaks.
-        ("False", True),
-        (None, True),
-        ("1", True),
+        # Followers off: "True" would turn the streaks on after a hand edit
+        # turns Followers on, and "False" would keep them off after the
+        # dashboard turns it on (klept0's #482 reviews). So the setting is
+        # left out, with the list, which still decides.
+        ("False", None),
+        (None, None),
+        ("1", None),
         ("True", False),
         # Can't tell: the setting is left out and the list still decides.
         ("FOLLOW", None),
@@ -662,8 +664,13 @@ def test_version_thirteen_migration_reads_the_list_only_while_followers_runs(
 
     assert namespace["MINE_CONFIG"].get("followers_watch_streak") is setting
     if setting is None:
+        # FOLLOWERS isn't added: the list would no longer keep streaks off.
         assert '"streamer_source_priority": [StreamerSource.BADGES]' in migrated
-    # Followers turned on afterwards gets the streaks the setting says.
+    # Upgraded all the same, so the migration doesn't run again.
+    assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
+    assert migrate_config_source(migrated)[0] == migrated
+    # Followers turned on by hand afterwards: the setting decides, or without
+    # it the list, which keeps the streaks off as it did before the setting.
     namespace["MINE_CONFIG"]["followers"] = True
     assert _followers_streaks(namespace) is (setting is True)
 
@@ -820,7 +827,9 @@ MINER_CONFIG = {
     "streamer_source_priority": SOURCES,
 }
 STREAMERS = []
-MINE_CONFIG = {}
+# Followers on, so followers_watch_streak is written and the list only
+# orders the sources.
+MINE_CONFIG = {"followers": True}
 ANALYTICS_CONFIG = None
 """
 
@@ -2524,9 +2533,10 @@ def test_omitted_streamer_source_defaults_are_logged(caplog):
     source = (
         "StreamerSource = None\n"
         'MINER_CONFIG = {"username": "alice", "streamer_source_priority": ["x"]}\n'
-        # Somewhere to write followers_watch_streak, so the list only orders
-        # the sources and the missing ones are due.
-        "MINE_CONFIG = {}\n"
+        # Somewhere to write followers_watch_streak (Followers on, so it is
+        # written), so the list only orders the sources and the missing ones
+        # are due.
+        'MINE_CONFIG = {"followers": True}\n'
     )
 
     with caplog.at_level(logging.WARNING):

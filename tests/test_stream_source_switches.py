@@ -7,6 +7,7 @@ sets only the order (#443).
 import importlib
 import json
 import logging
+import re
 import threading
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.config_migration import CONFIG_VERSION
 from TwitchChannelPointsMiner.config_editor import (
     SOURCE_ENUM_BY_NAME,
     ConfigEditError,
@@ -977,22 +979,109 @@ def test_followers_turned_on_in_the_dashboard_get_streaks_on_reload(tmp_path, re
     assert followed.settings.watch_streak is True
 
 
-def test_a_reorder_with_followers_off_then_on_keeps_their_watch_streaks(tmp_path):
+@pytest.mark.parametrize(
+    "order, written, shown_order",
+    [
+        # Followers keeps its place: the miner runs it right after the
+        # sources the list names.
+        (
+            ["badges", "streamers", "followers", "categories", "wildcard_categories"],
+            ["BADGES"],
+            ["badges", "streamers", "followers", "categories", "wildcard_categories"],
+        ),
+        (
+            ["streamers", "badges", "followers", "categories", "wildcard_categories"],
+            ["STREAMERS", "BADGES"],
+            ["streamers", "badges", "followers", "categories", "wildcard_categories"],
+        ),
+        # It can't run first without being listed, so the others are all
+        # written and it runs last until it is turned on.
+        (
+            ["followers", "badges", "streamers", "categories", "wildcard_categories"],
+            ["BADGES", "STREAMERS", "CATEGORIES", "WILDCARD_CATEGORIES"],
+            ["badges", "streamers", "categories", "wildcard_categories", "followers"],
+        ),
+    ],
+    ids=["keeps-place", "keeps-place-two-listed", "runs-last"],
+)
+@pytest.mark.parametrize("then", ["hand-edit", "dashboard"])
+def test_a_reorder_with_followers_off_keeps_the_list_deciding_their_streaks(
+    tmp_path, order, written, shown_order, then
+):
+    # Followers is off, followers_watch_streak is missing, and the list
+    # leaves Followers out. A list naming it would turn the streaks on after
+    # a hand edit turns Followers on, so the reorder keeps it out and writes
+    # no setting (klept0's #482 reviews).
     config = tmp_path / "config.py"
     _edited_config(config)
     shown = {"followers": False, "badges": False, "wildcard_categories": False}
 
+    _save_shown(config, order=order, values=shown)
+
+    executed = _executed_config(config)
+    assert executed["MINER_CONFIG"]["streamer_source_priority"] == [
+        getattr(StreamerSource, member) for member in written
+    ]
+    assert "followers_watch_streak" not in executed["MINE_CONFIG"]
+    assert read_managed_web_config(config)["source_order"] == shown_order
+
+    if then == "hand-edit":
+        # As before the setting: Followers on by hand keeps them off.
+        _hand_edit_followers_on(config)
+        assert _followers_get_streaks(config) is False
+        assert read_managed_web_config(config)["followers_without_watch_streaks"]
+    else:
+        # As adding it to the list did: the dashboard turns them on.
+        _save_shown(config, values={**shown, "followers": True})
+        executed = _executed_config(config)
+        assert executed["MINE_CONFIG"]["followers"] is True
+        assert executed["MINE_CONFIG"]["followers_watch_streak"] is True
+        assert _followers_get_streaks(config) is True
+
+
+def test_a_reorder_that_only_moves_followers_while_off_leaves_the_list(tmp_path):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (
+            _PRIORITY,
+            _priority("STREAMERS", "CATEGORIES", "BADGES", "WILDCARD_CATEGORIES"),
+        ),
+    )
+    before = config.read_text(encoding="utf-8")
+    shown = {"followers": False, "badges": False, "wildcard_categories": False}
+
+    # Followers runs last; it can't run first without being listed, so the
+    # list already gives the order the save can write and stays as it is.
     _save_shown(
         config,
-        order=["badges", "streamers", "followers", "categories", "wildcard_categories"],
+        order=["followers", "streamers", "categories", "badges", "wildcard_categories"],
         values=shown,
     )
-    assert "followers_watch_streak" not in _executed_config(config)["MINE_CONFIG"]
 
-    _save_shown(config, values={**shown, "followers": True})
+    assert config.read_text(encoding="utf-8") == before
 
-    assert _executed_config(config)["MINE_CONFIG"]["followers"] is True
-    assert _followers_get_streaks(config) is True
+
+def test_turning_followers_off_with_a_reorder_keeps_it_out_of_the_list(tmp_path):
+    # The list kept followed channels' streaks off while Followers ran; it
+    # still does once Followers is turned on again by hand.
+    config = _followers_left_out_config(tmp_path)
+    assert _followers_get_streaks(config) is False
+
+    _save_shown(
+        config,
+        order=["badges", "followers", "streamers", "categories", "wildcard_categories"],
+        values={"followers": False, "badges": True, "wildcard_categories": True},
+    )
+
+    executed = _executed_config(config)
+    assert executed["MINE_CONFIG"]["followers"] is False
+    assert "followers_watch_streak" not in executed["MINE_CONFIG"]
+    assert StreamerSource.FOLLOWERS not in (
+        executed["MINER_CONFIG"]["streamer_source_priority"]
+    )
+    _hand_edit_followers_on(config)
+    assert _followers_get_streaks(config) is False
 
 
 def test_turning_followers_on_keeps_a_written_watch_streak_setting(tmp_path):
@@ -1605,33 +1694,108 @@ def _legacy_thirteen_config(tmp_path, sources, mine_extra="", followers="False")
     return config
 
 
+def _hand_edit_followers_on(config):
+    """Set MINE_CONFIG["followers"] to True in config.py, as a user would."""
+    text = config.read_text(encoding="utf-8")
+    edited, count = re.subn(
+        r"""(["']followers["']\s*:\s*)False""", r"\1True", text, count=1
+    )
+    assert count == 1
+    config.write_text(edited, encoding="utf-8")
+
+
 @pytest.mark.parametrize(
-    "sources, followers, streaks",
+    "sources, followers, setting",
     [
         # Followers added to the list: their streaks came on with it.
         ({"followers": True}, "False", True),
         ({"followers": True, "badges": True}, "False", True),
         # The list still leaves Followers out while Followers runs.
         ({"badges": True}, "True", False),
-        # Followers is off, where the list's rule never showed: turning it
-        # on later used to add it to the list and bring the streaks back.
-        ({"badges": True}, "False", True),
-        ({"followers": False}, "True", True),
+        # Followers is off after the save and the list leaves it out:
+        # neither value keeps what the list did, so the setting is left out
+        # and the list still decides (klept0's #482 reviews).
+        ({"badges": True}, "False", None),
+        ({"followers": False}, "True", None),
     ],
 )
 def test_startup_migrations_keep_watch_streaks_of_a_legacy_sources_save(
-    tmp_path, sources, followers, streaks
+    tmp_path, sources, followers, setting
 ):
     config = _legacy_thirteen_config(tmp_path, sources, followers=followers)
 
     loaded = runner._load_config(config)
 
-    assert loaded.MINE_CONFIG["followers"] is sources.get(
-        "followers", followers == "True"
-    )
-    assert loaded.MINE_CONFIG["followers_watch_streak"] is streaks
-    assert _followers_get_streaks(config) is streaks
+    followers_on = sources.get("followers", followers == "True")
+    assert loaded.MINE_CONFIG["followers"] is followers_on
+    assert loaded.MINE_CONFIG.get("followers_watch_streak") is setting
     assert not (tmp_path / "web-config.json").exists()
+    if setting is not None:
+        assert _followers_get_streaks(config) is setting
+        return
+    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+    assert priority and StreamerSource.FOLLOWERS not in priority
+    # Turned on by hand, followed channels get no streaks, as before the
+    # setting.
+    _hand_edit_followers_on(config)
+    assert _followers_get_streaks(config) is False
+
+
+@pytest.mark.parametrize("then", ["hand-edit", "dashboard"])
+def test_upgrade_with_followers_off_keeps_the_list_deciding_their_streaks(
+    tmp_path, then
+):
+    # Version 13, Followers off, and a list that leaves Followers out
+    # (klept0's #482 reviews): the upgrade writes no setting and keeps the
+    # list as it is, so what turning Followers on does is unchanged.
+    config = tmp_path / "config.py"
+    _edited_config(
+        config, ("import logging\n", "CONFIG_VERSION = 13\nimport logging\n")
+    )
+
+    loaded = runner._load_config(config)
+
+    assert loaded.MINE_CONFIG["followers"] is False
+    assert "followers_watch_streak" not in loaded.MINE_CONFIG
+    assert "followers_watch_streak" not in config.read_text(encoding="utf-8")
+    assert _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"] == [
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+    ]
+    # Upgraded, so the next start doesn't migrate it again.
+    assert _executed_config(config)["CONFIG_VERSION"] == CONFIG_VERSION
+    if then == "hand-edit":
+        _hand_edit_followers_on(config)
+        assert _followers_get_streaks(config) is False
+    else:
+        _save_shown(
+            config,
+            values={"followers": True, "badges": False, "wildcard_categories": False},
+        )
+        executed = _executed_config(config)
+        assert executed["MINE_CONFIG"]["followers"] is True
+        assert executed["MINE_CONFIG"]["followers_watch_streak"] is True
+        assert _followers_get_streaks(config) is True
+
+
+def test_dashboard_turns_on_watch_streaks_after_a_legacy_save_left_them_out(
+    tmp_path,
+):
+    # Turning Followers on in the dashboard used to add it to the list,
+    # which gave its channels streaks; the setting does that now.
+    config = _legacy_thirteen_config(tmp_path, {"followers": False}, followers="True")
+    runner._load_config(config)
+    assert "followers_watch_streak" not in _executed_config(config)["MINE_CONFIG"]
+
+    _save_shown(
+        config,
+        values={"followers": True, "badges": False, "wildcard_categories": False},
+    )
+
+    executed = _executed_config(config)
+    assert executed["MINE_CONFIG"]["followers"] is True
+    assert executed["MINE_CONFIG"]["followers_watch_streak"] is True
+    assert _followers_get_streaks(config) is True
 
 
 @pytest.mark.parametrize(

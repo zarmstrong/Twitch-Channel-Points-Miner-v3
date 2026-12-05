@@ -336,22 +336,23 @@ def _followers_watch_streak_default(tree, config, mine_config=None):
     Before the setting, a non-empty streamer_source_priority that left
     StreamerSource.FOLLOWERS out turned off watch streaks for followed
     channels not in STREAMERS. Returns "False" for such a list while
-    Followers is on, "True" for any other list, and None when the list (or,
-    for such a list, whether Followers is on) can't be read; the setting is
-    then left out, and the miner still reads the list.
+    Followers is on, "True" for an empty list or one that names
+    StreamerSource.FOLLOWERS, and None otherwise: the setting is then left
+    out (and the list kept as it is, see _followers_watch_streak_set), so
+    the miner still reads the list.
 
-    The rule only ever showed while Followers was on: the dashboard turned
-    Followers on by adding it to the list, which brought the streaks back.
-    So with Followers off the setting is "True", and turning Followers on
-    later brings followed channels with their streaks, as it did.
+    That includes such a list while Followers is off (or can't be read),
+    where neither value keeps what the list did. Turning Followers on by
+    hand in config.py kept the streaks off, which "True" would undo; turning
+    it on in the dashboard added it to the list, which brought them back,
+    which "False" would undo (that save writes "True" only while the setting
+    is unset, see config_editor._update_sources). Left out, both still
+    happen.
     """
     streaks = _followers_listed_streaks(tree, config)
     if streaks != "False":
         return streaks
-    followers = read_followers_flag(tree, mine_config)
-    if followers is None:
-        return None
-    return "False" if followers else "True"
+    return "False" if read_followers_flag(tree, mine_config) is True else None
 
 
 def read_followers_flag(tree, mine_config=None):

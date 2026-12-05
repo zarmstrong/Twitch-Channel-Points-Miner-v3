@@ -71,17 +71,19 @@ non-empty `streamer_source_priority` that left out `StreamerSource.FOLLOWERS`
 turned those streaks off. The miner keeps that rule while
 `followers_watch_streak` is missing or `None`, and the configuration upgrade
 writes the setting with the value the list gave: `False` for such a list
-while `followers` is `True`, `True` otherwise. With `followers` off, the
-older rule never showed (the dashboard turned Followers on by adding it to the
-list), so the upgrade writes `True` and turning Followers on later brings
-followed channels with their watch streaks. The upgrade leaves the setting
-out, so the older rule keeps applying, when it can't tell which list the miner
-gets or whether `followers` is on, for example when `config.py` changes
-`MINER_CONFIG` or `MINE_CONFIG` after building it. When a `web-config.json`
-from an older dashboard still has stream sources to move into `config.py`,
-that move writes the setting the same way from the list and the `followers`
-value it leaves, unless `config.py` already sets it. Followed channels are
-mined either way while `followers` is `True`.
+while `followers` is `True`, and `True` for an empty list or one that names
+`StreamerSource.FOLLOWERS`. For such a list while `followers` is off, the
+upgrade leaves the setting out and the list as it is, so the older rule keeps
+applying: setting `followers` to `True` in `config.py` later keeps followed
+channels' watch streaks off, as before, and turning Followers on in the
+dashboard writes `"followers_watch_streak": True` (see below), as adding it to
+the list used to. The upgrade also leaves the setting out when it can't tell
+which list the miner gets or whether `followers` is on, for example when
+`config.py` changes `MINER_CONFIG` or `MINE_CONFIG` after building it. When a
+`web-config.json` from an older dashboard still has stream sources to move
+into `config.py`, that move writes the setting the same way from the list and
+the `followers` value it leaves, unless `config.py` already sets it. Followed
+channels are mined either way while `followers` is `True`.
 
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
@@ -107,7 +109,11 @@ setting only when its switch was flipped. When a new order is saved for a
 list that left out `StreamerSource.FOLLOWERS` while Followers is on and
 `followers_watch_streak` is missing, the save also writes
 `"followers_watch_streak": False`, so followed channels keep their watch
-streaks off. When a save turns Followers on and `followers_watch_streak` is
+streaks off. While Followers is off, a new order for such a list keeps
+`StreamerSource.FOLLOWERS` out of it and writes no setting, so the older rule
+keeps applying: Followers keeps its place in the order when the miner can run
+it there, and otherwise moves after the other sources until it is turned on.
+When a save turns Followers on and `followers_watch_streak` is
 missing, it also writes `"followers_watch_streak": True`, so followed channels
 get their watch streaks, as they did when the switch added Followers to the
 list (a running miner applies the setting on reload, while a new order waits
