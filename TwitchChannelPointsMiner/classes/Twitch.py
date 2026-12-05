@@ -3091,6 +3091,36 @@ class Twitch(object):
             )
         return completed_ids
 
+    def __remember_claimed_listed_campaigns(self, campaigns) -> None:
+        """Count a campaign as completed once a channel's progress listing
+        reports every one of its drops claimed (FINISHED_GROUP_KEY with a
+        CLAIMED_GROUP_STATUSES status). Twitch takes a finished campaign out
+        of the inventory, so the inventory never says so, and a category
+        verdict made before any listing arrived would otherwise keep the
+        channel in the Drops slot until the next category refresh. A drop
+        that is only claimable (waiting for a game account link) does not
+        count: that state can lapse."""
+        claimed_ids = set()
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict) or not campaign.get("id"):
+                continue
+            drops = campaign.get("timeBasedDrops") or []
+            if drops and all(
+                isinstance(drop, dict)
+                and isinstance(drop.get(FINISHED_GROUP_KEY), dict)
+                and drop[FINISHED_GROUP_KEY].get("status") in CLAIMED_GROUP_STATUSES
+                for drop in drops
+            ):
+                claimed_ids.add(str(campaign["id"]))
+        if not claimed_ids:
+            return
+        # Replace the set, as __merge_completed_drop_campaigns does.
+        with self.__completed_drop_campaigns_lock():
+            previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
+            if claimed_ids <= previous_ids:
+                return
+            self.completed_drop_campaigns = previous_ids | claimed_ids
+
     def __forget_completed_badge_signatures(self, campaign_ids, signatures=()):
         # The badge and gist matching keeps its own record of completed
         # campaigns; without this, the catalog copy of a reopened campaign
@@ -5764,7 +5794,13 @@ class Twitch(object):
         # sync. Re-apply ownership here so a newly cataloged badge campaign does
         # not remain Drop-eligible until that much slower cycle runs again.
         self.__remove_ineligible_badge_drops(streamer.stream.campaigns)
-        if streamer.drops_condition() is True:
+        if (
+            streamer.drops_condition(
+                completed_campaign_ids=getattr(self, "completed_drop_campaigns", None)
+                or set()
+            )
+            is True
+        ):
             return True
 
         return False
@@ -10115,6 +10151,7 @@ class Twitch(object):
                     self.__remember_finished_reward_groups(
                         response.campaigns, requested
                     )
+                    self.__remember_claimed_listed_campaigns(response.campaigns)
                     return (
                         self.__store_listed_watch_rewards(
                             response.campaigns, requested

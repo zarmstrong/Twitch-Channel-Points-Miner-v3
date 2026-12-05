@@ -17,6 +17,11 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
 from TwitchChannelPointsMiner.classes.gql.data.response.Error import Error
 from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.Streamer import (
+    Streamer,
+    StreamerSettings,
+)
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.utils.AttemptStrategy import ExceptionContext
 
@@ -696,3 +701,143 @@ def test_channel_progress_query_keeps_running_after_other_errors():
 
     assert progress_calls == ["1", "2"]
     assert getattr(twitch, "channel_progress_query_retired_until", None) is None
+
+
+def _claimed_listing_campaign(campaign_id, statuses):
+    campaign = _game_wide_campaign()
+    campaign["id"] = campaign_id
+    campaign["rewardGroups"] = []
+    for index, status in enumerate(statuses):
+        group = _finished_group(status, connected=False)
+        group["id"] = f"group-claimed-{index}"
+        group["rewards"][0]["id"] = f"reward-claimed-{index}"
+        campaign["rewardGroups"].append(group)
+    return campaign_from_channel_progress(campaign)
+
+
+def _listing_twitch(campaigns, completed=()):
+    twitch = _twitch_with_gql(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+                campaigns=campaigns, campaigns_available=True
+            ),
+        )
+    )
+    twitch.completed_drop_campaigns = set(completed)
+    return twitch
+
+
+def test_listing_with_every_group_claimed_counts_the_campaign_completed():
+    twitch = _listing_twitch([_claimed_listing_campaign("campaign-a", ["CLAIMED"])])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-a" in twitch.completed_drop_campaigns
+
+
+def test_listing_with_claimed_and_fulfilled_groups_counts_the_campaign_completed():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-b", ["CLAIMED", "FULFILLED"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-b" in twitch.completed_drop_campaigns
+
+
+def test_listing_with_one_claimable_group_does_not_count_the_campaign_completed():
+    # A CLAIMABLE drop waits for a game account link, which can lapse.
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-c", ["CLAIMED", "CLAIMABLE"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-c" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_an_in_progress_group_does_not_count_the_campaign_completed():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-d", ["CLAIMED", "IN_PROGRESS"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-d" not in twitch.completed_drop_campaigns
+
+
+def test_claimed_listing_keeps_previously_completed_campaigns():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-e", ["CLAIMED"])],
+        completed=["campaign-old"],
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert twitch.completed_drop_campaigns == {"campaign-old", "campaign-e"}
+
+
+def _drops_campaign_data(campaign_id, game_name):
+    return {
+        "id": campaign_id,
+        "game": {"id": f"{campaign_id}-game", "displayName": game_name},
+        "name": f"{game_name} Campaign",
+        "status": "ACTIVE",
+        "allow": {"channels": []},
+        "startAt": "2020-01-01T00:00:00Z",
+        "endAt": "2099-01-01T00:00:00Z",
+        "timeBasedDrops": [
+            {
+                "id": f"{campaign_id}-drop",
+                "name": "Reward",
+                "benefitEdges": [{"benefit": {"name": "Reward"}}],
+                "requiredMinutesWatched": 60,
+                "startAt": "2020-01-01T00:00:00Z",
+                "endAt": "2099-01-01T00:00:00Z",
+            }
+        ],
+    }
+
+
+def _drops_streamer(username, game_name, campaign_id):
+    streamer = Streamer(
+        username,
+        settings=StreamerSettings(claim_drops=True, make_predictions=False),
+    )
+    streamer.is_online = True
+    streamer.stream.game = {"id": f"{campaign_id}-game", "name": game_name}
+    streamer.stream.campaigns_ids = [campaign_id]
+    streamer.stream.campaigns = [Campaign(_drops_campaign_data(campaign_id, game_name))]
+    return streamer
+
+
+def test_live_stale_category_verdict_is_cleared_by_the_channel_listing():
+    # Startup: the category verdict for Battlefield REDSEC (a positive one)
+    # was made before any channel listing arrived. Once redsec_channel lists
+    # every drop of its campaign claimed, that campaign no longer holds the
+    # Drops slot, while the Call of Duty channel with drops left keeps it.
+    redsec = _drops_streamer("redsec_channel", "Battlefield REDSEC", "campaign-redsec")
+    cod = _drops_streamer(
+        "cod_channel", "Call of Duty: Modern Warfare 4", "campaign-cod"
+    )
+    twitch = _twitch_with_gql(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+                campaigns=[_claimed_listing_campaign("campaign-redsec", ["CLAIMED"])],
+                campaigns_available=True,
+            ),
+        )
+    )
+    twitch.completed_drop_campaigns = set()
+    twitch.category_campaign_eligibility = {
+        (twitch._Twitch__slugify("Battlefield REDSEC"), "redsec_channel"): (1, 1)
+    }
+    twitch.twitchdrops_app_campaigns = {}
+    twitch.active_drop_campaigns = {}
+
+    assert twitch._Twitch__drops_condition(redsec) is True
+
+    twitch._Twitch__get_campaigns_from_channel_id("redsec-id")
+
+    assert twitch._Twitch__drops_condition(redsec) is False
+    assert twitch._Twitch__drops_condition(cod) is True
