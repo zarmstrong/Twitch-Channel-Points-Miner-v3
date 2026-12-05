@@ -1006,9 +1006,11 @@ class HistoryStore(object):
         (rare) reads all of ``_STREAMER_TABLES``, the key tables included,
         which have no index on ``streamer`` and so are read in full.  A
         drill-down (``streamer_detail``) runs once per open and per refresh
-        of one streamer's panel, every 60 seconds while it is open, so it
-        reads only the tables it shows, all indexed by ``streamer``: one
-        index seek per name each."""
+        of one streamer's panel, every 60 seconds while it is open, so here
+        it reads only the tables it shows that are indexed by ``streamer``
+        (``_DETAIL_NAME_TABLES``): one index seek per name each.  It still
+        reads ``daily_stats`` in full, one ``GROUP BY`` pass per open and
+        refresh (``_detail_names``), as ``streamers()`` does for the list."""
 
         names = {streamer}
         for table in tables:
