@@ -433,29 +433,23 @@ def awarded(*names):
     }
 
 
-def test_row_reconciled_as_awarded_is_captured_in_memory_too(tmp_path, twitch):
+def test_reconcile_of_awarded_rewards_changes_the_file_only(tmp_path, twitch):
+    # The reward is matched by its name: an award of it for another drop or
+    # an earlier window must not show in the session and daily reports, which
+    # read memory, as minutes the drop was never watched. The drop's next
+    # write puts memory's row back in the file, as before #392.
     save_progress(twitch, drop("d", minutes=10), streamer="watcher")
 
     assert twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 1
 
     row = memory_row(twitch, "d")
-    assert (row["status"], row["streamer"]) == ("captured", "watcher")
-    assert row["percentage_progress"] == 100
-    assert read_rows(tmp_path)["d"] == row
+    assert (row["status"], row["current_minutes_watched"]) == ("in_progress", 10)
+    assert read_rows(tmp_path)["d"]["status"] == "captured"
 
-
-def test_row_reconciled_as_awarded_is_still_replaced_by_the_drops_own_progress(
-    tmp_path, twitch
-):
-    # The reward is matched by its name: an award of it for another drop or
-    # an earlier window would leave this drop captured for good. Its own
-    # progress replaces the row, in memory and so in the file.
-    save_progress(twitch, drop("d", minutes=10), streamer="watcher")
-    twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d"))
-    save_snapshot(twitch, drop("d", minutes=20), "failed")
+    save_progress(twitch, drop("d", minutes=20), streamer="watcher")
 
     row = memory_row(twitch, "d")
-    assert (row["status"], row["current_minutes_watched"]) == ("failed", 20)
+    assert (row["status"], row["current_minutes_watched"]) == ("in_progress", 20)
     assert read_rows(tmp_path)["d"] == row
 
 
@@ -465,21 +459,6 @@ def test_reconcile_without_an_in_memory_report_still_repairs_the_file(tmp_path, 
 
     assert bare._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 1
     assert read_rows(tmp_path)["d"]["status"] == "captured"
-
-
-def test_row_stored_but_not_yet_written_is_reconciled_in_memory(tmp_path, twitch):
-    # Its file write waits for the reconcile's: the row it then writes is
-    # the reconciled one.
-    save_progress(twitch, drop("e", minutes=10))
-    finish = write_late(twitch, drop("d", minutes=10), streamer="watcher")
-    reconciled = twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d"))
-    finish()
-
-    assert reconciled == 0
-    row = memory_row(twitch, "d")
-    assert (row["status"], row["streamer"]) == ("captured", "watcher")
-    assert read_rows(tmp_path)["d"] == row
-    assert read_rows(tmp_path)["e"]["status"] == "in_progress"
 
 
 def newer_write_during(monkeypatch, tmp_path, twitch, repair):

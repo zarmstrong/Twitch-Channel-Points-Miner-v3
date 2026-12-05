@@ -13218,10 +13218,10 @@ class Twitch(object):
             # game drop is not a quest, so __reward_snapshot_is_stale lets the
             # minute watcher's copy of it through after its claim. The file
             # write below takes the row from here, so the file keeps captured
-            # too. A progress snapshot
-            # reads as captured once its minutes are in (status_override),
-            # before any claim: that row is not confirmed, and a claim that
-            # never goes through leaves the drop to be reported failed.
+            # too. A progress snapshot reads as captured once its minutes are
+            # in (status_override), before any claim: that row is not
+            # confirmed, and a claim that never goes through leaves the drop
+            # to be reported failed.
             # Within a session no new instance of the drop comes under the
             # same key: a claimed drop is done for the session
             # (accepted_drop_ids only grows), a repeat earned is followed by
@@ -13376,62 +13376,23 @@ class Twitch(object):
             return 0
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
+        if os.path.isfile(analytics_file) is False:
+            return 0
+
         temp_file = analytics_file + ".temp"
         now_ms = round(time.time() * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
 
-        def reconcile(item):
-            """Mark `item` captured if it is a row of an awarded reward."""
-            if not isinstance(item, dict):
-                return False
-            if item.get("status") == "captured":
-                return False
-
-            item_name = item.get("item_name")
-            if item_name not in awarded_by_name:
-                return False
-
-            known_images = awarded_by_name.get(item_name, set())
-            item_art_url = item.get("item_art_url")
-            if (
-                known_images
-                and item_art_url not in [None, ""]
-                and item_art_url not in known_images
-            ):
-                return False
-
-            item["status"] = "captured"
-            item["failed_to_achieve"] = False
-            item["x"] = now_ms
-            item["datetime"] = now_dt
-
-            minutes_required = item.get("minutes_required") or 0
-            current_minutes = item.get("current_minutes_watched") or 0
-            item["current_minutes_watched"] = max(current_minutes, minutes_required)
-
-            percentage_progress = item.get("percentage_progress") or 0
-            item["percentage_progress"] = max(percentage_progress, 100)
-            return True
-
+        # Only the file is changed, as before #392, so analytics_mutex isn't
+        # needed. The in-memory row is left as it was: the reward is matched
+        # by its name, and an award of it for another drop or an earlier
+        # window would show in the session and daily reports, which read
+        # memory, as minutes the drop was never watched. So this is the one
+        # writer whose row the file can hold and memory not, until the
+        # drop's next write puts memory's row back in the file, and the
+        # next inventory scrape reconciles it again.
         with _drops_report_file_lock(self):
-            # The in-memory report too: the next write of one of these drops
-            # takes its row from there, and would put the file's row back to
-            # what it was. Not kept captured over a later write of the drop,
-            # as a claimed row is (see __save_drop_claim_analytics): a reward
-            # matched by its name can have been awarded for another drop or
-            # an earlier window, and the drop's own progress then corrects
-            # the row.
-            mutex = getattr(self, "analytics_mutex", None)
-            state = getattr(self, "drop_report_state", None)
-            if mutex is not None and isinstance(state, dict):
-                with mutex:
-                    for row in state.values():
-                        reconcile(row)
-
-            if os.path.isfile(analytics_file) is False:
-                return 0
-
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
@@ -13443,8 +13404,36 @@ class Twitch(object):
                 drops = []
 
             for item in drops:
-                if reconcile(item):
-                    updated += 1
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") == "captured":
+                    continue
+
+                item_name = item.get("item_name")
+                if item_name not in awarded_by_name:
+                    continue
+
+                known_images = awarded_by_name.get(item_name, set())
+                item_art_url = item.get("item_art_url")
+                if (
+                    known_images
+                    and item_art_url not in [None, ""]
+                    and item_art_url not in known_images
+                ):
+                    continue
+
+                item["status"] = "captured"
+                item["failed_to_achieve"] = False
+                item["x"] = now_ms
+                item["datetime"] = now_dt
+
+                minutes_required = item.get("minutes_required") or 0
+                current_minutes = item.get("current_minutes_watched") or 0
+                item["current_minutes_watched"] = max(current_minutes, minutes_required)
+
+                percentage_progress = item.get("percentage_progress") or 0
+                item["percentage_progress"] = max(percentage_progress, 100)
+                updated += 1
 
             data["drops"] = drops
             data["version"] = ANALYTICS_DATA_VERSION
