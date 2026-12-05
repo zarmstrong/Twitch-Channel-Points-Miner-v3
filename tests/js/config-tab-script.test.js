@@ -340,6 +340,24 @@ function fakeJQuery(root) {
       return this;
     }
 
+    // The sibling just before the first node, if it matches selector.
+    prev(selector) {
+      const node = this.nodes[0];
+      const siblings = node && node.parent ? node.parent.children : [];
+      const before = siblings[siblings.indexOf(node) - 1];
+      return new Wrapped(before && before.matches(selector) ? [before] : []);
+    }
+
+    before(item) {
+      const node = this.nodes[0];
+      nodesOf(item).forEach((added) => {
+        added.detach();
+        added.parent = node.parent;
+        node.parent.children.splice(node.parent.children.indexOf(node), 0, added);
+      });
+      return this;
+    }
+
     attr(name, ...set) {
       if (typeof name === 'object') {
         Object.entries(name).forEach(([key, item]) => this.attr(key, item));
@@ -568,6 +586,9 @@ const TAB_FUNCTIONS = [
   'showConfigValue',
   'configFields',
   'rebuildConfigRows',
+  'drawConfigList',
+  'markConfigListStale',
+  'configRowLocked',
   'keepConfigFocus',
   'refocusConfigField',
   'openConfigRows',
@@ -632,7 +653,8 @@ function configTab() {
   const timers = [];
   const messages = [];
   const errors = [];
-  // The lists' drag callbacks, by container id.
+  // The lists' Sortables, by container id: their drag callback and whether
+  // they are disabled.
   const sortables = {};
   const page = {
     root,
@@ -675,8 +697,16 @@ function configTab() {
     // What makeSortable() passes its onEnd to.
     Sortable: {
       create(container, options) {
-        sortables[container.id] = options.onEnd;
-        return {};
+        const sortable = {
+          onEnd: options.onEnd,
+          disabled: false,
+          option(name, value) {
+            assert.equal(name, 'disabled');
+            sortable.disabled = value;
+          },
+        };
+        sortables[container.id] = sortable;
+        return sortable;
       },
     },
     sendTestNotification: () => {},
@@ -722,6 +752,7 @@ function configTab() {
     timers,
     messages,
     errors,
+    sortables,
     settle,
     $: context.$,
     field: (selector) => {
@@ -756,7 +787,9 @@ function configTab() {
       context[saver].call(tab.field(`#${formId}`), { preventDefault() {} });
     },
     // The user drags the rows of #listId into the order of names, read with
-    // nameOf(row); SortableJS moves the rows, then calls onEnd.
+    // nameOf(row); SortableJS moves the rows, then calls onEnd. (It does so
+    // even when the Sortable is disabled, which a real one wouldn't let
+    // start, to check onEnd's own guard.)
     drag(listId, names, nameOf) {
       const list = tab.field(`#${listId}`);
       const rows = list.children.slice();
@@ -765,7 +798,7 @@ function configTab() {
       names.forEach((name) => moved.push(rows.find((row) => nameOf(row) === name && !moved.includes(row))));
       assert.ok(moved.every(Boolean));
       list.children = moved.concat(rows.filter((row) => !moved.includes(row)));
-      sortables[listId]({ oldIndex: 0, newIndex: 1 });
+      sortables[listId].onEnd({ oldIndex: 0, newIndex: 1 });
     },
     // The user clicks a node that has a click handler.
     click(selector) {
@@ -2540,6 +2573,12 @@ test('a section that cannot be drawn leaves the others drawn from the reply', as
   // The streamer rows keep what they showed.
   assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['alice']);
   assert.equal(tab.field(ALICE_ROW), aliceRow);
+  // Only they are marked stale, with their Remove buttons disabled.
+  assert.deepEqual(staleLists(tab), ['configured-streamers']);
+  assert.equal(tab.field('.config-streamer[data-username="alice"] .remove-streamer').disabled, true);
+  assert.equal(tab.sortables['configured-streamers'].disabled, true);
+  assert.equal(tab.sortables['configured-categories'].disabled, false);
+  assert.equal(tab.sortables['source-settings-list'].disabled, false);
   // The other sections are drawn from the reply.
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art']);
   assert.equal(tab.field('#category-limit').value, '42');
@@ -2600,7 +2639,34 @@ function assertOtherSectionsDrawn(tab) {
     ['streamers', 'followers', 'categories', 'badges', 'wildcard_categories']);
 }
 
-test('category rows that cannot be redrawn keep the old rows and their Remove buttons', async () => {
+// The lists marked stale, by id, each checked to have its note just before it.
+function staleLists(tab) {
+  const noted = select([tab.root], '.config-stale-note').map((note) => {
+    const siblings = note.parent.children;
+    const list = siblings[siblings.indexOf(note) + 1];
+    assert.equal(note.getAttribute('role'), 'status');
+    assert.equal(note.textContent, 'This list could not be redrawn and may be out of date. Reload the page to see the current settings.');
+    return list.id;
+  });
+  assert.deepEqual(select([tab.root], '.config-list-stale').map((list) => list.id), noted);
+  return noted;
+}
+
+// The Remove button of the category row that shows name.
+function removeCategoryButton(tab, name) {
+  return categoryRow(tab, name).descendants().find((node) => node.matches('.remove-category'));
+}
+
+// The user drags the rows of #listId into the order of names; returns the
+// requests it sent.
+async function dragRows(tab, listId, names, nameOf) {
+  const sentBefore = tab.sent.length;
+  tab.drag(listId, names, nameOf);
+  await tab.settle();
+  return tab.sent.slice(sentBefore);
+}
+
+test('category rows that cannot be redrawn keep the old rows, marked stale', async () => {
   const tab = configTab();
   tab.context.loadWebConfig();
   await tab.answer(configReply({ categories: ['Chess', 'Art'] }));
@@ -2625,18 +2691,29 @@ test('category rows that cannot be redrawn keep the old rows and their Remove bu
   assert.deepEqual(tab.field('#configured-categories').children, oldRows);
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess', 'Art']);
   assertOtherSectionsDrawn(tab);
-  // Their Remove buttons still work.
-  const dialogs = clickRemoveCategory(tab, 'Chess');
-  assert.equal(dialogs.length, 1);
-  assert.match(dialogs[0].message, /Remove Chess /);
+  // They are marked stale: a note says so, and they can't be removed or
+  // dragged, not even by a click or a drag that gets through.
+  assert.deepEqual(staleLists(tab), ['configured-categories']);
+  assert.equal(tab.sortables['configured-categories'].disabled, true);
+  assert.equal(removeCategoryButton(tab, 'Chess').disabled, true);
+  assert.equal(removeCategoryButton(tab, 'Art').disabled, true);
+  assert.equal(clickRemoveCategory(tab, 'Chess').length, 0);
+  assert.deepEqual(await dragRows(tab, 'configured-categories', ['Art', 'Chess'], CATEGORY_ROW), []);
 
-  // The next redraw draws the rows, and their Remove buttons work.
+  // The next redraw draws the rows and clears the mark: their Remove
+  // buttons work and they can be dragged.
   tab.context.loadWebConfig();
   await tab.answer(configReply({ categories: ['Music', 'Art'] }));
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Art']);
   assert.equal(oldRows.some((row) => tab.field('#configured-categories').children.includes(row)), false);
+  assert.deepEqual(staleLists(tab), []);
+  assert.equal(tab.sortables['configured-categories'].disabled, false);
+  assert.equal(removeCategoryButton(tab, 'Music').disabled, false);
   assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
   assert.match(clickRemoveCategory(tab, 'Art')[0].message, /Remove Art /);
+  const sent = await dragRows(tab, 'configured-categories', ['Art', 'Music'], CATEGORY_ROW);
+  assert.equal(sent.length, 1);
+  assert.deepEqual([...sent[0].payload.categories], ['Art', 'Music']);
   assert.equal(tab.errors.length, 0);
 });
 
@@ -2658,8 +2735,11 @@ test('category rows keep the old rows when their Sortable cannot be created', as
   await tab.answer(changedReply(['Art']));
   assert.deepEqual(tab.field('#configured-categories').children, oldRows);
   assertOtherSectionsDrawn(tab);
-  assert.match(clickRemoveCategory(tab, 'Chess')[0].message, /Remove Chess /);
+  // With no Sortable to disable, the rows are still marked stale.
   assert.equal(tab.context.configuredCategoriesSortable, null);
+  assert.deepEqual(staleLists(tab), ['configured-categories']);
+  assert.equal(removeCategoryButton(tab, 'Chess').disabled, true);
+  assert.equal(clickRemoveCategory(tab, 'Chess').length, 0);
   // The failure is reported like any redraw error.
   assert.equal(tab.errors.length, 1);
   assert.equal(tab.errors[0][1], broken);
@@ -2671,6 +2751,8 @@ test('category rows keep the old rows when their Sortable cannot be created', as
   await tab.answer(configReply({ categories: ['Art', 'Music'] }));
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Music']);
   assert.notEqual(tab.context.configuredCategoriesSortable, null);
+  assert.deepEqual(staleLists(tab), []);
+  assert.equal(tab.sortables['configured-categories'].disabled, false);
   assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
   tab.drag('configured-categories', ['Music', 'Art'], CATEGORY_ROW);
   await tab.settle();
@@ -2689,6 +2771,7 @@ test('no categories after a failed category redraw shows the empty note', async 
   tab.context.loadWebConfig();
   await tab.answer(configReply({ categories: [] }));
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess']);
+  assert.deepEqual(staleLists(tab), ['configured-categories']);
 
   tab.context.Sortable.create = create;
   tab.context.loadWebConfig();
@@ -2697,4 +2780,147 @@ test('no categories after a failed category redraw shows the empty note', async 
   assert.equal(shown.length, 1);
   assert.equal(shown[0].getAttribute('class'), 'config-empty');
   assert.equal(shown[0].textContent, 'No categories configured.');
+  // The note was before the list, not in it, and is gone.
+  assert.deepEqual(staleLists(tab), []);
+});
+
+// The row of #configured-streamers for username.
+function streamerRow(tab, username) {
+  const rows = tab.field('#configured-streamers').children.filter((row) => STREAMER_ROW(row) === username);
+  assert.equal(rows.length, 1, username);
+  return rows[0];
+}
+
+// The user clicks the Remove button of username's row; returns the dialogs it
+// opened.
+function clickRemoveStreamer(tab, username) {
+  const dialogs = [];
+  tab.context.showConfirmDialog = (options) => dialogs.push(options);
+  const button = streamerRow(tab, username).descendants().find((node) => node.matches('.remove-streamer'));
+  const handlers = button.handlers.filter((item) => item.events.includes('click'));
+  assert.equal(handlers.length, 1, `the Remove button of ${username} has one click handler`);
+  handlers[0].handler.call(button, {});
+  return dialogs;
+}
+
+test('streamer rows that cannot be redrawn are marked stale until they are drawn', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: [{ username: 'alice', settings: { points_limit: 100 } }, { username: 'carol', settings: {} }],
+  }));
+  const aliceRow = tab.field(ALICE_ROW);
+
+  // Drawing the row of Broken throws, twice.
+  const wrapped = Object.getPrototypeOf(tab.$('#config-panel'));
+  const text = wrapped.text;
+  wrapped.text = function (...set) {
+    if (set[0] === 'Broken') throw new Error('streamer row broke');
+    return text.apply(this, set);
+  };
+  const broken = changedReply([]);
+  broken.streamers = [{ username: 'alice', settings: {} }, { username: 'Broken', settings: {} }];
+  try {
+    for (let round = 0; round < 2; round += 1) {
+      tab.context.loadWebConfig();
+      await tab.answer(broken);
+      assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['alice', 'carol']);
+      // One note, however often it fails.
+      assert.deepEqual(staleLists(tab), ['configured-streamers']);
+    }
+  } finally {
+    wrapped.text = text;
+  }
+
+  // The rows can't be removed or dragged; their Configure buttons stay
+  // enabled, like a row's save (config.py refuses a gone streamer's save).
+  assert.equal(tab.sortables['configured-streamers'].disabled, true);
+  ['alice', 'carol'].forEach((username) => {
+    const remove = streamerRow(tab, username).descendants().find((node) => node.matches('.remove-streamer'));
+    assert.equal(remove.disabled, true, username);
+    const configure = streamerRow(tab, username).descendants().find((node) => node.matches('.configure-streamer'));
+    assert.equal(configure.disabled, false, username);
+  });
+  assert.equal(clickRemoveStreamer(tab, 'carol').length, 0);
+  assert.deepEqual(await dragRows(tab, 'configured-streamers', ['carol', 'alice'], STREAMER_ROW), []);
+  assert.equal(tab.field(ALICE_ROW), aliceRow);
+
+  // The next redraw clears the mark.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: [{ username: 'alice', settings: { points_limit: 100 } }, { username: 'dave', settings: {} }],
+  }));
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['alice', 'dave']);
+  assert.deepEqual(staleLists(tab), []);
+  assert.equal(tab.sortables['configured-streamers'].disabled, false);
+  assert.match(clickRemoveStreamer(tab, 'dave')[0].message, /Remove dave /);
+  const sent = await dragRows(tab, 'configured-streamers', ['dave', 'alice'], STREAMER_ROW);
+  assert.equal(sent.length, 1);
+  assert.deepEqual([...sent[0].payload.usernames], ['dave', 'alice']);
+});
+
+test('source and notification lists that cannot be redrawn are marked stale until they are drawn', async () => {
+  const tab = await loadedTab();
+  const switchState = tab.context.sourceSwitchState;
+  const drawCard = tab.context.drawNotificationCard;
+  tab.context.sourceSwitchState = () => {
+    throw new Error('source row broke');
+  };
+  tab.context.drawNotificationCard = () => {
+    throw new Error('notification card broke');
+  };
+  tab.context.loadWebConfig();
+  await tab.answer(changedReply(['Art']));
+  tab.context.sourceSwitchState = switchState;
+  tab.context.drawNotificationCard = drawCard;
+
+  // Only the two lists that threw are stale.
+  assert.deepEqual(staleLists(tab), ['source-settings-list', 'notification-settings']);
+  assert.equal(tab.sortables['source-settings-list'].disabled, true);
+  assert.equal(tab.sortables['configured-streamers'].disabled, false);
+  assert.equal(tab.sortables['configured-categories'].disabled, false);
+  assert.equal(tab.field('[data-field="chat_id"]').value, '123');
+  // A drag of the stale source list that gets through isn't kept as an edit.
+  await dragRows(tab, 'source-settings-list', ['followers', 'streamers'], (row) => row.getAttribute('data-source-row'));
+  assert.equal(tab.context.configEdits.isEdited('source-order'), false);
+
+  tab.context.loadWebConfig();
+  await tab.answer(changedReply(['Art']));
+  assert.deepEqual(staleLists(tab), []);
+  assert.equal(tab.sortables['source-settings-list'].disabled, false);
+  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
+  await dragRows(tab, 'source-settings-list', ['followers', 'streamers'], (row) => row.getAttribute('data-source-row'));
+  assert.equal(tab.context.configEdits.isEdited('source-order'), true);
+});
+
+test('a list drawn while another section throws is not left stale', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess'] }));
+  // The categories are stale after a failed redraw.
+  const drawCategories = tab.context.renderConfiguredCategories;
+  tab.context.renderConfiguredCategories = () => {
+    throw new Error('category rows broke');
+  };
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Art'] }));
+  tab.context.renderConfiguredCategories = drawCategories;
+  assert.deepEqual(staleLists(tab), ['configured-categories']);
+
+  // Next time the categories draw, but the streamers and the logging
+  // section throw: the categories aren't stale any more, the streamers are,
+  // and a section that isn't a list gets no note.
+  const drawStreamers = tab.context.renderConfiguredStreamers;
+  tab.context.renderConfiguredStreamers = () => {
+    throw new Error('streamer rows broke');
+  };
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Art'], logging: null }));
+  tab.context.renderConfiguredStreamers = drawStreamers;
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art']);
+  assert.deepEqual(staleLists(tab), ['configured-streamers']);
+  assert.equal(tab.sortables['configured-categories'].disabled, false);
+  assert.equal(tab.sortables['configured-streamers'].disabled, true);
+  assert.match(clickRemoveCategory(tab, 'Art')[0].message, /Remove Art /);
+  assert.equal(clickRemoveStreamer(tab, 'alice').length, 0);
 });

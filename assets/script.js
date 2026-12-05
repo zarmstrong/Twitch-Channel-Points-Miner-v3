@@ -1443,7 +1443,8 @@ function configFields(container) {
 // emptied, so the user's elements keep their data and handlers, and if
 // build() throws they are put back as they were (and whatever build() drew
 // is dropped). Every Config tab list is redrawn this way, so a list whose
-// redraw throws keeps showing its old rows.
+// redraw throws keeps showing its old rows; renderWebConfig() then marks it
+// stale (drawConfigList()).
 function rebuildConfigRows(container, build) {
     rebuildRows(configEdits, {
         fields: function () {
@@ -1459,6 +1460,51 @@ function rebuildConfigRows(container, build) {
             old.remove();
         }
     }, build);
+}
+
+// Draws a Config tab list with render(). If render() throws, the list keeps
+// the rows it showed, which may no longer match config.py, so it is marked
+// stale until a redraw works. sortable() returns the list's Sortable, or
+// null if it has none (or creating it was what threw).
+function drawConfigList(container, sortable, render) {
+    try {
+        render();
+    } catch (error) {
+        markConfigListStale(container, true, sortable());
+        throw error;
+    }
+    markConfigListStale(container, false, sortable());
+}
+
+// Marks container's rows as stale (or current again): a note before the list
+// says so, and its rows can't be removed or dragged. Their fields stay
+// editable, so the user's unsaved edits aren't lost, and so do the buttons
+// that edit or save a row (a streamer's Configure, a notification's Save):
+// config.py refuses a save for a row it no longer has. The note is a sibling, not a
+// row, so it isn't redrawn, dragged or read as one. A list drawn again has
+// new rows, whose Remove buttons are enabled.
+function markConfigListStale(container, stale, sortable) {
+    container.toggleClass('config-list-stale', stale);
+    var note = container.prev('.config-stale-note');
+    if (stale) {
+        if (!note.length) {
+            container.before($('<p>')
+                .addClass('config-help config-stale-note')
+                .attr('role', 'status')
+                .text('This list could not be redrawn and may be out of date. Reload the page to see the current settings.'));
+        }
+        container.find('.remove-streamer, .remove-category').prop('disabled', true);
+    } else {
+        note.remove();
+    }
+    if (sortable) sortable.option('disabled', stale);
+}
+
+// True when button is disabled or in a list marked stale, so its click must
+// not act on its row (a click can still reach a disabled button's handler
+// if the page is changed by hand).
+function configRowLocked(button) {
+    return button.disabled === true || $(button).closest('.config-list-stale').length > 0;
 }
 
 // Runs rebuild(), which redraws container, and then gives the focus back to
@@ -1522,8 +1568,9 @@ function reopenConfigRows(container, name, open) {
 // Fields the user changed since they were last drawn keep what they entered.
 // Each section is drawn on its own: one that throws keeps what it showed
 // (the lists' rows are rebuilt with rebuildConfigRows(), which puts the old
-// rows back), the others are still drawn from config, and the first error is
-// thrown once they all are.
+// rows back, and such a list is marked stale until it is drawn again), the
+// others are still drawn from config, and the first error is thrown once they
+// all are.
 function renderWebConfig(config) {
     webConfigState = config;
     var failed = false;
@@ -1539,12 +1586,17 @@ function renderWebConfig(config) {
         }
     }
     draw(function () {
-        keepConfigFocus($('#configured-streamers'), function () {
-            renderConfiguredStreamers(config.streamers || []);
+        var container = $('#configured-streamers');
+        drawConfigList(container, function () { return configuredStreamersSortable; }, function () {
+            keepConfigFocus(container, function () {
+                renderConfiguredStreamers(config.streamers || []);
+            });
         });
     });
     draw(function () {
-        renderConfiguredCategories(config.categories || []);
+        drawConfigList($('#configured-categories'), function () { return configuredCategoriesSortable; }, function () {
+            renderConfiguredCategories(config.categories || []);
+        });
     });
     draw(function () {
         showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
@@ -1553,8 +1605,11 @@ function renderWebConfig(config) {
         showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
     });
     draw(function () {
-        keepConfigFocus($('#source-settings-list'), function () {
-            renderSourceSettings(config, config.source_order || []);
+        var container = $('#source-settings-list');
+        drawConfigList(container, function () { return sourceSettingsSortable; }, function () {
+            keepConfigFocus(container, function () {
+                renderSourceSettings(config, config.source_order || []);
+            });
         });
     });
     draw(function () {
@@ -1587,8 +1642,11 @@ function renderWebConfig(config) {
     });
     draw(toggleUpdateInterval);
     draw(function () {
-        keepConfigFocus($('#notification-settings'), function () {
-            renderNotificationSettings(config);
+        var container = $('#notification-settings');
+        drawConfigList(container, function () { return null; }, function () {
+            keepConfigFocus(container, function () {
+                renderNotificationSettings(config);
+            });
         });
     });
     // Edits of fields no longer on the tab (a removed streamer's) are dropped.
@@ -1623,6 +1681,9 @@ function makeSortable(containerEl, onEnd) {
         handle: '.drag-handle',
         ghostClass: 'sortable-ghost',
         onEnd: function (evt) {
+            // A stale list's drag is disabled (markConfigListStale()); one
+            // that ends anyway doesn't save its rows' order.
+            if ($(containerEl).hasClass('config-list-stale')) return;
             // Dropping a row back where it started still fires onEnd; skip
             // the save so a no-op drag doesn't rewrite config.py or pop a
             // "order was updated" toast.
@@ -1646,6 +1707,7 @@ function renderConfiguredStreamers(streamers) {
         openStreamerSettings($(this).closest('.config-streamer'), this);
     });
     $('.remove-streamer').off('click').on('click', function () {
+        if (configRowLocked(this)) return;
         var username = $(this).closest('.config-streamer').attr('data-username');
         showConfirmDialog({
             title: 'Remove streamer?',
@@ -1672,7 +1734,7 @@ function buildConfiguredStreamers(container, streamers) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_streamers',
-                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), function (name) { return name; })
+                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'))
                 };
             }, 'Streamer order was updated.').then(function () {
                 pendingOrders.finish('streamers', token);
@@ -1747,11 +1809,10 @@ function duplicateStreamerMessage(username) {
 }
 
 // The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
-// rows shown before are put back, with their Remove buttons still working.
+// rows shown before are put back, and renderWebConfig() marks them stale, with
+// their Remove buttons disabled, until they are drawn again.
 function renderConfiguredCategories(categories) {
-    categories = pendingOrders.arrange('categories', categories, function (category) {
-        return category;
-    });
+    categories = pendingOrders.arrange('categories', categories);
     var container = $('#configured-categories');
     rebuildConfigRows(container, function () {
         buildConfiguredCategories(container, categories);
@@ -1759,8 +1820,9 @@ function renderConfiguredCategories(categories) {
 }
 
 // Draws the categories' rows into the emptied container and wires their
-// Remove buttons. Only the new rows' buttons are wired, so the old rows keep
-// theirs until the new rows have been drawn in full.
+// Remove buttons. Only the new rows' buttons are wired: if drawing them
+// throws, the old rows are put back with theirs, which are disabled while
+// the list is stale (markConfigListStale()).
 function buildConfiguredCategories(container, categories) {
     if (!configuredCategoriesSortable) {
         configuredCategoriesSortable = makeSortable(container[0], function () {
@@ -1772,7 +1834,7 @@ function buildConfiguredCategories(container, categories) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_categories',
-                    categories: pendingOrders.arrange('categories', configuredNames('categories'), function (name) { return name; })
+                    categories: pendingOrders.arrange('categories', configuredNames('categories'))
                 };
             }, 'Category order was updated.').then(function () {
                 pendingOrders.finish('categories', token);
@@ -1793,6 +1855,7 @@ function buildConfiguredCategories(container, categories) {
         container.append(row);
     });
     container.find('.remove-category').on('click', function () {
+        if (configRowLocked(this)) return;
         var category = $(this).closest('.config-category').find('.config-item-name').text();
         showConfirmDialog({
             title: 'Remove category?',
@@ -1890,8 +1953,9 @@ function showConfigMessage(message, isError) {
 }
 
 // A /config request worked, but its reply couldn't be drawn (a bug in a row's
-// drawing, say): the section that failed keeps what it showed before, and the
-// other sections are still drawn from the reply.
+// drawing, say): the section that failed keeps what it showed before (a list
+// is marked stale, with a note of its own), and the other sections are still
+// drawn from the reply.
 function reportConfigRenderError(result) {
     if (!result.renderError) return;
     console.error('The Config tab could not be redrawn:', result.renderError);
@@ -2662,7 +2726,7 @@ function saveSourceSettings(event) {
         values: values,
         order: order,
         category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
-    }, 'Stream sources were saved. Restart the miner to apply them.', button, this);
+    }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button, this);
 }
 
 function saveLoggingSettings(event) {

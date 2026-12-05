@@ -10,6 +10,20 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
 
+# The reward group statuses that say the account has watched all a group
+# asks for: its reward is claimable, or already claimed.
+CLAIMABLE_GROUP_STATUS = "CLAIMABLE"
+CLAIMED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
+FINISHED_GROUP_STATUSES = CLAIMED_GROUP_STATUSES | {CLAIMABLE_GROUP_STATUS}
+# The reward distribution types Twitch holds until a game account is linked.
+# A claimable reward of any other type that reports no linked account is
+# left to the inventory and its claim.
+LINK_GATED_DISTRIBUTION_TYPES = frozenset(["CODE"])
+# Marks a drop converted from such a group. Its value is a dict:
+# {"status": the group's status, "account_link_url": where to link the game
+# account when a claimable reward needs one that isn't linked, else None}.
+FINISHED_GROUP_KEY = "_reward_group_finished"
+
 
 def parse_datetime(datetime_str):
     for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
@@ -120,7 +134,11 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
     WATCH nor SUB, are skipped: the miner does not model them.
     A group's "self" is not copied: its status is unreliable (unstarted
     campaigns report IN_PROGRESS with currentMinutesWatched null), and
-    inventory supplies progress elsewhere. Returns None when the campaign is
+    inventory supplies progress elsewhere. A status that says the group is
+    finished (FINISHED_GROUP_STATUSES) is the exception: the inventory never
+    lists some campaigns, such as one whose code reward waits for a game
+    account link, so the drop of such a group carries FINISHED_GROUP_KEY
+    instead. Returns None when the campaign is
     malformed or no reward group is kept.
 
     A campaign without a game that watching a category can earn is a sitewide
@@ -166,6 +184,31 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
         if not isinstance(requirements, dict):
             requirements = {}
         rewards = group.get("rewards")
+        rewards = rewards if isinstance(rewards, list) else []
+        drop_extra = {}
+        group_self = group.get("self")
+        group_status = (
+            group_self.get("status") if isinstance(group_self, dict) else None
+        )
+        if group_status in FINISHED_GROUP_STATUSES:
+            # Only a reward still to be claimed can be waiting for a link:
+            # Twitch reports claimed rewards, a delivered badge among them,
+            # as not connected too. And only one of a type Twitch holds for
+            # a link (LINK_GATED_DISTRIBUTION_TYPES).
+            link_urls = [
+                reward.get("accountLinkURL")
+                for reward in rewards
+                if group_status == CLAIMABLE_GROUP_STATUS
+                and isinstance(reward, dict)
+                and reward.get("distributionType") in LINK_GATED_DISTRIBUTION_TYPES
+                and reward.get("isAccountConnected") is False
+                and isinstance(reward.get("accountLinkURL"), str)
+                and reward.get("accountLinkURL")
+            ]
+            drop_extra[FINISHED_GROUP_KEY] = {
+                "status": group_status,
+                "account_link_url": link_urls[0] if link_urls else None,
+            }
         drops.append(
             {
                 "id": group.get("id"),
@@ -184,9 +227,10 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
                             "distributionType": reward.get("distributionType"),
                         }
                     }
-                    for reward in (rewards if isinstance(rewards, list) else [])
+                    for reward in rewards
                     if isinstance(reward, dict)
                 ],
+                **drop_extra,
             }
         )
         channels = criteria.get("channels")

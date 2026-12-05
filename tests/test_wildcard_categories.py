@@ -398,7 +398,7 @@ class FakeTwitch:
     def get_channel_id(self, username):
         return f"id-{username}"
 
-    def load_channel_points_context(self, streamer):
+    def load_channel_points_context(self, streamer, claim=True):
         return None
 
     def check_streamer_online(self, streamer):

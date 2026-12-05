@@ -1435,13 +1435,19 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     )
 
     render = _script_function(script, "renderWebConfig")
-    # Rebuilt rows give the focus back to the field that had it.
+    # Rebuilt rows give the focus back to the field that had it, and a list
+    # whose redraw throws is marked stale (drawConfigList()).
     for container in (
         "configured-streamers",
         "source-settings-list",
         "notification-settings",
     ):
-        assert f"keepConfigFocus($('#{container}')" in render, container
+        assert (
+            f"var container = $('#{container}');\n"
+            "        drawConfigList(container, " in render
+        ), container
+    assert render.count("keepConfigFocus(container, function () {") == 3
+    assert "drawConfigList($('#configured-categories'), " in render
     for field in (
         "category-limit",
         "category-sort",

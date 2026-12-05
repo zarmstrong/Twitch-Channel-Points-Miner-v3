@@ -326,7 +326,8 @@ function rebuildRows(edits, rows, build) {
 // requests go one at a time) shows the dragged order, not config.py's old one.
 // start(list, order) returns a token for finish(list, token), which ends it
 // unless the list was dragged again since. arrange(list, items, nameOf) puts
-// items, config.py's list, in the dragged order.
+// items, config.py's list, in the dragged order, matching them to it by
+// nameOf(item), or by the items themselves when nameOf is left out.
 function createPendingOrders() {
     var pending = {};
     var counter = 0;
@@ -342,7 +343,9 @@ function createPendingOrders() {
         arrange: function (list, items, nameOf) {
             var entry = pending[list];
             if (!entry) return items;
-            var names = occurrences(items.map(nameOf));
+            var names = occurrences(items.map(typeof nameOf === 'function' ? nameOf : function (item) {
+                return item;
+            }));
             return mergeEditedOrder(occurrences(entry.order), names).map(function (name) {
                 return items[names.indexOf(name)];
             });

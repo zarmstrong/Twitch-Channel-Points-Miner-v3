@@ -943,6 +943,18 @@ test('a pending order places a repeated name by its occurrence', () => {
     .map((item) => item.id), [1, 2]);
 });
 
+test('a pending order without nameOf matches the items themselves', () => {
+  const orders = createPendingOrders();
+  orders.start('categories', ['Art', 'Chess', 'Chess', 'Music']);
+  // config.py's list, with Music gone and Go added after its first Chess.
+  assert.deepEqual(orders.arrange('categories', ['Chess', 'Go', 'Art', 'Chess']), ['Art', 'Chess', 'Go', 'Chess']);
+  // A nameOf that isn't a function is left out too.
+  assert.deepEqual(orders.arrange('categories', ['Chess', 'Art'], null), ['Art', 'Chess']);
+  // With nameOf, items are matched by their names, as before.
+  const items = [{ name: 'Chess', id: 1 }, { name: 'Art', id: 2 }];
+  assert.deepEqual(orders.arrange('categories', items, (item) => item.name).map((item) => item.id), [2, 1]);
+});
+
 // rebuildRows()'s view of a FakeParent whose children are the fields, the
 // way rebuildConfigRows() in script.js works on a jQuery container.
 function fakeRows(parent) {
