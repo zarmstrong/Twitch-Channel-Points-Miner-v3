@@ -1545,6 +1545,24 @@ def test_notification_forms_do_not_nest_two_column_grids():
     assert "min-width: 0;" in stylesheet
 
 
+def test_stale_config_list_dims_its_disabled_controls():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    stylesheet = (root / "assets" / "style.css").read_text(encoding="utf-8")
+
+    assert "toggleClass('config-list-stale', stale)" in script
+    dimmed = stylesheet.split(".config-list-stale .drag-handle {", 1)[1].split("}", 1)[
+        0
+    ]
+    assert "opacity: 0.5;" in dimmed
+    assert ".config-list-stale .remove-streamer," in stylesheet
+    assert ".config-list-stale .remove-category," in stylesheet
+    locked = stylesheet.split(".config-list-stale .drag-handle:active {", 1)[1].split(
+        "}", 1
+    )[0]
+    assert "cursor: not-allowed;" in locked
+
+
 def test_notification_events_use_clickable_capsules():
     root = Path(__file__).resolve().parents[1]
     script = (root / "assets" / "script.js").read_text(encoding="utf-8")

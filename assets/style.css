@@ -558,6 +558,20 @@ body.header-hidden .top-controls-row {
     opacity: 0.4;
 }
 
+/* A list whose redraw failed (markConfigListStale() in script.js) keeps its
+   old rows but turns off their Remove buttons and dragging; dim those so the
+   rows don't look current. */
+.config-list-stale .remove-streamer,
+.config-list-stale .remove-category,
+.config-list-stale .drag-handle {
+    opacity: 0.5;
+}
+
+.config-list-stale .drag-handle,
+.config-list-stale .drag-handle:active {
+    cursor: not-allowed;
+}
+
 .config-source {
     display: flex;
     align-items: center;
