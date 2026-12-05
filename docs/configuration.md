@@ -253,8 +253,9 @@ mark, still stops, because that change is saved first.
   emptying `MINE_CONFIG["categories"]`.
 - `followers`, `followers_watch_streak` and `auto_mine_badge_drops` are also
   applied without a restart. Turning `followers` on loads your followed
-  channels as startup does, and turning it off removes the channels that
-  only Followers loaded; a channel another source still loads stays under
+  channels as startup does (if Twitch doesn't return the follow list,
+  Followers stays off and the next config change tries again), and turning
+  it off removes the channels that only Followers loaded; a channel another source still loads stays under
   that source, and the miner looks for the removed ones in the mined
   categories straight away. `followers_watch_streak` changes the watch
   streak of the loaded followed channels that aren't in `STREAMERS`.

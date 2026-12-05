@@ -950,7 +950,7 @@ def test_followers_turned_on_in_the_dashboard_get_streaks_on_reload(tmp_path, re
     _edited_config(config)
     startup = _executed_config(config)
     twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
-    twitch.get_followers = lambda order=None: ["followed"]
+    twitch.get_followers = lambda order=None, none_on_error=False: ["followed"]
     miner = _bare_miner(twitch)
     miner.running = True
     miner.watch_streak_cache = None
@@ -1211,9 +1211,25 @@ def test_scheduled_refresh_after_a_reload_keeps_the_categories_switch(
         assert len(twitch.filter_calls) == lookups + 1
 
 
-def _watch_reloads(monkeypatch, initial, *updates):
-    """Run the config watcher over updates; return what it asked the miner."""
+def _watch_reloads(monkeypatch, initial, *updates, followers_results=()):
+    """Run the config watcher over updates; return what it asked the miner.
+
+    followers_results: what refresh_followers returns, call by call (None
+    once they run out).
+    """
     calls = []
+    followers_results = list(followers_results)
+
+    def refresh_followers(config):
+        calls.append(
+            (
+                "followers",
+                config.get("followers"),
+                config.get("followers_watch_streak"),
+            )
+        )
+        return followers_results.pop(0) if followers_results else None
+
     miner = SimpleNamespace(
         running=True,
         ws_pool=object(),
@@ -1224,13 +1240,7 @@ def _watch_reloads(monkeypatch, initial, *updates):
         refresh_categories=lambda config: calls.append(
             ("refresh", config.get("categories_enabled"))
         ),
-        refresh_followers=lambda config: calls.append(
-            (
-                "followers",
-                config.get("followers"),
-                config.get("followers_watch_streak"),
-            )
-        ),
+        refresh_followers=refresh_followers,
         refresh_badge_drops=lambda config, check=False: calls.append(
             ("badges", config.get("auto_mine_badge_drops"), check)
         ),
@@ -1259,6 +1269,22 @@ def _loaded(mine, streamers=("one", "two")):
         ANALYTICS_CONFIG=None,
         MINE_CONFIG=dict(mine),
     )
+
+
+def test_a_followers_reload_that_could_not_load_them_is_retried(monkeypatch):
+    # refresh_followers returns False when the follow list failed to load
+    # and Followers stays off: the next reload must ask again, even with the
+    # same switch, or it never would.
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({"categories": []}),
+        _loaded({"categories": [], "followers": True}),
+        _loaded({"categories": [], "followers": True}),
+        _loaded({"categories": [], "followers": True}),
+        followers_results=[False, True],
+    )
+
+    assert calls == [("followers", True, None), ("followers", True, None)]
 
 
 def test_reload_turns_the_streamers_source_off_and_on(monkeypatch, caplog):

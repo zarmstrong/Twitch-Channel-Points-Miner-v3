@@ -399,11 +399,14 @@ def _watch_config(path, miner, initial_config, interval):
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
-                miner.refresh_followers(initial_config.MINE_CONFIG)
+                applied = miner.refresh_followers(initial_config.MINE_CONFIG)
                 followers_turned_off = _switch_on(live_followers) and not _switch_on(
                     updated_followers
                 )
-                live_followers = updated_followers
+                if applied is not False:
+                    live_followers = updated_followers
+                # else the follow list couldn't be loaded and Followers stays
+                # off: the next reload sees the change again and retries.
             removals = set(known_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)

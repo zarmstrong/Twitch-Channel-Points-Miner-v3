@@ -910,6 +910,23 @@ def test_get_followers_keeps_legacy_empty_list_on_retry_failure():
     assert twitch.get_followers() == []
 
 
+def test_get_followers_can_tell_a_failure_from_an_empty_list():
+    # A config reload turning Followers on must not treat a failed request
+    # as "follows nobody".
+    def fail(limit, order):
+        raise RetryError("ChannelFollows", [])
+
+    failing = twitch_with_gql(SimpleNamespace(channel_follows=fail))
+    empty = twitch_with_gql(SimpleNamespace(channel_follows=lambda limit, order: []))
+    some = twitch_with_gql(
+        SimpleNamespace(channel_follows=lambda limit, order: ["Alpha"])
+    )
+
+    assert failing.get_followers(none_on_error=True) is None
+    assert empty.get_followers(none_on_error=True) == []
+    assert some.get_followers(none_on_error=True) == ["alpha"]
+
+
 def test_get_stream_info_adapts_typed_game_and_tags_for_stream_entity():
     typed_game = SimpleNamespace(
         id="game-1", display_name="Example Game", name="Example Game"

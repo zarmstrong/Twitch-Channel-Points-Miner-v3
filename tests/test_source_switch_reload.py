@@ -7,6 +7,7 @@ drive those miner methods and compare what they leave with what startup
 loads.
 """
 
+import importlib
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,12 +29,17 @@ from tests.test_auto_mine_badge_drops import FakeTwitch as BadgeTwitch
 from tests.test_wildcard_categories import FakeIrcChat, FakeTwitch, _bare_miner
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
+# The package exports the class under the module's name.
+miner_module = importlib.import_module(
+    "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+)
+
 
 def _followers_twitch(followed=("alpha", "beta", "listed", "found", "banned")):
     twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
     twitch.follower_requests = []
 
-    def get_followers(order=None):
+    def get_followers(order=None, none_on_error=False):
         twitch.follower_requests.append(order)
         return list(followed)
 
@@ -567,3 +573,404 @@ def test_a_badge_channel_is_left_to_the_badge_checks():
     assert miner.streamers == [badge]
     assert badge.from_badge_campaign is True
     assert badge.discovery_category_slugs == {"badge-game"}
+
+
+# --- Review fixes: a failed follow list, loads without the lock, chats
+# stopped after the lock, every badge check joined at shutdown.
+
+
+def _free_elsewhere(lock):
+    """Whether another thread can take `lock` right now."""
+    result = []
+
+    def probe():
+        took = lock.acquire(blocking=False)
+        result.append(took)
+        if took:
+            lock.release()
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    return result == [True]
+
+
+class _LockProbeChat(FakeIrcChat):
+    """A live chat that notes whether config_reload_lock was free when it was
+    stopped."""
+
+    def __init__(self, lock):
+        super().__init__()
+        self.lock = lock
+        self.stops = 0
+        self.lock_free = None
+
+    def stop(self):
+        self.stops += 1
+        self.lock_free = _free_elsewhere(self.lock)
+        super().stop()
+
+
+def test_a_failed_follow_list_leaves_followers_off_until_a_later_reload(caplog):
+    twitch = _followers_twitch()
+    answers = [None, ["alpha", "found"]]
+
+    def get_followers(order=None, none_on_error=False):
+        # Told apart from an empty follow list.
+        assert none_on_error is True
+        twitch.follower_requests.append(order)
+        return answers.pop(0)
+
+    twitch.get_followers = get_followers
+    found = _category("found")
+    miner = _miner(twitch, [found])
+
+    applied = miner.refresh_followers(
+        {"followers": True, "followers_watch_streak": False}
+    )
+
+    assert applied is False
+    assert miner.followers_enabled is False
+    assert miner.followed_usernames == frozenset()
+    assert _names(miner) == ["found"]
+    assert found.from_followers is False
+    assert miner.ws_pool.topics == []
+    # The watch streak setting still applies.
+    assert miner.followers_watch_streak is False
+    assert "Followers stays off" in caplog.text
+
+    # The next reload sees Followers still off and asks again.
+    assert miner.refresh_followers({"followers": True}) is True
+
+    assert twitch.follower_requests == [FollowersOrder.ASC, FollowersOrder.ASC]
+    assert miner.followers_enabled is True
+    assert _names(miner) == ["found", "alpha"]
+    assert found.from_followers is True
+    assert "video-playback-by-id.id-alpha" in {
+        str(topic) for topic in miner.ws_pool.topics
+    }
+
+
+def test_followed_channels_are_loaded_without_the_reload_lock():
+    twitch = _followers_twitch(("alpha", "beta"))
+    miner = _miner(twitch)
+    lock = miner.config_reload_lock
+    calls = []
+
+    def tracked(streamer):
+        return any(item is streamer for item in miner.streamers)
+
+    def get_channel_id(username):
+        calls.append(("id", username, _free_elsewhere(lock)))
+        return f"id-{username}"
+
+    def load_channel_points_context(streamer, claim=True):
+        calls.append(
+            (
+                "points",
+                streamer.username,
+                claim,
+                tracked(streamer),
+                _free_elsewhere(lock),
+            )
+        )
+
+    def check_streamer_online(streamer):
+        calls.append(
+            ("online", streamer.username, tracked(streamer), _free_elsewhere(lock))
+        )
+        streamer.is_online = True
+
+    twitch.get_channel_id = get_channel_id
+    twitch.load_channel_points_context = load_channel_points_context
+    twitch.check_streamer_online = check_streamer_online
+
+    miner.refresh_followers({"followers": True})
+
+    assert _names(miner) == ["alpha", "beta"]
+    assert calls == [
+        # Built: no bonus claim and no online check before it is tracked.
+        ("id", "alpha", True),
+        ("points", "alpha", False, False, True),
+        ("id", "beta", True),
+        ("points", "beta", False, False, True),
+        # Then loaded as startup loads it, once tracked.
+        ("points", "alpha", True, True, True),
+        ("online", "alpha", True, True),
+        ("points", "beta", True, True, True),
+        ("online", "beta", True, True),
+    ]
+
+
+def test_shutdown_during_the_follow_load_stops_building():
+    twitch = _followers_twitch(("alpha", "beta", "gamma"))
+    miner = _miner(twitch)
+    miner.workers_stopping = threading.Event()
+    asked = []
+    online = []
+
+    def get_channel_id(username):
+        asked.append(username)
+        # Shutdown begins while the first channel loads.
+        miner.workers_stopping.set()
+        return f"id-{username}"
+
+    twitch.get_channel_id = get_channel_id
+    twitch.check_streamer_online = lambda streamer: online.append(streamer.username)
+
+    miner.refresh_followers({"followers": True})
+
+    assert asked == ["alpha"]
+    assert miner.streamers == []
+    assert miner.original_streamers == []
+    assert miner.ws_pool.topics == []
+    assert online == []
+
+
+@pytest.mark.parametrize("change", ["off", "off-and-on"])
+def test_a_follow_load_another_reload_overtook_tracks_nothing(change):
+    twitch = _followers_twitch(("alpha", "beta"))
+    miner = _miner(twitch)
+    # Reentrant, as in the miner: the reload below runs on this thread.
+    miner.config_reload_lock = threading.RLock()
+    online = []
+    points = []
+    twitch.check_streamer_online = lambda streamer: online.append(streamer.username)
+    twitch.load_channel_points_context = lambda streamer, claim=True: points.append(
+        (streamer.username, claim)
+    )
+
+    def get_channel_id(username):
+        if username == "beta":
+            if change == "off":
+                miner.refresh_followers({"followers": False})
+            else:
+                # Turned off and on again by reloads since, which load
+                # their own channels.
+                miner.followers_generation += 2
+        return f"id-{username}"
+
+    twitch.get_channel_id = get_channel_id
+
+    miner.refresh_followers({"followers": True})
+
+    assert miner.streamers == []
+    assert miner.original_streamers == []
+    # The channels built are dropped with nothing left behind: no topics,
+    # no online check (which joins the chat and writes History) and no
+    # bonus claim.
+    assert miner.ws_pool.topics == []
+    assert online == []
+    assert points == [("alpha", False), ("beta", False)]
+
+
+def test_a_channel_another_source_tracked_during_the_follow_load_is_kept():
+    twitch = _followers_twitch(("alpha",))
+    miner = _miner(twitch)
+    # Reentrant, as in the miner: the category refresh below runs on this
+    # thread.
+    miner.config_reload_lock = threading.RLock()
+    found = _category("alpha")
+
+    def get_channel_id(username):
+        with miner.config_reload_lock:
+            miner.streamers.append(found)
+            miner.original_streamers.append(7)
+        return f"id-{username}"
+
+    twitch.get_channel_id = get_channel_id
+
+    miner.refresh_followers({"followers": True})
+
+    assert miner.streamers == [found]
+    assert miner.original_streamers == [7]
+    assert found.from_followers is True
+    assert miner.ws_pool.topics == []
+
+
+def _with_probe_chat(streamer, lock):
+    streamer.settings.chat = ChatPresence.ALWAYS
+    streamer.irc_chat = _LockProbeChat(lock)
+    return streamer.irc_chat
+
+
+def test_turning_followers_off_stops_chats_after_the_reload_lock():
+    miner = _miner(_followers_twitch(), followers=True)
+    alpha = _followed("alpha")
+    chat = _with_probe_chat(alpha, miner.config_reload_lock)
+    miner.streamers[:] = [alpha]
+    miner.original_streamers[:] = [1]
+
+    miner.refresh_followers({"followers": False})
+
+    assert miner.streamers == []
+    assert chat.retired is True
+    assert chat.stops == 1
+    assert chat.lock_free is True
+    assert miner.chats_to_retire == []
+
+
+def test_turning_badges_off_stops_chats_after_the_reload_lock():
+    miner = _badge_miner(True)
+    only = _badge("only")
+    chat = _with_probe_chat(only, miner.config_reload_lock)
+    miner.streamers[:] = [only]
+    miner.original_streamers[:] = [1]
+
+    miner.refresh_badge_drops({"auto_mine_badge_drops": False})
+
+    assert miner.streamers == []
+    assert chat.stops == 1
+    assert chat.lock_free is True
+
+
+def test_a_badge_check_stops_stale_chats_after_the_reload_lock():
+    miner = _badge_miner(True)
+    stale = _badge("stale")
+    chat = _with_probe_chat(stale, miner.config_reload_lock)
+    miner.streamers[:] = [stale]
+    miner.original_streamers[:] = [1]
+
+    miner._TwitchChannelPointsMiner__run_badge_check()
+
+    assert "stale" not in _names(miner)
+    assert chat.stops == 1
+    assert chat.lock_free is True
+
+
+def test_removing_a_streamer_stops_its_chat_after_the_reload_lock():
+    miner = _miner(_followers_twitch())
+    listed = _explicit("listed")
+    chat = _with_probe_chat(listed, miner.config_reload_lock)
+    miner.streamers[:] = [listed]
+    miner.original_streamers[:] = [1]
+
+    miner.remove_streamers(["listed"])
+
+    assert miner.streamers == []
+    assert chat.stops == 1
+    assert chat.lock_free is True
+
+
+def test_a_category_refresh_stops_stale_chats_after_the_reload_lock():
+    miner = _miner(_switching_twitch())
+    stale = _category("stale")
+    chat = _with_probe_chat(stale, miner.config_reload_lock)
+    miner.streamers[:] = [stale]
+    miner.original_streamers[:] = [1]
+
+    miner.refresh_categories({"categories": ["game"]})
+
+    assert "stale" not in _names(miner)
+    assert chat.stops == 1
+    assert chat.lock_free is True
+
+
+def test_a_chat_shutdown_took_is_left_to_shutdown():
+    # Shutdown takes the chats a reload hasn't stopped yet under the lock;
+    # the reload then leaves them to it.
+    miner = _miner(_followers_twitch())
+    alpha = _followed("alpha")
+    chat = _with_probe_chat(alpha, threading.Lock())
+
+    with miner_module._config_reload_locked(miner):
+        miner_module._retire_chat_after_unlock(miner, alpha)
+        assert chat.stops == 0
+        assert miner.chats_to_retire == [alpha]
+        taken = miner_module._take_pending_chat_retirements(miner)
+
+    assert taken == [alpha]
+    assert chat.stops == 0
+    assert miner.chats_to_retire == []
+
+
+def _stopping_miner():
+    miner = object.__new__(TwitchChannelPointsMiner)
+    miner.streamers = []
+    miner.running = True
+    miner.twitch = SimpleNamespace(running=True)
+    miner.ws_pool = None
+    miner.minute_watcher_thread = None
+    miner.sync_campaigns_thread = None
+    miner.drop_badge_catalog_thread = None
+    miner.drop_badge_catalog_stop_event = threading.Event()
+    miner.workers_stopping = threading.Event()
+    miner.config_reload_lock = threading.RLock()
+    return miner
+
+
+def _stop_workers(miner):
+    with (
+        patch.object(
+            TwitchChannelPointsMiner, "_TwitchChannelPointsMiner__stop_history_journal"
+        ),
+        patch.object(
+            TwitchChannelPointsMiner,
+            "_TwitchChannelPointsMiner__save_daily_report_state_safely",
+        ),
+    ):
+        miner._TwitchChannelPointsMiner__stop_workers_now()
+
+
+def test_shutdown_stops_the_chats_a_reload_has_not_stopped_yet():
+    miner = _stopping_miner()
+    retired = _followed("alpha")
+    chat = _with_probe_chat(retired, miner.config_reload_lock)
+    miner.chats_to_retire = [retired]
+
+    _stop_workers(miner)
+
+    assert chat.stops == 1
+    assert chat.retired is True
+    assert miner.chats_to_retire == []
+
+
+def test_badge_checks_started_back_to_back_are_all_kept():
+    miner = _badge_miner(True)
+    miner.badge_check_lock = threading.Lock()
+    miner.badge_check_lock.acquire()
+    try:
+        miner.refresh_badge_drops({"auto_mine_badge_drops": True}, check=True)
+        first = miner.badge_check_thread
+        miner.refresh_badge_drops({"auto_mine_badge_drops": True}, check=True)
+        second = miner.badge_check_thread
+        assert first is not second
+        assert miner.badge_check_threads == [first, second]
+    finally:
+        miner.badge_check_lock.release()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+
+    # Finished checks are dropped when the next one starts.
+    miner.refresh_badge_drops({"auto_mine_badge_drops": True}, check=True)
+    miner.badge_check_thread.join(timeout=5)
+    assert miner.badge_check_threads == [miner.badge_check_thread]
+
+
+class _FakeCheckThread:
+    def __init__(self, joins):
+        self.joins = joins
+
+    def is_alive(self):
+        return True
+
+    def join(self, timeout=None):
+        self.joins.append((self, timeout))
+
+
+def test_shutdown_waits_for_every_badge_check():
+    miner = _stopping_miner()
+    joins = []
+    first = _FakeCheckThread(joins)
+    second = _FakeCheckThread(joins)
+    miner.badge_check_threads = [first, second]
+    miner.badge_check_thread = second
+
+    _stop_workers(miner)
+
+    assert [thread for thread, _ in joins] == [first, second]
+    # One deadline for all of them.
+    assert all(0 <= timeout <= 30 for _, timeout in joins)
+    assert joins[1][1] <= joins[0][1]
