@@ -383,9 +383,12 @@ def test_listed_legacy_names_open_and_delete(client, store, now, tmp_path):
 
     for name in ("alice", "zoë"):
         assert name in _names(client.get("/history/streamers/all"))
-        # The drill-down still opens (it shows the rows stored as listed).
+        # The drill-down opens and shows the rows of every spelling (see
+        # test_history_detail_legacy_names.py).
         response = client.get(f"/history/streamer/{name}?days=365")
         assert response.status_code == 200
+        assert response.get_json()["streamer"] == name
+        assert response.get_json()["events" if name == "zoë" else "drops"]
 
         response = client.delete(f"/history/streamer/{name}")
         assert response.status_code == 200

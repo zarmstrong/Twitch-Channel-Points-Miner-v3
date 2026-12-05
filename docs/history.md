@@ -296,7 +296,10 @@ it can't be read, the **Streamers** box says so (the other panels still show
 their data) and still offers **show this window only**. Selecting a streamer
 in either list, in the drops list or in **Recent events** opens their
 drill-down. A drill-down for a streamer with nothing in the window shows empty
-window totals, but still their all-time totals.
+window totals, but still their all-time totals. Names are matched without
+case or surrounding spaces, so rows an older version stored as, say, `Alice`
+are listed, shown in the drill-down and deleted together with `alice`'s. The
+windowed **Streamers** table still lists such a spelling as its own row.
 
 There are two ways to delete a streamer's History from the dashboard:
 
