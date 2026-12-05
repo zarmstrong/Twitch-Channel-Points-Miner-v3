@@ -38,13 +38,18 @@ The prediction settings show which values the streamer takes from
 list on its **Global default** choice. Emptying a box or choosing **Global
 default** removes the streamer's own value from its `BetSettings(...)` in
 `config.py` (one passed positionally becomes `None`), so it follows the global
-setting again. The bet filter works as described above. A delay or delay mode
+setting again. A value you type or choose for an inherited field is saved as
+the streamer's own, even when it equals the global one, so a later change of
+the global setting no longer changes it. The bet filter works as described
+above. A delay or delay mode
 handed back this way is checked against the other one; when the global value
 can't be read, choose a value for the streamer instead.
 
-A username listed more than once in `STREAMERS` can't be configured from the
-dashboard: its **Configure** buttons are disabled and say so, because the
-miner uses only one of those entries. Remove the extra entry in `config.py`.
+While a username is listed more than once in `STREAMERS`, no streamer can be
+configured from the dashboard: every **Configure** button is disabled and
+names that username, because the miner uses only one of those entries and the
+dashboard refuses every streamer's save until the list is fixed. Remove the
+extra entry in `config.py`.
 
 A setting `config.py` gives through a variable or another expression the
 dashboard can't read, or as a value of another type (say

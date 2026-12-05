@@ -565,7 +565,9 @@ const TAB_FUNCTIONS = [
   'renderSourceSettings',
   'buildConfiguredStreamers',
   'streamerKey',
+  'duplicateStreamerKey',
   'duplicateStreamerMessage',
+  'shownDuplicateStreamer',
   'renderHistorySettings',
   'renderNotificationSettings',
   'drawNotificationCard',
@@ -1215,7 +1217,12 @@ test('a filter the global streamer settings set can\'t be turned off in the dial
   assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { value: 500 } } });
 });
 
-const LISTED_TWICE = /^[Aa]lice is listed more than once in STREAMERS in config\.py\. Remove the extra entry in config\.py before configuring its settings\.$/;
+// The note of a list where name (as the server names it) is listed twice.
+function listedTwice(name) {
+  return new RegExp(`^${name} is listed more than once in STREAMERS in config\\.py\\. Remove the extra entry in config\\.py before configuring any streamer's settings\\.$`);
+}
+
+const LISTED_TWICE = listedTwice('alice');
 
 // A username listed twice, in two cases, as the server compares them.
 function aliceTwice() {
@@ -1233,23 +1240,28 @@ function clickEach(nodes) {
     .forEach((item) => item.handler.call(node, {})));
 }
 
-test('a username listed twice can\'t be configured, and its buttons say why', async () => {
-  const tab = await dialogTab(aliceTwice());
-  const buttons = () => select([tab.root], '.configure-streamer');
-  const [first, bob, second] = buttons();
-  [first, second].forEach((button) => {
+// Every Configure button is disabled, each saying which username is
+// listed twice, and none opens the dialog.
+function assertAllListedTwice(tab, buttons, pattern) {
+  assert.ok(buttons.length);
+  buttons.forEach((button) => {
     assert.equal(button.props.disabled, true);
-    assert.match(button.getAttribute('title'), LISTED_TWICE);
+    assert.match(button.getAttribute('title'), pattern);
     // Its description is the same text, for screen readers.
     const note = tab.field(`#${button.getAttribute('aria-describedby')}`);
-    assert.match(note.textContent, LISTED_TWICE);
+    assert.match(note.textContent, pattern);
     assert.equal(note.getAttribute('hidden'), 'hidden');
   });
-  assert.notEqual(first.getAttribute('aria-describedby'), second.getAttribute('aria-describedby'));
-  assert.notEqual(bob.props.disabled, true);
-  assert.equal(bob.getAttribute('title'), null);
-  clickEach([first, second]);
+  assert.equal(new Set(buttons.map((button) => button.getAttribute('aria-describedby'))).size, buttons.length);
+  clickEach(buttons);
   assert.equal(dialogOpen(tab), false);
+}
+
+test('while a username is listed twice no streamer can be configured, and the buttons say why', async () => {
+  const tab = await dialogTab(aliceTwice());
+  const buttons = () => select([tab.root], '.configure-streamer');
+  // bob too: the server refuses every save while alice is listed twice.
+  assertAllListedTwice(tab, buttons(), LISTED_TWICE);
 
   // Once config.py lists it once, it can be configured again.
   tab.context.loadWebConfig();
@@ -1265,7 +1277,76 @@ test('a username listed twice can\'t be configured, and its buttons say why', as
   // And a redraw that lists it twice again disables it again.
   tab.context.loadWebConfig();
   await tab.answer(aliceTwice());
-  assert.ok(buttons().filter((node) => /alice/i.test(node.getAttribute('aria-label'))).every((node) => node.props.disabled === true));
+  assertAllListedTwice(tab, buttons(), LISTED_TWICE);
+});
+
+// one listed twice, two once, as the review found them.
+function oneTwiceReply() {
+  return configReply({
+    streamers: ['one', 'one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  });
+}
+
+test('a username listed twice disables the Configure buttons of the others too', async () => {
+  const tab = await dialogTab(oneTwiceReply());
+  const buttons = () => select([tab.root], '.configure-streamer');
+  assert.equal(buttons().length, 3);
+  assertAllListedTwice(tab, buttons(), listedTwice('one'));
+
+  // Once config.py lists one once, every streamer can be configured again.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  buttons().forEach((button) => {
+    assert.notEqual(button.props.disabled, true);
+    assert.equal(button.getAttribute('title'), null);
+    assert.equal(button.getAttribute('aria-describedby'), null);
+  });
+  tab.click('.config-streamer[data-username="two"] .configure-streamer');
+  assert.equal(dialogOpen(tab), true);
+});
+
+test('an open dialog\'s save is refused once another username is listed twice', async () => {
+  const tab = await dialogTab(configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  tab.click('.config-streamer[data-username="two"] .configure-streamer');
+  setDialogField(tab, 'favorite', true);
+  await reloadBehindDialog(tab, oneTwiceReply());
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, listedTwice('one'));
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  assert.equal(dialogField(tab, 'favorite').props.checked, true);
+
+  // Listed once again, two's save goes through.
+  await reloadBehindDialog(tab, configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload, { action: 'update_streamer', username: 'two', settings: { favorite: true } });
+});
+
+test('usernames named like Object properties are counted like any other', async () => {
+  for (const name of ['constructor', '__proto__']) {
+    const tab = await dialogTab(configReply({
+      streamers: [name, 'bob', name].map((username) => ({ username, settings: aliceSettings() })),
+    }));
+    assertAllListedTwice(tab, select([tab.root], '.configure-streamer'), listedTwice(name));
+  }
+  // And listed once, not as a duplicate.
+  const tab = await dialogTab(configReply({
+    streamers: ['constructor', '__proto__', 'hasOwnProperty'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  select([tab.root], '.configure-streamer').forEach((button) => {
+    assert.notEqual(button.props.disabled, true);
+  });
+  tab.click('.config-streamer[data-username="__proto__"] .configure-streamer');
+  assert.equal(dialogOpen(tab), true);
 });
 
 // Every setting a streamer has, as a streamer's "unknown" or "locked" lists

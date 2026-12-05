@@ -210,7 +210,8 @@ def test_a_bet_change_gives_a_plain_entry_bet_settings_with_only_that(tmp_path):
             "gift_sub_thanks": True,
             "gift_sub_message": "Thanks {gifter} for the {tier} sub!",
             "bet": {
-                # Unchanged from the inherited value: stays inherited.
+                # Equal to the inherited value, but chosen for this
+                # streamer: written, so it no longer follows the global one.
                 "percentage": 7,
                 "strategy": "MOST_VOTED",
                 "delay_mode": "FROM_START",
@@ -224,8 +225,8 @@ def test_a_bet_change_gives_a_plain_entry_bet_settings_with_only_that(tmp_path):
     assert streamers_source(config) == (
         'STREAMERS = [Streamer("one", settings=StreamerSettings(watch_streak=False, '
         "gift_sub_thanks=True, gift_sub_message='Thanks {gifter} for the {tier} sub!', "
-        "bet=BetSettings(strategy=Strategy.MOST_VOTED, delay_mode=DelayMode.FROM_START, "
-        "delay=2.5, filter_condition=FilterCondition(by=OutcomeKeys.TOTAL_USERS, "
+        "bet=BetSettings(strategy=Strategy.MOST_VOTED, percentage=7, "
+        "delay_mode=DelayMode.FROM_START, delay=2.5, filter_condition=FilterCondition(by=OutcomeKeys.TOTAL_USERS, "
         'where=Condition.GT, value=200)))), "two"]\n'
     )
     # Only the names not imported yet are imported.
@@ -236,11 +237,67 @@ def test_a_bet_change_gives_a_plain_entry_bet_settings_with_only_that(tmp_path):
     settings = loaded_settings(config, "one")
     assert settings.watch_streak is False
     assert settings.bet.strategy is Strategy.MOST_VOTED
-    assert settings.bet.percentage is None
+    assert settings.bet.percentage == 7
     assert settings.bet.delay_mode is DelayMode.FROM_START
     assert settings.bet.filter_condition.by == OutcomeKeys.TOTAL_USERS
     assert settings.bet.filter_condition.where is Condition.GT
     assert settings_of(config, "one")["bet"]["percentage"] == 7
+    # The bet fields not submitted stay inherited.
+    inherited = streamer_of(config, "one")["inherited"]
+    assert "bet.percentage" not in inherited
+    assert {"bet.max_points", "bet.stealth_mode"} <= set(inherited)
+
+
+def test_an_inherited_bet_field_set_to_the_global_value_is_written(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "strategy=Strategy.HIGH_ODDS)))]",
+        defaults="StreamerSettings(bet=BetSettings(percentage=7))",
+        header=HEADER + BET_IMPORT,
+    )
+    assert "bet.percentage" in streamer_of(config, "one")["inherited"]
+    # A save of another setting leaves the bet fields inherited.
+    update(config, "one", {"favorite": True, "bet": {"strategy": "SMART"}})
+    assert (
+        'Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "strategy=Strategy.SMART), favorite=True))"
+    ) in streamers_source(config)
+    assert "bet.percentage" in streamer_of(config, "one")["inherited"]
+
+    update(config, "one", {"bet": {"percentage": 7}})
+
+    assert (
+        'Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "strategy=Strategy.SMART, percentage=7), favorite=True))"
+    ) in streamers_source(config)
+    assert "bet.percentage" not in streamer_of(config, "one")["inherited"]
+    # A later change of the global percentage no longer changes this one.
+    source = config.read_text(encoding="utf-8")
+    config.write_text(
+        source.replace(
+            "StreamerSettings(bet=BetSettings(percentage=7))",
+            "StreamerSettings(bet=BetSettings(percentage=9))",
+        ),
+        encoding="utf-8",
+    )
+    assert runtime_bet(config, "one").percentage == 7
+    assert settings_of(config, "one")["bet"]["percentage"] == 7
+
+    # The streamer's own value now: submitting it again changes nothing.
+    before = config.read_bytes()
+    update(config, "one", {"bet": {"percentage": 7}})
+    assert config.read_bytes() == before
+
+    # None hands it back to the global percentage.
+    update(config, "one", {"bet": {"percentage": None}})
+    assert (
+        'Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "strategy=Strategy.SMART), favorite=True))"
+    ) in streamers_source(config)
+    assert "bet.percentage" in streamer_of(config, "one")["inherited"]
+    assert runtime_bet(config, "one").percentage == 9
 
 
 @pytest.mark.parametrize(

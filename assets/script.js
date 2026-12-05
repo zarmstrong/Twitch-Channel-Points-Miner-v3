@@ -1643,11 +1643,9 @@ function buildConfiguredStreamers(container, streamers) {
         container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
         return;
     }
-    var counts = {};
-    streamers.forEach(function (streamer) {
-        var key = streamerKey(streamer.username);
-        counts[key] = (counts[key] || 0) + 1;
-    });
+    var duplicate = duplicateStreamerKey(streamers.map(function (streamer) {
+        return streamer.username;
+    }));
     streamers.forEach(function (streamer, index) {
         var item = $('<div>').addClass('config-item config-streamer')
             .attr('data-username', streamer.username)
@@ -1667,10 +1665,11 @@ function buildConfiguredStreamers(container, streamers) {
             .append($('<span>').addClass('icon is-small').html('<i class="fas fa-cog" aria-hidden="true"></i>'))
             .append($('<span>').text('Configure'));
         actions.append(configure);
-        if (counts[streamerKey(streamer.username)] > 1) {
-            // The server refuses to save the settings of a username listed
-            // more than once, so its dialog would only lose what is typed.
-            var note = duplicateStreamerMessage(streamer.username);
+        if (duplicate !== null) {
+            // While any username is listed more than once, the server
+            // refuses every streamer's settings, so a dialog would only lose
+            // what is typed.
+            var note = duplicateStreamerMessage(duplicate);
             var noteId = `configure-streamer-note-${index}`;
             configure.prop('disabled', true).attr({ title: note, 'aria-describedby': noteId });
             actions.append($('<span>').attr({ id: noteId, hidden: 'hidden' }).text(note));
@@ -1686,10 +1685,25 @@ function streamerKey(username) {
     return String(username).trim().toLowerCase();
 }
 
-// Why a username listed more than once can't be configured, as the server
-// says when it refuses the save.
+// The first username listed more than once in usernames, as streamerKey()
+// gives it (the server names it the same way), or null. A Map, so a name
+// like __proto__ or constructor is counted like any other.
+function duplicateStreamerKey(usernames) {
+    var seen = new Map();
+    var keys = usernames.map(streamerKey);
+    for (var index = 0; index < keys.length; index += 1) {
+        seen.set(keys[index], (seen.get(keys[index]) || 0) + 1);
+    }
+    for (var at = 0; at < keys.length; at += 1) {
+        if (seen.get(keys[at]) > 1) return keys[at];
+    }
+    return null;
+}
+
+// Why no streamer can be configured while username is listed more than
+// once, as the server says when it refuses the save.
 function duplicateStreamerMessage(username) {
-    return `${username} is listed more than once in STREAMERS in config.py. Remove the extra entry in config.py before configuring its settings.`;
+    return `${username} is listed more than once in STREAMERS in config.py. Remove the extra entry in config.py before configuring any streamer's settings.`;
 }
 
 // The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
@@ -1975,6 +1989,13 @@ function streamerRows(username) {
     });
 }
 
+// duplicateStreamerKey() of the usernames the Streamers list shows now.
+function shownDuplicateStreamer() {
+    return duplicateStreamerKey($('#configured-streamers .config-streamer').map(function () {
+        return $(this).attr('data-username');
+    }).get());
+}
+
 // What the dialog may change for the streamer of row and what the global
 // defaults allow, as the tab shows them now.
 function streamerSettingsAccess(row) {
@@ -2021,8 +2042,8 @@ function openStreamerSettings(row, opener) {
         return;
     }
     var username = row.attr('data-username');
-    // Its Configure buttons are disabled (buildConfiguredStreamers()).
-    if (streamerRows(username).length > 1) return;
+    // Every Configure button is disabled then (buildConfiguredStreamers()).
+    if (shownDuplicateStreamer() !== null) return;
     var access = row.data('streamer-access') || {};
     var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown, access.inherited);
     streamerSettingsDialog = Object.assign(streamerSettingsAccess(row), {
@@ -2087,7 +2108,7 @@ function closeStreamerSettings() {
     showStreamerSettingsError(null);
     if (!opener || !document.body.contains(opener) || opener.disabled) {
         // A save redraws the rows: focus the streamer's new button, unless
-        // it is disabled (listed twice since).
+        // it is disabled (a username listed twice since).
         opener = streamerRows(username).find('.configure-streamer').filter(function () {
             return !this.disabled;
         })[0];
@@ -2254,9 +2275,10 @@ function saveStreamerSettingsDialog(event) {
         $('#streamer-settings-cancel').focus();
         return;
     }
-    if (rows.length > 1) {
-        // The server would refuse it the same way.
-        showStreamerSettingsError({ message: duplicateStreamerMessage(dialog.username) });
+    var duplicate = shownDuplicateStreamer();
+    if (duplicate !== null) {
+        // The server refuses every save while any username is listed twice.
+        showStreamerSettingsError({ message: duplicateStreamerMessage(duplicate) });
         $('#streamer-settings-cancel').focus();
         return;
     }

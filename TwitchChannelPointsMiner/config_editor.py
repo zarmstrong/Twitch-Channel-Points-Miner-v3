@@ -1608,7 +1608,12 @@ def _write_call_keywords(
             _insert_config_item(config_path, call, f"{name}={rendered}")
 
 
-def _write_streamers(config_path, records, updated_usernames=None, always_write=None):
+def _write_streamers(
+    config_path, records, updated_usernames=None, always_write=None, pin_bet=None
+):
+    # pin_bet maps a username to the bet fields the user submitted for it:
+    # one its entry leaves to streamer_settings is written even when it
+    # equals the inherited value, since the user chose it for this streamer.
     if isinstance(updated_usernames, str):
         updated_usernames = {_username_key(updated_usernames)}
     else:
@@ -1616,7 +1621,8 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
             _username_key(username) for username in updated_usernames or ()
         }
     # Write only the settings that differ from what the streamer has now, so
-    # values it inherits from the global defaults stay inherited.
+    # values it inherits from the global defaults stay inherited (but see
+    # pin_bet).
     path = Path(config_path)
     # Read bytes, so CRLF line breaks are kept.
     original = _read_config_bytes(path)
@@ -1657,6 +1663,7 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
         seen.add(key)
         effective = current.get(key, base["streamer_defaults"])
         forced = always_write.get(key, ())
+        pinned = (pin_bet or {}).get(key, ())
         # None hands a bet field back to streamer_settings: only a value the
         # entry sets itself has anything to remove.
         own_bet = _own_bet_fields(nodes[key]) if key in nodes else set()
@@ -1672,6 +1679,11 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
                     elif (
                         not _same_setting(effective_bet.get(field), field_value)
                         or f"bet.{field}" in forced
+                        or (
+                            field in pinned
+                            and own_bet is not None
+                            and field in BET_INHERITABLE_FIELDS - own_bet
+                        )
                     ):
                         bet_changes[field] = field_value
                 if bet_changes:
@@ -4073,13 +4085,18 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                         streamer.get("unknown", ()),
                     )
                 # Only the submitted bet fields: _write_streamers compares
-                # each with what the streamer has now.
+                # each the streamer sets itself with what it has now, and
+                # writes each it inherits (pin_bet).
                 streamer["settings"].update(settings)
                 break
         else:
             raise ConfigEditError("Streamer is not configured.")
         _write_streamers(
-            config_path, streamers, username, always_write={username: unknown}
+            config_path,
+            streamers,
+            username,
+            always_write={username: unknown},
+            pin_bet={username: set(settings.get("bet") or ())},
         )
     elif action == "update_category":
         values = payload.get("values") or {}
