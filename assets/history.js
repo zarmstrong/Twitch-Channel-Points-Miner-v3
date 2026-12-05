@@ -1456,8 +1456,15 @@
         if (container) container.style.display = 'none';
     }
 
+    // A streamer name as the server matches it (clean_streamer): without
+    // surrounding spaces, in any case.  The Streamer filter keeps the names
+    // as stored, which an earlier build may have spelled otherwise.
+    function cleanStreamer(name) {
+        return String(name || '').trim().toLowerCase();
+    }
+
     function sameStreamer(a, b) {
-        return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+        return cleanStreamer(a) === cleanStreamer(b);
     }
 
     function detailHead(streamer) {
@@ -1654,23 +1661,23 @@
     // analytics data on the Points tab): drop what the tab shows of them.
     function forgetStreamers(names) {
         var gone = names.map(function (name) {
-            return String(name).replace(/\.json$/i, '').toLowerCase();
+            return cleanStreamer(String(name).replace(/\.json$/i, ''));
         });
         // While the tab is hidden, the refresh showHistory() starts is not a
         // replace one, so the list of every streamer must go too.
         markHistoryStale(state);
-        if (state.detailStreamer && gone.indexOf(state.detailStreamer.toLowerCase()) !== -1) {
+        if (state.detailStreamer && gone.indexOf(cleanStreamer(state.detailStreamer)) !== -1) {
             closeStreamerDetail();
         }
         var select = byId('history-streamer');
-        if (state.streamer && gone.indexOf(state.streamer.toLowerCase()) !== -1) {
+        if (state.streamer && gone.indexOf(cleanStreamer(state.streamer)) !== -1) {
             // The filter would only show an empty History now.
             state.streamer = '';
             if (select) select.value = '';
         }
         if (select) {
             Array.prototype.slice.call(select.options).forEach(function (option) {
-                if (option.value && gone.indexOf(option.value.toLowerCase()) !== -1) {
+                if (option.value && gone.indexOf(cleanStreamer(option.value)) !== -1) {
                     select.removeChild(option);
                 }
             });

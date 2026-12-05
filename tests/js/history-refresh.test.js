@@ -423,6 +423,27 @@ test('a delete on the Points tab while History is hidden drops the cached list',
   assert.deepEqual(page.hooks.state.allStreamers.payload.streamers.length, 0);
 });
 
+test('a delete forgets a legacy spelling of the name as the server matches it', () => {
+  // The Streamer filter keeps names as an earlier build stored them; a
+  // delete of "alice" clears those rows too (clean_streamer), so the
+  // filter, its option and the open drill-down go as well.
+  const page = loadPage();
+  const select = page.element('history-streamer');
+  select.options = [{ value: '' }, { value: ' Alice ' }, { value: 'alicex' }, { value: 'bob' }];
+  select.removeChild = (option) => {
+    select.options = select.options.filter((item) => item !== option);
+  };
+  page.hooks.state.streamer = ' Alice ';
+  page.hooks.state.detailStreamer = 'ALICE ';
+  page.windowListeners['analytics-streamers-deleted']({ detail: { streamers: ['alice.json'] } });
+  assert.equal(page.hooks.state.streamer, '');
+  assert.equal(page.hooks.state.detailStreamer, '');
+  assert.deepEqual(
+    select.options.map((option) => option.value),
+    ['', 'alicex', 'bob'],
+  );
+});
+
 // The open drill-down's Streak history comes with the detail (`streaks`),
 // which lists awards stored under every spelling of the name; it no longer
 // asks GET /history/events, which matches one stored name (PR #481).

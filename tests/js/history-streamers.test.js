@@ -104,6 +104,16 @@ test('the all-time list honours the Streamer filter, ignoring case', () => {
   assert.doesNotMatch(html, /<carol>/);
 });
 
+test('the all-time list matches the Streamer filter as the server cleans names', () => {
+  // The filter keeps names as an earlier build stored them; the list has
+  // them cleaned (clean_streamer: stripped and lowercased).
+  assert.deepEqual(linkedStreamers(allStreamersHtml(everyone, format, ' alice ')), ['alice']);
+  assert.deepEqual(linkedStreamers(allStreamersHtml(everyone, format, '\tALICE\n')), ['alice']);
+  const html = allStreamersHtml(everyone, format, 'al ice');
+  assert.deepEqual(linkedStreamers(html), []);
+  assert.match(html, /who has no History/);
+});
+
 test('the box shows the list, or why it could not be read, under the scope line', () => {
   const line = streamersScopeLine('all');
 
