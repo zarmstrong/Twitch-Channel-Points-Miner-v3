@@ -197,12 +197,14 @@ def test_managed_web_config_updates_wildcard_category_source(tmp_path):
     )
 
     assert result["sources"]["wildcard_categories"] is True
-    loaded = _load_config(config)
-    assert (
-        StreamerSource.WILDCARD_CATEGORIES
-        in loaded.MINER_CONFIG["streamer_source_priority"]
-    )
-    assert loaded.MINE_CONFIG["wildcard_categories"] is True
+    # Executed, not loaded: loading would migrate config.py. The switch
+    # writes only its own setting; the list sets only the order.
+    executed = _executed_config(config)
+    assert executed["MINER_CONFIG"]["streamer_source_priority"] == [
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+    ]
+    assert executed["MINE_CONFIG"]["wildcard_categories"] is True
 
     result = update_managed_web_config(
         config,
@@ -210,12 +212,12 @@ def test_managed_web_config_updates_wildcard_category_source(tmp_path):
     )
 
     assert result["sources"]["wildcard_categories"] is False
-    loaded = _load_config(config)
-    assert (
-        StreamerSource.WILDCARD_CATEGORIES
-        not in loaded.MINER_CONFIG["streamer_source_priority"]
-    )
-    assert loaded.MINE_CONFIG["wildcard_categories"] is False
+    executed = _executed_config(config)
+    assert executed["MINER_CONFIG"]["streamer_source_priority"] == [
+        StreamerSource.STREAMERS,
+        StreamerSource.CATEGORIES,
+    ]
+    assert executed["MINE_CONFIG"]["wildcard_categories"] is False
 
 
 def test_managed_web_config_reorders_streamers_without_touching_settings(tmp_path):
@@ -910,7 +912,18 @@ ANALYTICS_CONFIG = None
     )
     update_managed_web_config(
         config,
-        {"action": "update_sources", "values": {"followers": True}},
+        {
+            "action": "update_sources",
+            "values": {"followers": True},
+            # Moved, so the order is written with StreamerSource.
+            "order": [
+                "followers",
+                "streamers",
+                "categories",
+                "badges",
+                "wildcard_categories",
+            ],
+        },
     )
 
     source = config.read_text(encoding="utf-8")
@@ -930,10 +943,8 @@ ANALYTICS_CONFIG = None
     assert namespace["STREAMERS"][0].settings.favorite is True
     assert namespace["STREAMERS"][0].settings.chat is ChatPresence.NEVER
     assert namespace["MINE_CONFIG"]["category_sort"] == "RANDOM"
-    assert any(
-        source.name == "FOLLOWERS"
-        for source in namespace["MINER_CONFIG"]["streamer_source_priority"]
-    )
+    assert namespace["MINE_CONFIG"]["followers"] is True
+    assert namespace["MINER_CONFIG"]["streamer_source_priority"][0].name == "FOLLOWERS"
 
 
 def test_enable_analytics_dashboard_preserves_formatting_and_comments(tmp_path):
@@ -2708,6 +2719,14 @@ def test_analytics_enable_keeps_crlf_line_breaks(tmp_path):
     assert b"\r\r" not in written
 
 
+# A save that changes the order, so it writes streamer_source_priority.
+_MOVE_BADGES_FIRST = {
+    "action": "update_sources",
+    "values": {},
+    "order": ["badges", "streamers", "followers", "categories", "wildcard_categories"],
+}
+
+
 def test_import_insertion_goes_after_a_future_import(tmp_path):
     # An import above a __future__ import parses but does not compile.
     from TwitchChannelPointsMiner.config_migration import CONFIG_VERSION
@@ -2723,9 +2742,7 @@ def test_import_insertion_goes_after_a_future_import(tmp_path):
         encoding="utf-8",
     )
 
-    update_managed_web_config(
-        config, {"action": "update_sources", "values": {"streamers": True}}
-    )
+    update_managed_web_config(config, _MOVE_BADGES_FIRST)
 
     assert config.read_text(encoding="utf-8").startswith(
         "from __future__ import annotations\n"
@@ -2749,9 +2766,7 @@ def test_import_insertion_after_a_non_line_break_in_the_first_line(tmp_path):
         encoding="utf-8",
     )
 
-    update_managed_web_config(
-        config, {"action": "update_sources", "values": {"streamers": True}}
-    )
+    update_managed_web_config(config, _MOVE_BADGES_FIRST)
 
     source = config.read_text(encoding="utf-8")
     assert config.read_bytes().splitlines()[1] == (
@@ -4367,16 +4382,10 @@ def test_an_import_below_the_edited_miner_config_does_not_count(tmp_path):
         encoding="utf-8",
     )
 
-    update_managed_web_config(
-        config,
-        {"action": "update_sources", "values": {"wildcard_categories": True}},
-    )
+    update_managed_web_config(config, _MOVE_BADGES_FIRST)
 
     loaded = _load_config(config)
-    assert (
-        StreamerSource.WILDCARD_CATEGORIES
-        in loaded.MINER_CONFIG["streamer_source_priority"]
-    )
+    assert loaded.MINER_CONFIG["streamer_source_priority"][0] == (StreamerSource.BADGES)
 
 
 @pytest.mark.parametrize(
@@ -5508,15 +5517,47 @@ def test_source_update_starts_from_the_default_for_a_none_priority(tmp_path):
     )
 
     update_managed_web_config(
-        config, {"action": "update_sources", "values": {"badges": False}}
+        config,
+        {
+            "action": "update_sources",
+            "values": {},
+            "order": [
+                "streamers",
+                "followers",
+                "categories",
+                "wildcard_categories",
+                "badges",
+            ],
+        },
     )
 
     # Loading config.py would migrate it, so check what was written.
     assert (
         '"streamer_source_priority": [StreamerSource.STREAMERS, '
         "StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES, "
-        "StreamerSource.WILDCARD_CATEGORIES]"
+        "StreamerSource.WILDCARD_CATEGORIES, StreamerSource.BADGES]"
     ) in config.read_text(encoding="utf-8")
+
+
+def test_source_update_keeps_a_none_priority_in_the_default_order(tmp_path):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        ("[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]", "None"),
+    )
+
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {"badges": True},
+            "order": list(config_editor.DEFAULT_SOURCE_ORDER),
+        },
+    )
+
+    executed = _executed_config(config)
+    assert executed["MINER_CONFIG"]["streamer_source_priority"] is None
+    assert executed["MINE_CONFIG"]["auto_mine_badge_drops"] is True
 
 
 @pytest.mark.parametrize(
@@ -5767,19 +5808,27 @@ _REPEATED_FOLLOWERS = (
 )
 
 
-def test_source_disable_removes_every_copy_of_a_repeated_source(tmp_path):
+def test_source_disable_keeps_a_repeated_source_in_the_order(tmp_path):
+    # The list sets only the order, so turning Followers off leaves it, and
+    # an unchanged order keeps it as written.
     config = tmp_path / "config.py"
-    _edited_config(config, _REPEATED_FOLLOWERS)
+    _edited_config(
+        config, _REPEATED_FOLLOWERS, ('"followers": False,', '"followers": True,')
+    )
+    shown = read_managed_web_config(config)
 
     result = update_managed_web_config(
-        config, {"action": "update_sources", "values": {"followers": False}}
+        config,
+        {
+            "action": "update_sources",
+            "values": {"followers": False},
+            "order": shown["source_order"],
+        },
     )
 
     assert result["sources"]["followers"] is False
-    assert (
-        '"streamer_source_priority": '
-        "[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]"
-    ) in config.read_text(encoding="utf-8")
+    assert _REPEATED_FOLLOWERS[1] in config.read_text(encoding="utf-8")
+    assert _executed_config(config)["MINE_CONFIG"]["followers"] is False
 
 
 def test_source_migration_removes_every_copy_of_a_repeated_source(tmp_path):
@@ -5815,15 +5864,27 @@ def test_source_update_keeps_the_order_after_an_unreadable_key(tmp_path, migrate
             json.dumps({"sources": {"followers": True}}), encoding="utf-8"
         )
         migrate_web_config(config)
+        assert (
+            '"streamer_source_priority": [StreamerSource.CATEGORIES, '
+            "StreamerSource.STREAMERS, StreamerSource.FOLLOWERS]"
+        ) in config.read_text(encoding="utf-8")
     else:
+        # The order shown is the one config.py gives, not the default.
+        order = read_managed_web_config(config)["source_order"]
+        assert order[:2] == ["categories", "streamers"]
         update_managed_web_config(
-            config, {"action": "update_sources", "values": {"followers": True}}
+            config,
+            {
+                "action": "update_sources",
+                "values": {"followers": True},
+                "order": order,
+            },
         )
-
-    assert (
-        '"streamer_source_priority": [StreamerSource.CATEGORIES, '
-        "StreamerSource.STREAMERS, StreamerSource.FOLLOWERS]"
-    ) in config.read_text(encoding="utf-8")
+        assert (
+            '"streamer_source_priority": [StreamerSource.CATEGORIES, '
+            "StreamerSource.STREAMERS]"
+        ) in config.read_text(encoding="utf-8")
+        assert _executed_config(config)["MINE_CONFIG"]["followers"] is True
 
 
 @pytest.mark.parametrize(
@@ -5891,31 +5952,39 @@ def test_source_update_refuses_an_overridden_empty_priority(
 
 
 @pytest.mark.parametrize("migrate", [False, True], ids=["save", "migration"])
-def test_source_disable_starts_an_empty_priority_from_the_default_order(
-    tmp_path, migrate
-):
+def test_source_disable_with_an_empty_priority(tmp_path, migrate):
     config = tmp_path / "config.py"
     _edited_config(
         config, ("[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]", "[]")
     )
 
     if migrate:
+        # A web-config.json from before the source settings turned a source
+        # off by taking it out of the list.
         (tmp_path / "web-config.json").write_text(
             json.dumps({"sources": {"followers": False}}), encoding="utf-8"
         )
         migrate_web_config(config)
+        priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+        assert priority == [
+            StreamerSource.STREAMERS,
+            StreamerSource.CATEGORIES,
+            StreamerSource.BADGES,
+            StreamerSource.WILDCARD_CATEGORIES,
+        ]
     else:
+        # The dashboard writes the setting and keeps [] as the default order.
         update_managed_web_config(
-            config, {"action": "update_sources", "values": {"followers": False}}
+            config,
+            {
+                "action": "update_sources",
+                "values": {"followers": False},
+                "order": list(config_editor.DEFAULT_SOURCE_ORDER),
+            },
         )
-
-    priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
-    assert priority == [
-        StreamerSource.STREAMERS,
-        StreamerSource.CATEGORIES,
-        StreamerSource.BADGES,
-        StreamerSource.WILDCARD_CATEGORIES,
-    ]
+        priority = _executed_config(config)["MINER_CONFIG"]["streamer_source_priority"]
+        assert priority == []
+    assert _executed_config(config)["MINE_CONFIG"]["followers"] is False
 
 
 _FILLED_PRIORITY = (
@@ -5969,6 +6038,20 @@ _NO_CHANGE_SOURCE_PAYLOADS = [
     {"values": {"followers": True}},
     # The default order, with each source's on/off state left as it is.
     {"values": {}, "order": list(config_editor.DEFAULT_SOURCE_ORDER)},
+    # Everything the dashboard sends for an unchanged Stream sources form:
+    # #447's review found this replaced [] with a list and added
+    # 'wildcard_categories': False.
+    {
+        "values": {
+            "streamers": True,
+            "followers": True,
+            "categories": True,
+            "badges": False,
+            "wildcard_categories": False,
+        },
+        "order": list(config_editor.DEFAULT_SOURCE_ORDER),
+        "category_drops_override_streamers": False,
+    },
 ]
 
 
@@ -6010,59 +6093,49 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
     return results
 
 
+_REVERSED_SOURCES = [
+    StreamerSource.WILDCARD_CATEGORIES,
+    StreamerSource.BADGES,
+    StreamerSource.CATEGORIES,
+    StreamerSource.FOLLOWERS,
+    StreamerSource.STREAMERS,
+]
+
+
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
     "payload, expected, expected_mine",
     [
         (
-            {"values": {"badges": False}},
-            [
-                StreamerSource.STREAMERS,
-                StreamerSource.FOLLOWERS,
-                StreamerSource.CATEGORIES,
-                StreamerSource.WILDCARD_CATEGORIES,
-            ],
-            {"followers": True, "auto_mine_badge_drops": False},
+            {"values": {}, "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER))},
+            _REVERSED_SOURCES,
+            {"followers": True},
         ),
         (
             # Also replaces MINE_CONFIG's followers on its line.
-            {"values": {"followers": False}},
-            [
-                StreamerSource.STREAMERS,
-                StreamerSource.CATEGORIES,
-                StreamerSource.BADGES,
-                StreamerSource.WILDCARD_CATEGORIES,
-            ],
+            {
+                "values": {"followers": False},
+                "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER)),
+            },
+            _REVERSED_SOURCES,
             {"followers": False},
         ),
         (
-            # Also adds wildcard_categories to MINE_CONFIG on a new line.
-            {"values": {"badges": False, "wildcard_categories": True}},
-            [
-                StreamerSource.STREAMERS,
-                StreamerSource.FOLLOWERS,
-                StreamerSource.CATEGORIES,
-                StreamerSource.WILDCARD_CATEGORIES,
-            ],
+            # Also adds streamers_enabled to MINE_CONFIG on a new line.
             {
-                "followers": True,
-                "auto_mine_badge_drops": False,
-                "wildcard_categories": True,
+                "values": {"streamers": False},
+                "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER)),
             },
+            _REVERSED_SOURCES,
+            {"followers": True, "streamers_enabled": False},
         ),
         (
             {
                 "values": {name: True for name in config_editor.DEFAULT_SOURCE_ORDER},
                 "order": list(reversed(config_editor.DEFAULT_SOURCE_ORDER)),
             },
-            [
-                StreamerSource.WILDCARD_CATEGORIES,
-                StreamerSource.BADGES,
-                StreamerSource.CATEGORIES,
-                StreamerSource.FOLLOWERS,
-                StreamerSource.STREAMERS,
-            ],
+            _REVERSED_SOURCES,
             {
                 "followers": True,
                 "auto_mine_badge_drops": True,
@@ -6070,14 +6143,14 @@ def _save_sources_in_lf_and(tmp_path, variant, layout, payload):
             },
         ),
     ],
-    ids=["disable", "disable-followers", "disable-and-insert", "reorder"],
+    ids=["reorder", "reorder-replace", "reorder-insert", "reorder-all-on"],
 )
-def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
+def test_source_reorder_fills_an_empty_priority_in_cr_crlf_and_bom_files(
     tmp_path, variant, layout, payload, expected, expected_mine
 ):
-    # Filling [] from the default order replaces it with a new list. A CRLF
-    # or CR-only file gets the LF file's result with its own line breaks,
-    # and a file with a BOM keeps it.
+    # A new order replaces [] with a list. A CRLF or CR-only file gets the
+    # LF file's result with its own line breaks, and a file with a BOM
+    # keeps it.
     results = _save_sources_in_lf_and(tmp_path, variant, layout, payload)
 
     for written, executed in results.values():
@@ -6085,6 +6158,10 @@ def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
         assert b'"streamer_source_priority": []' not in written
         mine = executed["MINE_CONFIG"]
         assert {name: mine.get(name) for name in expected_mine} == expected_mine
+        # Turning on what is on, or off what is off, writes nothing.
+        for name in ("streamers_enabled", "categories_enabled"):
+            if name not in expected_mine:
+                assert name not in mine
 
 
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
@@ -6092,7 +6169,7 @@ def test_source_update_fills_an_empty_priority_in_cr_crlf_and_bom_files(
 @pytest.mark.parametrize(
     "payload",
     _NO_CHANGE_SOURCE_PAYLOADS,
-    ids=["streamers", "categories", "followers", "order"],
+    ids=["streamers", "categories", "followers", "order", "dashboard"],
 )
 def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
     tmp_path, variant, layout, payload
@@ -6115,28 +6192,34 @@ def test_source_update_leaves_an_empty_priority_in_cr_crlf_and_bom_files(
 @pytest.mark.parametrize("variant", ["crlf", "cr", "bom"])
 @pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize(
-    "source, key",
-    # MINE_CONFIG has auto_mine_badge_drops (off), so its value is replaced
-    # on its line, but not wildcard_categories, so that entry is added on a
-    # new line.
+    "source, key, value",
+    # MINE_CONFIG has auto_mine_badge_drops (off) and followers (on), so
+    # their values are replaced on their lines, but not wildcard_categories,
+    # streamers_enabled or categories_enabled, so those entries are added on
+    # a new line.
     [
-        ("badges", "auto_mine_badge_drops"),
-        ("wildcard_categories", "wildcard_categories"),
+        ("badges", "auto_mine_badge_drops", True),
+        ("followers", "followers", False),
+        ("wildcard_categories", "wildcard_categories", True),
+        ("streamers", "streamers_enabled", False),
+        ("categories", "categories_enabled", False),
     ],
-    ids=["replace", "insert"],
+    ids=["replace", "replace-off", "insert", "insert-streamers", "insert-categories"],
 )
+@pytest.mark.parametrize("with_order", [False, True], ids=["toggle", "with-order"])
 def test_source_update_keeps_an_empty_priority_while_saving_mine_config_in_cr_crlf_and_bom_files(
-    tmp_path, variant, layout, source, key
+    tmp_path, variant, layout, source, key, value, with_order
 ):
-    # Turning on a source in the default order keeps [] but writes
+    # Switching a source keeps [] (the order is unchanged) but writes
     # MINE_CONFIG, which must get the file's line breaks too.
-    results = _save_sources_in_lf_and(
-        tmp_path, variant, layout, {"values": {source: True}}
-    )
+    payload = {"values": {source: value}}
+    if with_order:
+        payload["order"] = list(config_editor.DEFAULT_SOURCE_ORDER)
+    results = _save_sources_in_lf_and(tmp_path, variant, layout, payload)
 
     for written, executed in results.values():
         assert executed["MINER_CONFIG"]["streamer_source_priority"] == []
-        assert executed["MINE_CONFIG"][key] is True
+        assert executed["MINE_CONFIG"][key] is value
 
 
 @pytest.mark.parametrize(

@@ -97,6 +97,15 @@ def is_category_tier(streamer):
     )
 
 
+def stop_retired_chat(irc_chat, timeout=5):
+    """The second half of Streamer.retire_chat(): stop a chat that
+    Streamer.mark_chat_retired() returned, and wait up to `timeout` seconds
+    for it to end. Safe to run from two threads for the same chat."""
+    if irc_chat is not None and irc_chat.is_alive():
+        irc_chat.stop()
+        irc_chat.join(timeout=timeout)
+
+
 def is_drop_discovered(streamer):
     """True for any streamer found to farm drops (category, wildcard or badge),
     regardless of which tier the user's priority ranks it under."""
@@ -790,14 +799,19 @@ class Streamer(object):
         """Stop the chat of a streamer that is leaving the miner, and keep
         online/offline updates that are still in flight from joining it again.
         A streamer added back later gets a new ThreadChat."""
+        stop_retired_chat(self.mark_chat_retired(), timeout=timeout)
+
+    def mark_chat_retired(self):
+        """The first half of retire_chat(): mark the current chat retired, so
+        no online/offline update joins it again, and return it (or None) for
+        stop_retired_chat(). Quick, so it can run under config_reload_lock;
+        the chat returned is the one to stop even if the streamer is added
+        back with a new chat meanwhile."""
         with _chat_lifecycle_lock:
             irc_chat = self.irc_chat
-            if irc_chat is None:
-                return
-            irc_chat.retired = True
-        if irc_chat.is_alive():
-            irc_chat.stop()
-            irc_chat.join(timeout=timeout)
+            if irc_chat is not None:
+                irc_chat.retired = True
+            return irc_chat
 
     def __join_chat(self):
         if self.irc_chat is not None and not self.__chat_retired():
