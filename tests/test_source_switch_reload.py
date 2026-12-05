@@ -605,11 +605,23 @@ class _LockProbeChat(FakeIrcChat):
         self.lock = lock
         self.stops = 0
         self.lock_free = None
+        self.alive = True
+        # Still running after a join returns, as a chat that outlives the
+        # bounded join.
+        self.stays_alive = False
+
+    def is_alive(self):
+        return self.alive
 
     def stop(self):
         self.stops += 1
         self.lock_free = _free_elsewhere(self.lock)
         super().stop()
+
+    def join(self, timeout=None):
+        super().join(timeout)
+        if not self.stays_alive:
+            self.alive = False
 
 
 def test_a_failed_follow_list_leaves_followers_off_until_a_later_reload(caplog):
@@ -897,10 +909,10 @@ class _BlockingJoinChat(_LockProbeChat):
 
     def join(self, timeout=None):
         self.joins += 1
-        super().join(timeout)
         if self.joins == 1:
             self.joining.set()
             assert self.release.wait(5)
+        super().join(timeout)
 
 
 def _retiring_reload(miner, streamers):
@@ -953,6 +965,56 @@ def test_shutdown_stops_the_chats_a_reload_has_not_stopped_yet():
 
     assert chat.stops == 1
     assert chat.retired is True
+    assert miner.chats_to_retire == []
+
+
+def test_a_chat_still_running_after_the_reload_join_is_left_for_shutdown():
+    # The reload's bounded join returns with the chat still running: it
+    # stays queued, and shutdown stops it and waits for it again.
+    miner = _stopping_miner()
+    alpha = _followed("alpha")
+    chat = _with_probe_chat(alpha, miner.config_reload_lock)
+    chat.stays_alive = True
+
+    with miner_module._config_reload_locked(miner):
+        miner_module._retire_chat_after_unlock(miner, alpha)
+
+    assert chat.stops == 1
+    assert chat.lock_free is True
+    assert miner.chats_to_retire == [chat]
+
+    chat.stays_alive = False
+    _stop_workers(miner)
+
+    assert chat.stops == 2
+    assert chat.alive is False
+    assert miner.chats_to_retire == []
+
+
+def test_a_chat_whose_stop_fails_is_left_for_shutdown():
+    miner = _stopping_miner()
+    alpha = _followed("alpha")
+    chat = _with_probe_chat(alpha, miner.config_reload_lock)
+    failures = [RuntimeError("socket gone")]
+    stop = chat.stop
+
+    def failing_stop():
+        if failures:
+            raise failures.pop()
+        stop()
+
+    chat.stop = failing_stop
+
+    with miner_module._config_reload_locked(miner):
+        miner_module._retire_chat_after_unlock(miner, alpha)
+
+    assert chat.alive is True
+    assert miner.chats_to_retire == [chat]
+
+    _stop_workers(miner)
+
+    assert chat.stops == 1
+    assert chat.alive is False
     assert miner.chats_to_retire == []
 
 

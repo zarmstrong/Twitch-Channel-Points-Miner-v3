@@ -399,9 +399,13 @@ def _stop_pending_chat(miner, irc_chat, timeout=5):
             extra={"emoji": ":warning:"},
         )
     finally:
-        lock = getattr(miner, "config_reload_lock", None)
-        with lock if lock is not None else contextlib.nullcontext():
-            _finish_chat_retirement(miner, irc_chat)
+        # A chat still running after the bounded join (or a failed stop)
+        # stays pending, so shutdown stops and waits for it again.
+        is_alive = getattr(irc_chat, "is_alive", None)
+        if not (callable(is_alive) and is_alive()):
+            lock = getattr(miner, "config_reload_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
+                _finish_chat_retirement(miner, irc_chat)
 
 
 def _retire_deferred_chats(miner, retiring):
