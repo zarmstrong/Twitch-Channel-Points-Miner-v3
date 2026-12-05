@@ -29,6 +29,7 @@ Tests never reach Twitch, notification services or the internet.
 
 - A script that needs a browser exports only the parts the tests drive when it is loaded by Node (`typeof window === 'undefined'`), and returns before touching the page. See the top of `assets/history.js`.
 - Those parts reach the page through functions they are given, so tests pass fakes for requests, timers and redraws. Drive a timer by calling it, never by waiting.
+- A flow that is tied to the page, such as the History tab's refresh, is tested by loading the script into a fake page with `node:vm` (see `tests/js/history-refresh.test.js`). The script hands its internals to `window.__historyTestHooks` when the test has set it.
 
 ## Windows-specific tests
 

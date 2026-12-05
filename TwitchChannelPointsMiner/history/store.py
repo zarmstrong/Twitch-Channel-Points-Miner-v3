@@ -51,18 +51,37 @@ SESSION_GAP_SECONDS = 180
 # from the dashboard's Drops data (which can list a drop under more than
 # one), a journalled one, and one recorded as deleted.
 
-# Tables holding per-streamer rows, cleared by a delete.
+# The tables ``all_streamers`` lists streamers from, each with when it last
+# saw a streamer: (table, an epoch time column or None, a ``YYYY-MM-DD`` day
+# column or None).  ``deleted_streamers`` is not one of them: it is where a
+# delete records itself.
+_STREAMER_LAST_SEEN = (
+    ("points", "MAX(ts)", None),
+    ("events", "MAX(ts)", None),
+    ("watch_sessions", "MAX(MAX(last_seen_at, COALESCE(ended_at, 0)))", None),
+    ("streams", "MAX(MAX(last_seen_at, COALESCE(ended_at, 0)))", None),
+    ("daily_stats", "MAX(COALESCE(last_seen, first_seen))", "MAX(day)"),
+    ("counted_broadcasts", None, "MAX(day)"),
+    ("daily_game_stats", None, "MAX(day)"),
+    ("drops", "MAX(ts)", None),
+)
+
+# The points messages and spends already counted: per-streamer rows a delete
+# clears, but which ``all_streamers`` does not read.  They carry no time and
+# are indexed only on ``run``, so grouping them by streamer would scan both
+# on every refresh of the list, and they can't name a streamer the list
+# would miss: the importer writes a key row only together with a ``points``
+# row and a ``daily_stats`` row for the same streamer, in the same journal
+# line's savepoint (``JournalImporter._apply_points`` and ``_apply_spend``).
+# ``daily_stats`` is never pruned (``apply_retention``), while key rows are
+# pruned by run (``_apply_run_start``), and a delete clears all of them in
+# one transaction.
+_STREAMER_KEY_TABLES = ("points_keys", "spend_keys")
+
+# Every table holding per-streamer rows, in the order a delete clears them:
+# the tables the list reads, and the key tables.
 _STREAMER_TABLES = (
-    "points",
-    "events",
-    "watch_sessions",
-    "streams",
-    "daily_stats",
-    "points_keys",
-    "spend_keys",
-    "counted_broadcasts",
-    "daily_game_stats",
-    "drops",
+    tuple(table for table, _, _ in _STREAMER_LAST_SEEN) + _STREAMER_KEY_TABLES
 )
 
 
@@ -891,33 +910,60 @@ class HistoryStore(object):
         source)``: what ``delete_streamer`` removes and records as deleted,
         saved with the delete's cutoff (``JournalImporter.save_delete``)."""
 
+        streamer = clean_streamer(streamer)
+        if not streamer:
+            return []
+        names = HistoryStore._stored_names(connection, streamer)
+        placeholders = ", ".join("?" for _ in names)
         return [
             (row[0], row[1], row[2], row[3], row[4])
             for row in connection.execute(
-                """
+                f"""
                 SELECT dedupe_key, drop_id, game, ts, source FROM drops
-                WHERE streamer = ? ORDER BY id
+                WHERE streamer IN ({placeholders}) ORDER BY id
                 """,
-                (clean_streamer(streamer),),
+                names,
             )
         ]
 
     @staticmethod
+    def _stored_names(connection, streamer):
+        """The names ``streamer``'s rows are stored under: ``streamer``
+        itself, and any spelling ``clean_streamer`` turns into it.  Every
+        writer stores the cleaned name, but rows an earlier build stored
+        otherwise are listed under it (``all_streamers``), so a delete must
+        match them too.  Compared in Python: SQLite's TRIM and LOWER don't
+        handle what ``str.strip`` and ``str.lower`` do beyond ASCII.  This
+        reads every name each table holds, which a delete (rare) can
+        afford."""
+
+        names = {streamer}
+        for table in _STREAMER_TABLES:
+            for row in connection.execute(
+                f"SELECT DISTINCT streamer FROM {table} "
+                "WHERE streamer IS NOT NULL AND streamer <> ?",
+                (streamer,),
+            ):
+                if clean_streamer(row[0]) == streamer:
+                    names.add(row[0])
+        return sorted(names, key=str)
+
+    @staticmethod
     def _delete_streamer_rows(connection, streamer, segment, offset, deleted_at):
         counts = {}
+        names = HistoryStore._stored_names(connection, streamer)
+        matches = f"streamer IN ({', '.join('?' for _ in names)})"
         connection.execute(
-            """
+            f"""
             INSERT OR IGNORE INTO deleted_drop_keys (dedupe_key, drop_id, game,
                                                      ts, source)
             SELECT dedupe_key, drop_id, game, ts, source FROM drops
-            WHERE streamer = ?
+            WHERE {matches}
             """,
-            (streamer,),
+            names,
         )
         for table in _STREAMER_TABLES:
-            cursor = connection.execute(
-                f"DELETE FROM {table} WHERE streamer = ?", (streamer,)
-            )
+            cursor = connection.execute(f"DELETE FROM {table} WHERE {matches}", names)
             counts[table] = max(0, cursor.rowcount)
         HistoryStore._record_delete(connection, streamer, segment, offset, deleted_at)
         return {table: count for table, count in counts.items() if count}
@@ -1255,6 +1301,58 @@ class HistoryStore(object):
                 item["last_seen"] = max(observed)
             result.append(item)
         return result
+
+    def all_streamers(self):
+        """Every streamer with any History row, whatever its age.
+
+        The tables read are those a delete clears except the dedupe key
+        tables (``_STREAMER_LAST_SEEN``; see ``_STREAMER_KEY_TABLES`` for why
+        a streamer with key rows is still listed), so a streamer listed here
+        is one ``delete_streamer`` has rows to remove for, and one it has
+        removed is not listed.  Names are listed as ``clean_streamer`` makes
+        them, which is what ``delete_streamer`` matches: rows an earlier
+        build stored under another spelling are listed under it.
+        ``last_seen`` is the newest time any of them records (the start of
+        the newest day for a table that keeps only days), or None when none
+        records a time.  Newest first; streamers with no time last, by
+        name."""
+
+        seen = {}
+        with self._read_connection() as connection:
+            for table, time_column, day_column in _STREAMER_LAST_SEEN:
+                columns = ", ".join(
+                    column or "NULL" for column in (time_column, day_column)
+                )
+                query = f"""
+                    SELECT streamer, {columns} FROM {table}
+                    WHERE streamer IS NOT NULL AND streamer != ''
+                    GROUP BY streamer
+                    """
+                for row in connection.execute(query):
+                    streamer = clean_streamer(row[0])
+                    if not streamer:
+                        continue
+                    times = [seen.get(streamer)]
+                    if isinstance(row[1], (int, float)):
+                        times.append(float(row[1]))
+                    if row[2]:
+                        try:
+                            times.append(day_start(row[2]))
+                        except (TypeError, ValueError):
+                            pass
+                    times = [value for value in times if value is not None]
+                    seen[streamer] = max(times) if times else None
+        return [
+            {"streamer": streamer, "last_seen": last_seen}
+            for streamer, last_seen in sorted(
+                seen.items(),
+                key=lambda item: (
+                    item[1] is None,
+                    -(item[1] or 0.0),
+                    item[0],
+                ),
+            )
+        ]
 
     @staticmethod
     def _idle_streamer_summary(connection, streamer, active, live):
