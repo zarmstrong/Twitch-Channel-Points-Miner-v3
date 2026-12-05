@@ -1302,6 +1302,33 @@ def test_streamer_dialog_has_a_field_for_every_streamer_setting():
     assert page_script_loaded_before(template, "streamer_settings.js", "script.js")
 
 
+def test_streamer_dialog_says_a_bet_value_set_there_is_pinned():
+    # A bet value submitted for a field the streamer inherits is written to
+    # its entry even when it equals the global one (pin_bet in
+    # config_editor._write_streamers), so the dialog says so, for the fields
+    # with a Global default choice only: the filter has none.
+    root = Path(__file__).resolve().parents[1]
+    template = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+    dialog = template.split('id="streamer-settings-modal"', 1)[1].split("</form>", 1)[0]
+    hint = dialog.split('id="streamer-settings-pinned-hint"', 1)[1].split("</p>", 1)[0]
+    text = re.sub(r"<[^>]+>", "", hint)
+
+    assert "even when it equals the global one" in text
+    assert "no longer follows later changes to streamer_settings" in text
+    assert "empty the box or choose Global default, and save" in text
+    # It sits in Predictions, after the paragraph about Global default.
+    predictions = dialog.split("<legend>Predictions</legend>", 1)[1]
+    assert predictions.index("Global default</strong> choice takes") < (
+        predictions.index('id="streamer-settings-pinned-hint"')
+    )
+    assert predictions.index('id="streamer-settings-pinned-hint"') < (
+        predictions.index('name="filter_enabled"')
+    )
+    from TwitchChannelPointsMiner.config_editor import BET_INHERITABLE_FIELDS
+
+    assert "filter_condition" not in BET_INHERITABLE_FIELDS
+
+
 def page_script_loaded_before(template, first, second):
     return template.index(f"filename='{first}'") < template.index(
         f"filename='{second}'"

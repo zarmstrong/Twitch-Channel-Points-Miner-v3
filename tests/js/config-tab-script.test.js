@@ -419,6 +419,8 @@ function fakeJQuery(root) {
 
   function $(arg) {
     if (arg instanceof Wrapped) return arg;
+    // $(document): its handlers go on the page's root.
+    if (focusOn.page && arg === focusOn.page) return new Wrapped([root]);
     if (arg instanceof Node) return new Wrapped([arg]);
     const tag = /^<(\w+)>$/.exec(arg);
     if (tag) return new Wrapped([new Node(tag[1])]);
@@ -473,8 +475,22 @@ function configPage() {
       element('div', { id: 'notification-settings' }),
       element('button', { id: 'restart-miner', type: 'button' }),
     ]),
+    confirmDialogPage(),
     streamerSettingsDialogPage(),
     element('div', { id: 'toast-container' }),
+  ]);
+}
+
+// The in-page confirmation dialog of assets/charts.html (#confirm-modal),
+// which comes before the Configure dialog there.
+function confirmDialogPage() {
+  return element('div', { id: 'confirm-modal', class: 'analytics-modal', 'aria-hidden': 'true' }, [
+    element('div', { class: 'analytics-modal-card' }, [
+      element('h2', { id: 'confirm-modal-title' }),
+      element('p', { id: 'confirm-modal-message' }),
+      element('button', { id: 'confirm-modal-cancel', type: 'button' }),
+      element('button', { id: 'confirm-modal-confirm', type: 'button' }),
+    ]),
   ]);
 }
 
@@ -581,6 +597,10 @@ const TAB_FUNCTIONS = [
   'updateWebConfig',
   'saveCategorySettings',
   'saveLoggingSettings',
+  'setupConfirmDialog',
+  'showConfirmDialog',
+  'closeConfirmDialog',
+  'cancelConfirmDialog',
   'setupStreamerSettingsDialog',
   'streamerRows',
   'streamerSettingsAccess',
@@ -612,9 +632,6 @@ function configTab() {
   const timers = [];
   const messages = [];
   const errors = [];
-  // What window.confirm() asked, and what it answers next.
-  const confirms = [];
-  const confirmAnswer = { value: true };
   // The lists' drag callbacks, by container id.
   const sortables = {};
   const page = {
@@ -651,13 +668,7 @@ function configTab() {
     setTimeout: (callback, ms) => timers.push({ callback, ms }),
     clearTimeout: () => {},
     document: page,
-    window: {
-      dispatchEvent: () => {},
-      confirm: (message) => {
-        confirms.push(message);
-        return confirmAnswer.value;
-      },
-    },
+    window: { dispatchEvent: () => {} },
     CustomEvent: class CustomEvent {},
     console: { error: (...items) => errors.push(items) },
     showConfigMessage: (message, isError) => messages.push({ message, isError }),
@@ -669,7 +680,6 @@ function configTab() {
       },
     },
     sendTestNotification: () => {},
-    showConfirmDialog: () => {},
     loadedHistorySettings: null,
   });
   // The page loads these before script.js, so their globals are the page's.
@@ -685,6 +695,9 @@ function configTab() {
     scriptStatement('var configuredStreamersSortable = null;', '\n'),
     scriptStatement('var configuredCategoriesSortable = null;', '\n'),
     scriptStatement('var sourceSettingsSortable = null;', '\n'),
+    scriptStatement('var confirmDialogCallback = null;', '\n'),
+    scriptStatement('var confirmDialogCancel = null;', '\n'),
+    scriptStatement('var confirmDialogLayer = null;', '\n'),
     scriptStatement('var streamerSettingsDialog = null;', '\n'),
     scriptStatement('var STREAMER_SETTING_UNKNOWN', '\n'),
     scriptStatement('var SOURCE_LABELS = {', '\n};\n'),
@@ -698,6 +711,7 @@ function configTab() {
   vm.runInContext(scriptStatement("$('#config-panel').on('input change'", '\n    });\n'), context);
   vm.runInContext(scriptStatement("$('#config-panel').on('change', '[data-notification-enabled]'", '\n    });\n'), context);
   vm.runInContext(scriptStatement("$('#update-check-startup-only').change(toggleUpdateInterval);", '\n'), context);
+  vm.runInContext(scriptStatement('setupConfirmDialog();', '\n'), context);
   vm.runInContext(scriptStatement('setupStreamerSettingsDialog();', '\n'), context);
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -708,8 +722,6 @@ function configTab() {
     timers,
     messages,
     errors,
-    confirms,
-    confirmAnswer,
     settle,
     $: context.$,
     field: (selector) => {
@@ -1002,6 +1014,21 @@ async function dialogTab(reply = aliceReply()) {
 
 const dialogField = (tab, name) => tab.field(`#streamer-settings-form [name="${name}"]`);
 const dialogOpen = (tab) => tab.$(DIALOG).hasClass('is-active');
+const CONFIRM = '#confirm-modal';
+const confirmOpen = (tab) => tab.$(CONFIRM).hasClass('is-active');
+
+// The user presses Escape anywhere on the page.
+function pressEscape(tab) {
+  tab.root.handlers.filter((item) => item.events.includes('keydown'))
+    .forEach((item) => item.handler.call(tab.root, { key: 'Escape', preventDefault() {} }));
+}
+
+// The user clicks the confirmation dialog's backdrop.
+function clickConfirmBackdrop(tab) {
+  const modal = tab.field(CONFIRM);
+  modal.handlers.filter((item) => item.events.includes('click'))
+    .forEach((item) => item.handler.call(modal, { target: modal }));
+}
 
 // The user changes a dialog field; the form's change handler runs.
 function setDialogField(tab, name, value) {
@@ -1052,8 +1079,10 @@ test('Configure opens the streamer\'s settings in a dialog that only its buttons
 
   setDialogField(tab, 'points_limit', '999');
   tab.click('#streamer-settings-cancel');
-  // The user agreed to discard the change.
-  assert.equal(tab.confirms.length, 1);
+  // The user agrees to discard the change.
+  assert.equal(confirmOpen(tab), true);
+  tab.click('#confirm-modal-confirm');
+  assert.equal(confirmOpen(tab), false);
   assert.equal(dialogOpen(tab), false);
   assert.equal(modal.getAttribute('aria-hidden'), 'true');
   assert.equal(tab.context.document.activeElement, opener);
@@ -1133,6 +1162,7 @@ test('a refused dialog save keeps the dialog open with what the user entered', a
   assert.equal(dialogOpen(tab), true);
   assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks {gifter}!');
   tab.click('#streamer-settings-close');
+  tab.click('#confirm-modal-confirm');
   assert.equal(dialogOpen(tab), false);
 });
 
@@ -1562,6 +1592,7 @@ test('a global filter set since the dialog opened refuses the save and leaves th
 
   // Opened again, the dialog shows the global filter, and a save leaves it out.
   tab.click('#streamer-settings-close');
+  tab.click('#confirm-modal-confirm');
   tab.click(`${ALICE_ROW} .configure-streamer`);
   assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
   assert.equal(dialogField(tab, 'filter_enabled').props.disabled, true);
@@ -1611,6 +1642,7 @@ test('a dialog save is refused once its username is listed twice, as the server 
 
   // Closed, the focus doesn't go to a disabled button.
   tab.click('#streamer-settings-cancel');
+  tab.click('#confirm-modal-confirm');
   assert.equal(dialogOpen(tab), false);
   assert.notEqual(tab.context.document.activeElement.disabled, true);
 
@@ -1631,48 +1663,184 @@ test('Close and Cancel ask before discarding changes, and only then', async () =
   tab.click(`${ALICE_ROW} .configure-streamer`);
   tab.click('#streamer-settings-cancel');
   assert.equal(dialogOpen(tab), false);
-  assert.deepEqual(tab.confirms, []);
+  assert.equal(confirmOpen(tab), false);
   // Changed and changed back is unchanged.
   tab.click(`${ALICE_ROW} .configure-streamer`);
   setDialogField(tab, 'chat', 'NEVER');
   setDialogField(tab, 'chat', 'ONLINE');
   tab.click('#streamer-settings-close');
   assert.equal(dialogOpen(tab), false);
-  assert.deepEqual(tab.confirms, []);
+  assert.equal(confirmOpen(tab), false);
 
-  // Declined, the dialog stays with what the user entered.
+  // Changed: the in-page dialog asks, over the Configure dialog.
   tab.click(`${ALICE_ROW} .configure-streamer`);
   setDialogField(tab, 'points_limit', '999');
   setDialogField(tab, 'favorite', true);
-  tab.confirmAnswer.value = false;
   tab.click('#streamer-settings-close');
-  assert.deepEqual(tab.confirms, ['Discard your unsaved changes to alice\'s settings?']);
-  assert.equal(dialogOpen(tab), true);
-  assert.equal(dialogField(tab, 'points_limit').value, '999');
-  assert.equal(dialogField(tab, 'favorite').props.checked, true);
-  tab.click('#streamer-settings-cancel');
-  assert.equal(tab.confirms.length, 2);
+  assert.equal(confirmOpen(tab), true);
+  assert.equal(tab.field(CONFIRM).getAttribute('aria-hidden'), 'false');
+  assert.equal(tab.field('#confirm-modal-title').textContent, 'Discard changes?');
+  assert.equal(tab.field('#confirm-modal-message').textContent, 'Discard your unsaved changes to alice\'s settings?');
+  assert.equal(tab.field('#confirm-modal-confirm').textContent, 'Discard');
+  assert.equal(tab.context.document.activeElement, tab.field('#confirm-modal-cancel'));
   assert.equal(dialogOpen(tab), true);
 
+  // Declined, with Cancel, Escape or the backdrop: the dialog stays with
+  // what the user entered, and the Close button used gets the focus back.
+  const declines = [
+    ['#streamer-settings-close', () => tab.click('#confirm-modal-cancel')],
+    ['#streamer-settings-cancel', () => pressEscape(tab)],
+    ['#streamer-settings-close', () => clickConfirmBackdrop(tab)],
+  ];
+  declines.forEach(([closer, decline], index) => {
+    if (index) tab.click(closer);
+    assert.equal(confirmOpen(tab), true);
+    decline();
+    assert.equal(confirmOpen(tab), false);
+    assert.equal(tab.field(CONFIRM).getAttribute('aria-hidden'), 'true');
+    assert.equal(dialogOpen(tab), true);
+    assert.equal(dialogField(tab, 'points_limit').value, '999');
+    assert.equal(dialogField(tab, 'favorite').props.checked, true);
+    assert.equal(tab.context.document.activeElement, tab.field(closer));
+  });
+
   // Accepted, it closes, and opens again with config.py's settings.
-  tab.confirmAnswer.value = true;
   tab.click('#streamer-settings-cancel');
-  assert.equal(tab.confirms.length, 3);
+  tab.click('#confirm-modal-confirm');
+  assert.equal(confirmOpen(tab), false);
   assert.equal(dialogOpen(tab), false);
+  assert.equal(tab.context.document.activeElement, tab.field(`${ALICE_ROW} .configure-streamer`));
   assert.equal(tab.sent.length, 1);
   tab.click(`${ALICE_ROW} .configure-streamer`);
   assert.equal(dialogField(tab, 'points_limit').value, '100');
+});
+
+test('the discard question takes the clicks and keys over the Configure dialog, and gives them back', async () => {
+  const tab = await dialogTab();
+  const panel = tab.field('#config-panel');
+  const confirm = tab.field(CONFIRM);
+  const modal = tab.field(DIALOG);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  // The Configure dialog made the rest of the page inert, the question too.
+  assert.equal(confirm.inert, true);
+  setDialogField(tab, 'favorite', true);
+  tab.click('#streamer-settings-close');
+  assert.equal(confirm.inert, false);
+  assert.equal(modal.inert, true);
+  assert.equal(panel.inert, true);
+  // It comes before the Configure dialog in the page: style.css puts it above.
+  assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), true);
+
+  // The Configure dialog's Tab handling leaves the question alone.
+  tab.context.document.focused = tab.field('#confirm-modal-confirm');
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  let prevented = false;
+  keydown.handler.call(modal, { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(tab.context.document.activeElement, tab.field('#confirm-modal-confirm'));
+
+  // A second click on a Close button doesn't ask again or replace it.
+  const callback = tab.context.confirmDialogCallback;
+  tab.click('#streamer-settings-cancel');
+  tab.click('#streamer-settings-close');
+  assert.equal(tab.context.confirmDialogCallback, callback);
+  assert.equal(modal.inert, true);
+
+  // Declined: each is as the Configure dialog left it.
+  tab.click('#confirm-modal-cancel');
+  assert.equal(confirm.inert, true);
+  assert.equal(modal.inert, false);
+  assert.equal(panel.inert, true);
+  assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), false);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), true);
+
+  // Accepted: the Configure dialog closes and the page is back.
+  tab.click('#streamer-settings-close');
+  tab.click('#confirm-modal-confirm');
+  assert.equal(dialogOpen(tab), false);
+  assert.notEqual(confirm.inert, true);
+  assert.notEqual(modal.inert, true);
+  assert.equal(panel.inert, false);
+  assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), false);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
+});
+
+test('a discard question outlived by its dialog closes nothing else', async () => {
+  const tab = await dialogTab();
+  const confirm = tab.field(CONFIRM);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  tab.click('#streamer-settings-close');
+  const onConfirm = tab.context.confirmDialogCallback;
+  const onCancel = tab.context.confirmDialogCancel;
+  // The dialog closes some other way: the question goes with it, and the
+  // page is as it was before either opened.
+  tab.context.closeStreamerSettings();
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(confirmOpen(tab), false);
+  assert.notEqual(confirm.inert, true);
+  assert.notEqual(tab.field(DIALOG).inert, true);
+  assert.equal(tab.field('#config-panel').inert, false);
+  assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), false);
+
+  // A late answer to it leaves a dialog opened since alone.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  const focused = tab.context.document.activeElement;
+  onConfirm();
+  onCancel();
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(tab.context.document.activeElement, focused);
+});
+
+test('the confirmation dialog works as before with no Configure dialog open', async () => {
+  const tab = await dialogTab();
+  const confirm = tab.field(CONFIRM);
+  const panel = tab.field('#config-panel');
+  let confirmed = 0;
+  const ask = () => tab.context.showConfirmDialog({
+    title: 'Remove streamer?', message: 'Remove alice?', onConfirm: () => { confirmed += 1; },
+  });
+  ask();
+  assert.equal(confirmOpen(tab), true);
+  assert.equal(tab.field('#confirm-modal-confirm').textContent, 'Remove');
+  assert.equal(tab.context.document.activeElement, tab.field('#confirm-modal-cancel'));
+  assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), false);
+  assert.equal(confirm.inert, undefined);
+  assert.equal(panel.inert, undefined);
+
+  tab.click('#confirm-modal-cancel');
+  assert.equal(confirmOpen(tab), false);
+  ask();
+  pressEscape(tab);
+  assert.equal(confirmOpen(tab), false);
+  ask();
+  // A click inside the card isn't one on the backdrop.
+  confirm.handlers.filter((item) => item.events.includes('click'))
+    .forEach((item) => item.handler.call(confirm, { target: tab.field('#confirm-modal-title') }));
+  assert.equal(confirmOpen(tab), true);
+  clickConfirmBackdrop(tab);
+  assert.equal(confirmOpen(tab), false);
+  assert.equal(confirmed, 0);
+
+  ask();
+  tab.click('#confirm-modal-confirm');
+  assert.equal(confirmOpen(tab), false);
+  assert.equal(confirmed, 1);
+  assert.equal(confirm.inert, undefined);
+  assert.equal(panel.inert, undefined);
+  // Escape with nothing shown does nothing.
+  pressEscape(tab);
+  assert.equal(confirmed, 1);
 });
 
 test('a dialog closed by its save doesn\'t ask', async () => {
   const tab = await dialogTab();
   tab.click(`${ALICE_ROW} .configure-streamer`);
   setDialogField(tab, 'favorite', true);
-  tab.confirmAnswer.value = false;
   submitDialog(tab);
   await tab.answer(aliceReply({ favorite: true }));
   assert.equal(dialogOpen(tab), false);
-  assert.deepEqual(tab.confirms, []);
+  assert.equal(confirmOpen(tab), false);
 });
 
 test('a refused dialog save shows its reason in the dialog only', async () => {
@@ -1694,8 +1862,8 @@ test('a refused dialog save shows its reason in the dialog only', async () => {
   assert.deepEqual(tab.messages.filter((item) => item.isError), []);
 
   // The other sections still report their failures.
-  tab.confirmAnswer.value = true;
   tab.click('#streamer-settings-cancel');
+  tab.click('#confirm-modal-confirm');
   await fireReloadDelay(tab);
   await tab.answer(aliceReply());
   tab.submit('category-settings-form', 'saveCategorySettings');
@@ -1860,6 +2028,7 @@ test('the page behind the open dialog is inert, and the dialog keeps the focus w
   assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-save'));
   assert.equal(panel.inert, true);
   tab.click('#streamer-settings-close');
+  tab.click('#confirm-modal-confirm');
   assert.equal(panel.inert, false);
   assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
 });

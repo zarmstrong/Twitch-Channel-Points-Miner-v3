@@ -8,8 +8,8 @@ body {
     position: fixed;
     top: 16px;
     right: 16px;
-    /* Above .analytics-modal (z-index: 1000) so a toast stays visible even
-       while a confirmation modal is open. */
+    /* Above .analytics-modal (z-index: 1000, 1050 when stacked) so a toast
+       stays visible even while a confirmation modal is open. */
     z-index: 1100;
     display: flex;
     flex-direction: column;
@@ -699,6 +699,12 @@ input[type="date"].input::-webkit-calendar-picker-indicator {
 
 .analytics-modal.is-active {
     display: flex;
+}
+
+/* A confirmation shown over another open modal (showConfirmDialog's over):
+   above that modal, which may come later in the page, and below the toasts. */
+.analytics-modal.is-stacked {
+    z-index: 1050;
 }
 
 .analytics-modal-card {

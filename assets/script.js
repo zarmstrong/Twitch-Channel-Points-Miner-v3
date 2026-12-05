@@ -400,18 +400,7 @@ $(document).ready(function () {
     $('#analytics-delete-modal').click(function (event) {
         if (event.target === this) closeAnalyticsDeleteModal();
     });
-    $('#confirm-modal-cancel').click(closeConfirmDialog);
-    $('#confirm-modal-confirm').click(function () {
-        var callback = confirmDialogCallback;
-        closeConfirmDialog();
-        if (callback) callback();
-    });
-    $('#confirm-modal').click(function (event) {
-        if (event.target === this) closeConfirmDialog();
-    });
-    $(document).on('keydown', function (event) {
-        if (event.key === 'Escape' && $('#confirm-modal').hasClass('is-active')) closeConfirmDialog();
-    });
+    setupConfirmDialog();
     $('#add-streamer-form').submit(function (event) {
         event.preventDefault();
         addWebConfigValue('streamers', $('#new-streamer'));
@@ -724,19 +713,70 @@ function updateStreamerDeleteControls() {
 // or auto-dismiss repeated native confirm() popups, which silently breaks
 // these actions, so this renders an actual dialog in the page instead.
 var confirmDialogCallback = null;
+// options.onCancel: run after Cancel, Escape or a click on the backdrop.
+var confirmDialogCancel = null;
+// While it is shown over another dialog (options.over): that dialog and the
+// inert state it and #confirm-modal had before, put back on close.
+var confirmDialogLayer = null;
 
+function setupConfirmDialog() {
+    $('#confirm-modal-cancel').on('click', cancelConfirmDialog);
+    $('#confirm-modal-confirm').on('click', function () {
+        var callback = confirmDialogCallback;
+        closeConfirmDialog();
+        if (callback) callback();
+    });
+    $('#confirm-modal').on('click', function (event) {
+        if (event.target === this) cancelConfirmDialog();
+    });
+    $(document).on('keydown', function (event) {
+        if (event.key === 'Escape' && $('#confirm-modal').hasClass('is-active')) cancelConfirmDialog();
+    });
+}
+
+// options: title, message, confirmLabel, onConfirm, and optionally onCancel
+// and over, an open dialog (selector or node) to show this one on top of.
 function showConfirmDialog(options) {
+    // One at a time: a new question replaces one still shown.
+    closeConfirmDialog();
     confirmDialogCallback = options.onConfirm;
+    confirmDialogCancel = options.onCancel || null;
     $('#confirm-modal-title').text(options.title);
     $('#confirm-modal-message').text(options.message);
     $('#confirm-modal-confirm').text(options.confirmLabel || 'Remove');
-    $('#confirm-modal').addClass('is-active').attr('aria-hidden', 'false');
+    var modal = $('#confirm-modal');
+    if (options.over) {
+        // The dialog below made the rest of the page, this one included,
+        // inert: this one takes the clicks and keys until it closes.
+        var below = $(options.over)[0];
+        confirmDialogLayer = { below: below, belowInert: below.inert === true, modalInert: modal[0].inert === true };
+        below.inert = true;
+        modal[0].inert = false;
+        // It comes before the dialog below in the page (style.css).
+        modal.addClass('is-stacked');
+    }
+    modal.addClass('is-active').attr('aria-hidden', 'false');
     $('#confirm-modal-cancel').focus();
 }
 
 function closeConfirmDialog() {
     confirmDialogCallback = null;
-    $('#confirm-modal').removeClass('is-active').attr('aria-hidden', 'true');
+    confirmDialogCancel = null;
+    var modal = $('#confirm-modal');
+    if (confirmDialogLayer) {
+        confirmDialogLayer.below.inert = confirmDialogLayer.belowInert;
+        modal[0].inert = confirmDialogLayer.modalInert;
+        modal.removeClass('is-stacked');
+        confirmDialogLayer = null;
+    }
+    modal.removeClass('is-active').attr('aria-hidden', 'true');
+}
+
+// Cancel, Escape or a click on the backdrop.
+function cancelConfirmDialog() {
+    var onCancel = confirmDialogCancel;
+    closeConfirmDialog();
+    if (onCancel) onCancel();
 }
 
 function closeAnalyticsDeleteModal() {
@@ -2088,17 +2128,42 @@ function openStreamerSettings(row, opener) {
 function cancelStreamerSettings() {
     var dialog = streamerSettingsDialog;
     if (!dialog || dialog.saving) return;
+    // Already asking: the dialog is inert behind the question.
+    if ($('#confirm-modal').hasClass('is-active')) return;
     var values = readStreamerSettingsForm();
     var changed = Object.keys(values).some(function (name) {
         return values[name] !== dialog.initial[name];
     });
-    if (changed && !window.confirm(`Discard your unsaved changes to ${dialog.username}'s settings?`)) return;
-    closeStreamerSettings();
+    if (!changed) {
+        closeStreamerSettings();
+        return;
+    }
+    // The Close button used gets the focus back if the user keeps editing.
+    var closer = this;
+    showConfirmDialog({
+        title: 'Discard changes?',
+        message: `Discard your unsaved changes to ${dialog.username}'s settings?`,
+        confirmLabel: 'Discard',
+        over: '#streamer-settings-modal',
+        onConfirm: function () {
+            // Only the dialog the question was about.
+            if (streamerSettingsDialog === dialog) closeStreamerSettings();
+        },
+        onCancel: function () {
+            if (streamerSettingsDialog !== dialog) return;
+            var back = $(closer).is('#streamer-settings-close, #streamer-settings-cancel') && !closer.disabled
+                ? $(closer) : $('#streamer-settings-cancel');
+            back.focus();
+        }
+    });
 }
 
 // Closes the dialog without asking: after a save, or once the user agreed.
 function closeStreamerSettings() {
     if (!streamerSettingsDialog || streamerSettingsDialog.saving) return;
+    // A question still shown over the dialog goes with it, first, so the
+    // inert state it put back is the one the dialog then undoes.
+    if (confirmDialogLayer && confirmDialogLayer.below === $('#streamer-settings-modal')[0]) closeConfirmDialog();
     var opener = streamerSettingsDialog.opener;
     var username = streamerSettingsDialog.username;
     streamerSettingsDialog.inert.forEach(function (node) { node.inert = false; });
@@ -2239,9 +2304,11 @@ function showStreamerSettingsBusy(saving) {
     if (!saving) showStreamerSettingsControls();
 }
 
-// Tab and Shift+Tab stay inside the dialog while it is open.
+// Tab and Shift+Tab stay inside the dialog while it is open, unless the
+// discard question is shown over it.
 function keepStreamerSettingsFocus(event) {
     if (event.key !== 'Tab' || !streamerSettingsDialog) return;
+    if ($('#confirm-modal').hasClass('is-active')) return;
     var focusable = $('#streamer-settings-modal').find('input, select, button').filter(function () {
         return !this.disabled && this.offsetParent !== null;
     }).get();
