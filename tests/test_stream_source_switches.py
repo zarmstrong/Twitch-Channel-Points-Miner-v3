@@ -1126,8 +1126,8 @@ def _watch_reloads(monkeypatch, initial, *updates):
                 config.get("followers_watch_streak"),
             )
         ),
-        refresh_badge_drops=lambda config: calls.append(
-            ("badges", config.get("auto_mine_badge_drops"))
+        refresh_badge_drops=lambda config, check=False: calls.append(
+            ("badges", config.get("auto_mine_badge_drops"), check)
         ),
     )
     digests = iter([b"initial", *(bytes([index]) for index in range(len(updates)))])
@@ -1258,11 +1258,71 @@ def test_reload_turns_followers_and_badges_on_and_off(monkeypatch, caplog):
 
     assert calls == [
         ("followers", True, None),
-        ("badges", True),
-        ("badges", False),
+        # Turned on last, so its first check sees what the others loaded.
+        ("badges", True, True),
+        ("badges", False, False),
         ("followers", False, None),
     ]
     assert "require a restart" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "before, after, first",
+    [
+        (
+            {"followers": True},
+            {},
+            ("followers", False, None),
+        ),
+        (
+            {"categories_enabled": True},
+            {"categories_enabled": False},
+            ("refresh", False),
+        ),
+    ],
+)
+def test_a_source_turned_off_is_followed_by_a_badge_check(
+    monkeypatch, before, after, first
+):
+    # Badge discovery skips a channel another source has loaded, so after
+    # that source retires channels a check runs now, as startup would load
+    # one of them for its badge campaign.
+    mine = {"categories": ["rust"], "auto_mine_badge_drops": True}
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({**mine, **before}),
+        _loaded({**mine, **after}),
+    )
+
+    assert calls[0] == first
+    assert calls[-1] == ("badges", True, True)
+
+
+def test_a_streamers_removal_is_followed_by_a_badge_check(monkeypatch):
+    mine = {"categories": [], "auto_mine_badge_drops": True}
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded(mine),
+        _loaded(mine, streamers=("one",)),
+    )
+
+    assert calls == [("remove", ["two"]), ("badges", True, True)]
+
+
+def test_no_badge_check_without_badges_or_changes(monkeypatch):
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({"categories": [], "auto_mine_badge_drops": True}),
+        _loaded({"categories": [], "auto_mine_badge_drops": True}, ("one", "two", "x")),
+        _loaded({"categories": []}, ("one", "two", "x")),
+        _loaded({"categories": []}, ("one",)),
+    )
+
+    assert calls == [
+        ("add", ["x"]),
+        ("badges", False, False),
+        ("remove", ["two", "x"]),
+    ]
 
 
 @pytest.mark.parametrize(

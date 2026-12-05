@@ -231,7 +231,8 @@ mark, still stops, because that change is saved first.
   and channel PubSub subscriptions. A channel discovered from another enabled
   source, including a followed channel loaded at startup, remains loaded under
   that source. Its watch streak follows that source, as at startup; its
-  other `STREAMERS` settings stay until a restart.
+  other `STREAMERS` settings stay until a restart. A loaded channel that
+  is listed in `STREAMERS` again gets the watch streak its entry gives it.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled` and `wildcard_categories` are
@@ -250,6 +251,9 @@ mark, still stops, because that change is saved first.
   streak of the loaded followed channels that aren't in `STREAMERS`.
   Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
   and turning it off removes the channels that only a badge campaign loaded.
+  While it is on, a reload that makes another source drop channels also
+  runs a badge Drop check straight away, so a channel that is live for an
+  unearned badge stays loaded from there.
   A channel loaded by one source and picked up by another this way takes
   that source's watch streak rule but keeps its other settings until a
   restart.

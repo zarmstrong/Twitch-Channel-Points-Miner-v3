@@ -272,6 +272,16 @@ def _followed_watch_streak(miner):
     return getattr(defaults, "watch_streak", True)
 
 
+def _configured_watch_streak(configured):
+    """The watch streak setting startup gives a STREAMERS entry."""
+    settings = getattr(configured, "settings", None)
+    watch_streak = getattr(settings, "watch_streak", None)
+    if watch_streak is not None:
+        return watch_streak
+    defaults = getattr(Settings, "streamer_settings", None)
+    return getattr(defaults, "watch_streak", True)
+
+
 def _set_watch_streak(streamer, watch_streak):
     """Change one tracked streamer's watch streak setting.
 
@@ -3377,6 +3387,11 @@ class TwitchChannelPointsMiner:
                         # A Drops channel now listed joins History.
                         with history_journal.JOURNAL.eligibility_change(tracked):
                             tracked.explicitly_configured = True
+                        # Its other settings stay until a restart, but its
+                        # watch streak is the one STREAMERS gives it, as
+                        # startup would build it: the source it came from
+                        # may have turned it off.
+                        _set_watch_streak(tracked, _configured_watch_streak(configured))
                 continue
             try:
                 streamer = (
@@ -3531,22 +3546,17 @@ class TwitchChannelPointsMiner:
                 if username and username not in blacklist
             ]
         setting = mine_config.get("followers_watch_streak")
-        self.followers_watch_streak = None if setting is None else setting is True
-        # Load the new channels before taking the lock too: each takes a few
-        # requests, and the main loop's category refresh and the badge
-        # checks wait for the lock.
-        tracked = {streamer.username for streamer in self.streamers}
-        built = {
-            username: self.__build_followed_streamer(username)
-            for username in followed
-            if username not in tracked
-        }
+        # The new channels are loaded under the lock, as add_streamers loads
+        # STREAMERS additions: a channel object is only built once it is
+        # known to be tracked, so none is left with a chat or History record
+        # of its own (WebSocketsPool never waits for a reload).
         with self.config_reload_lock:
+            self.followers_watch_streak = None if setting is None else setting is True
             if switched:
                 self.followers_enabled = enabled
                 self.followed_usernames = frozenset(followed)
                 if enabled:
-                    self.__track_followed_streamers(followed, built)
+                    self.__track_followed_streamers(followed)
                 else:
                     self.__retire_followed_streamers()
 
@@ -3603,24 +3613,14 @@ class TwitchChannelPointsMiner:
                 extra={"emoji": ":heavy_minus_sign:"},
             )
 
-    def __track_followed_streamers(self, followed, built):
-        """Followers turned on: track the followed channels not tracked yet.
-
-        `built` holds the ones loaded before the lock was taken (None when
-        one couldn't be loaded). A channel another source added meanwhile
-        is marked as followed instead, and one it retired meanwhile is
-        loaded now.
-        """
+    def __track_followed_streamers(self, followed):
+        """Followers turned on: track the followed channels not tracked yet."""
         tracked = {streamer.username: streamer for streamer in self.streamers}
         added = []
         for username in followed:
             streamer = tracked.get(username)
             if streamer is None:
-                streamer = (
-                    built[username]
-                    if username in built
-                    else self.__build_followed_streamer(username)
-                )
+                streamer = self.__build_followed_streamer(username)
                 if streamer is not None:
                     self.__track_streamer(streamer)
                     tracked[username] = streamer
@@ -3654,7 +3654,7 @@ class TwitchChannelPointsMiner:
             self.sync_campaigns_thread.start()
 
     def __build_followed_streamer(self, username):
-        """Load a followed channel as startup does, without tracking it yet.
+        """Load a followed channel as startup does, to be tracked right away.
 
         Returns the streamer, or None when it couldn't be loaded.
         """
@@ -3718,12 +3718,15 @@ class TwitchChannelPointsMiner:
             )
         self.__subscribe_user_drop_events()
 
-    def refresh_badge_drops(self, mine_config):
+    def refresh_badge_drops(self, mine_config, check=False):
         """Apply MINE_CONFIG["auto_mine_badge_drops"] to a running miner.
 
         Turned off, the channels only a badge campaign loaded are retired
         and a check still running adds none. Turned on, a check runs now,
-        as one runs at startup.
+        as one runs at startup. With `check`, a check also runs now while it
+        stays on: another source retired channels, and badge discovery skips
+        a channel another source has loaded without noting it, so startup
+        would load one of them as a badge channel.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
@@ -3737,7 +3740,7 @@ class TwitchChannelPointsMiner:
                     earned_badge_changed=False,
                     reason="Badge campaigns turned off",
                 )
-        if enabled and not was_enabled:
+        if enabled and (check or not was_enabled):
             self.__start_badge_check()
 
     def end(self, signum, frame):

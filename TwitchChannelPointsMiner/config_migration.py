@@ -389,6 +389,11 @@ def _followers_watch_streak_set(tree, mine_config, default):
     # A ** unpacking could replace the value.
     if not _dict_has_literal_string_keys(mine_config):
         return False
+    # A later MINE_CONFIG = ..., MINE_CONFIG.update(...), alias... can drop
+    # or replace the setting in the literal dict, so the miner might not see
+    # it.
+    if _value_may_change(tree, "MINE_CONFIG"):
+        return False
     entries = [
         value
         for key, value in zip(mine_config.keys, mine_config.values)

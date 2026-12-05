@@ -107,67 +107,6 @@ def test_turning_followers_on_loads_the_followed_channels():
     assert len(miner.original_streamers) == len(miner.streamers)
 
 
-class _LockAfter:
-    """config_reload_lock that runs `before` once, just before the first
-    acquire: another source changes the streamers while the followed
-    channels load."""
-
-    def __init__(self, before):
-        self.lock = threading.RLock()
-        self.before = before
-
-    def __enter__(self):
-        before, self.before = self.before, None
-        if before is not None:
-            before()
-        return self.lock.__enter__()
-
-    def __exit__(self, *exc_info):
-        return self.lock.__exit__(*exc_info)
-
-
-def test_followed_channels_load_outside_the_lock_and_merge_under_it():
-    twitch = _followers_twitch(followed=("alpha", "beta"))
-    miner = _miner(twitch)
-    found = _category("alpha")
-
-    def category_refresh_adds_alpha():
-        miner.streamers.append(found)
-        miner.original_streamers.append(7)
-
-    miner.config_reload_lock = _LockAfter(category_refresh_adds_alpha)
-
-    miner.refresh_followers({"followers": True})
-
-    # alpha was loaded before the lock, but a category refresh added it
-    # first: that one stays, now also followed.
-    assert _names(miner) == ["alpha", "beta"]
-    assert miner.streamers[0] is found
-    assert found.from_followers is True
-    assert miner.original_streamers == [7, 0]
-    subscribed = {str(topic) for topic in miner.ws_pool.topics}
-    assert "video-playback-by-id.id-alpha" not in subscribed
-    assert "video-playback-by-id.id-beta" in subscribed
-
-
-def test_a_followed_channel_retired_while_loading_is_loaded_under_the_lock():
-    twitch = _followers_twitch(followed=("alpha",))
-    stale = _category("alpha")
-    miner = _miner(twitch, [stale])
-
-    def category_refresh_retires_alpha():
-        miner.streamers[:] = []
-        miner.original_streamers[:] = []
-
-    miner.config_reload_lock = _LockAfter(category_refresh_retires_alpha)
-
-    miner.refresh_followers({"followers": True})
-
-    assert _names(miner) == ["alpha"]
-    assert miner.streamers[0] is not stale
-    assert miner.streamers[0].from_followers is True
-
-
 def test_turning_followers_off_retires_the_channels_only_followers_loaded():
     twitch = _followers_twitch()
     alpha = _followed("alpha")
@@ -258,6 +197,33 @@ def test_removed_streamer_kept_for_drops_gets_the_discovered_watch_streak():
     assert both.settings.watch_streak is False
 
 
+@pytest.mark.parametrize(
+    "configured, streak",
+    [
+        ("kept", True),
+        (Streamer("kept", settings=StreamerSettings(watch_streak=False)), False),
+        (Streamer("kept", settings=StreamerSettings(watch_streak=None)), True),
+    ],
+)
+def test_a_channel_listed_again_gets_its_configured_watch_streak(configured, streak):
+    # Explicit streamers turned off left the followed channel loaded with
+    # the Followers streak (off here); turned back on, STREAMERS decides
+    # its streak again, as startup would.
+    twitch = _followers_twitch()
+    kept = _followed("kept")
+    kept.settings.watch_streak = not streak
+    shared = kept.settings
+    miner = _miner(twitch, [kept], followers=True, watch_streak=False)
+    Settings.streamer_settings.watch_streak = True
+
+    miner.add_streamers([configured])
+
+    assert _names(miner) == ["kept"]
+    assert kept.explicitly_configured is True
+    assert kept.settings.watch_streak is streak
+    assert shared.watch_streak is (not streak)
+
+
 def _badge_miner(enabled, catalog=True):
     twitch = BadgeTwitch()
     miner = _miner(twitch)
@@ -308,6 +274,27 @@ def test_turning_badges_on_checks_for_badge_drops_now():
     assert miner.auto_mine_badge_drops is True
     assert not miner.badge_check_thread.is_alive()
     assert _names(miner) == ["allchannel", "blacklisted", "allowedchannel"]
+
+
+def test_a_badge_check_can_be_asked_for_while_badges_stay_on():
+    miner = _badge_miner(True)
+
+    miner.refresh_badge_drops({"auto_mine_badge_drops": True})
+    assert getattr(miner, "badge_check_thread", None) is None
+
+    miner.refresh_badge_drops({"auto_mine_badge_drops": True}, check=True)
+    miner.badge_check_thread.join(timeout=5)
+
+    assert _names(miner) == ["allchannel", "blacklisted", "allowedchannel"]
+
+
+def test_no_badge_check_is_asked_for_while_badges_are_off():
+    miner = _badge_miner(False)
+
+    miner.refresh_badge_drops({"auto_mine_badge_drops": False}, check=True)
+
+    assert getattr(miner, "badge_check_thread", None) is None
+    assert miner.streamers == []
 
 
 def test_turning_badges_on_without_the_catalog_checks_nothing():

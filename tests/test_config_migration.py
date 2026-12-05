@@ -480,6 +480,40 @@ def test_version_thirteen_migration_leaves_a_later_changed_priority_to_the_miner
     assert _followers_streaks(namespace) is False
 
 
+@pytest.mark.parametrize(
+    "later",
+    [
+        'MINE_CONFIG = {"followers": True, "categories": ["rust"]}',
+        'MINE_CONFIG.update({"followers": True})',
+        'MINE_CONFIG.pop("followers_watch_streak", None)',
+        "ALIAS = MINE_CONFIG\nALIAS.clear()\nALIAS.update(followers=True)",
+    ],
+    ids=["reassigned", "update", "pop", "alias"],
+)
+def test_version_thirteen_migration_keeps_the_list_when_mine_config_changes_later(
+    later,
+):
+    # The setting the migration adds to the literal MINE_CONFIG may not
+    # reach the miner, which then reads the streaks from the list again:
+    # adding StreamerSource.FOLLOWERS to it would turn them on.
+    priority = "[StreamerSource.BADGES]"
+    source = (
+        _VERSION_THIRTEEN.format(priority=f', "streamer_source_priority": {priority}')
+        + later
+        + "\n"
+    )
+    original = {}
+    exec(source, original)
+    assert _followers_streaks(original) is False
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert f'"streamer_source_priority": {priority}' in migrated
+    assert _followers_streaks(namespace) is False
+
+
 def test_version_thirteen_migration_leaves_a_list_changed_through_its_name():
     source = (
         _VERSION_THIRTEEN.format(priority=', "streamer_source_priority": PRIORITY')
