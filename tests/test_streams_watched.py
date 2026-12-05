@@ -4334,8 +4334,14 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
         inspect.signature(getattr(TwitchChannelPointsMiner, method)).parameters
     )
 
-    assert parameters[-1] == "watch_streak_max_minutes"
-    assert parameters[-2] == "wildcard_category_pin_active"
+    # The stream source switches (#443) were appended after it the same way.
+    assert parameters[-5:] == [
+        "wildcard_category_pin_active",
+        "watch_streak_max_minutes",
+        "streamers_enabled",
+        "categories_enabled",
+        "followers_watch_streak",
+    ]
 
 
 def test_minute_watched_reply_names_the_broadcast_it_was_posted_for(monkeypatch):

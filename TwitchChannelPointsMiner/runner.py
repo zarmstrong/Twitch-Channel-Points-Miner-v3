@@ -262,7 +262,10 @@ def _config_digest(path):
 
 
 def _freeze(value):
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if isinstance(value, bool):
+        # Apart from 1 and 0, which the miner doesn't read as on and off.
+        return ("bool", value)
+    if value is None or isinstance(value, (int, float, str)):
         return value
     if isinstance(value, dict):
         return tuple(sorted((key, _freeze(item)) for key, item in value.items()))
@@ -287,20 +290,43 @@ def _streamer_settings_snapshot(streamer):
     return _freeze(getattr(streamer, "settings", None))
 
 
+def _mined_streamers(config):
+    """STREAMERS, or none while the Explicit streamers source is off."""
+    if config.MINE_CONFIG.get("streamers_enabled", True) is not True:
+        return []
+    return list(config.STREAMERS)
+
+
+def _settings(mine_config, defaults):
+    """The settings' values with their types: the miner turns a switch on
+    only when it `is True`, so 1 -> True is a change although 1 == True."""
+    return tuple(
+        (type(value), value)
+        for value in (
+            mine_config.get(key, default) for key, default in defaults.items()
+        )
+    )
+
+
+def _switch_on(settings):
+    """Whether the first of _settings' values turns its switch on."""
+    return settings[0][1] is True
+
+
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
     # What the initial load ran: an edit saved since then is still new.
     digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
-    known_streamers = {
-        _streamer_username(streamer) for streamer in initial_config.STREAMERS
-    }
+    initial_streamers = _mined_streamers(initial_config)
+    known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
     streamer_snapshot = {
         _streamer_username(streamer): _streamer_settings_snapshot(streamer)
-        for streamer in initial_config.STREAMERS
+        for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
     hot_reload_mine_defaults = {
+        "categories_enabled": True,
         "wildcard_categories": False,
         "wildcard_category_limit": 10,
         "wildcard_category_streamer_limit": 1,
@@ -309,11 +335,23 @@ def _watch_config(path, miner, initial_config, interval):
     }
     for key, default in hot_reload_mine_defaults.items():
         initial_config.MINE_CONFIG.setdefault(key, default)
-    hot_reload_mine_keys = ("categories", *hot_reload_mine_defaults)
-    live_hot_reload_settings = tuple(
-        initial_config.MINE_CONFIG.get(key, default)
-        for key, default in hot_reload_mine_defaults.items()
+    # The Followers and Badge campaigns switches, applied by the miner's
+    # refresh_followers and refresh_badge_drops.
+    followers_defaults = {"followers": False, "followers_watch_streak": None}
+    badge_defaults = {"auto_mine_badge_drops": False}
+    # streamers_enabled applies through the STREAMERS additions and removals.
+    hot_reload_mine_keys = (
+        "categories",
+        "streamers_enabled",
+        *hot_reload_mine_defaults,
+        *followers_defaults,
+        *badge_defaults,
     )
+    live_hot_reload_settings = _settings(
+        initial_config.MINE_CONFIG, hot_reload_mine_defaults
+    )
+    live_followers = _settings(initial_config.MINE_CONFIG, followers_defaults)
+    live_badges = _settings(initial_config.MINE_CONFIG, badge_defaults)
     restart_snapshot = {
         "miner": _freeze(initial_config.MINER_CONFIG),
         "analytics": _freeze(initial_config.ANALYTICS_CONFIG),
@@ -338,7 +376,8 @@ def _watch_config(path, miner, initial_config, interval):
                 continue
             updated = _load_config(path)
             updated_streamers = {
-                _streamer_username(streamer): streamer for streamer in updated.STREAMERS
+                _streamer_username(streamer): streamer
+                for streamer in _mined_streamers(updated)
             }
             additions = [
                 streamer
@@ -347,10 +386,44 @@ def _watch_config(path, miner, initial_config, interval):
             ]
             if additions:
                 miner.add_streamers(additions)
+                known_streamers |= {
+                    _streamer_username(streamer) for streamer in additions
+                }
+            # After the additions, so a channel added to STREAMERS isn't
+            # loaded with a followed channel's settings, and before the
+            # removals, so one that leaves STREAMERS and is followed stays.
+            followers_turned_off = False
+            updated_followers = _settings(updated.MINE_CONFIG, followers_defaults)
+            if updated_followers != live_followers:
+                for key, default in followers_defaults.items():
+                    initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
+                        key, default
+                    )
+                applied = miner.refresh_followers(initial_config.MINE_CONFIG)
+                followers_turned_off = _switch_on(live_followers) and not _switch_on(
+                    updated_followers
+                )
+                if applied is not False:
+                    live_followers = updated_followers
+                # else the follow list couldn't be loaded and Followers stays
+                # off: the next reload sees the change again and retries.
             removals = set(known_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
             known_streamers = set(updated_streamers)
+            updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
+            badges_switched = updated_badges != live_badges
+            badges_on = _switch_on(updated_badges)
+            badges_turned_off = _switch_on(live_badges) and not badges_on
+            if badges_switched:
+                for key, default in badge_defaults.items():
+                    initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
+                        key, default
+                    )
+                if not badges_on:
+                    # Before the categories, which may load what it retires.
+                    miner.refresh_badge_drops(initial_config.MINE_CONFIG)
+                    live_badges = updated_badges
             updated_streamer_snapshot = {
                 username: _streamer_settings_snapshot(streamer)
                 for username, streamer in updated_streamers.items()
@@ -362,14 +435,15 @@ def _watch_config(path, miner, initial_config, interval):
             )
 
             updated_categories = list(updated.MINE_CONFIG.get("categories", []))
-            updated_hot_reload_settings = tuple(
-                updated.MINE_CONFIG.get(key, default)
-                for key, default in hot_reload_mine_defaults.items()
+            updated_hot_reload_settings = _settings(
+                updated.MINE_CONFIG, hot_reload_mine_defaults
             )
+            categories_refreshed = False
             if (
                 updated_categories != live_categories
                 or updated_hot_reload_settings != live_hot_reload_settings
             ):
+                categories_refreshed = True
                 live_categories[:] = updated_categories
                 for key, default in hot_reload_mine_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
@@ -377,6 +451,32 @@ def _watch_config(path, miner, initial_config, interval):
                     )
                 live_hot_reload_settings = updated_hot_reload_settings
                 miner.refresh_categories(initial_config.MINE_CONFIG)
+            elif (removals or followers_turned_off or badges_turned_off) and (
+                (
+                    initial_config.MINE_CONFIG.get("categories_enabled", True) is True
+                    and live_categories
+                )
+                or initial_config.MINE_CONFIG.get("wildcard_categories") is True
+            ):
+                # A channel that left STREAMERS, Followers or the badge
+                # campaigns (or whose source was turned off) may still be
+                # live in a mined category. Startup would load it from there,
+                # so look again now instead of waiting for the next scheduled
+                # refresh.
+                miner.refresh_categories(initial_config.MINE_CONFIG)
+            if badges_on and (
+                badges_switched
+                or removals
+                or followers_turned_off
+                or categories_refreshed
+            ):
+                # Last, so the check sees what the other sources kept. Badge
+                # discovery skips a channel another source has loaded, so one
+                # those sources just retired may be a badge channel now, as
+                # startup would load it.
+                miner.refresh_badge_drops(initial_config.MINE_CONFIG, check=True)
+            # Once applied: a reload that fails before retries it.
+            live_badges = updated_badges
 
             updated_restart_snapshot = {
                 "miner": _freeze(updated.MINER_CONFIG),
