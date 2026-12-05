@@ -2478,6 +2478,171 @@ def test_refused_claim_warns_again_after_a_listing_stopped_asking(monkeypatch, c
     assert len(link_required_events(caplog)) == 2
 
 
+@pytest.mark.parametrize("entry_gone", ["aged_out", "left_the_inventory"])
+def test_linked_claim_after_the_refused_entry_is_gone_lets_it_warn_again(
+    monkeypatch, caplog, entry_gone
+):
+    # Refused, its entry gone, then a claim of the campaign goes through with
+    # the account linked; the account is unlinked again later.
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        UNLINKED_CLAIM_MISSING_GRACE_SECONDS,
+        UNLINKED_CLAIM_RETRY_SECONDS,
+    )
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch,
+        statuses=(
+            ("ELIGIBLE_FOR_ALL", False),
+            ("ELIGIBLE_FOR_ALL", True),
+            ("ELIGIBLE_FOR_ALL", False),
+        ),
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        if entry_gone == "aged_out":
+            now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        else:
+            twitch._Twitch__reconcile_unlinked_claims([])
+            now[0] += UNLINKED_CLAIM_MISSING_GRACE_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        assert _sibling_unlinked_claim(twitch) is True
+        assert twitch.reward_group_link_warned == frozenset()
+        assert twitch.reward_group_claim_warned_ends == {}
+        assert (
+            twitch.claim_drop(
+                SimpleNamespace(
+                    id="campaign-link-group-4", drop_instance_id="instance-4"
+                ),
+                campaign_link={"campaign_id": "campaign-link", "connected": False},
+            )
+            is False
+        )
+
+    assert len(link_required_events(caplog)) == 2
+
+
+def test_linked_claim_of_another_campaign_keeps_the_warning(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch,
+        statuses=(("ELIGIBLE_FOR_ALL", False), ("ELIGIBLE_FOR_ALL", True)),
+    )
+
+    assert _unlinked_claim_of_listed_campaign(twitch) is False
+    now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="other-drop", drop_instance_id="other-instance"),
+            campaign_link={"campaign_id": "campaign-other", "connected": True},
+        )
+        is True
+    )
+
+    assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+
+
+@pytest.mark.parametrize("end_from", ["inventory", "entity"])
+def test_refused_claim_warning_of_an_ended_campaign_is_pruned(monkeypatch, end_from):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        REWARD_GROUP_PRUNE_GRACE_SECONDS,
+    )
+
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    ends_at = start + timedelta(hours=1)
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    link = twitch._Twitch__campaign_link_from_inventory(
+        {
+            "id": "campaign-claim-only",
+            "endAt": ends_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "accountLinkURL": "https://example.test/link",
+            "self": {"isAccountConnected": False},
+        }
+    )
+    assert link["ends_at"] == ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    campaign = None
+    if end_from == "entity":
+        link = {**link, "ends_at": None}
+        campaign = SimpleNamespace(
+            id="campaign-claim-only", end_at=ends_at, name="Claim Only", game={}
+        )
+    unknown_end = {"campaign_id": "campaign-no-end", "connected": False}
+
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+            campaign=campaign,
+            campaign_link=link,
+        )
+        is False
+    )
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="drop-b", drop_instance_id="instance-b"),
+            campaign_link=unknown_end,
+        )
+        is False
+    )
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    assert twitch.reward_group_claim_warned_ends == {
+        "campaign-claim-only": ends_at,
+        "campaign-no-end": None,
+    }
+    assert twitch.reward_group_prune_at == ends_at + grace
+
+    clock["now"] = ends_at + grace
+    twitch._Twitch__reward_group_finished_ids()
+    assert twitch.reward_group_link_warned == frozenset(
+        {"campaign-claim-only", "campaign-no-end"}
+    )
+
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
+    twitch._Twitch__reward_group_finished_ids()
+
+    # One whose end the claim did not know stays (until a restart).
+    assert twitch.reward_group_link_warned == frozenset({"campaign-no-end"})
+    assert twitch.reward_group_claim_warned_ends == {"campaign-no-end": None}
+    assert twitch.reward_group_prune_at is None
+
+
+def test_refused_claim_warning_keeps_the_earlier_listing_prune_time(monkeypatch):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        REWARD_GROUP_PRUNE_GRACE_SECONDS,
+    )
+
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    _twitch_clock(monkeypatch, start)
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    listing_end = start + timedelta(hours=1)
+    claim_end = start + timedelta(hours=2)
+    twitch._Twitch__remember_finished_reward_groups(
+        [_ending_campaign("CLAIMED", "listed", listing_end)]
+    )
+    assert twitch.reward_group_prune_at == listing_end + grace
+
+    twitch.claim_drop(
+        SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+        campaign_link={
+            "campaign_id": "campaign-claim-only",
+            "connected": False,
+            "ends_at": claim_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+
+    assert twitch.reward_group_prune_at == listing_end + grace
+
+
 def _entity_campaign(campaign_id, drop_ids):
     data = campaign_data()
     data["id"] = campaign_id
