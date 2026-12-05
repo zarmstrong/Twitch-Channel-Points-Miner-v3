@@ -363,18 +363,50 @@ def _followers_watch_streak_default(tree, config):
         return "True"
     if not isinstance(priority, (ast.List, ast.Tuple)):
         return None
-    if any(
-        isinstance(item, ast.Attribute) and item.attr == "FOLLOWERS"
-        for item in priority.elts
-    ):
+    # Only <name>.<member>, with the name bound by an import of
+    # StreamerSource and nothing else, is known to be a member: another
+    # attribute (sources.preferred) or a StreamerSource the file binds itself
+    # could be anything.
+    enum_names = _streamer_source_names(tree)
+
+    def member(item):
+        return (
+            isinstance(item, ast.Attribute)
+            and isinstance(item.value, ast.Name)
+            and item.value.id in enum_names
+        )
+
+    if any(member(item) and item.attr == "FOLLOWERS" for item in priority.elts):
         return "True"
     if not all(
-        isinstance(item, (ast.Attribute, ast.Constant)) for item in priority.elts
+        member(item) or isinstance(item, ast.Constant) for item in priority.elts
     ):
-        # A name or call could hold StreamerSource.FOLLOWERS.
+        # A name, call or other attribute could hold StreamerSource.FOLLOWERS.
         return None
     # An empty list is the default order, which includes Followers.
     return "False" if priority.elts else "True"
+
+
+def _streamer_source_names(tree):
+    """The names that only a top-level import binds to StreamerSource
+    (`from TwitchChannelPointsMiner.classes.Settings import StreamerSource`,
+    also `as SS`), and StreamerSource itself unless the file binds it some
+    other way: a file that uses it without the import gets the import added
+    (see the runner's late-import repair)."""
+    names = set() if "StreamerSource" in rebound_names(tree) else {"StreamerSource"}
+    expected = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        for alias in node.names:
+            binding = import_binding(node, alias)
+            if binding[:3] == (
+                0,
+                "TwitchChannelPointsMiner.classes.Settings",
+                "StreamerSource",
+            ):
+                expected[binding[3]] = binding
+    return names | (set(expected) - rebound_names(tree, expected=expected))
 
 
 def _followers_watch_streak_set(tree, mine_config, default):

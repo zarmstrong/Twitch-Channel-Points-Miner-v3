@@ -326,6 +326,38 @@ def test_a_badge_check_running_when_badges_turn_off_adds_nothing():
     assert miner.streamers == []
 
 
+def test_a_badge_check_that_waited_skips_a_stopped_miner():
+    # Shutdown retired the chats; a check still waiting for the lock must not
+    # add channels (and chats) after it.
+    miner = _badge_miner(True)
+    miner.badge_check_lock = threading.Lock()
+    miner.badge_check_lock.acquire()
+    miner.refresh_badge_drops({"auto_mine_badge_drops": True}, check=True)
+    miner.running = False
+
+    miner.badge_check_lock.release()
+    miner.badge_check_thread.join(timeout=5)
+
+    assert miner.streamers == []
+    assert miner.ws_pool.topics == []
+
+
+def test_a_badge_check_running_when_the_miner_stops_adds_nothing():
+    miner = _badge_miner(True)
+    lookup = miner.twitch.get_live_streamers_for_category
+
+    def stopped_meanwhile(selector, **kwargs):
+        miner.running = False
+        return lookup(selector, **kwargs)
+
+    miner.twitch.get_live_streamers_for_category = stopped_meanwhile
+
+    miner._TwitchChannelPointsMiner__run_badge_check()
+
+    assert miner.streamers == []
+    assert miner.ws_pool.topics == []
+
+
 def test_badge_checks_run_one_at_a_time():
     miner = _badge_miner(True)
     miner.badge_check_lock = threading.Lock()

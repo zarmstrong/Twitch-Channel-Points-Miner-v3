@@ -2108,10 +2108,14 @@ class TwitchChannelPointsMiner:
 
         The flag is read under the lock, so a check a config reload started
         and the catalog thread's next check run one after the other, and a
-        check that waited for the other one sees a switch turned off since.
+        check that waited for the other one sees a switch turned off, or the
+        miner stopped, since.
         """
         with self.__badge_check_lock():
-            if getattr(self, "auto_mine_badge_drops", False) is True:
+            if (
+                getattr(self, "running", False) is True
+                and getattr(self, "auto_mine_badge_drops", False) is True
+            ):
                 self.__auto_mine_badge_campaigns()
 
     def __start_badge_check(self):
@@ -2336,11 +2340,15 @@ class TwitchChannelPointsMiner:
             and owned_badges != previous_owned_badges
         )
         with self.config_reload_lock:
-            if getattr(self, "auto_mine_badge_drops", True) is not True:
+            if (
+                getattr(self, "auto_mine_badge_drops", True) is not True
+                or getattr(self, "running", True) is False
+            ):
                 # A config reload turned Badge campaigns off during this
-                # check and retired its channels; adding the ones found
-                # would bring them back. (Unset only on stand-ins that run
-                # the check directly.)
+                # check and retired its channels, or the miner stopped and
+                # shutdown retired their chats: adding the ones found would
+                # bring them back. (Unset only on stand-ins that run the
+                # check directly.)
                 return
             # Bounded like the category lookups: a game whose lookup never
             # recovers must not keep its stale channels forever.

@@ -539,6 +539,61 @@ def test_version_thirteen_migration_keeps_the_list_for_a_rebound_streak_name():
     assert _followers_streaks(namespace) is False
 
 
+@pytest.mark.parametrize(
+    "holder",
+    [
+        "class sources:\n    preferred = StreamerSource.FOLLOWERS\n",
+        "import types\nsources = types.SimpleNamespace("
+        "preferred=StreamerSource.FOLLOWERS)\n",
+    ],
+    ids=["class", "namespace"],
+)
+def test_version_thirteen_migration_leaves_a_list_with_another_attribute(holder):
+    # sources.preferred is StreamerSource.FOLLOWERS, so followed channels
+    # have streaks; the migration can't tell, so it leaves the setting out
+    # and the list as written.
+    priority = "[StreamerSource.BADGES, sources.preferred]"
+    source = _VERSION_THIRTEEN.format(
+        priority=f', "streamer_source_priority": {priority}'
+    ).replace("MINER_CONFIG = ", holder + "MINER_CONFIG = ")
+    original = {}
+    exec(source, original)
+    assert _followers_streaks(original) is True
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert "followers_watch_streak" not in migrated
+    assert f'"streamer_source_priority": {priority}' in migrated
+    assert _followers_streaks(namespace) is True
+
+
+def test_version_thirteen_migration_leaves_a_list_of_a_rebound_enum():
+    # StreamerSource here is the file's own class, whose BADGES is the
+    # real FOLLOWERS: the migration can't read the list.
+    priority = "[StreamerSource.BADGES]"
+    source = _VERSION_THIRTEEN.format(
+        priority=f', "streamer_source_priority": {priority}'
+    ).replace(
+        "MINER_CONFIG = ",
+        "from TwitchChannelPointsMiner.classes import Settings\n"
+        "class StreamerSource:\n"
+        "    BADGES = Settings.StreamerSource.FOLLOWERS\n"
+        "MINER_CONFIG = ",
+    )
+    original = {}
+    exec(source, original)
+    assert _followers_streaks(original) is True
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert "followers_watch_streak" not in migrated
+    assert _followers_streaks(namespace) is True
+
+
 def test_version_thirteen_migration_leaves_a_list_changed_through_its_name():
     source = (
         _VERSION_THIRTEEN.format(priority=', "streamer_source_priority": PRIORITY')
