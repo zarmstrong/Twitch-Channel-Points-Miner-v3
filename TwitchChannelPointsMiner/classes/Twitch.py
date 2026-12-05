@@ -231,6 +231,30 @@ def _drop_report_order_lock(twitch):
     )
 
 
+# Held across a read-modify-write of a report file, so two writers of the same
+# file never lose each other's row. Only ever around the file: the in-memory
+# report (drop_report_state) is under analytics_mutex, which is never held
+# across disk I/O, so a stalled write keeps no reader of that report waiting.
+_DROPS_REPORT_FILE_FALLBACK_LOCK = RLock()
+_NOW_WATCHING_FILE_FALLBACK_LOCK = Lock()
+
+
+def _drops_report_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "drops_report_file_lock", None)
+        or _DROPS_REPORT_FILE_FALLBACK_LOCK
+    )
+
+
+def _now_watching_file_lock(twitch):
+    # Same defensive getattr as above.
+    return (
+        getattr(twitch, "now_watching_file_lock", None)
+        or _NOW_WATCHING_FILE_FALLBACK_LOCK
+    )
+
+
 def _channel_progress_query_lock(twitch):
     return (
         getattr(twitch, "channel_progress_query_lock", None)
@@ -386,6 +410,7 @@ class Twitch(object):
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
+        "drop_report_captured_keys",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "drop_progress_events",
@@ -475,6 +500,8 @@ class Twitch(object):
         "watch_reward_campaigns",
         "watch_reward_lock",
         "drop_report_order_lock",
+        "drops_report_file_lock",
+        "now_watching_file_lock",
         "watch_reward_lookup_failures",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
@@ -559,6 +586,9 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
+        # The drop_report_state keys whose captured row this session stored
+        # (see __save_drop_claim_analytics). Under analytics_mutex.
+        self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
         self.drop_inventory_minutes_by_drop_id = {}
@@ -707,6 +737,15 @@ class Twitch(object):
         # record or mark a claim accepted would take it again on the same
         # thread.
         self.drop_report_order_lock = RLock()
+        # Held across each read-modify-write of drops_by_category.json, and
+        # only for that: analytics_mutex guards the in-memory report alone, so
+        # the main loop's read of it never waits behind a slow disk (#392).
+        # Taken after the report-order lock and before the watch-reward lock,
+        # never while holding that one or the analytics mutex. Reentrant like
+        # the report-order lock.
+        self.drops_report_file_lock = RLock()
+        # The same for now_watching.json.
+        self.now_watching_file_lock = Lock()
         # The drop each accepted claim ID was last accepted for. A repeating
         # reward group is claimed under one ID once per repeat.
         self.accepted_claim_drop_ids = {}
@@ -10933,18 +10972,25 @@ class Twitch(object):
         # repeats this record saw counted.
         rows_found = set()
         try:
-            with mutex:
-                known = getattr(self, "watch_reward_earned_rows", None) or frozenset()
-                finished = (
-                    getattr(self, "watch_reward_finished_rows", None) or frozenset()
-                )
-                pending = known - finished
-                state = getattr(self, "drop_report_state", None) or {}
-                rows_found.update(
-                    str(row.get("drop_id") or "")
-                    for row in list(state.values())
-                    if isinstance(row, dict)
-                )
+            # The file's lock, not analytics_mutex, is held across the file's
+            # read-modify-write: a stalled disk would otherwise keep every
+            # reader of the in-memory report waiting (#392). It also keeps
+            # two of these from both reading the same finished rows.
+            with _drops_report_file_lock(self):
+                with mutex:
+                    known = (
+                        getattr(self, "watch_reward_earned_rows", None) or frozenset()
+                    )
+                    finished = (
+                        getattr(self, "watch_reward_finished_rows", None) or frozenset()
+                    )
+                    pending = known - finished
+                    state = getattr(self, "drop_report_state", None) or {}
+                    rows_found.update(
+                        str(row.get("drop_id") or "")
+                        for row in list(state.values())
+                        if isinstance(row, dict)
+                    )
 
                 def finish(row) -> bool:
                     if not isinstance(row, dict):
@@ -10992,10 +11038,19 @@ class Twitch(object):
                     return True
 
                 if pending:
-                    for row in list(state.values()):
-                        finish(row)
+                    with mutex:
+                        captured_keys = getattr(self, "drop_report_captured_keys", None)
+                        if captured_keys is None:
+                            captured_keys = self.drop_report_captured_keys = set()
+                        for key, row in list(state.items()):
+                            if finish(row) and row.get("status") == "captured":
+                                # Captured in this session: kept over a
+                                # later write of the drop as anything else
+                                # (see __save_drop_claim_analytics).
+                                captured_keys.add(key)
                     self.__finish_report_file_rows(finish)
-                    self.watch_reward_finished_rows = frozenset(finished | pending)
+                    with mutex:
+                        self.watch_reward_finished_rows = frozenset(finished | pending)
         except (OSError, ValueError) as error:
             # The record is stored all the same, and these rows are looked
             # at again with the next one: the caller reads some errors as a
@@ -11067,7 +11122,8 @@ class Twitch(object):
     @staticmethod
     def __finish_report_file_rows(finish):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the analytics lock held."""
+        if it changed one. Called with the report file's lock held, and not
+        the analytics lock."""
         if Settings.enable_analytics is not True:
             return
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
@@ -13203,7 +13259,7 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "now_watching.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        with _now_watching_file_lock(self):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(entries, temp_handle, indent=4)
             os.replace(temp_file, analytics_file)
@@ -13354,7 +13410,41 @@ class Twitch(object):
 
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
-            self.drop_report_state[report_key] = payload.copy()
+            stored = self.drop_report_state.get(report_key)
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
+            # A row confirmed captured in this session is never put back to
+            # in progress or failed. It is confirmed once Twitch accepted the
+            # claim (the claim path, the one caller whose own status is
+            # captured) or a record showed the reward earned, and a write of
+            # the drop as anything else after that is from an older copy: a
+            # game drop is not a quest, so __reward_snapshot_is_stale lets the
+            # minute watcher's copy of it through after its claim. The file
+            # write below takes the row from here, so the file keeps captured
+            # too. A progress snapshot reads as captured once its minutes are
+            # in (status_override), before any claim: that row is not
+            # confirmed, and a claim that never goes through leaves the drop
+            # to be reported failed.
+            # Within a session no new instance of the drop comes under the
+            # same key: a claimed drop is done for the session
+            # (accepted_drop_ids only grows), a repeat earned is followed by
+            # one with a higher number (see __keep_repeat_drop_ids), and a
+            # quest window that starts over was never earned (see
+            # __forget_snapshots_of_restarted_drops). A captured row restored
+            # from an earlier session (restore_drop_report_state) is not
+            # kept: repeat numbers start over after a restart, so a new
+            # repeat can come under the key of one captured before it.
+            if payload["status"] == "captured":
+                self.drop_report_state[report_key] = payload.copy()
+                if status == "captured" and status_override is None:
+                    captured_keys.add(report_key)
+            elif not (
+                isinstance(stored, dict)
+                and stored.get("status") == "captured"
+                and report_key in captured_keys
+            ):
+                self.drop_report_state[report_key] = payload.copy()
 
         if Settings.enable_analytics is not True:
             return
@@ -13362,7 +13452,17 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         temp_file = analytics_file + ".temp"
 
-        with self.analytics_mutex:
+        # Not under analytics_mutex: that would keep the in-memory report's
+        # readers waiting on the disk.
+        with _drops_report_file_lock(self):
+            # The drop's row as the in-memory report holds it now, not this
+            # call's: another write of the drop can be stored after this one
+            # and reach the file first, and a quest's earned row can have
+            # been finished in memory meanwhile. Either way the file keeps
+            # what the report holds.
+            with self.analytics_mutex:
+                stored = self.drop_report_state.get(report_key)
+                row = stored.copy() if isinstance(stored, dict) else payload
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 data = {}
                 if os.path.isfile(analytics_file):
@@ -13387,20 +13487,19 @@ class Twitch(object):
 
                 data["drops"] = list(compacted.values())
 
-                payload_identity_key = self.__drop_report_identity_key(payload)
                 identity_index = next(
                     (
                         i
                         for i, item in enumerate(data["drops"])
-                        if self.__drop_report_identity_key(item) == payload_identity_key
+                        if self.__drop_report_identity_key(item) == report_key
                     ),
                     None,
                 )
 
                 if identity_index is None:
-                    data["drops"].append(payload)
+                    data["drops"].append(row)
                 else:
-                    data["drops"][identity_index] = payload
+                    data["drops"][identity_index] = row
 
                 json.dump(data, temp_handle, indent=4)
 
@@ -13493,7 +13592,15 @@ class Twitch(object):
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
 
-        with self.analytics_mutex:
+        # Only the file is changed, as before #392, so analytics_mutex isn't
+        # needed. The in-memory row is left as it was: the reward is matched
+        # by its name, and an award of it for another drop or an earlier
+        # window would show in the session and daily reports, which read
+        # memory, as minutes the drop was never watched. So this is the one
+        # writer whose row the file can hold and memory not, until the
+        # drop's next write puts memory's row back in the file, and the
+        # next inventory scrape reconciles it again.
+        with _drops_report_file_lock(self):
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
