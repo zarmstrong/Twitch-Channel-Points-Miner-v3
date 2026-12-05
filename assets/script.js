@@ -1856,7 +1856,7 @@ function saveSourceSettings(event) {
         values: values,
         order: order,
         category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
-    }, 'Stream sources were saved. Restart the miner to apply them.', button);
+    }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button);
 }
 
 function saveLoggingSettings(event) {

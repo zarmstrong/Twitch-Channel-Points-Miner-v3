@@ -508,7 +508,12 @@ class ThreadChat(Thread):
         chat_irc.start()
 
     def stop(self):
+        # Safe to call again, also from another thread (shutdown and a reload
+        # can both stop a retired chat): only the first call leaves the chat.
+        # run() never publishes chat_irc once the event is set.
         with self._lifecycle_lock:
+            if self._stop_event.is_set():
+                return
             self._stop_event.set()
             chat_irc = self.chat_irc
         if chat_irc is not None:
