@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 13
+CONFIG_VERSION = 14
 
 import logging
 from colorama import Fore
@@ -53,6 +53,7 @@ MINER_CONFIG = {
     "update_check_interval_hours": 24,  # Whole hours from 3 upward; use float("inf") to check only at startup
     "streams_watched": 2,  # Watch 1 stream to reduce concurrent sessions (which may help Twitch Turbo users avoid ads), or 2 for the default maximum
     "android_login": False,  # Log in as Twitch's Android app to get full Drops campaign data; see docs/settings.md#android-login
+    # Order only: which source wins a watch slot first. Each source is turned on or off with its own MINE_CONFIG setting (streamers_enabled, followers, categories_enabled, auto_mine_badge_drops, wildcard_categories). [] means this default order.
     "streamer_source_priority": [
         StreamerSource.STREAMERS,
         StreamerSource.FOLLOWERS,
@@ -317,8 +318,11 @@ STREAMERS = [
 ]
 
 MINE_CONFIG = {
-    "followers": False,
+    "streamers_enabled": True,  # Mine the channels in STREAMERS. False keeps the list but stops mining it (applied on config reload)
+    "followers": False,  # Mine the channels you follow
     "followers_order": FollowersOrder.ASC,
+    "followers_watch_streak": True,  # Catch watch streaks on followed channels that aren't in STREAMERS
+    "categories_enabled": True,  # Mine the categories below. False keeps the list but stops mining it (applied on config reload)
     "categories": [
         "rust",
         "gray-zone-warfare",

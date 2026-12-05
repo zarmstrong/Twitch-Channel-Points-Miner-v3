@@ -383,7 +383,7 @@
                 <div class="column">
                     <div class="box config-box">
                         <h3 class="title is-5">Stream sources</h3>
-                        <p class="config-help">Choose which discovery sources are active after restart. Drag to reorder; order sets which source wins a watch slot first. Explicit streamers and Categories are always on while config.py lists any.</p>
+                        <p class="config-help">Turn each source on or off with its own switch; a source that is off keeps its list in config.py but isn't mined. Drag to reorder; the order only sets which source wins a watch slot first.</p>
                         <form id="source-settings-form" class="config-toggle-grid">
                             <p id="source-settings-note" class="config-help" hidden>config.py sets streamer_source_priority or a source's MINE_CONFIG setting in a way these switches can't read, or uses or replaces MINER_CONFIG or MINE_CONFIG after building it, so they may not show what the miner mines. Edit them in config.py.</p>
                             <div id="source-settings-list" class="config-items"></div>

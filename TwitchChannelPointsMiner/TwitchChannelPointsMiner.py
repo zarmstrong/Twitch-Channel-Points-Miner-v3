@@ -481,6 +481,8 @@ class TwitchChannelPointsMiner:
         "wildcard_category_limit",
         "wildcard_category_streamer_limit",
         "wildcard_category_pin_active",
+        "categories_enabled",
+        "followers_watch_streak",
         "watch_streak_cache",
         "daily_report_date",
         "daily_report_streamers",
@@ -666,6 +668,10 @@ class TwitchChannelPointsMiner:
         self.wildcard_category_limit = 10
         self.wildcard_category_streamer_limit = 1
         self.wildcard_category_pin_active = True
+        self.categories_enabled = True
+        # None: MINE_CONFIG has no followers_watch_streak, so the configured
+        # streamer_source_priority decides (see _followers_source_enabled).
+        self.followers_watch_streak = None
 
         if not hasattr(Settings, "config_path"):
             Settings.config_path = os.path.abspath(
@@ -850,6 +856,9 @@ class TwitchChannelPointsMiner:
         wildcard_category_pin_active: bool = True,
         # Last, so existing positional calls keep their meaning.
         watch_streak_max_minutes: float = WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        streamers_enabled: bool = True,
+        categories_enabled: bool = True,
+        followers_watch_streak: bool | None = None,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -886,6 +895,9 @@ class TwitchChannelPointsMiner:
                 wildcard_category_limit=wildcard_category_limit,
                 wildcard_category_streamer_limit=wildcard_category_streamer_limit,
                 wildcard_category_pin_active=wildcard_category_pin_active,
+                streamers_enabled=streamers_enabled,
+                categories_enabled=categories_enabled,
+                followers_watch_streak=followers_watch_streak,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -977,6 +989,9 @@ class TwitchChannelPointsMiner:
         wildcard_category_pin_active: bool = True,
         # Last, so existing positional calls keep their meaning.
         watch_streak_max_minutes: float = WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        streamers_enabled: bool = True,
+        categories_enabled: bool = True,
+        followers_watch_streak: bool | None = None,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1017,6 +1032,18 @@ class TwitchChannelPointsMiner:
             Settings.track_category_streamer_points = track_category_streamer_points
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
+            )
+            # The Categories source's own switch: off works like an empty
+            # MINE_CONFIG["categories"]. The list itself is kept, because the
+            # config watcher updates it in place and a reload can turn the
+            # source back on.
+            configured_categories = categories
+            self.categories_enabled = categories_enabled is True
+            categories = self._enabled_categories(configured_categories)
+            self.followers_watch_streak = (
+                None
+                if followers_watch_streak is None
+                else followers_watch_streak is True
             )
             self.twitch.resolve_category_game_slugs(categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
@@ -1084,6 +1111,24 @@ class TwitchChannelPointsMiner:
             wildcard_category_usernames = set()
             follower_usernames = set()
             explicitly_configured_usernames = set()
+
+            if streamers_enabled is not True:
+                # The Explicit streamers source is off: STREAMERS stays in
+                # config.py but isn't mined.
+                if streamers:
+                    logger.info(
+                        f"Not mining the {len(streamers)} streamers in STREAMERS: "
+                        "MINE_CONFIG['streamers_enabled'] is off",
+                        extra={"emoji": ":pause_button:"},
+                    )
+                streamers = []
+            if not self.categories_enabled and configured_categories:
+                logger.info(
+                    f"Not mining the {len(configured_categories)} categories in "
+                    "MINE_CONFIG['categories']: "
+                    "MINE_CONFIG['categories_enabled'] is off",
+                    extra={"emoji": ":pause_button:"},
+                )
 
             for streamer in streamers:
                 username = (
@@ -1562,6 +1607,9 @@ class TwitchChannelPointsMiner:
                         refresh_context = time.time()
                         self.__refresh_channel_points_context()
 
+                    # Read each pass: a config reload can turn the Categories
+                    # source on or off.
+                    categories = self._enabled_categories(configured_categories)
                     if (
                         (categories or self.wildcard_categories)
                         and next_category_refresh_at is not None
@@ -3153,17 +3201,30 @@ class TwitchChannelPointsMiner:
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
 
+    def _enabled_categories(self, categories):
+        """The categories to mine: none while the Categories source is off."""
+        if getattr(self, "categories_enabled", True) is not True:
+            return []
+        return categories
+
     def _followers_source_enabled(self):
         # Decides only watch streaks for followed channels not in STREAMERS:
         # MINE_CONFIG["followers"] decides whether followed channels load at
         # all (and is what the Config tab's Followed channels switch shows).
-        # Streaks stay on when streamer_source_priority isn't configured (the
-        # default order includes FOLLOWERS) or when the configured list still
-        # names FOLLOWERS. The normalized streamer_source_priority always
-        # contains every source, so it can't be used to detect a removal.
-        if not self.configured_source_priority:
+        # MINE_CONFIG["followers_watch_streak"] decides when it is set.
+        setting = getattr(self, "followers_watch_streak", None)
+        if setting is not None:
+            return setting is True
+        # Without it, the older rule applies, so a config the migration
+        # couldn't update keeps its streaks: they stay on when
+        # streamer_source_priority isn't configured (the default order
+        # includes FOLLOWERS) or when the configured list still names
+        # FOLLOWERS. The normalized streamer_source_priority always contains
+        # every source, so it can't be used to detect a removal.
+        configured = getattr(self, "configured_source_priority", None)
+        if not configured:
             return True
-        return StreamerSource.FOLLOWERS in self.configured_source_priority
+        return StreamerSource.FOLLOWERS in configured
 
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
@@ -3251,9 +3312,13 @@ class TwitchChannelPointsMiner:
             self.twitch.category_drops_override_streamers = (
                 mine_config.get("category_drops_override_streamers", False) is True
             )
-            self.twitch.resolve_category_game_slugs(mine_config.get("categories", []))
+            self.categories_enabled = (
+                mine_config.get("categories_enabled", True) is True
+            )
+            categories = self._enabled_categories(mine_config.get("categories", []))
+            self.twitch.resolve_category_game_slugs(categories)
             self.twitch.configured_category_slugs = self.twitch.get_category_slugs(
-                mine_config.get("categories", [])
+                categories
             )
             self.wildcard_categories = (
                 mine_config.get("wildcard_categories", False) is True
@@ -3274,7 +3339,7 @@ class TwitchChannelPointsMiner:
                 mine_config.get("wildcard_category_pin_active", True) is True
             )
             self.__refresh_category_streamers(
-                categories=mine_config.get("categories", []),
+                categories=categories,
                 blacklist=mine_config.get("blacklist", []),
                 drops_enabled=mine_config.get("category_drops_enabled", True),
                 limit=mine_config.get("category_limit", 30),

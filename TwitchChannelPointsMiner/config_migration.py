@@ -22,7 +22,7 @@ _LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _ENCODING_DECLARATION = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
 _BLANK_OR_COMMENT_LINE = re.compile(r"[ \t\f]*(?:#|$)")
 
-CONFIG_VERSION = 13
+CONFIG_VERSION = 14
 STREAMER_SETTINGS_DEFAULTS = (
     ("make_predictions", "True"),
     ("follow_raid", "True"),
@@ -110,10 +110,16 @@ MINER_CONFIG_DEFAULTS = (
     ("streams_watched", "2"),
     ("android_login", "False"),
 )
+# followers_watch_streak's value depends on streamer_source_priority; see
+# _followers_watch_streak_default.
+FOLLOWERS_WATCH_STREAK_KEY = "followers_watch_streak"
 MINE_CONFIG_DEFAULTS = (
+    ("streamers_enabled", "True"),
     ("blacklist", "[]"),
     ("followers", "False"),
     ("followers_order", '"ASC"'),
+    (FOLLOWERS_WATCH_STREAK_KEY, "True"),
+    ("categories_enabled", "True"),
     ("categories", "[]"),
     ("category_drops_enabled", "True"),
     ("category_limit", "30"),
@@ -237,6 +243,44 @@ def _resolve_value(tree, node):
             break
         node = resolved
     return node
+
+
+def _followers_watch_streak_default(tree, config):
+    """The followers_watch_streak value that keeps followed channels' streaks.
+
+    Before the setting, a non-empty streamer_source_priority that left
+    StreamerSource.FOLLOWERS out turned off watch streaks for followed
+    channels not in STREAMERS. Returns "False" for such a list, "True" for
+    any other, and None when the list can't be read; the setting is then
+    left out, and the miner still reads the list.
+    """
+    if not _dict_has_literal_string_keys(config):
+        return None
+    entries = [
+        value
+        for key, value in zip(config.keys, config.values)
+        if key.value == "streamer_source_priority"
+    ]
+    if not entries:
+        return "True"
+    # Python keeps the last of repeated keys.
+    priority = _resolve_value(tree, entries[-1])
+    if isinstance(priority, ast.Constant) and priority.value is None:
+        return "True"
+    if not isinstance(priority, (ast.List, ast.Tuple)):
+        return None
+    if any(
+        isinstance(item, ast.Attribute) and item.attr == "FOLLOWERS"
+        for item in priority.elts
+    ):
+        return "True"
+    if not all(
+        isinstance(item, (ast.Attribute, ast.Constant)) for item in priority.elts
+    ):
+        # A name or call could hold StreamerSource.FOLLOWERS.
+        return None
+    # An empty list is the default order, which includes Followers.
+    return "False" if priority.elts else "True"
 
 
 def _missing_call_defaults(call, call_name, defaults):
@@ -976,10 +1020,13 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, priority, missing)
             )
 
+    # Read before the additions below name every source in the list.
+    followers_watch_streak = _followers_watch_streak_default(tree, config)
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
     )
-    if isinstance(source_priority, (ast.List, ast.Tuple)):
+    # An empty list is the default order and stays [].
+    if isinstance(source_priority, (ast.List, ast.Tuple)) and source_priority.elts:
         missing = _enum_list_additions(
             source,
             tree,
@@ -999,11 +1046,20 @@ def migrate_config_source(source, source_name="config.py"):
     mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if isinstance(mine_config, ast.Dict):
         mine_names = _dict_names(mine_config)
+        mine_defaults = [
+            (
+                name,
+                followers_watch_streak if name == FOLLOWERS_WATCH_STREAK_KEY else value,
+            )
+            for name, value in MINE_CONFIG_DEFAULTS
+        ]
         missing_mine_options = (
             [
                 f"{name!r}: {value}"
-                for name, value in MINE_CONFIG_DEFAULTS
-                if name not in mine_names and not _uses_any(value, rebound)
+                for name, value in mine_defaults
+                if value is not None
+                and name not in mine_names
+                and not _uses_any(value, rebound)
             ]
             if _dict_has_literal_string_keys(mine_config)
             else []

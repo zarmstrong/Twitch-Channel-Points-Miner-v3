@@ -8,7 +8,7 @@
 |---|---|---|
 | `MINER_CONFIG` | `TwitchChannelPointsMiner(...)` | Account, priority, default streamer behavior, logging, notifications, and global runtime options. |
 | `STREAMERS` | First argument of `mine(...)` | Ordered streamer logins or `Streamer` objects with per-channel overrides. Use `[]` when relying only on followers or categories. |
-| `MINE_CONFIG` | Keyword arguments of `mine(...)` | Followers, blacklist, category discovery, Drops diagnostics, and other mining-session options. Do not include `streamers` here. |
+| `MINE_CONFIG` | Keyword arguments of `mine(...)` | Which stream sources run, followers, blacklist, category discovery, Drops diagnostics, and other mining-session options. Do not include `streamers` here. |
 | `ANALYTICS_CONFIG` | `analytics(...)` | Analytics server options. Set to `None` to leave the server disabled. |
 
 ### MINER_CONFIG
@@ -23,8 +23,30 @@ one concurrent viewing session: reports in issue #787 indicate that continuously
 mining two channels alongside normal Twitch viewing may contribute to Turbo users
 being served ads. Invalid values are logged and replaced with `2`.
 
-`streamer_source_priority` controls which source gets the available viewing
-slots first. Its default is configured streamers, followed streamers, ordinary
+#### Stream sources
+
+The miner finds channels to watch from five sources. Each one is turned on or
+off with its own setting in `MINE_CONFIG`, and `streamer_source_priority` in
+`MINER_CONFIG` sets only their order.
+
+| Source | `StreamerSource` | On/off setting in `MINE_CONFIG` | When the setting is missing |
+|---|---|---|---|
+| Explicit streamers | `STREAMERS` | `streamers_enabled` | On |
+| Followed channels | `FOLLOWERS` | `followers` | Off |
+| Categories | `CATEGORIES` | `categories_enabled` | On |
+| Badge campaigns | `BADGES` | `auto_mine_badge_drops` | Off |
+| Wildcard categories | `WILDCARD_CATEGORIES` | `wildcard_categories` | Off |
+
+A source runs only when its setting is `True` itself. Turning off
+`streamers_enabled` or `categories_enabled` keeps `STREAMERS` or
+`MINE_CONFIG["categories"]` in `config.py` but stops mining them, so you can
+turn them back on later without retyping the list. An empty list still finds
+nothing, whatever the setting says. Badge campaigns also need
+`drop_badge_catalog`, and wildcard categories need `category_drops_enabled`;
+both are on by default.
+
+`streamer_source_priority` sets which source gets the available viewing slots
+first. Its default is configured streamers, followed channels, ordinary
 category discovery, automatic badge campaigns, then the wildcard category
 fallback:
 
@@ -39,29 +61,18 @@ streamer_source_priority=[
 ```
 
 Move `StreamerSource.BADGES` to the front to prioritize earning badge Drops.
+An empty list (`[]`) or `None` means this default order. The list never turns
+a source on or off: the miner adds any source the list leaves out to the end,
+in the default order above.
 
-The list sets the order, not which sources run. The miner adds any source
-the list leaves out to the end, in the default order above. Then:
-
-- Configured streamers run whenever `STREAMERS` has entries, and categories
-  whenever `MINE_CONFIG["categories"]` has entries. To stop either, empty
-  that list.
-- Followed channels, badge campaigns and wildcard categories follow their
-  own `MINE_CONFIG` settings, `followers`, `auto_mine_badge_drops` and
-  `wildcard_categories`, whether the list includes them or not. Each runs
-  only when its setting is `True`. Badge campaigns also need
-  `drop_badge_catalog`, and wildcard categories need
-  `category_drops_enabled`. Both are on by default.
-- A list that has entries but leaves out `StreamerSource.FOLLOWERS` turns
-  off watch streaks for followed channels that aren't in `STREAMERS`. The
-  channels are still mined, after the listed sources. Saving the
-  dashboard's sources with Followed channels still on keeps it out of the
-  list: the save writes the sources dragged above Followed channels and
-  lets the miner add the rest. It refuses an order with Followed channels
-  first, or with the sources below them out of the default order.
-
-Issue [#443](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/443)
-tracks giving every source its own on/off setting.
+`MINE_CONFIG["followers_watch_streak"]` decides whether followed channels that
+aren't in `STREAMERS` get watch streaks. Before this setting existed, a
+non-empty `streamer_source_priority` that left out `StreamerSource.FOLLOWERS`
+turned those streaks off. The miner keeps that rule while
+`followers_watch_streak` is missing or `None`, and the configuration upgrade
+writes the setting with the value the list gave: `False` for such a list,
+`True` otherwise. Followed channels are mined either way while `followers` is
+`True`.
 
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
@@ -78,21 +89,22 @@ or `auto_mine_badge_drops`; move it earlier only if you deliberately want
 wildcard-discovered streams to win watch slots over those sources when both
 are eligible at once.
 
-The web config dashboard's "Stream sources" list mirrors this setting: each
-row is a source with an on/off checkbox, and rows can be dragged into the
-order you want `streamer_source_priority` to end up in. Saving writes both
-the enabled sources and their order back to `config.py` in one step. The
-Explicit streamers and Categories rows are always on, because nothing but
-an empty `STREAMERS` or `categories` list stops them; their rows set only
-their order. Turning Followed channels on there also adds
-`StreamerSource.FOLLOWERS` to the list. When `streamer_source_priority`
-isn't a plain list of `StreamerSource` values, or a source's `MINE_CONFIG`
-setting isn't a plain `True` or `False`, or `config.py` uses
-or replaces `MINER_CONFIG` or `MINE_CONFIG` after building it (even only to
-read it, such as `print(MINE_CONFIG)`), the checkboxes and the
-Save button are disabled: edit them in `config.py`. With `drop_badge_catalog` off, the
-Badge campaigns checkbox stays off and can't be ticked, and so does the
-Wildcard categories checkbox with `category_drops_enabled` off.
+The web config dashboard's "Stream sources" list shows the same two things
+separately. Each row's switch writes that source's own `MINE_CONFIG` setting,
+and dragging the rows writes their order to `streamer_source_priority`. A save
+writes only what changed: it leaves `streamer_source_priority` exactly as
+written, `[]` included, when the order wasn't changed, and adds a source's
+setting only when its switch was flipped. When a new order is saved for a
+list that left out `StreamerSource.FOLLOWERS` and `followers_watch_streak` is
+missing, the save also writes `"followers_watch_streak": False`, so followed
+channels keep their watch streaks off. When `streamer_source_priority` isn't a
+plain list of `StreamerSource` values, or a source's `MINE_CONFIG` setting
+isn't a plain `True` or `False`, or `config.py` uses or replaces
+`MINER_CONFIG` or `MINE_CONFIG` after building it (even only to read it, such
+as `print(MINE_CONFIG)`), the switches and the Save button are disabled: edit
+them in `config.py`. With `drop_badge_catalog` off, the Badge campaigns switch
+stays off and can't be turned on, and so does the Wildcard categories switch
+with `category_drops_enabled` off.
 
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet
 objects. Keep credentials and integration tokens only in your private
@@ -215,6 +227,13 @@ mark, still stops, because that change is saved first.
   source remains loaded under that source.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
+- `streamers_enabled`, `categories_enabled` and `wildcard_categories` are
+  applied without a restart. Turning `streamers_enabled` off works like
+  removing every entry from `STREAMERS`, and turning it on like adding them
+  back. Turning `categories_enabled` off works like emptying
+  `MINE_CONFIG["categories"]`.
+- `followers`, `followers_watch_streak`, `auto_mine_badge_drops` and the
+  order in `streamer_source_priority` apply after a restart.
 - Changes to existing streamer settings, `MINER_CONFIG`, `ANALYTICS_CONFIG`, and
   non-category `MINE_CONFIG` options require a restart.
 - Invalid configuration is logged and ignored. The watcher retries after the

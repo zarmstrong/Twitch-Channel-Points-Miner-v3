@@ -287,20 +287,27 @@ def _streamer_settings_snapshot(streamer):
     return _freeze(getattr(streamer, "settings", None))
 
 
+def _mined_streamers(config):
+    """STREAMERS, or none while the Explicit streamers source is off."""
+    if config.MINE_CONFIG.get("streamers_enabled", True) is not True:
+        return []
+    return list(config.STREAMERS)
+
+
 def _watch_config(path, miner, initial_config, interval):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
     # What the initial load ran: an edit saved since then is still new.
     digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
-    known_streamers = {
-        _streamer_username(streamer) for streamer in initial_config.STREAMERS
-    }
+    initial_streamers = _mined_streamers(initial_config)
+    known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
     streamer_snapshot = {
         _streamer_username(streamer): _streamer_settings_snapshot(streamer)
-        for streamer in initial_config.STREAMERS
+        for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
     hot_reload_mine_defaults = {
+        "categories_enabled": True,
         "wildcard_categories": False,
         "wildcard_category_limit": 10,
         "wildcard_category_streamer_limit": 1,
@@ -309,7 +316,12 @@ def _watch_config(path, miner, initial_config, interval):
     }
     for key, default in hot_reload_mine_defaults.items():
         initial_config.MINE_CONFIG.setdefault(key, default)
-    hot_reload_mine_keys = ("categories", *hot_reload_mine_defaults)
+    # streamers_enabled applies through the STREAMERS additions and removals.
+    hot_reload_mine_keys = (
+        "categories",
+        "streamers_enabled",
+        *hot_reload_mine_defaults,
+    )
     live_hot_reload_settings = tuple(
         initial_config.MINE_CONFIG.get(key, default)
         for key, default in hot_reload_mine_defaults.items()
@@ -338,7 +350,8 @@ def _watch_config(path, miner, initial_config, interval):
                 continue
             updated = _load_config(path)
             updated_streamers = {
-                _streamer_username(streamer): streamer for streamer in updated.STREAMERS
+                _streamer_username(streamer): streamer
+                for streamer in _mined_streamers(updated)
             }
             additions = [
                 streamer

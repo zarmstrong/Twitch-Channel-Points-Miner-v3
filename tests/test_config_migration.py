@@ -274,6 +274,95 @@ ANALYTICS_CONFIG = None
     assert namespace["MINE_CONFIG"]["watch_status_interval_minutes"] == 0
 
 
+_VERSION_THIRTEEN = """\
+CONFIG_VERSION = 13
+from TwitchChannelPointsMiner.classes.Settings import StreamerSource
+MINER_CONFIG = {{"username": "alice"{priority}}}
+STREAMERS = ["one"]
+MINE_CONFIG = {{"followers": True, "categories": ["rust"]}}
+ANALYTICS_CONFIG = None
+"""
+
+
+def _migrated_thirteen(priority):
+    source = _VERSION_THIRTEEN.format(
+        priority="" if priority is None else f', "streamer_source_priority": {priority}'
+    )
+    migrated, old_version, new_version = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+    assert (old_version, new_version) == (13, CONFIG_VERSION)
+    return migrated, namespace
+
+
+@pytest.mark.parametrize(
+    "priority, streaks",
+    [
+        (None, True),
+        ("None", True),
+        ("[]", True),
+        ("[StreamerSource.FOLLOWERS]", True),
+        ("[StreamerSource.BADGES, StreamerSource.FOLLOWERS]", True),
+        # Left out of a hand-written list: followed channels had no streaks.
+        ("[StreamerSource.BADGES]", False),
+        ("[StreamerSource.STREAMERS, StreamerSource.CATEGORIES]", False),
+        ('["FOLLOWERS"]', False),
+    ],
+)
+def test_version_thirteen_migration_adds_the_source_switches(priority, streaks):
+    # Each source gets its own setting, on, so nothing that was mined stops,
+    # and followers_watch_streak keeps what the list gave followed channels.
+    _, namespace = _migrated_thirteen(priority)
+    mine = namespace["MINE_CONFIG"]
+
+    assert mine["streamers_enabled"] is True
+    assert mine["categories_enabled"] is True
+    assert mine["followers"] is True
+    assert mine["categories"] == ["rust"]
+    assert mine["followers_watch_streak"] is streaks
+
+
+def test_version_thirteen_migration_keeps_an_empty_priority():
+    # [] is the default order; filling it in would stop it following that.
+    migrated, namespace = _migrated_thirteen("[]")
+
+    assert '"streamer_source_priority": []' in migrated
+    assert namespace["MINER_CONFIG"]["streamer_source_priority"] == []
+
+
+def test_version_thirteen_migration_keeps_existing_source_switches():
+    source = _VERSION_THIRTEEN.format(
+        priority=', "streamer_source_priority": []'
+    ).replace(
+        '"followers": True,',
+        '"followers": True, "streamers_enabled": False, '
+        '"followers_watch_streak": False, "categories_enabled": False,',
+    )
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    mine = namespace["MINE_CONFIG"]
+    assert mine["streamers_enabled"] is False
+    assert mine["categories_enabled"] is False
+    assert mine["followers_watch_streak"] is False
+    assert migrated.count("streamers_enabled") == 1
+
+
+def test_version_thirteen_migration_leaves_an_unreadable_list_to_the_miner():
+    # A name in the list could be StreamerSource.FOLLOWERS, so the setting
+    # is left out and the miner keeps reading the list.
+    source = _VERSION_THIRTEEN.format(
+        priority=', "streamer_source_priority": [StreamerSource.BADGES, OTHER]'
+    ).replace("MINER_CONFIG = ", "OTHER = StreamerSource.FOLLOWERS\nMINER_CONFIG = ")
+
+    migrated, _, _ = migrate_config_source(source)
+
+    assert "followers_watch_streak" not in migrated
+    assert "streamers_enabled" in migrated
+
+
 def test_version_twelve_migration_adds_watch_streak_max_minutes():
     source = """\
 CONFIG_VERSION = 12
@@ -2081,7 +2170,7 @@ def test_omitted_logger_defaults_are_logged(caplog):
 def test_omitted_streamer_source_defaults_are_logged(caplog):
     source = (
         "StreamerSource = None\n"
-        'MINER_CONFIG = {"username": "alice", "streamer_source_priority": []}\n'
+        'MINER_CONFIG = {"username": "alice", "streamer_source_priority": ["x"]}\n'
     )
 
     with caplog.at_level(logging.WARNING):
