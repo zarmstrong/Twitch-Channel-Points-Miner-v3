@@ -70,6 +70,12 @@ Known gaps:
   report counts it captured, so its channel isn't watched for it again. Its
   claim is still sent from the inventory: a saved drop is not taken as an
   accepted claim.
+- A reward campaign's Drop is saved only once it is claimed or its claim is
+  accepted. One that is only claimable counts as finished until the miner
+  stops, but is not saved: Twitch can hold the reward until a game account is
+  linked, and a saved Drop would keep its channel from being watched for the
+  claim once it is. After a restart, the next listing of the group decides
+  again.
 - Repeats of a repeating reward group (IDs ending in `#N`) are not saved: their
   numbering is per session and can name a different repeat after a restart.
   After a restart, a finished repeat is known again only once Twitch lists the

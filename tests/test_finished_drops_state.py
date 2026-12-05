@@ -1177,3 +1177,39 @@ def test_fold_alone_makes_a_new_version_to_save(monkeypatch):
     unlocked({"b": expires})
     entries, _version = twitch.finished_drops_to_save()
     assert set(entries) == {"a", "b"}
+
+
+def test_expired_unlocked_updates_are_left_out_until_folded(tmp_path, monkeypatch):
+    # Only the next change made with the lock folds the unlocked updates in
+    # and prunes them; until then an expired one must not count as recorded.
+    # A channel listing would otherwise extend it back for another year.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    clock = [time.time()]
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock[0])
+    twitch = _twitch()
+    kept_until = clock[0] + 3600
+    twitch.finished_drop_unlocked_updates = [
+        {"expired": clock[0] + 60, "kept": kept_until}
+    ]
+    clock[0] += 120
+
+    record, _version = twitch._Twitch__finished_drop_entries()
+    assert record == {"kept": kept_until}
+    entries, version = twitch.finished_drops_to_save()
+    assert entries == {"kept": kept_until}
+    # Two reads with the same version still agree.
+    assert twitch.finished_drops_to_save() == (entries, version)
+
+    twitch._Twitch__extend_finished_drops(
+        [
+            {
+                "endAt": "2099-01-01T00:00:00Z",
+                "timeBasedDrops": [{"id": "expired"}],
+            }
+        ]
+    )
+    assert twitch.finished_drops_to_save() == (entries, version)
+    miner = _miner(tmp_path, twitch)
+    miner.save_finished_drops()
+    assert set(load_finished_drops(miner.finished_drops_state_path)) == {"kept"}

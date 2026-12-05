@@ -4374,12 +4374,12 @@ def test_claimable_reward_goes_into_the_cache_as_finished():
 
 def test_finished_one_time_reward_is_kept_across_a_restart():
     # #473: a channel listing after a restart can come later than the channel
-    # checks, so a quest reward already finished is saved like a Drop.
+    # checks, so a quest reward already claimed is saved like a Drop.
     twitch = bare_twitch()
     twitch._Twitch__remember_watch_reward_campaign(
         convert(
             watch_group(
-                progress(status="CLAIMABLE", minutes=60, window=open_window()),
+                progress(status="CLAIMED", minutes=60, grants=1, window=open_window()),
                 times=1,
             )
         )
@@ -4389,6 +4389,93 @@ def test_finished_one_time_reward_is_kept_across_a_restart():
     entries, _version = twitch.finished_drops_to_save()
 
     assert set(entries) == {"group-watch"}
+
+
+def _one_time_group(group_id, status):
+    group = watch_group(
+        progress(
+            status=status,
+            minutes=60,
+            grants=1 if status == "CLAIMED" else 0,
+            window=open_window(),
+        ),
+        times=1,
+    )
+    group["id"] = group_id
+    group["name"] = f"Reward {group_id}"
+    group["rewards"] = [{"id": f"reward-{group_id}", "name": group_id}]
+    return group
+
+
+def test_claimable_reward_is_finished_this_session_but_not_after_a_restart(
+    monkeypatch, tmp_path
+):
+    # Twitch can hold a claimable group's reward until a game account is
+    # linked. Saved as finished, it would stay out of the watch set for a
+    # year after a restart, and once the account is linked no channel check
+    # would hand it back to the claim. Claimed and accepted ones are saved.
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        load_finished_drops,
+        save_finished_drops,
+    )
+
+    twitch = bare_twitch()
+    twitch.accepted_drop_ids = frozenset({"group-accepted"})
+    stored = twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            _one_time_group("group-claimable", "CLAIMABLE"),
+            _one_time_group("group-claimed", "CLAIMED"),
+            _one_time_group("group-accepted", "CLAIMABLE"),
+            _one_time_group("group-instance", "CLAIMABLE"),
+        )
+    )
+    [instance_id] = [
+        drop["self"]["dropInstanceID"]
+        for drop in stored["timeBasedDrops"]
+        if drop["id"] == "group-instance"
+    ]
+    assert instance_id
+    twitch.accepted_drop_claims = {instance_id: time.time()}
+    twitch._Twitch__cache_drop_inventory_progress({})
+
+    # This session: all four are finished, the claimable one included.
+    assert twitch._Twitch__finished_drop_ids() >= {
+        "group-claimable",
+        "group-claimed",
+        "group-accepted",
+        "group-instance",
+    }
+    entries, _version = twitch.finished_drops_to_save()
+    assert set(entries) == {"group-claimed", "group-accepted", "group-instance"}
+    path = tmp_path / "finished_drops.viewer.json"
+    assert save_finished_drops(path, entries)
+
+    later = time.time() + 61 * 60
+    monkeypatch.setattr(twitch_module.time, "time", lambda: later)
+    restarted = bare_twitch()
+    restarted.restore_finished_drops(load_finished_drops(path))
+
+    assert restarted._Twitch__finished_drop_ids() == frozenset(
+        {"group-claimed", "group-accepted", "group-instance"}
+    )
+
+
+def test_light_pass_never_saves_a_fully_watched_reward_drop():
+    # Fully watched, a reward can still wait for a game account link; its
+    # stored record decides when it is saved.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(progress(minutes=12, window=open_window()), times=1),
+        )
+    )
+    twitch._Twitch__cache_drop_inventory_progress({})
+    assert twitch._Twitch__cached_inventory_requirement("group-watch") == 60
+    twitch.drop_light_applied_minutes = {}
+
+    twitch._Twitch__light_drop_progress([], [], [("group-watch", 60, 60, None)], 0)
+
+    assert twitch.finished_drops_to_save() is None
 
 
 def test_finished_repeat_of_a_reward_is_not_kept_across_a_restart():
