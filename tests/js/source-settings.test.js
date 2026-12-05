@@ -19,7 +19,6 @@ const config = (fields) => ({
     badges: false,
     wildcard_categories: false,
   },
-  always_on_sources: ['streamers', 'categories'],
   locked_sources: [],
   sources_editable: true,
   ...fields,
@@ -36,19 +35,31 @@ const saved = (cfg, checked = {}) => sourceSaveValues(
   }),
 );
 
-test('always-on sources show on and are left out of a save', () => {
+test('streamers and categories have working switches of their own', () => {
+  // #443: each source is turned on and off with its own MINE_CONFIG setting.
   const cfg = config();
   for (const source of ['streamers', 'categories']) {
     const state = sourceSwitchState(source, cfg);
     assert.equal(state.checked, true);
-    assert.equal(state.disabled, true);
-    assert.match(state.title, /Always on/);
+    assert.equal(state.disabled, false);
+    assert.equal(state.title, '');
   }
-  assert.deepEqual(saved(cfg), {
+  assert.deepEqual(saved(cfg, { streamers: false, categories: false }), {
+    streamers: false,
     followers: true,
+    categories: false,
     badges: false,
     wildcard_categories: false,
   });
+});
+
+test('a source that is off shows off', () => {
+  const cfg = config({
+    sources: { ...config().sources, streamers: false, categories: false },
+  });
+  assert.equal(sourceSwitchState('streamers', cfg).checked, false);
+  assert.equal(sourceSwitchState('categories', cfg).checked, false);
+  assert.equal(saved(cfg).streamers, false);
 });
 
 test('a locked source shows off and a save leaves its setting alone', () => {
@@ -72,12 +83,13 @@ test('a locked wildcard source names its prerequisite', () => {
   assert.equal('wildcard_categories' in saved(cfg), false);
 });
 
-test('followers left out of the list say what that does', () => {
+test('followers without watch streaks say how to change it', () => {
   const cfg = config({ followers_without_watch_streaks: true });
   const state = sourceSwitchState('followers', cfg);
   assert.equal(state.checked, true);
   assert.equal(state.disabled, false);
   assert.match(state.title, /watch streaks/);
+  assert.match(state.title, /followers_watch_streak/);
   assert.equal(sourceSwitchState('followers', config()).title, '');
 });
 
@@ -94,7 +106,9 @@ test('editable switches show and send what the user ticks', () => {
   assert.equal(sourceSwitchState('followers', cfg).checked, true);
   assert.equal(sourceSwitchState('badges', cfg).disabled, false);
   assert.deepEqual(saved(cfg, { followers: false, badges: true }), {
+    streamers: true,
     followers: false,
+    categories: true,
     badges: true,
     wildcard_categories: false,
   });
