@@ -514,6 +514,31 @@ def test_version_thirteen_migration_keeps_the_list_when_mine_config_changes_late
     assert _followers_streaks(namespace) is False
 
 
+def test_version_thirteen_migration_keeps_the_list_for_a_rebound_streak_name():
+    # STREAK is read from its first assignment, but the miner gets None, so
+    # the list still decides streaks and must not gain FOLLOWERS.
+    priority = "[StreamerSource.BADGES]"
+    source = (
+        _VERSION_THIRTEEN.format(priority=f', "streamer_source_priority": {priority}')
+        .replace("MINER_CONFIG = ", "STREAK = False\nSTREAK = None\nMINER_CONFIG = ")
+        .replace(
+            'MINE_CONFIG = {"followers": True,',
+            'MINE_CONFIG = {"followers_watch_streak": STREAK, "followers": True,',
+        )
+    )
+    original = {}
+    exec(source, original)
+    assert original["MINE_CONFIG"]["followers_watch_streak"] is None
+    assert _followers_streaks(original) is False
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert f'"streamer_source_priority": {priority}' in migrated
+    assert _followers_streaks(namespace) is False
+
+
 def test_version_thirteen_migration_leaves_a_list_changed_through_its_name():
     source = (
         _VERSION_THIRTEEN.format(priority=', "streamer_source_priority": PRIORITY')

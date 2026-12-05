@@ -401,7 +401,13 @@ def _followers_watch_streak_set(tree, mine_config, default):
     ]
     if not entries:
         return default is not None
-    # Python keeps the last of repeated keys.
+    # Python keeps the last of repeated keys. A name read here can be bound
+    # again after the assignment _resolve_value reads (STREAK = False, then
+    # STREAK = None), so its value may not be that one.
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return False
     value = _resolve_value(tree, entries[-1])
     return isinstance(value, ast.Constant) and isinstance(value.value, bool)
 

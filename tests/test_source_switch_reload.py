@@ -355,3 +355,70 @@ def test_a_badge_check_that_waited_sees_badges_turned_off():
     miner.badge_check_thread.join(timeout=5)
 
     assert miner.streamers == []
+
+
+def _switching_twitch():
+    twitch = FakeTwitch(eligible_categories=["game"], wildcard_categories=["game"])
+    lookup = twitch.filter_categories_with_active_drops
+    # Only the categories asked about can have an active campaign.
+    twitch.filter_categories_with_active_drops = lambda categories, **kwargs: [
+        category for category in lookup(categories, **kwargs) if category in categories
+    ]
+    return twitch
+
+
+def test_turning_categories_off_hands_a_channel_wildcard_finds_to_wildcard():
+    # Categories off, Wildcard on: wildcard discovery finds the channel the
+    # Categories source loaded. It stays loaded, now as a wildcard channel,
+    # as startup with these settings would load it.
+    miner = _miner(_switching_twitch())
+    miner.refresh_categories({"categories": ["game"]})
+    (streamer,) = miner.streamers
+    assert streamer.from_wildcard_category is False
+
+    miner.refresh_categories(
+        {
+            "categories": ["game"],
+            "categories_enabled": False,
+            "wildcard_categories": True,
+        }
+    )
+
+    assert miner.streamers == [streamer]
+    assert miner.ws_pool.removed == []
+    assert streamer.from_category is True
+    assert streamer.from_wildcard_category is True
+    assert streamer.discovery_category_slugs == {"game"}
+
+
+def test_turning_wildcard_off_hands_a_channel_categories_finds_to_categories():
+    miner = _miner(_switching_twitch())
+    miner.refresh_categories({"categories": [], "wildcard_categories": True})
+    (streamer,) = miner.streamers
+    assert streamer.from_wildcard_category is True
+
+    miner.refresh_categories({"categories": ["game"], "wildcard_categories": False})
+
+    assert miner.streamers == [streamer]
+    assert miner.ws_pool.removed == []
+    assert streamer.from_category is True
+    assert streamer.from_wildcard_category is False
+
+
+def test_a_badge_channel_is_left_to_the_badge_checks():
+    miner = _miner(_switching_twitch())
+    badge = Streamer(
+        "game-streamer",
+        settings=StreamerSettings(watch_streak=False, chat=ChatPresence.NEVER),
+        from_category=True,
+        from_badge_campaign=True,
+        discovery_category_slugs={"badge-game"},
+    )
+    miner.streamers[:] = [badge]
+    miner.original_streamers[:] = [1]
+
+    miner.refresh_categories({"categories": ["game"]})
+
+    assert miner.streamers == [badge]
+    assert badge.from_badge_campaign is True
+    assert badge.discovery_category_slugs == {"badge-game"}

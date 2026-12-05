@@ -2906,7 +2906,16 @@ class TwitchChannelPointsMiner:
         category_chat,
         wildcard=False,
         category_slugs_by_username=None,
+        adopt=False,
     ):
+        """Track the discovered channels that aren't tracked yet.
+
+        A tracked channel the other pass owns is left to it, unless `adopt`
+        says that pass's reconcile in this refresh would retire it (its
+        source is off, or it found nothing): this pass then owns it, as
+        startup would load it, instead of it being dropped until the next
+        refresh.
+        """
         existing_streamers = {
             streamer.username: streamer for streamer in self.streamers
         }
@@ -2931,7 +2940,20 @@ class TwitchChannelPointsMiner:
                     if wildcard
                     else StreamerSource.CATEGORIES
                 )
-                if new_slugs and owner in discovery_sources(existing):
+                other = (
+                    StreamerSource.CATEGORIES
+                    if wildcard
+                    else StreamerSource.WILDCARD_CATEGORIES
+                )
+                sources = discovery_sources(existing)
+                if adopt and other in sources and StreamerSource.BADGES not in sources:
+                    with history_journal.JOURNAL.eligibility_change(existing):
+                        existing.from_category = True
+                        existing.from_wildcard_category = wildcard
+                    existing.discovery_category_slugs = (
+                        set(new_slugs) if new_slugs else None
+                    )
+                elif new_slugs and owner in sources:
                     existing.discovery_category_slugs = set(new_slugs)
                 continue
 
@@ -3126,6 +3148,9 @@ class TwitchChannelPointsMiner:
             category_chat,
             wildcard=False,
             category_slugs_by_username=category_slugs_by_username,
+            # With Wildcard off, the wildcard reconcile below retires every
+            # wildcard channel, also one this pass found.
+            adopt=not wildcard_categories,
         )
 
         # Wildcard discovery only runs once the preferred pass leaves
@@ -3227,6 +3252,11 @@ class TwitchChannelPointsMiner:
             category_chat,
             wildcard=True,
             category_slugs_by_username=wildcard_slugs_by_username,
+            # The wildcard pass only runs when the preferred one found nothing
+            # with every category evaluated, so the preferred reconcile below
+            # retires every preferred channel, also one this pass found
+            # (Categories turned off, or the channel left its categories).
+            adopt=True,
         )
 
         # Keep the previous category set available while replacement channels
