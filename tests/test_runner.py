@@ -1223,3 +1223,50 @@ def test_requested_restart_imports_then_ends_the_journal_before_exec(
     # os.execv runs no atexit hooks.  The workers still run during a
     # restart, so the run ends after History's import, right before exec.
     assert calls == [("stop", 120), "journal", "restart"]
+
+
+def test_requested_restart_saves_finished_drops_after_the_claims_stop(
+    monkeypatch, tmp_path
+):
+    # run() saved before it returned; a claim Twitch accepts while the restart
+    # waits for it and History stops must still reach the file before exec.
+    import TwitchChannelPointsMiner as package
+    import TwitchChannelPointsMiner.history as history
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(
+        Settings, "config_path", getattr(Settings, "config_path", None), raising=False
+    )
+    calls = []
+
+    class FakeMiner:
+        def __init__(self, **_kwargs):
+            self.queue_listener = SimpleNamespace(stop=lambda: None)
+            self.twitch = SimpleNamespace(
+                restart_requested=threading.Event(),
+                join_drop_claim_workers=lambda timeout: calls.append("claims") or [],
+            )
+
+        def mine(self, *_args, **_kwargs):
+            self.twitch.restart_requested.set()
+
+        def save_finished_drops(self):
+            calls.append("save")
+
+    monkeypatch.setattr(package, "TwitchChannelPointsMiner", FakeMiner)
+    monkeypatch.setattr(runner, "_watch_config", lambda *_args: None)
+    monkeypatch.setattr(runner, "restart_process", lambda: calls.append("restart"))
+    monkeypatch.setattr(history, "stop_journal", lambda: calls.append("journal"))
+    monkeypatch.setattr(
+        history,
+        "stop_history",
+        lambda timeout=10: calls.append(("stop", timeout)) or True,
+    )
+    config = SimpleNamespace(
+        MINER_CONFIG={}, MINE_CONFIG={}, STREAMERS=[], ANALYTICS_CONFIG=None
+    )
+
+    runner.run_config(config, tmp_path / "config.py")
+
+    # Last before exec: the campaign sync and quest claim threads still run.
+    assert calls == ["claims", ("stop", 120), "journal", "save", "restart"]

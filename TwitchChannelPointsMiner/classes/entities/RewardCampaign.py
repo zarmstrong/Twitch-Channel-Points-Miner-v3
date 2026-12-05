@@ -300,6 +300,12 @@ def repeat_drop_id(group_id, repeat_number) -> str:
     return f"{group_id}#{repeat_number}"
 
 
+def is_repeat_drop_id(drop_id) -> bool:
+    """Whether a drop ID names one repeat of a repeating reward group. Twitch's
+    own drop IDs never contain "#"."""
+    return "#" in str(drop_id)
+
+
 def repeat_drop_name(group_name, repeat_number, times) -> str:
     """The name of one repeat of a repeating reward group. It says which
     repeat the drop is, not how many Twitch has counted: that number moves
