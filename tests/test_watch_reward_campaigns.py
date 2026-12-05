@@ -8651,6 +8651,91 @@ def test_row_of_a_group_left_out_past_its_deadline_is_left_when_its_quest_closes
     assert report_rows(twitch, tmp_path)["group-other"]["status"] == "failed"
 
 
+class GatedOrderLock:
+    """The report-order lock (reentrant), which one thread first waits at
+    until the test lets it in: `waiting` is set once it has come to it."""
+
+    def __init__(self, gated_thread_name):
+        self.lock = threading.RLock()
+        self.gated_thread_name = gated_thread_name
+        self.waiting = threading.Event()
+        self.let_in = threading.Event()
+
+    def __enter__(self):
+        if (
+            threading.current_thread().name == self.gated_thread_name
+            and not self.waiting.is_set()
+        ):
+            self.waiting.set()
+            self.let_in.wait(timeout=5)
+        self.lock.acquire()
+
+    def __exit__(self, *error):
+        self.lock.release()
+
+
+def test_reconcile_of_a_closure_reopened_and_closed_again_meanwhile_gives_up(
+    monkeypatch, tmp_path
+):
+    # A reconcile read the quest's first closure, and the left-out group's
+    # window still open then, and came to wait for the report-order lock.
+    # Meanwhile the quest was named open, and then closed again after that
+    # window ended: the newest closure leaves the group's row as it is. Let
+    # in, the reconcile still saw the quest named closed and failed the row
+    # by the first closure's time, and no later reconcile, leaving the
+    # group out, put it back.
+    clock = [utc_now()]
+    first_closure = clock[0]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    own_locks(twitch)
+    retained = leave_out_the_watch_group(twitch)
+    retained["endAt"] = stamp(first_closure + timedelta(minutes=5))
+    reported = report_rows(twitch, tmp_path)["group-watch#0"]
+    assert reported["status"] == "in_progress"
+
+    # The first closure's word, its reconcile left to the stale thread.
+    with monkeypatch.context() as no_reconcile:
+        no_reconcile.setattr(
+            Twitch, "_Twitch__reconcile_quest_rows", lambda self, campaign_id: None
+        )
+        note_listing(twitch, listing(status="EXPIRED"))
+    twitch.drop_report_order_lock = GatedOrderLock("stale-reconcile")
+    stale = threading.Thread(
+        target=twitch._Twitch__reconcile_quest_rows,
+        args=("quest-1",),
+        name="stale-reconcile",
+        daemon=True,
+    )
+    stale.start()
+    try:
+        assert twitch.drop_report_order_lock.waiting.wait(timeout=5)
+        # Named open before the group's window ends (nothing was failed
+        # yet), then closed again after it did.
+        clock[0] = first_closure + timedelta(minutes=1)
+        note_listing(twitch, listing())
+        clock[0] = second_closure = first_closure + timedelta(minutes=10)
+        note_listing(twitch, listing(status="EXPIRED"))
+    finally:
+        twitch.drop_report_order_lock.let_in.set()
+    stale.join(timeout=5)
+    assert not stale.is_alive()
+
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        # Left as it was: its window ended before the newest closure.
+        assert rows["group-watch#0"]["status"] == "in_progress"
+        assert rows["group-watch#0"]["failed_to_achieve"] is False
+        # Failed by the newest closure's time, not the first's.
+        assert rows["group-other"]["status"] == "failed"
+        assert rows["group-other"]["drop_end_at"] == stamp(second_closure)
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == reported
+
+
 @pytest.mark.parametrize("watched", [45, 60], ids=["watcher-45", "watcher-60"])
 def test_group_back_in_a_later_window_is_failed_at_the_new_window_s_minutes(
     monkeypatch, tmp_path, watched

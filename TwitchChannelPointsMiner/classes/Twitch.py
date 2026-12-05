@@ -12547,6 +12547,21 @@ class Twitch(object):
             times.extend(when for when in (word[4], word[6]) if when is not None)
         return min(times)
 
+    def __quest_listing_generation(self, campaign_id) -> tuple:
+        """What __reconcile_quest_rows decides a quest's rows on, of what
+        the listings said of it: whether it is named closed and, if so, when
+        it closed as __quest_closed_at gives it (without now, which moves).
+        A listing naming it again as before, open or closed since the same
+        time, leaves it as it is; a closure after a reopening does not.
+        Read without a lock, as __quest_named_closed."""
+        if not self.__quest_named_closed(campaign_id):
+            return (False, None)
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(
+            str(campaign_id)
+        )
+        times = [when for when in (word[4], word[6]) if when is not None]
+        return (True, min(times) if times else None)
+
     def __reconcile_quest_rows(self, campaign_id):
         """Bring the Drops report rows of a stored quest's drops not earned
         in line with what the newest listing to name it said.
@@ -12585,6 +12600,14 @@ class Twitch(object):
         no later reconcile would put right once the quest's word turned
         back.
 
+        What it decides on (the listings' word, see
+        __quest_listing_generation, and the stored record) is read before
+        the report-order lock. A listing or a record stored meanwhile
+        changes it, and runs this itself afterwards: each row is written
+        only while both are as they were read, and this gives up at the
+        first that is not, so a closure read before a reopening never fails
+        a row by its own closure time after a later one.
+
         Called with no lock held: the write takes the report's locks in
         order (see __save_drop_snapshot_if_new)."""
         if any(
@@ -12598,7 +12621,8 @@ class Twitch(object):
             # No report to write (a Twitch built without __init__).
             return
         campaign_id = str(campaign_id)
-        closed = self.__quest_named_closed(campaign_id)
+        generation = self.__quest_listing_generation(campaign_id)
+        closed = generation[0]
         closed_at = self.__quest_closed_at(campaign_id)
         with _watch_reward_lock(self):
             stored = self.__watch_reward_campaigns().get(campaign_id)
@@ -12648,9 +12672,16 @@ class Twitch(object):
                 # it was if the write fails.
                 with _drop_report_order_lock(self):
                     with _watch_reward_lock(self):
-                        if self.__quest_named_closed(campaign_id) is not closed:
-                            # A listing said otherwise meanwhile, and brings
-                            # the rows in line with what it said itself.
+                        if (
+                            self.__quest_listing_generation(campaign_id) != generation
+                            or self.__watch_reward_campaigns().get(campaign_id)
+                            is not stored
+                        ):
+                            # A listing said otherwise meanwhile (closed
+                            # since another time, after a reopening, say), or
+                            # stored another record: what this decided on is
+                            # stale. Each of them brings the rows in line
+                            # itself, once it has stored its word or record.
                             return
                         if not closed and not self.__drop_saved_as_failed(drop_id):
                             continue
