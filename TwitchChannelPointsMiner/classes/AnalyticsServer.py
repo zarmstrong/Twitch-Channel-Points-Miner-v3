@@ -678,6 +678,7 @@ def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         "history_settings.js",
         "source_settings.js",
         "config_edits.js",
+        "streamer_settings.js",
     )
     asset_version = max(
         os.path.getmtime(os.path.join(assets_folder, filename))
