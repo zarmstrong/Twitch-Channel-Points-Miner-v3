@@ -4,7 +4,8 @@
 // with the Streamers box listing every streamer: a failed
 // GET /history/streamers/all is shown in that box alone, the list is reused
 // by timed refreshes for ALL_STREAMERS_MAX_AGE_MS, and a batch that is given
-// up or replaced renders nothing and caches nothing (#397).  The script is
+// up or replaced renders nothing and caches nothing (#397); an open
+// drill-down shows the streaks its own request returns.  The script is
 // loaded into a fake page with node:vm and drives fake requests and timers.
 // Run with: node tests/js/history-refresh.test.js
 
@@ -420,4 +421,63 @@ test('a delete on the Points tab while History is hidden drops the cached list',
   await answer(batch, { 'streamers/all': { streamers: [] } });
   assert.match(streamersBox(page), /No streamer has History\./);
   assert.deepEqual(page.hooks.state.allStreamers.payload.streamers.length, 0);
+});
+
+// The open drill-down's Streak history comes with the detail (`streaks`),
+// which lists awards stored under every spelling of the name; it no longer
+// asks GET /history/events, which matches one stored name (PR #481).
+const DETAIL_BODY = {
+  streamer: 'alice',
+  days: 30,
+  summary: { lifetime: {} },
+  daily: [],
+  watch_sessions: [],
+  streams: [],
+  events: [],
+  streaks: [
+    { type: 'watch_streak', streamer: 'alice', label: 'Watch streak 7', ts: 300 },
+    { type: 'watch_streak', streamer: 'alice', label: null, ts: 200 },
+  ],
+  points: [],
+  drops: [],
+  games: [],
+};
+
+async function openDetail(body) {
+  const page = visibleAllScope();
+  page.hooks.state.detailStreamer = 'alice';
+  page.hooks.refreshHistory(true);
+  const detail = page.requests.filter((request) => request.path === 'streamer/alice');
+  assert.equal(detail.length, 1);
+  const others = page.requests.filter((request) => request.path !== 'streamer/alice');
+  // The batch's one events request is Recent events', not a streak list.
+  const batch = batchOf(others, BATCH);
+  assert.doesNotMatch(batch.events.url, /type=watch_streak/);
+  assert.equal(
+    page.requests.filter((request) => /type=watch_streak/.test(request.url)).length,
+    0,
+  );
+  respond(detail[0], body);
+  await answer(batch);
+  assert.equal(page.requests.length, BATCH.length + 1, 'no request after the detail');
+  return page.element('history-detail').innerHTML;
+}
+
+test('the drill-down renders its streaks from the detail', async () => {
+  const html = await openDetail(DETAIL_BODY);
+
+  assert.match(html, /<h4 class="title is-6">Streak history<\/h4>/);
+  const rows = html.split('Streak history')[1];
+  assert.match(rows, /<td>Watch streak 7<\/td>[\s\S]*<td>Watch streak<\/td>/);
+  assert.equal((rows.match(/<tr>/g) || []).length, 2);
+  assert.doesNotMatch(html, /No streak events yet\./);
+});
+
+test('a drill-down without streaks says so', async () => {
+  const html = await openDetail({ ...DETAIL_BODY, streaks: [] });
+  assert.match(html, /No streak events yet\./);
+
+  const missing = { ...DETAIL_BODY };
+  delete missing.streaks;
+  assert.match(await openDetail(missing), /No streak events yet\./);
 });

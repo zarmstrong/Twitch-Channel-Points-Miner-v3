@@ -599,6 +599,8 @@ _OVERLAPS_WINDOW = (
 # points event already says the streak happened, so event lists that read
 # every type leave them out rather than list the streak twice.
 _LISTED_EVENT_TYPES = "type <> 'watch_streak_confirmed'"
+# How many watch streaks a drill-down's Streak history lists.
+_DETAIL_STREAK_LIMIT = 20
 
 
 def _window_end(now):
@@ -1608,6 +1610,18 @@ class HistoryStore(object):
                 """,
                 (*names, cutoff, end),
             ).fetchall()
+            # The Streak history list: the newest 20 awards in the window,
+            # apart from the list above, which other events can fill.  Read
+            # here rather than through events(), which matches one stored
+            # name only.
+            streak_rows = connection.execute(
+                f"""
+                SELECT * FROM events WHERE {matches} AND ts >= ? AND ts < ?
+                  AND type = 'watch_streak'
+                ORDER BY ts DESC, id DESC LIMIT {_DETAIL_STREAK_LIMIT}
+                """,
+                (*names, cutoff, end),
+            ).fetchall()
             point_rows = connection.execute(
                 f"""
                 SELECT * FROM points WHERE {matches} AND ts >= ? AND ts < ?
@@ -1659,6 +1673,7 @@ class HistoryStore(object):
             "watch_sessions": watch_sessions,
             "streams": streams,
             "events": [dict(row, streamer=streamer) for row in event_rows],
+            "streaks": [dict(row, streamer=streamer) for row in streak_rows],
             "points": [dict(row, streamer=streamer) for row in point_rows],
             "drops": [dict(_drop_item(row), streamer=streamer) for row in drop_rows],
             "games": games,
@@ -2061,7 +2076,8 @@ class HistoryStore(object):
                 utc_day(now),
                 day_start(first_day),
                 _window_end(now),
-                [streamer] if streamer else None,
+                # A name that cleans to "" matches nothing, as before.
+                [streamer] if streamer is not None else None,
             )
             since = self._games_since(connection)
         return {

@@ -1706,19 +1706,14 @@
                 '<p class="history-empty">Loading ' + escapeHtml(streamer) + '…</p>';
         }
         var scroll = options.scroll;
+        // The detail carries its own Streak history (streaks): the newest
+        // 20 awards under every stored spelling of the name, which
+        // GET /history/events, matching one stored name, would miss.
         request.run([
-            fetchJson('streamer/' + encodeURIComponent(streamer), { days: days }, request),
-            // The detail's own event list is the newest 100 of every type but
-            // the internal streak confirmations, so awards are fetched apart.
-            fetchJson('events', {
-                streamer: streamer,
-                days: days,
-                type: 'watch_streak',
-                limit: 20
-            }, request)
+            fetchJson('streamer/' + encodeURIComponent(streamer), { days: days }, request)
         ]).then(function (results) {
             if (state.detailRequest !== request) return;
-            renderStreamerDetail(results[0], results[1]);
+            renderStreamerDetail(results[0]);
             if (scroll) container.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }).catch(function (error) {
             if (state.detailRequest !== request) return;
@@ -1743,7 +1738,7 @@
             escapeHtml(formatTime(session.last_seen_at)) + '</span>';
     }
 
-    function renderStreamerDetail(detail, streaksPayload) {
+    function renderStreamerDetail(detail) {
         var container = byId('history-detail');
         if (!container) return;
         var summary = detail.summary || {};
@@ -1773,7 +1768,7 @@
                 '</td></tr>';
         }).join('');
 
-        var streakRows = ((streaksPayload && streaksPayload.events) || []).map(function (event) {
+        var streakRows = (detail.streaks || []).map(function (event) {
             return '<tr><td class="history-muted">' + escapeHtml(formatTime(event.ts)) + '</td>' +
                 '<td>' + escapeHtml(event.label || 'Watch streak') + '</td></tr>';
         }).join('');

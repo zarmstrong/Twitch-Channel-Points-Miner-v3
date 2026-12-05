@@ -336,6 +336,110 @@ def test_detail_leaves_other_streamers_alone(store, now):
         assert [game["streamers"] for game in detail["games"]] == [1]
 
 
+def test_detail_streaks_merge_every_spelling(store, now):
+    _insert(store, now)
+    with store.transaction() as connection:
+        # Internal confirmations and other types stay out of the list.
+        _event(connection, "Alice", now - 60, "watch_streak_confirmed", "e:confirmed")
+        _event(connection, "ALICE", now - 70, "watch_streak", "e:caps")
+        # After the window's end.
+        _event(connection, "alice", now + 2 * DAY, "watch_streak", "e:future")
+
+    detail = store.streamer_detail("alice", days=90, now=now)
+
+    # Newest first, under "ALICE", "Alice" and " alice ", and none of the
+    # other streamers' newer awards.
+    assert [item["dedupe_key"] for item in detail["streaks"]] == [
+        "e:caps",
+        "e:streak",
+        "e:old-streak",
+    ]
+    assert {item["streamer"] for item in detail["streaks"]} == {"alice"}
+    assert {item["type"] for item in detail["streaks"]} == {"watch_streak"}
+    # GET /history/events matches the stored name "alice" only, which holds
+    # none of them; the items have the same shape as its items.
+    single = store.events("watch_streak", days=90, streamer="alice", now=now)
+    assert single["events"] == []
+    expected = store.events("watch_streak", days=90, now=now)["events"]
+    assert set(detail["streaks"][0]) == set(expected[0])
+
+    # The old award is outside a 30-day window.
+    detail = store.streamer_detail("alice", days=30, now=now)
+    assert [item["dedupe_key"] for item in detail["streaks"]] == [
+        "e:caps",
+        "e:streak",
+    ]
+
+
+def test_detail_streaks_list_the_newest_twenty(store, now):
+    spellings = ("alice", "Alice", " alice ")
+    with store.transaction() as connection:
+        for index in range(25):
+            _event(
+                connection,
+                spellings[index % 3],
+                now - 1000 + index,
+                "watch_streak",
+                "s:%d" % index,
+            )
+        # Newer events of other types don't take the awards' places.
+        for index in range(100):
+            _event(connection, "Alice", now - 10, "win", "w:%d" % index)
+
+    detail = store.streamer_detail("alice", days=1, now=now)
+
+    assert [item["dedupe_key"] for item in detail["streaks"]] == [
+        "s:%d" % index for index in range(24, 4, -1)
+    ]
+    assert len(detail["events"]) == 100
+    assert not any(item["type"] == "watch_streak" for item in detail["events"])
+
+
+def test_detail_streaks_leave_other_streamers_alone(store, now):
+    _insert(store, now)
+
+    for index, other in enumerate(OTHERS):
+        detail = store.streamer_detail(other, days=90, now=now)
+        assert [item["dedupe_key"] for item in detail["streaks"]] == [
+            "o:streak:%d" % index
+        ]
+        assert detail["streaks"][0]["streamer"] == other
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_blank_detail_shows_nobodys_rows(store, now, name):
+    _insert(store, now)
+
+    detail = store.streamer_detail(name, days=90, now=now)
+
+    assert detail["streamer"] == ""
+    for key in (
+        "daily",
+        "watch_sessions",
+        "streams",
+        "events",
+        "streaks",
+        "points",
+        "drops",
+        "games",
+    ):
+        assert detail[key] == [], key
+    assert detail["summary"]["lifetime"]["points_gained"] == 0
+    assert detail["summary"]["active_watch"] is None
+    assert detail["summary"]["live_stream"] is None
+
+
+def test_blank_games_filter_matches_nobody(store, now):
+    # A name of spaces only cleans to "", which no channel is stored as: an
+    # empty list, not every channel's games (as before PR #481).
+    _insert(store, now)
+
+    assert store.games(days=30, streamer="   ", now=now)["games"] == []
+    # No filter at all lists everyone.
+    assert store.games(days=30, streamer="", now=now)["games"] != []
+    assert store.games(days=30, streamer=None, now=now)["games"] != []
+
+
 def test_detail_prefers_the_cleaned_names_open_session(store, now):
     with store.transaction() as connection:
         legacy = _watch(connection, "Alice", now - 900, None, now - 20, 880)
@@ -435,3 +539,8 @@ def test_detail_route_merges_every_spelling(client, store, now):
     assert days == sorted(set(days))
     assert len(detail["points"]) == 3
     assert [game["streamers"] for game in detail["games"]] == [1, 1]
+    assert [item["dedupe_key"] for item in detail["streaks"]] == [
+        "e:streak",
+        "e:old-streak",
+    ]
+    assert {item["streamer"] for item in detail["streaks"]} == {"alice"}
