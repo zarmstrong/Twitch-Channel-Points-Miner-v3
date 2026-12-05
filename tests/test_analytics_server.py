@@ -1393,7 +1393,7 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert page.index("filename='config_edits.js'") < page.index("filename='script.js'")
     # Typing or changing any Config tab field marks it edited.
     assert "$('#config-panel').on('input change', 'input, select'" in script
-    assert "configEdits.mark(configEditKey(this));" in script
+    assert "configEdits.mark(editKeyOf(this));" in script
 
     # Rebuilt rows get the user's own elements back: rebuildRows(),
     # elementFields() and putBackElement() in config_edits.js. The old rows
@@ -1409,7 +1409,7 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "old.remove();" in rebuild
 
     # A field is drawn only when the tracker says it wasn't edited.
-    assert "configEdits.show(configEditKey(field[0])" in _script_function(
+    assert "configEdits.show(editKeyOf(field[0])" in _script_function(
         script, "showConfigValue"
     )
 

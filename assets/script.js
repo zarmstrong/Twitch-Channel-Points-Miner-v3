@@ -424,7 +424,7 @@ $(document).ready(function () {
     // edited, so redrawing the tab after another section's save keeps it.
     $('#config-panel').on('input change', 'input, select', function () {
         if (!$(this).closest('.config-add-form').length) {
-            configEdits.mark(configEditKey(this));
+            configEdits.mark(editKeyOf(this));
         }
     });
     $('#config-panel').on('change', '[data-notification-enabled]', function () {
@@ -1381,16 +1381,11 @@ function escapeHtml(text) {
         .replace(/'/g, '&#039;');
 }
 
-// A Config tab field's key in configEdits: its data-edit-key, or its id.
-function configEditKey(element) {
-    return editKeyOf(element);
-}
-
 // Draws config.py's value in the field with show(field), unless the user
 // changed the field since it was last drawn.
 function showConfigValue(selector, show) {
     var field = $(selector);
-    configEdits.show(configEditKey(field[0]), function () { show(field); });
+    configEdits.show(editKeyOf(field[0]), function () { show(field); });
 }
 
 // The [data-edit-key] fields inside container (elementFields() in
@@ -1428,7 +1423,7 @@ function rebuildConfigRows(container, build) {
 function keepConfigFocus(container, rebuild) {
     var focused = document.activeElement;
     var inside = Boolean(focused && container[0] && $.contains(container[0], focused));
-    var key = inside ? configEditKey(focused) : '';
+    var key = inside ? editKeyOf(focused) : '';
     var selection = null;
     if (inside) {
         try {
@@ -1451,7 +1446,7 @@ function refocusConfigField(container, focused, key, selection) {
     var target = document.body.contains(focused)
         ? focused
         : (key ? container.find('[data-edit-key]').filter(function () {
-            return configEditKey(this) === key;
+            return editKeyOf(this) === key;
         })[0] : null);
     if (!target) return;
     target.focus();
@@ -1556,7 +1551,7 @@ function renderWebConfig(config) {
     // A section that failed shows its old fields, so their edits stay.
     draw(function () {
         configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
-            return configEditKey(this);
+            return editKeyOf(this);
         }).get());
     });
     if (failed) throw firstError;
@@ -1569,10 +1564,6 @@ function configuredNames(list) {
     return items.map(function (item) {
         return list === 'streamers' ? item.username : item;
     });
-}
-
-function sameName(name) {
-    return name;
 }
 
 var configuredStreamersSortable = null;
@@ -1641,7 +1632,7 @@ function buildConfiguredStreamers(container, streamers) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_streamers',
-                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), sameName)
+                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'), function (name) { return name; })
                 };
             }, 'Streamer order was updated.').then(function () {
                 pendingOrders.finish('streamers', token);
@@ -1733,7 +1724,7 @@ function renderConfiguredCategories(categories) {
             updateWebConfig(function () {
                 return {
                     action: 'reorder_categories',
-                    categories: pendingOrders.arrange('categories', configuredNames('categories'), sameName)
+                    categories: pendingOrders.arrange('categories', configuredNames('categories'), function (name) { return name; })
                 };
             }, 'Category order was updated.').then(function () {
                 pendingOrders.finish('categories', token);
@@ -1917,7 +1908,7 @@ function updateWebConfig(payload, successMessage, button, section) {
     var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').filter(function () {
         return !this.disabled;
     }).map(function () {
-        return configEditKey(this);
+        return editKeyOf(this);
     }).get() : [];
     return configRequests.save(payload, keys).then(function (result) {
         if (button) button.prop('disabled', false);
@@ -2335,7 +2326,7 @@ function renderNotificationSettings(config) {
         var selected = capsule.attr('aria-pressed') !== 'true';
         capsule.attr('aria-pressed', selected ? 'true' : 'false');
         capsule.toggleClass('is-link', selected);
-        configEdits.mark(configEditKey(capsule.closest('.event-capsules')[0]));
+        configEdits.mark(editKeyOf(capsule.closest('.event-capsules')[0]));
     });
 }
 

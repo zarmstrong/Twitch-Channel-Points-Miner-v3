@@ -472,7 +472,6 @@ function configReply(changes = {}) {
 }
 
 const TAB_FUNCTIONS = [
-  'configEditKey',
   'showConfigValue',
   'configFields',
   'rebuildConfigRows',
@@ -482,7 +481,6 @@ const TAB_FUNCTIONS = [
   'reopenConfigRows',
   'renderWebConfig',
   'configuredNames',
-  'sameName',
   'makeSortable',
   'renderConfiguredStreamers',
   'renderConfiguredCategories',
