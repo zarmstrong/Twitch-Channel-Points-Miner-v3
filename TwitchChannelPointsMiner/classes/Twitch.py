@@ -391,7 +391,6 @@ class Twitch(object):
         "channel_points_semaphore",
         "drop_progress_last_saved",
         "drop_status_last_saved",
-        "drop_window_minutes_saved",
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
@@ -562,9 +561,6 @@ class Twitch(object):
         self.channel_points_semaphore = BoundedSemaphore(CHANNEL_POINTS_MAX_CONCURRENCY)
         self.drop_progress_last_saved = {}
         self.drop_status_last_saved = {}
-        # The most minutes saved to the report for each drop in its current
-        # window (see __note_drop_window_minutes).
-        self.drop_window_minutes_saved = {}
         # The last "Watching for points" line logged at INFO and when, so an
         # unchanged line is repeated only after watch_status_interval_minutes.
         self.last_watch_status = None
@@ -1037,7 +1033,9 @@ class Twitch(object):
             ]
         )
 
-    def __should_save_drop_snapshot(self, tracking_key, minutes_watched, status):
+    def __should_save_drop_snapshot(
+        self, tracking_key, minutes_watched, status, status_change=False
+    ):
         last_saved_minutes = self.drop_progress_last_saved.get(tracking_key, -1)
         last_saved_status = self.drop_status_last_saved.get(tracking_key)
         if minutes_watched > last_saved_minutes:
@@ -1047,44 +1045,19 @@ class Twitch(object):
         if status in ["captured", "failed"] and status != last_saved_status:
             return True
 
-        return False
+        # Any other change of status, at the minutes saved last, only when
+        # the caller asks for it: a closed quest's failed row put back in
+        # progress when the quest is named open again (see
+        # __reconcile_quest_rows).
+        return (
+            status_change
+            and minutes_watched == last_saved_minutes
+            and status != last_saved_status
+        )
 
     def __mark_drop_snapshot_saved(self, tracking_key, minutes_watched, status):
         self.drop_progress_last_saved[tracking_key] = minutes_watched
         self.drop_status_last_saved[tracking_key] = status
-        self.__note_drop_window_minutes(tracking_key, minutes_watched)
-
-    def __note_drop_window_minutes(self, tracking_key, minutes_watched):
-        """Keep the most minutes saved to the report for the drop in its
-        current window. Unlike what was last saved for it, which a quest
-        named open again forgets so that its row is written again (see
-        __report_quest_listing_word), these are only forgotten when the
-        window starts over (see __forget_snapshots_of_restarted_drops): the
-        minute watcher can be ahead of the stored record, and the minutes it
-        reported are still the window's. One entry per drop ID, like
-        drop_progress_last_saved. Called with the report-order and
-        watch-reward locks held."""
-        window_minutes = getattr(self, "drop_window_minutes_saved", None)
-        if window_minutes is None:
-            # A Twitch built without __init__.
-            window_minutes = self.drop_window_minutes_saved = {}
-        # Keyed as __forget_saved_drop_snapshots says.
-        drop_id = str(tracking_key).split("|", 1)[0]
-        window_minutes[drop_id] = max(window_minutes.get(drop_id, -1), minutes_watched)
-
-    def __unsaved_drop_window_minutes(self, drop_id) -> int:
-        """The most minutes saved for the drop in its current window (see
-        __note_drop_window_minutes) when nothing is recorded as saved for it
-        now (-1 when something is, or none were saved): its row is written
-        afresh, after a quest named open again forgot what was saved, or a
-        write that did not go through. Called with the report-order and
-        watch-reward locks held."""
-        if any(
-            str(key).split("|", 1)[0] == drop_id
-            for key in getattr(self, "drop_progress_last_saved", None) or {}
-        ):
-            return -1
-        return (getattr(self, "drop_window_minutes_saved", None) or {}).get(drop_id, -1)
 
     def __reward_snapshot_is_stale(
         self, drop_id, minutes_watched, status="in_progress"
@@ -1105,7 +1078,7 @@ class Twitch(object):
         - "failed", on a drop the record has still to be earned by a
           deadline to come: its own deadline was that of a window before.
           Not on a quest a listing named as not open, whose drops not
-          earned are failed (see __fail_rows_of_closed_quest);
+          earned are failed (see __reconcile_quest_rows);
         - in progress, on a drop of a quest a listing named as not open
           (closed early or ended): the copy is from before the listing;
         - fewer, or the same as anything but captured, on a drop since
@@ -1154,7 +1127,7 @@ class Twitch(object):
                     return status != "captured" or minutes_watched < watched
                 # Twitch closed it, maybe ahead of the end date the record
                 # still has: its row is not in progress any more (see
-                # __fail_rows_of_closed_quest), whatever a copy from before
+                # __reconcile_quest_rows), whatever a copy from before
                 # says, and failed is not a deadline of a window before.
                 closed = self.__quest_named_closed(campaign.get("id"))
                 if closed and status == "in_progress":
@@ -1192,7 +1165,9 @@ class Twitch(object):
             for earned_id, _ in getattr(self, "watch_reward_earned_rows", None) or ()
         )
 
-    def __save_drop_snapshot_if_new(self, tracking_key, minutes_watched, status, save):
+    def __save_drop_snapshot_if_new(
+        self, tracking_key, minutes_watched, status, save, status_change=False
+    ):
         """Call `save` to write this progress snapshot to the report if it
         is to be saved, recording it as saved. Returns whether it was.
 
@@ -1219,7 +1194,7 @@ class Twitch(object):
                     return False
                 if (
                     self.__should_save_drop_snapshot(
-                        tracking_key, minutes_watched, status
+                        tracking_key, minutes_watched, status, status_change
                     )
                     is False
                 ):
@@ -1245,9 +1220,6 @@ class Twitch(object):
                     return None
                 self.drop_progress_last_saved[progress_key] = (
                     drop.current_minutes_watched
-                )
-                self.__note_drop_window_minutes(
-                    progress_key, drop.current_minutes_watched
                 )
             save()
             return last_saved_minutes
@@ -1835,49 +1807,15 @@ class Twitch(object):
         campaign_name_override=None,
         category_name_override=None,
         status_override=None,
+        status_change=False,
     ):
+        """Save a snapshot of the drop's progress to the report, if it is
+        new (see __save_drop_snapshot_if_new). `status_change` also saves
+        one whose status alone changed (see __should_save_drop_snapshot)."""
         drop_self = drop_dict.get("self")
         if not isinstance(drop_self, dict):
             return
 
-        # Decided and written under the report-order lock, which
-        # __save_drop_snapshot_if_new takes too (it is reentrant): the
-        # minutes read below are still those of the drop's window when its
-        # row is written.
-        with _drop_report_order_lock(self):
-            if isinstance(drop_dict.get("_reward_group"), dict):
-                # A reward drop's row written afresh (see
-                # __unsaved_drop_window_minutes) keeps the minutes saved for
-                # it in this window: the minute watcher can be ahead of the
-                # record, and the row would go back to the record's.
-                with _watch_reward_lock(self):
-                    newest = self.__unsaved_drop_window_minutes(
-                        str(drop_dict.get("id"))
-                    )
-                if newest > (drop_self.get("currentMinutesWatched") or 0):
-                    drop_self = {**drop_self, "currentMinutesWatched": newest}
-            self.__save_drop_snapshot_of(
-                drop_dict,
-                drop_self,
-                campaign=campaign,
-                streamer_username=streamer_username,
-                campaign_name_override=campaign_name_override,
-                category_name_override=category_name_override,
-                status_override=status_override,
-            )
-
-    def __save_drop_snapshot_of(
-        self,
-        drop_dict,
-        drop_self,
-        campaign=None,
-        streamer_username=None,
-        campaign_name_override=None,
-        category_name_override=None,
-        status_override=None,
-    ):
-        """__save_drop_snapshot_from_dict's snapshot of `drop_dict` with
-        progress `drop_self`. Called with the report-order lock held."""
         try:
             drop = Drop(drop_dict)
             drop.update(drop_self)
@@ -1951,6 +1889,7 @@ class Twitch(object):
                     benefit_override=variant.get("benefit"),
                     item_art_url_override=variant.get("item_art_url"),
                 ),
+                status_change=status_change,
             )
 
     def scrape_drop_progress_from_inventory(self, reason="startup"):
@@ -11003,7 +10942,7 @@ class Twitch(object):
         self.__finish_earned_reward_rows(stored, counted)
         # A listing may have named it as not open before this record was
         # stored: its rows are ended as when a listing names it so.
-        self.__fail_rows_of_closed_quest(campaign_id)
+        self.__reconcile_quest_rows(campaign_id)
         # Said outside the lock: a log line can go out to a notifier.
         for earned, line in news:
             if earned:
@@ -11492,20 +11431,43 @@ class Twitch(object):
         A window that closes before its minutes are in takes them with it,
         and the next one counts from zero under the same drop ID: no repeat
         was granted. Progress is only saved when it rises, so the report
-        would keep the old window's minutes until the new one passed them."""
+        would keep the old window's minutes until the new one passed them.
+
+        A window started over has fewer minutes than the one before, or,
+        read once the new one has more, a later deadline than the one
+        before, which has passed. What was saved for the drop is of the
+        window before either way, the minute watcher's minutes (which can
+        be ahead of the record) too, and a closed quest's drop is failed at
+        the most minutes saved for it (see __newest_saved_drop_minutes)."""
         if previous is None:
             return
         before = {
-            str(drop["id"]): (drop.get("self") or {}).get("currentMinutesWatched") or 0
+            str(drop["id"]): (
+                (drop.get("self") or {}).get("currentMinutesWatched") or 0,
+                self.__parse_twitch_datetime(drop.get("endAt")),
+            )
             for drop in previous.get("timeBasedDrops") or []
         }
+        read_at = utc_now()
+
+        def started_over(drop):
+            group = drop["_reward_group"]
+            if group.get("claimable") is True or group.get("finished") is True:
+                return False
+            minutes, ended_at = before.get(str(drop["id"]), (0, None))
+            if ((drop.get("self") or {}).get("currentMinutesWatched") or 0) < minutes:
+                return True
+            ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+            return (
+                ended_at is not None
+                and ends_at is not None
+                and ended_at <= read_at < ends_at
+            )
+
         restarted = {
             str(drop["id"])
             for drop in stored.get("timeBasedDrops") or []
-            if drop["_reward_group"].get("claimable") is not True
-            and drop["_reward_group"].get("finished") is not True
-            and ((drop.get("self") or {}).get("currentMinutesWatched") or 0)
-            < before.get(str(drop["id"]), 0)
+            if started_over(drop)
         }
         # When each drop started over, kept while a copy from before can
         # still be around (see __reward_snapshot_is_stale).
@@ -11521,11 +11483,6 @@ class Twitch(object):
             **{drop_id: now for drop_id in restarted},
         }
         self.__forget_saved_drop_snapshots(restarted)
-        # The minutes of the window before are not this one's (see
-        # __note_drop_window_minutes).
-        window_minutes = getattr(self, "drop_window_minutes_saved", None) or {}
-        for drop_id in restarted:
-            window_minutes.pop(drop_id, None)
 
     def __forget_saved_drop_snapshots(self, drop_ids):
         """Forget what was last saved to the report for these drops, so
@@ -12359,7 +12316,7 @@ class Twitch(object):
         listing last named it; and, while it is named as not open, when the
         first listing to name it so (since it was last named open) did,
         else None. The Drops report dates a closed quest's rows by it (see
-        __fail_rows_of_closed_quest).
+        __reconcile_quest_rows).
 
         "Not open" covers a quest Twitch closed ahead of its end date and
         one whose end date has passed. The listings can't tell the two
@@ -12460,14 +12417,12 @@ class Twitch(object):
                 # minutes off.
                 self.__publish_watch_reward_progress(campaign_id)
                 # And so do its rows in the Drops report.
-                self.__report_quest_listing_word(campaign_id)
-        # A listing that names a stored quest as closed again changes
-        # nothing, but tries again a write of its failed rows that did not
-        # go through; one that did is not made again.
-        self.__fail_rows_of_closed_quests(
-            campaign_id
-            for campaign_id, (not_open, *_) in named.items()
-            if not_open and campaign_id not in changed
+                self.__reconcile_quest_rows(campaign_id)
+        # A listing that names a stored quest as before changes nothing, but
+        # tries again a write of its rows that did not go through; one that
+        # did is not made again.
+        self.__reconcile_quests_rows(
+            campaign_id for campaign_id in named if campaign_id not in changed
         )
 
     def __stale_listing_words(self, words, now) -> list:
@@ -12564,35 +12519,6 @@ class Twitch(object):
             campaign_id, word or (0, False, None, False, None, None, None)
         )
 
-    def __report_quest_listing_word(self, campaign_id):
-        """Bring the Drops report rows of a stored quest in line with a
-        listing that changed what is said of it. Named as not open, its
-        drops not earned are reported failed (see
-        __fail_rows_of_closed_quest). Named as open again, what was saved
-        for them is forgotten: the sync writes them again, in progress and
-        with their own end date, although their minutes have not moved. The
-        most minutes saved for each in this window are kept (see
-        __note_drop_window_minutes): the rows written again start from them,
-        not from the record's, and a closure after this one fails a drop at
-        them, or leaves it be once they are all in.
-
-        Called with no lock held, once the listing's word is stored, like
-        __publish_watch_reward_progress."""
-        campaign_id = str(campaign_id)
-        if self.__quest_named_closed(campaign_id):
-            self.__fail_rows_of_closed_quest(campaign_id)
-            return
-        # Under both locks, like a listing that finds a window started over
-        # (see __forget_snapshots_of_restarted_drops): a row decided before
-        # this is written before it.
-        with _drop_report_order_lock(self), _watch_reward_lock(self):
-            stored = self.__watch_reward_campaigns().get(campaign_id)
-            if stored is None or self.__quest_named_closed(campaign_id):
-                return
-            self.__forget_saved_drop_snapshots(
-                {str(drop["id"]) for drop in stored.get("timeBasedDrops") or []}
-            )
-
     def __quest_closed_at(self, campaign_id) -> datetime:
         """When the quest named as not open closed, as far as the listings
         tell: its end date, if that has passed, else when the first listing
@@ -12605,31 +12531,36 @@ class Twitch(object):
             times.extend(when for when in (word[4], word[6]) if when is not None)
         return min(times)
 
-    def __fail_rows_of_closed_quest(self, campaign_id):
-        """Report as failed the drops of a stored quest named as not open
-        (closed early or ended) that were not earned, dated by when it
-        closed (see __quest_closed_at).
+    def __reconcile_quest_rows(self, campaign_id):
+        """Bring the Drops report rows of a stored quest's drops not earned
+        in line with what the newest listing to name it said.
 
-        The sync leaves such a quest out (see
-        __watch_reward_progress_entries), and a row of it in progress is
-        stale (see __reward_snapshot_is_stale), so nothing else would end
-        the row it already has: one closed early keeps an end date to come,
-        and the dashboard would show it as active, in progress, for good.
+        - Named as not open (closed early or ended), a drop's row is failed,
+          dated by when it closed (see __quest_closed_at). The sync leaves
+          such a quest out (see __watch_reward_progress_entries), and a row
+          of it in progress is stale (see __reward_snapshot_is_stale), so
+          nothing else would end the row it already has: one closed early
+          keeps an end date to come, and the dashboard would show it as
+          active, in progress, for good. A drop whose minutes are in by the
+          newest minutes saved for it was earned, not failed, and is left as
+          it is.
+        - Named as open again, a drop whose row this failed, and whose
+          deadline is still to come, is written again at the status its
+          minutes give (in progress, or captured once they are in) with its
+          own end date. Nothing else would: its minutes have not moved.
 
-        A drop captured, waiting to be claimed, with its claim accepted, or
-        known as earned is left as it is. The row keeps the newest minutes
-        reported for the drop in this window (see
-        __newest_saved_drop_minutes): the minute watcher can be ahead of the
-        record. With its minutes in by them, the drop was earned, not
-        failed.
+        Either row has the newest minutes saved for the drop in this window
+        (see __newest_saved_drop_minutes): the minute watcher can be ahead
+        of the record. A drop captured, waiting to be claimed, with its
+        claim accepted, or known as earned is left as it is.
 
-        Each row is written once per closure: a snapshot already saved as
-        failed with the same minutes is not saved again (see
+        Each row is written once: a snapshot already saved with the same
+        status and minutes is not saved again (see
         __should_save_drop_snapshot), so this costs no write once it has
-        gone through, and is called for every closed listing and sync pass
-        (see __fail_rows_of_closed_quests). A write that fails leaves what
-        was saved for the drop as it was before, so the next of them tries
-        it again.
+        gone through, and is called for every listing naming a stored quest
+        and every sync pass (see __reconcile_quests_rows). A write that
+        fails leaves what was saved for the drop as it was before, so the
+        next of them tries it again.
 
         Called with no lock held: the write takes the report's locks in
         order (see __save_drop_snapshot_if_new)."""
@@ -12644,12 +12575,22 @@ class Twitch(object):
             # No report to write (a Twitch built without __init__).
             return
         campaign_id = str(campaign_id)
-        stored = self.__watch_reward_campaigns().get(campaign_id)
-        if stored is None or not self.__quest_named_closed(campaign_id):
-            return
+        closed = self.__quest_named_closed(campaign_id)
+        with _watch_reward_lock(self):
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            if stored is None or (
+                not closed
+                and not any(
+                    self.__drop_saved_as_failed(str(drop["id"]))
+                    for drop in stored.get("timeBasedDrops") or []
+                )
+            ):
+                # Open, with no row failed: nothing to put back.
+                return
+            entries = self.__watch_reward_category_entries(stored)
         closed_at = self.__quest_closed_at(campaign_id)
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
-        for entry in self.__watch_reward_category_entries(stored):
+        for entry in entries:
             game = entry.get("game") or {}
             category_name = game.get("displayName") or game.get("name") or "Unknown"
             for drop_dict in entry["timeBasedDrops"]:
@@ -12663,8 +12604,16 @@ class Twitch(object):
                 ):
                     continue
                 ends_at = self.__parse_twitch_datetime(drop_dict.get("endAt"))
-                if ends_at is None or closed_at < ends_at:
-                    drop_dict["endAt"] = closed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if closed:
+                    if ends_at is None or closed_at < ends_at:
+                        drop_dict["endAt"] = closed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                elif (
+                    drop_dict["_reward_group"].get("finished") is True
+                    or ends_at is None
+                    or ends_at <= utc_now()
+                ):
+                    # Over: failed is what its row says, quest open or not.
+                    continue
                 # Decided and written under the report-order lock, as
                 # __save_drop_snapshot_if_new does (it is reentrant): the
                 # minutes read here are still the newest when the row is
@@ -12672,14 +12621,22 @@ class Twitch(object):
                 # it was if the write fails.
                 with _drop_report_order_lock(self):
                     with _watch_reward_lock(self):
+                        if self.__quest_named_closed(campaign_id) is not closed:
+                            # A listing said otherwise meanwhile, and brings
+                            # the rows in line with what it said itself.
+                            return
+                        if not closed and not self.__drop_saved_as_failed(drop_id):
+                            continue
                         minutes = max(
                             drop_self.get("currentMinutesWatched") or 0,
                             self.__newest_saved_drop_minutes(drop_id),
                         )
                         marks = self.__saved_drop_snapshot_marks(drop_id)
-                    if minutes >= (
-                        drop_dict.get("requiredMinutesWatched") or 0
-                    ) and not drop_sub_requirement_unmet(drop_dict):
+                    if (
+                        closed
+                        and minutes >= (drop_dict.get("requiredMinutesWatched") or 0)
+                        and not drop_sub_requirement_unmet(drop_dict)
+                    ):
                         # Earned by its minutes: reported captured, by the
                         # sync or the watcher's claim.
                         continue
@@ -12689,7 +12646,9 @@ class Twitch(object):
                             drop_dict,
                             campaign_name_override=entry.get("name"),
                             category_name_override=category_name,
-                            status_override="failed",
+                            status_override="failed" if closed else None,
+                            # From failed, at the minutes it was failed at.
+                            status_change=not closed,
                         )
                     except (OSError, ValueError) as error:
                         # Recorded as saved before the write was tried: left
@@ -12697,42 +12656,54 @@ class Twitch(object):
                         with _watch_reward_lock(self):
                             self.__restore_saved_drop_snapshot_marks(drop_id, marks)
                         self.__log_drop_check(
-                            f"unable to report the drop {drop_id} of closed quest "
-                            f"{campaign_id} as failed: {error}",
+                            f"unable to report the drop {drop_id} of "
+                            + (
+                                f"closed quest {campaign_id} as failed"
+                                if closed
+                                else f"quest {campaign_id} named open again"
+                            )
+                            + f": {error}",
                             level=logging.DEBUG,
                         )
 
-    def __fail_rows_of_closed_quests(self, campaign_ids=None):
-        """__fail_rows_of_closed_quest for each stored quest named as not
-        open, of `campaign_ids` or all of them: a write of its rows that
-        failed is tried again, and one that went through is not made again.
-        Called with no lock held."""
+    def __reconcile_quests_rows(self, campaign_ids=None):
+        """__reconcile_quest_rows for each stored quest, of `campaign_ids`
+        or all of them: a write of its rows that failed is tried again, and
+        one that went through is not made again. Called with no lock
+        held."""
         stored = list(self.__watch_reward_campaigns())
         for campaign_id in stored if campaign_ids is None else campaign_ids:
-            if str(campaign_id) in stored and self.__quest_named_closed(campaign_id):
-                self.__fail_rows_of_closed_quest(campaign_id)
+            if str(campaign_id) in stored:
+                self.__reconcile_quest_rows(campaign_id)
+
+    def __drop_saved_as_failed(self, drop_id) -> bool:
+        """Whether a row of the drop was last saved to the report as failed.
+        Called with the watch-reward lock held."""
+        return any(
+            status == "failed"
+            for key, status in self.drop_status_last_saved.items()
+            # Keyed as __forget_saved_drop_snapshots says.
+            if str(key).split("|", 1)[0] == drop_id
+        )
 
     def __newest_saved_drop_minutes(self, drop_id) -> int:
         """The most minutes saved to the report for the drop, by the sync
-        or the minute watcher (-1 for none), kept when a quest named open
-        again forgets what was last saved (see __note_drop_window_minutes).
-        Only of its window: a listing that finds the window started over
-        forgets them (see __forget_snapshots_of_restarted_drops), and a copy
-        from before that is not saved after it (see
-        __reward_snapshot_is_stale). Called with the report-order and
-        watch-reward locks held."""
+        or the minute watcher (-1 for none). Only of its window: a listing
+        that finds the window started over forgets what was saved for it
+        (see __forget_snapshots_of_restarted_drops), and a copy from before
+        that is not saved after it (see __reward_snapshot_is_stale). Nothing
+        else forgets it, a quest named open again included, so neither the
+        sync nor the watcher saves a lagging copy over minutes it saved
+        before (see __should_save_drop_snapshot). Called with the
+        report-order and watch-reward locks held."""
         return max(
-            [
-                (getattr(self, "drop_window_minutes_saved", None) or {}).get(
-                    drop_id, -1
-                ),
-                *(
-                    minutes
-                    for key, minutes in self.drop_progress_last_saved.items()
-                    # Keyed as __forget_saved_drop_snapshots says.
-                    if str(key).split("|", 1)[0] == drop_id
-                ),
-            ]
+            (
+                minutes
+                for key, minutes in self.drop_progress_last_saved.items()
+                # Keyed as __forget_saved_drop_snapshots says.
+                if str(key).split("|", 1)[0] == drop_id
+            ),
+            default=-1,
         )
 
     def __saved_drop_snapshot_marks(self, drop_id) -> tuple:
@@ -13662,10 +13633,10 @@ class Twitch(object):
             )
             self.__reconcile_unlinked_claims(campaigns_in_progress)
         # The rows of a stored quest named closed, which the sync leaves out,
-        # are failed (see __fail_rows_of_closed_quest): a write of them that
-        # did not go through is tried again here, and none is made once one
-        # has.
-        self.__fail_rows_of_closed_quests()
+        # are failed, and put back once it is named open again (see
+        # __reconcile_quest_rows): a write of them that did not go through is
+        # tried again here, and none is made once one has.
+        self.__reconcile_quests_rows()
         # The watch-earned reward campaigns the inventory never lists. They
         # are synced even when the inventory sent no progress list at all.
         watch_reward_entries = self.__watch_reward_progress_entries()
