@@ -9,11 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    Campaign,
+    campaign_from_channel_progress,
+)
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
+    REWARD_GROUP_LINK_WAIT_SECONDS,
+    REWARD_GROUP_PRUNE_GRACE_SECONDS,
     Twitch,
 )
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -2074,6 +2079,1277 @@ def test_fully_watched_drop_without_instance_is_not_finished(monkeypatch):
     assert twitch._Twitch__finished_drop_ids() == frozenset()
 
 
+def _channel_progress_campaign(status, connected=False, campaign_id="campaign-link"):
+    # Fallout 76 "World Pets" (#472): one 60m drop whose code reward needs a
+    # linked game account. Only the channel progress listing reports it.
+    return {
+        "id": campaign_id,
+        "name": "Linked Rewards",
+        "startAt": "2020-01-01T00:00:00Z",
+        "endAt": "2099-01-01T00:00:00Z",
+        "game": {"id": "game-1", "name": "Example Game"},
+        "rewardGroups": [
+            {
+                "id": f"{campaign_id}-group",
+                "name": "Watch Drops",
+                "track": None,
+                "lane": None,
+                "progressCriteria": {
+                    "requirementType": "WATCH",
+                    "requirements": {"minutesWatched": 60, "subs": None},
+                    "isRepeatable": False,
+                    "channels": None,
+                    "categories": [{"id": "game-1", "displayName": "Example Game"}],
+                },
+                "rewards": [
+                    {
+                        "id": f"{campaign_id}-reward",
+                        "name": "Watch Drops 1",
+                        "distributionType": "CODE",
+                        "accountLinkURL": "https://example.test/link",
+                        "isAccountConnected": connected,
+                    }
+                ],
+                "self": {
+                    "status": status,
+                    "currentMinutesWatched": 60 if status != "IN_PROGRESS" else 20,
+                    "currentSubs": 0,
+                    "grantCount": 0,
+                },
+            }
+        ],
+    }
+
+
+def _channel_progress_twitch(monkeypatch, *raw_campaigns):
+    twitch = bare_twitch(monkeypatch)
+    campaigns = [campaign_from_channel_progress(raw) for raw in raw_campaigns]
+    twitch.gql = SimpleNamespace(
+        get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+            campaigns=copy.deepcopy(campaigns), campaigns_available=True
+        ),
+        get_available_drops=lambda channel_id: pytest.fail("listing not expected"),
+    )
+    twitch.drop_inventory_minutes_by_drop_id = {}
+    twitch.drop_inventory_progress_updated_at = time.time()
+    twitch.awarded_game_event_drops = {}
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_campaigns_details", lambda self, *a, **k: []
+    )
+    return twitch
+
+
+def test_channel_check_rules_out_claimable_drop_waiting_for_account_link(
+    monkeypatch, caplog
+):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMABLE")
+    )
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+    # The account-wide evaluation reads the same verdict.
+    assert "campaign-link-group" in twitch._Twitch__completed_drop_ids_from_inventory(
+        {}
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "link your game account" in record.getMessage()
+    ]
+    assert warnings == [
+        'Can\'t claim Drops from "Linked Rewards" (Example Game): link your game '
+        "account at https://example.test/link. Earned Drops stay claimable for a "
+        "while after linking."
+    ]
+
+
+def test_channel_check_rules_out_claimed_drop_without_warning(monkeypatch, caplog):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMED", connected=False)
+    )
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+    assert "link your game account" not in caplog.text
+
+
+def test_channel_check_keeps_in_progress_channel_progress_drop(monkeypatch):
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("IN_PROGRESS")
+    )
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        1,
+        1,
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
+def test_fallback_listing_records_no_finished_drops(monkeypatch):
+    # DropsHighlightService_AvailableDrops carries no per-account status:
+    # nothing is recorded from it, and what a progress listing recorded
+    # stays as it was (a claimed drop finished, a link-waiting one until it
+    # lapses).
+    from TwitchChannelPointsMiner.classes.Twitch import REWARD_GROUP_LINK_WAIT_SECONDS
+
+    claimed = _channel_progress_campaign("CLAIMED", campaign_id="campaign-done")
+    waiting = _channel_progress_campaign("CLAIMABLE")
+    twitch = _channel_progress_twitch(monkeypatch, claimed, waiting)
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    now = [1_000.0]
+    monkeypatch.setattr(twitch_module.time, "monotonic", lambda: now[0])
+    twitch._Twitch__get_campaigns_from_channel_id("drops-channel")
+    finished = {"campaign-done-group", "campaign-link-group"}
+    assert twitch._Twitch__finished_drop_ids() >= finished
+    recorded = dict(twitch.reward_group_latest_status)
+
+    def progress_fails(channel_id):
+        raise RetryError("DropChannelCampaignsProgress", [])
+
+    fallback = [
+        {
+            "id": campaign_id,
+            "name": "Linked Rewards",
+            "game": {"id": "game-1", "name": "Example Game"},
+            "timeBasedDrops": [{"id": f"{campaign_id}-group", "name": "Watch Drops"}],
+        }
+        for campaign_id in ("campaign-done", "campaign-link")
+    ]
+    twitch.gql = SimpleNamespace(
+        get_channel_drop_campaigns_progress=progress_fails,
+        get_available_drops=lambda channel_id: SimpleNamespace(
+            campaigns=copy.deepcopy(fallback), campaigns_available=True
+        ),
+    )
+
+    campaigns, available, answered = twitch._Twitch__get_campaigns_from_channel_id(
+        "drops-channel"
+    )
+
+    assert [campaign["id"] for campaign in campaigns] == [
+        "campaign-done",
+        "campaign-link",
+    ]
+    assert (available, answered) == (True, True)
+    assert twitch.reward_group_latest_status == recorded
+    assert twitch._Twitch__finished_drop_ids() >= finished
+    now[0] += REWARD_GROUP_LINK_WAIT_SECONDS
+    twitch._Twitch__get_campaigns_from_channel_id("drops-channel")
+    finished_now = twitch._Twitch__finished_drop_ids()
+    assert "campaign-done-group" in finished_now
+    assert "campaign-link-group" not in finished_now
+
+
+def test_link_warning_is_given_once_per_campaign(monkeypatch, caplog):
+    first = _channel_progress_campaign("CLAIMABLE")
+    second_group = copy.deepcopy(first["rewardGroups"][0])
+    second_group["id"] = "campaign-link-group-2"
+    first["rewardGroups"].append(second_group)
+    other = _channel_progress_campaign("CLAIMABLE", campaign_id="campaign-other")
+    other["name"] = "Other Rewards"
+    twitch = _channel_progress_twitch(monkeypatch, first, other)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.reward_group_finished_ids == frozenset(
+        {"campaign-link-group", "campaign-link-group-2", "campaign-other-group"}
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "link your game account" in record.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert any('"Linked Rewards"' in message for message in warnings)
+    assert any('"Other Rewards"' in message for message in warnings)
+
+
+def test_link_warning_is_logged_while_the_status_is_still_current(monkeypatch):
+    # A thread that decided to warn must not let go of the lock before it
+    # logs, or a newer listing saying the reward was claimed could be
+    # recorded in between and the warning would contradict it.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    held = []
+
+    class LockProbe(logging.Handler):
+        def emit(self, record):
+            if "link your game account" in record.getMessage():
+                held.append(twitch.reward_group_finished_lock.locked())
+
+    probe = LockProbe(level=logging.WARNING)
+    twitch_logger = logging.getLogger(Twitch.__module__)
+    twitch_logger.addHandler(probe)
+    try:
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        )
+    finally:
+        twitch_logger.removeHandler(probe)
+
+    assert held == [True]
+
+
+def test_link_warning_waits_for_a_listing_that_names_the_link(monkeypatch, caplog):
+    # A listing that doesn't say whether the account is connected marks the
+    # drop finished without a link; a later one that names the link warns.
+    unknown = _channel_progress_campaign("CLAIMABLE")
+    unknown["rewardGroups"][0]["rewards"][0]["isAccountConnected"] = None
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(unknown)]
+        )
+        assert link_required_events(caplog) == []
+        for _ in range(2):
+            twitch._Twitch__remember_finished_reward_groups(
+                [
+                    campaign_from_channel_progress(
+                        _channel_progress_campaign("CLAIMABLE")
+                    )
+                ]
+            )
+
+    assert twitch.reward_group_finished_ids == frozenset({"campaign-link-group"})
+    assert len(link_required_events(caplog)) == 1
+
+
+def _unlinked_claim_of_listed_campaign(twitch):
+    return twitch.claim_drop(
+        SimpleNamespace(
+            id="campaign-link-group", drop_instance_id="instance-1", name="Drops"
+        ),
+        campaign_link={
+            "campaign_id": "campaign-link",
+            "connected": False,
+            "url": "https://example.test/link",
+        },
+        campaign_name_override="Linked Rewards",
+        category_name_override="Example Game",
+    )
+
+
+def test_refused_claim_then_listing_warn_once(monkeypatch, caplog):
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        )
+
+    assert len(link_required_events(caplog)) == 1
+
+
+def test_listing_then_refused_claim_warn_once(monkeypatch, caplog):
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        )
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+
+    assert len(link_required_events(caplog)) == 1
+    # The refused claim is still recorded, for its backoff.
+    assert set(twitch.unlinked_drop_claims) == {"instance-1"}
+
+
+def _sibling_listing(twitch, order, connected=False):
+    # Another drop of the refused claim's campaign: the refused drop itself
+    # counts as accepted, so a listing of it never asks for a link anyway.
+    raw = _channel_progress_campaign("CLAIMABLE", connected=connected)
+    raw["rewardGroups"][0]["id"] = "campaign-link-group-2"
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(raw)], (float(order), order)
+    )
+
+
+def _sibling_unlinked_claim(twitch, instance_id="instance-2"):
+    return twitch.claim_drop(
+        SimpleNamespace(
+            id="campaign-link-group-3", drop_instance_id=instance_id, name="Crate"
+        ),
+        campaign_link={
+            "campaign_id": "campaign-link",
+            "connected": False,
+            "url": "https://example.test/link",
+        },
+        campaign_name_override="Linked Rewards",
+        category_name_override="Example Game",
+    )
+
+
+def _inventory_listing_instance_1(claimed):
+    return [
+        {
+            "id": "campaign-link",
+            "timeBasedDrops": [
+                {
+                    "id": "campaign-link-group",
+                    "self": {"isClaimed": claimed, "dropInstanceID": "instance-1"},
+                }
+            ],
+        }
+    ]
+
+
+def test_refused_claim_warning_outlives_its_aged_out_entry(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 1)
+
+    assert len(link_required_events(caplog)) == 1
+    assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+
+
+def test_refused_claim_warning_outlives_a_drop_that_left_the_inventory(
+    monkeypatch, caplog
+):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        UNLINKED_CLAIM_MISSING_GRACE_SECONDS,
+    )
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.INFO):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        twitch._Twitch__reconcile_unlinked_claims([])
+        now[0] += UNLINKED_CLAIM_MISSING_GRACE_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        # Forgotten, but not delivered: no "have been claimed" line.
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 1)
+        assert _sibling_unlinked_claim(twitch) is False
+
+    events = link_required_events(caplog)
+    assert [record.levelno for record in events] == [logging.WARNING]
+    assert set(twitch.unlinked_drop_claims) == {"instance-2"}
+
+
+def test_delivered_refused_claim_lets_a_later_one_warn_again(monkeypatch, caplog):
+    # The account got linked (the reward went out) and was unlinked again.
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.INFO):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        twitch._Twitch__reconcile_unlinked_claims(_inventory_listing_instance_1(True))
+        assert twitch.unlinked_drop_claims == {}
+        assert twitch.reward_group_link_warned == frozenset()
+        assert _sibling_unlinked_claim(twitch) is False
+
+    events = link_required_events(caplog)
+    assert [record.levelno for record in events] == [
+        logging.WARNING,
+        logging.INFO,
+        logging.WARNING,
+    ]
+
+
+def test_delivered_refused_claim_keeps_a_listing_s_standing_warning(
+    monkeypatch, caplog
+):
+    # The newest listing of another drop still asks for the link: that
+    # listing's warning stands until a newer one stops asking.
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        _sibling_listing(twitch, 1)
+        twitch._Twitch__reconcile_unlinked_claims(_inventory_listing_instance_1(True))
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        _sibling_listing(twitch, 2)
+        assert len(link_required_events(caplog)) == 1
+
+        _sibling_listing(twitch, 3, connected=True)
+        assert twitch.reward_group_link_warned == frozenset()
+        _sibling_listing(twitch, 4)
+
+    assert len(link_required_events(caplog)) == 2
+
+
+def test_refused_claim_warns_again_after_a_listing_stopped_asking(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        _sibling_listing(twitch, 1, connected=True)
+        assert twitch.reward_group_link_warned == frozenset()
+        now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 2)
+        _sibling_listing(twitch, 3)
+
+    assert len(link_required_events(caplog)) == 2
+
+
+@pytest.mark.parametrize("entry_gone", ["aged_out", "left_the_inventory"])
+def test_linked_claim_after_the_refused_entry_is_gone_lets_it_warn_again(
+    monkeypatch, caplog, entry_gone
+):
+    # Refused, its entry gone, then a claim of the campaign goes through with
+    # the account linked; the account is unlinked again later.
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        UNLINKED_CLAIM_MISSING_GRACE_SECONDS,
+        UNLINKED_CLAIM_RETRY_SECONDS,
+    )
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch,
+        statuses=(
+            ("ELIGIBLE_FOR_ALL", False),
+            ("ELIGIBLE_FOR_ALL", True),
+            ("ELIGIBLE_FOR_ALL", False),
+        ),
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        if entry_gone == "aged_out":
+            now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        else:
+            twitch._Twitch__reconcile_unlinked_claims([])
+            now[0] += UNLINKED_CLAIM_MISSING_GRACE_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        assert _sibling_unlinked_claim(twitch) is True
+        assert twitch.reward_group_link_warned == frozenset()
+        assert twitch.reward_group_claim_warned_ends == {}
+        assert (
+            twitch.claim_drop(
+                SimpleNamespace(
+                    id="campaign-link-group-4", drop_instance_id="instance-4"
+                ),
+                campaign_link={"campaign_id": "campaign-link", "connected": False},
+            )
+            is False
+        )
+
+    assert len(link_required_events(caplog)) == 2
+
+
+def test_linked_claim_of_another_campaign_keeps_the_warning(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch,
+        statuses=(("ELIGIBLE_FOR_ALL", False), ("ELIGIBLE_FOR_ALL", True)),
+    )
+
+    assert _unlinked_claim_of_listed_campaign(twitch) is False
+    now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="other-drop", drop_instance_id="other-instance"),
+            campaign_link={"campaign_id": "campaign-other", "connected": True},
+        )
+        is True
+    )
+
+    assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+
+
+@pytest.mark.parametrize("end_from", ["inventory", "entity"])
+def test_refused_claim_warning_of_an_ended_campaign_is_pruned(monkeypatch, end_from):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        REWARD_GROUP_PRUNE_GRACE_SECONDS,
+    )
+
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    ends_at = start + timedelta(hours=1)
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    link = twitch._Twitch__campaign_link_from_inventory(
+        {
+            "id": "campaign-claim-only",
+            "endAt": ends_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "accountLinkURL": "https://example.test/link",
+            "self": {"isAccountConnected": False},
+        }
+    )
+    assert link["ends_at"] == ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    campaign = None
+    if end_from == "entity":
+        link = {**link, "ends_at": None}
+        campaign = SimpleNamespace(
+            id="campaign-claim-only", end_at=ends_at, name="Claim Only", game={}
+        )
+    unknown_end = {"campaign_id": "campaign-no-end", "connected": False}
+
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+            campaign=campaign,
+            campaign_link=link,
+        )
+        is False
+    )
+    assert (
+        twitch.claim_drop(
+            SimpleNamespace(id="drop-b", drop_instance_id="instance-b"),
+            campaign_link=unknown_end,
+        )
+        is False
+    )
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    assert twitch.reward_group_claim_warned_ends == {
+        "campaign-claim-only": ends_at,
+        "campaign-no-end": None,
+    }
+    assert twitch.reward_group_prune_at == ends_at + grace
+
+    clock["now"] = ends_at + grace
+    twitch._Twitch__reward_group_finished_ids()
+    assert twitch.reward_group_link_warned == frozenset(
+        {"campaign-claim-only", "campaign-no-end"}
+    )
+
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
+    twitch._Twitch__reward_group_finished_ids()
+
+    # One whose end the claim did not know stays (until a restart).
+    assert twitch.reward_group_link_warned == frozenset({"campaign-no-end"})
+    assert twitch.reward_group_claim_warned_ends == {"campaign-no-end": None}
+    assert twitch.reward_group_prune_at is None
+
+
+def test_refused_claim_warning_keeps_the_earlier_listing_prune_time(monkeypatch):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        REWARD_GROUP_PRUNE_GRACE_SECONDS,
+    )
+
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    _twitch_clock(monkeypatch, start)
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    listing_end = start + timedelta(hours=1)
+    claim_end = start + timedelta(hours=2)
+    twitch._Twitch__remember_finished_reward_groups(
+        [_ending_campaign("CLAIMED", "listed", listing_end)]
+    )
+    assert twitch.reward_group_prune_at == listing_end + grace
+
+    twitch.claim_drop(
+        SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+        campaign_link={
+            "campaign_id": "campaign-claim-only",
+            "connected": False,
+            "ends_at": claim_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+    )
+
+    assert twitch.reward_group_prune_at == listing_end + grace
+
+
+def _entity_campaign(campaign_id, drop_ids):
+    data = campaign_data()
+    data["id"] = campaign_id
+    data["timeBasedDrops"] = [
+        {**data["timeBasedDrops"][0], "id": drop_id} for drop_id in drop_ids
+    ]
+    return Campaign(data)
+
+
+def test_followed_streamer_entities_lose_unclaimable_finished_drops(monkeypatch):
+    # A configured or followed streamer's Drops eligibility is read from its
+    # Campaign entities, which carry no progress for a drop the inventory
+    # never lists.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    finished_only = _entity_campaign("campaign-finished", ["drop-finished"])
+    mixed = _entity_campaign("campaign-mixed", ["drop-finished-2", "drop-open"])
+    with_instance = _entity_campaign("campaign-instance", ["drop-claimable"])
+    with_instance.drops[0].drop_instance_id = "instance-claimable"
+    twitch.reward_group_finished_ids = frozenset(
+        {"drop-finished", "drop-finished-2", "drop-claimable"}
+    )
+    streamer = SimpleNamespace(
+        settings=SimpleNamespace(claim_drops=True),
+        is_online=True,
+        stream=SimpleNamespace(campaigns_ids=["campaign-finished"], campaigns=[]),
+    )
+    assert finished_only.has_watchable_drops() is True
+
+    kept = twitch._Twitch__without_unclaimable_finished_drops(
+        [finished_only, mixed, with_instance]
+    )
+
+    assert [campaign.id for campaign in kept] == ["campaign-mixed", "campaign-instance"]
+    assert [drop.id for drop in kept[0].drops] == ["drop-open"]
+    # A copy sharing the Drop entities: the sync's own campaign keeps both,
+    # so a drop that stops counting finished is back on the next pass.
+    assert [drop.id for drop in mixed.drops] == ["drop-finished-2", "drop-open"]
+    assert kept[0].drops[0] is mixed.drops[1]
+    assert kept[1] is with_instance
+    # Kept for the claim: the inventory issued its instance.
+    assert [drop.id for drop in with_instance.drops] == ["drop-claimable"]
+    streamer.stream.campaigns = twitch._Twitch__without_unclaimable_finished_drops(
+        [finished_only]
+    )
+    assert Streamer.drops_condition(streamer) is False
+    # Once the drop no longer counts finished, the next pass keeps it.
+    twitch.reward_group_finished_ids = frozenset()
+    assert twitch._Twitch__without_unclaimable_finished_drops([mixed]) == [mixed]
+    assert len(mixed.drops) == 2
+
+
+def test_listing_after_an_accepted_claim_does_not_ask_for_a_link(monkeypatch, caplog):
+    # A listing read before the reward went out can arrive after Twitch
+    # accepted the claim.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    twitch.accepted_drop_ids = frozenset({"campaign-link-group"})
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+        )
+
+    assert link_required_events(caplog) == []
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_older_listing_read_late_does_not_ask_for_a_link(monkeypatch, caplog):
+    # The reward was claimed on Twitch between two channel requests; the
+    # older one's CLAIMABLE is read after the newer one's CLAIMED.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMED"))],
+            (2.0, 2),
+        )
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+            (1.0, 1),
+        )
+
+    assert link_required_events(caplog) == []
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_newer_listing_wins_after_the_clock_is_set_back(monkeypatch):
+    # The clock went back between two requests; the newer one (the account
+    # is linked now) still replaces the older one's "can't be claimed".
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1000.0, 1),
+    )
+    assert "campaign-link-group" in twitch.reward_group_finished_ids
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", connected=True)
+            )
+        ],
+        (900.0, 2),
+    )
+
+    assert "campaign-link-group" not in twitch.reward_group_finished_ids
+
+
+def test_accepted_claim_waits_for_a_listing_deciding_its_link_warning(monkeypatch):
+    # A listing reads the accepted claims and logs its warning under one
+    # lock; a claim accepted meanwhile is recorded only after that.
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    lock = twitch._Twitch__drop_state_lock("reward_group_finished_lock")
+    writer = threading.Thread(
+        target=twitch._Twitch__mark_drop_accepted,
+        args=(SimpleNamespace(id="campaign-link-group"),),
+    )
+
+    with lock:
+        writer.start()
+        writer.join(timeout=0.2)
+        assert writer.is_alive()
+        assert "campaign-link-group" not in getattr(twitch, "accepted_drop_ids", ())
+    writer.join(timeout=5)
+
+    assert not writer.is_alive()
+    assert "campaign-link-group" in twitch.accepted_drop_ids
+
+
+def test_claimable_drop_on_a_linked_account_is_left_to_the_claim(monkeypatch, caplog):
+    # A claim in progress: counting it finished would drop the 100% reports
+    # that bring the claim forward before the inventory issues its instance.
+    twitch = bare_twitch(monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", connected=True)
+                )
+            ]
+        )
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert twitch._Twitch__completed_drop_ids_from_inventory({}) == set()
+    entity = _entity_campaign("campaign-link", ["campaign-link-group"])
+    assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
+    assert link_required_events(caplog) == []
+
+
+def _age_reward_group_listing(twitch, drop_id, seconds):
+    entry = twitch.reward_group_latest_status[drop_id]
+    twitch.reward_group_latest_status = {
+        **twitch.reward_group_latest_status,
+        drop_id: (*entry[:3], entry[3] - seconds, *entry[4:]),
+    }
+
+
+def test_link_wait_lapses_without_a_listing_to_confirm_it(monkeypatch):
+    # No channel the miner loads lists the campaign any more: the drop comes
+    # back to the account-wide evaluation, whose channel check reads it again.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    _age_reward_group_listing(
+        twitch, "campaign-link-group", REWARD_GROUP_LINK_WAIT_SECONDS - 60
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    _age_reward_group_listing(twitch, "campaign-link-group", 60)
+
+    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+    assert "campaign-link-group" not in (
+        twitch._Twitch__completed_drop_ids_from_inventory({})
+    )
+    entity = _entity_campaign("campaign-link", ["campaign-link-group"])
+    assert twitch._Twitch__without_unclaimable_finished_drops([entity]) == [entity]
+
+    # A new listing still waiting for the link counts it finished again.
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_claimed_reward_group_stays_finished_without_a_listing(monkeypatch):
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMED"))]
+    )
+    _age_reward_group_listing(
+        twitch, "campaign-link-group", REWARD_GROUP_LINK_WAIT_SECONDS * 24
+    )
+
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+def test_linking_the_account_hands_the_drop_back_to_the_claim(monkeypatch):
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1.0, 1),
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", connected=True)
+            )
+        ],
+        (2.0, 3),
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+    # An older listing read late changes nothing.
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+        (1.5, 2),
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMED", connected=True)
+            )
+        ],
+        (3.0, 4),
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+
+@pytest.mark.parametrize("distribution_type", ["DIRECT_ENTITLEMENT", "BADGE", None])
+def test_unlinked_reward_not_held_for_a_link_is_left_to_the_claim(
+    monkeypatch, caplog, distribution_type
+):
+    # Only a CODE reward waits for a game account link; any other claimable
+    # reward is a claim in progress, whatever it says about the account.
+    raw = _channel_progress_campaign("CLAIMABLE")
+    reward = raw["rewardGroups"][0]["rewards"][0]
+    if distribution_type is None:
+        del reward["distributionType"]
+    else:
+        reward["distributionType"] = distribution_type
+    twitch = _channel_progress_twitch(monkeypatch, raw)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        1,
+        1,
+    )
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert twitch.reward_group_finished_ids == frozenset()
+    assert link_required_events(caplog) == []
+
+
+def test_claimed_drops_count_for_good_and_link_waiting_ones_until_the_lapse(
+    monkeypatch,
+):
+    # A drop waiting for a link counts finished only while listings keep
+    # confirming it; a claimed one stays finished.
+    twitch = bare_twitch(monkeypatch)
+    twitch._Twitch__remember_finished_reward_groups(
+        [
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMED", campaign_id="claimed")
+            ),
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", campaign_id="waiting")
+            ),
+            campaign_from_channel_progress(
+                _channel_progress_campaign("CLAIMABLE", campaign_id="lapsed")
+            ),
+        ]
+    )
+    _age_reward_group_listing(twitch, "lapsed-group", REWARD_GROUP_LINK_WAIT_SECONDS)
+
+    assert twitch._Twitch__reward_group_finished_ids() == frozenset(
+        {"claimed-group", "waiting-group"}
+    )
+    # All three still recorded: a lapsed drop is only not counted.
+    assert twitch.reward_group_finished_ids == frozenset(
+        {"claimed-group", "waiting-group", "lapsed-group"}
+    )
+
+    for drop_id in ("claimed-group", "waiting-group"):
+        _age_reward_group_listing(twitch, drop_id, REWARD_GROUP_LINK_WAIT_SECONDS)
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset({"claimed-group"})
+
+
+def _twitch_clock(monkeypatch, now):
+    # The miner reads utc_now for campaign ends; move it from the test.
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    clock = {"now": now}
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock["now"])
+    return clock
+
+
+def _ending_campaign(status, campaign_id, ends_at):
+    raw = _channel_progress_campaign(status, campaign_id=campaign_id)
+    raw["endAt"] = ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return campaign_from_channel_progress(raw)
+
+
+def test_ended_campaign_listing_entries_are_pruned(monkeypatch, caplog):
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    twitch = bare_twitch(monkeypatch)
+    ends_at = start + timedelta(hours=1)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                _ending_campaign("CLAIMED", "ending-claimed", ends_at),
+                _ending_campaign("CLAIMABLE", "ending-waiting", ends_at),
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", campaign_id="running")
+                ),
+            ]
+        )
+    assert twitch._Twitch__finished_drop_ids() == frozenset(
+        {"ending-claimed-group", "ending-waiting-group", "running-group"}
+    )
+    assert twitch.reward_group_link_warned == frozenset({"ending-waiting", "running"})
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    assert twitch.reward_group_prune_at == ends_at + grace
+
+    # Past its end, but within the grace, the entries stay: the campaign
+    # sync's entities of the campaign may still say it is running.
+    for moment in (ends_at, ends_at + timedelta(seconds=1), ends_at + grace):
+        clock["now"] = moment
+        assert twitch._Twitch__finished_drop_ids() == frozenset(
+            {"ending-claimed-group", "ending-waiting-group", "running-group"}
+        )
+        assert twitch.reward_group_link_warned == frozenset(
+            {"ending-waiting", "running"}
+        )
+
+    # Past the grace, the read prunes them with no new listing: nothing
+    # watches the ended campaign any more, so its drops need not count
+    # finished.
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset({"running-group"})
+    assert twitch._Twitch__completed_drop_ids_from_inventory({}) == {"running-group"}
+    assert set(twitch.reward_group_latest_status) == {"running-group"}
+    assert twitch.reward_group_finished_ids == frozenset({"running-group"})
+    assert twitch.reward_group_link_warned == frozenset({"running"})
+    # The running campaign ends in 2099; the next prune waits for it.
+    assert twitch.reward_group_prune_at == datetime(2099, 1, 1) + grace
+
+    # The running campaign is still warned about once.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", campaign_id="running")
+                )
+            ]
+        )
+    assert link_required_events(caplog) == []
+
+
+def test_listings_of_ended_campaigns_do_not_grow_the_memory(monkeypatch, caplog):
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    twitch = bare_twitch(monkeypatch)
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    step = grace + timedelta(hours=1)
+
+    with caplog.at_level(logging.WARNING):
+        for index in range(1, 6):
+            # Each listing names a campaign ending within the hour; by the
+            # next one it ended more than the grace ago and is pruned when
+            # that one is stored.
+            clock["now"] = start + index * step
+            twitch._Twitch__remember_finished_reward_groups(
+                [
+                    _ending_campaign(
+                        "CLAIMABLE",
+                        f"campaign-{index}",
+                        clock["now"] + timedelta(minutes=30),
+                    )
+                ]
+            )
+            assert set(twitch.reward_group_latest_status) == {f"campaign-{index}-group"}
+            assert twitch.reward_group_link_warned == frozenset({f"campaign-{index}"})
+
+        # A listing naming a campaign that has just ended is still recorded:
+        # the campaign sync's entity of it may still say it is running.
+        clock["now"] = start + 6 * step
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                _ending_campaign(
+                    "CLAIMED", "just-ended", clock["now"] - timedelta(minutes=1)
+                )
+            ]
+        )
+        assert set(twitch.reward_group_latest_status) == {"just-ended-group"}
+        assert twitch._Twitch__finished_drop_ids() == frozenset({"just-ended-group"})
+
+        # One that names a campaign past its end plus the grace records
+        # nothing, and warns about nothing.
+        caplog.clear()
+        clock["now"] = start + 8 * step
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                _ending_campaign(
+                    "CLAIMABLE",
+                    "late",
+                    clock["now"] - grace - timedelta(seconds=1),
+                )
+            ]
+        )
+
+    assert twitch.reward_group_latest_status == {}
+    assert twitch.reward_group_finished_ids == frozenset()
+    assert twitch.reward_group_link_warned == frozenset()
+    assert twitch.reward_group_prune_at is None
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert link_required_events(caplog) == []
+
+
+def test_finished_drop_of_an_ended_campaign_stays_unwatchable_within_the_grace(
+    monkeypatch,
+):
+    # The campaign sync builds its entities while the campaign runs, and
+    # their dates are checked only then: until its next refresh leaves the
+    # ended campaign out, the entity still says it is running. Forgetting
+    # the listing at the campaign's end would make it watchable again.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    real_now = utc_now()
+    ends_at = (real_now + timedelta(hours=1)).replace(microsecond=0)
+    data = campaign_data()
+    data["id"] = "ending"
+    data["endAt"] = ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    data["timeBasedDrops"] = [
+        {
+            **data["timeBasedDrops"][0],
+            "id": "ending-group",
+            "endAt": data["endAt"],
+        }
+    ]
+    entity = Campaign(data)
+    assert entity.dt_match is True
+    assert entity.has_watchable_drops() is True
+
+    clock = _twitch_clock(monkeypatch, real_now)
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    twitch._Twitch__remember_finished_reward_groups(
+        [_ending_campaign("CLAIMED", "ending", ends_at)]
+    )
+    streamer = SimpleNamespace(
+        settings=SimpleNamespace(claim_drops=True),
+        is_online=True,
+        stream=SimpleNamespace(campaigns_ids=["ending"], campaigns=[]),
+    )
+
+    def sync_pass():
+        # What each pass of the campaign sync gives the streamer, from the
+        # entities its last refresh built (not rebuilt here).
+        streamer.stream.campaigns = twitch._Twitch__without_unclaimable_finished_drops(
+            [entity]
+        )
+        return Streamer.drops_condition(streamer)
+
+    assert sync_pass() is False
+
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    for moment in (
+        ends_at + timedelta(seconds=1),
+        ends_at + timedelta(minutes=15),
+        ends_at + grace,
+    ):
+        clock["now"] = moment
+        # The stale entity still reads as running ...
+        assert entity.dt_match is True
+        # ... but its drop still counts finished, so nothing is watched.
+        assert sync_pass() is False
+        assert streamer.stream.campaigns == []
+        assert set(twitch.reward_group_latest_status) == {"ending-group"}
+
+    # Past the grace the entry is pruned: by then the campaign sync's
+    # refresh has left the ended campaign out.
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert twitch.reward_group_latest_status == {}
+    assert twitch.reward_group_prune_at is None
+
+
+def test_link_waiting_drop_is_not_saved_as_finished_across_a_restart(monkeypatch):
+    # The drop report snapshot is all that carries finished drops across a
+    # restart (restore_drop_report_state reads its captured rows): a drop a
+    # listing counts finished only while it waits for a link must not be in
+    # it as captured, or a linked account could never claim it.
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMABLE")
+    )
+    twitch.analytics_mutex = Lock()
+    twitch.drop_report_state = {
+        "campaign-link-group|watched": {
+            "drop_id": "campaign-link-group",
+            "status": "in_progress",
+            "current_minutes_watched": 20,
+            "minutes_required": 60,
+        },
+        "other-drop|captured": {
+            "drop_id": "other-drop",
+            "status": "captured",
+            "current_minutes_watched": 30,
+            "minutes_required": 30,
+        },
+    }
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    snapshot = twitch.drop_report_snapshot()
+    assert not [
+        row
+        for row in snapshot.values()
+        if row.get("drop_id") == "campaign-link-group"
+        and row.get("status") == "captured"
+    ]
+
+    restarted = bare_twitch(monkeypatch)
+    restarted.analytics_mutex = Lock()
+    restarted.drop_report_state = {}
+    restarted.restore_drop_report_state(snapshot)
+
+    assert restarted._Twitch__finished_drop_ids() == frozenset({"other-drop"})
+    assert "campaign-link-group" not in (
+        restarted._Twitch__completed_drop_ids_from_inventory({})
+    )
+
+
+def test_link_wait_lasts_twice_the_category_refresh_interval(monkeypatch):
+    # A category channel's listing is read again only at the category
+    # refresh interval: a drop still waiting must stay counted until then.
+    twitch = bare_twitch(monkeypatch)
+    twitch.channel_listing_refresh_seconds = 6 * 60 * 60
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    _age_reward_group_listing(twitch, "campaign-link-group", 2 * 60 * 60)
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    _age_reward_group_listing(twitch, "campaign-link-group", 10 * 60 * 60)
+
+    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+
+
+@pytest.mark.parametrize("refresh_seconds", [None, 0, 10 * 60])
+def test_link_wait_is_an_hour_without_a_longer_refresh(monkeypatch, refresh_seconds):
+    twitch = bare_twitch(monkeypatch)
+    twitch.channel_listing_refresh_seconds = refresh_seconds
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))]
+    )
+    _age_reward_group_listing(
+        twitch, "campaign-link-group", REWARD_GROUP_LINK_WAIT_SECONDS - 60
+    )
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    _age_reward_group_listing(twitch, "campaign-link-group", 60)
+
+    assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
+
+
+def test_miner_reports_the_longest_gap_between_category_evaluations():
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        TwitchChannelPointsMiner,
+    )
+
+    miner = object.__new__(TwitchChannelPointsMiner)
+    miner.twitch = SimpleNamespace()
+    note = miner._TwitchChannelPointsMiner__note_channel_listing_refresh
+
+    note(6 * 60 * 60, True)
+    assert miner.twitch.channel_listing_refresh_seconds == 6 * 60 * 60 + 5 * 60
+    note(0, True)
+    assert miner.twitch.channel_listing_refresh_seconds is None
+    note(6 * 60 * 60, False)
+    assert miner.twitch.channel_listing_refresh_seconds is None
+
+
+def test_link_warning_is_given_again_after_a_listing_stopped_asking(
+    monkeypatch, caplog
+):
+    # The account was linked, then unlinked again in the same run.
+    twitch = bare_twitch(monkeypatch)
+
+    def listing(order, **kwargs):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", **kwargs)
+                )
+            ],
+            (float(order), order),
+        )
+
+    with caplog.at_level(logging.WARNING):
+        listing(1)
+        listing(2)
+        assert len(link_required_events(caplog)) == 1
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+
+        listing(3, connected=True)
+        assert twitch.reward_group_link_warned == frozenset()
+
+        listing(4)
+        listing(5)
+
+    assert len(link_required_events(caplog)) == 2
+
+
+def test_older_listing_does_not_clear_a_link_warning(monkeypatch, caplog):
+    twitch = bare_twitch(monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [campaign_from_channel_progress(_channel_progress_campaign("CLAIMABLE"))],
+            (2.0, 2),
+        )
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", connected=True)
+                )
+            ],
+            (1.0, 1),
+        )
+
+    assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+    assert len(link_required_events(caplog)) == 1
+
+
 def test_channel_check_ignores_outdated_inventory_progress(monkeypatch):
     # An old snapshot can still list a drop claimed since, so it is not used.
     twitch = _late_campaign_twitch(monkeypatch, {"drop-5": 240}, snapshot_age=901)
@@ -3278,7 +4554,9 @@ def test_partial_completed_inventory_does_not_resurrect_category(monkeypatch, wr
     )
     twitch.gql = SimpleNamespace(get_inventory=lambda: response)
     monkeypatch.setattr(
-        Twitch, "_Twitch__cache_drop_inventory_progress", lambda self, inventory: None
+        Twitch,
+        "_Twitch__cache_drop_inventory_progress",
+        lambda self, inventory: None,
     )
     monkeypatch.setattr(
         Twitch, "_Twitch__get_drops_dashboard", lambda self, status: [campaign_data()]
