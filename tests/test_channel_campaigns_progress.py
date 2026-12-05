@@ -3,6 +3,7 @@ import threading
 from types import SimpleNamespace
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    FINISHED_GROUP_KEY,
     CampaignChannelScope,
     campaign_channel_scope,
     campaign_from_channel_progress,
@@ -170,6 +171,121 @@ def test_game_wide_watch_campaign_converts_every_tier():
     ]
     for drop in drops:
         assert "self" not in drop
+
+
+def _finished_group(status, connected=True, link_url="https://example.test/link"):
+    group = _watch_group("group-60", 60, "reward-60")
+    group["self"] = {
+        "status": status,
+        "currentMinutesWatched": 60,
+        "currentSubs": 0,
+        "grantCount": 0,
+    }
+    group["rewards"][0].update(
+        {
+            "distributionType": "CODE",
+            "accountLinkURL": link_url,
+            "isAccountConnected": connected,
+        }
+    )
+    return group
+
+
+def test_claimable_group_waiting_for_account_link_is_marked_finished():
+    # Fallout 76 "World Pets Watch Drops" (#472): fully watched, but the code
+    # reward waits for a game account link, so Twitch never claims it and the
+    # inventory never lists the campaign.
+    campaign = _game_wide_campaign()
+    campaign["rewardGroups"] = [_finished_group("CLAIMABLE", connected=False)]
+
+    [drop] = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert drop[FINISHED_GROUP_KEY] == {
+        "status": "CLAIMABLE",
+        "account_link_url": "https://example.test/link",
+    }
+    assert "self" not in drop
+
+
+def test_claimed_groups_are_marked_finished_without_a_link():
+    campaign = _game_wide_campaign()
+    campaign["rewardGroups"] = [
+        _finished_group("CLAIMED"),
+        _finished_group("FULFILLED"),
+    ]
+    campaign["rewardGroups"][1]["id"] = "group-60-b"
+
+    drops = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert [drop[FINISHED_GROUP_KEY] for drop in drops] == [
+        {"status": "CLAIMED", "account_link_url": None},
+        {"status": "FULFILLED", "account_link_url": None},
+    ]
+
+
+def test_claimed_unlinked_reward_has_no_link_to_ask_for():
+    # Seen live: a delivered sub badge reports isAccountConnected false with
+    # a link URL. Nothing is waiting for that link.
+    campaign = _game_wide_campaign()
+    campaign["rewardGroups"] = [_finished_group("CLAIMED", connected=False)]
+
+    [drop] = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert drop[FINISHED_GROUP_KEY] == {"status": "CLAIMED", "account_link_url": None}
+
+
+def test_unlinked_reward_without_a_link_url_is_marked_without_one():
+    campaign = _game_wide_campaign()
+    campaign["rewardGroups"] = [
+        _finished_group("CLAIMABLE", connected=False, link_url="")
+    ]
+
+    [drop] = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert drop[FINISHED_GROUP_KEY] == {
+        "status": "CLAIMABLE",
+        "account_link_url": None,
+    }
+
+
+def test_unlinked_reward_of_a_type_not_held_for_a_link_has_no_link():
+    # Only a CODE reward waits for a game account link. A claimable reward
+    # of any other type (or none) is a claim in progress, left to the
+    # inventory, whatever it says about the account.
+    campaign = _game_wide_campaign()
+    direct = _finished_group("CLAIMABLE", connected=False)
+    direct["rewards"][0]["distributionType"] = "DIRECT_ENTITLEMENT"
+    unknown = _finished_group("CLAIMABLE", connected=False)
+    unknown["id"] = "group-unknown"
+    unknown["rewards"][0]["distributionType"] = "SOMETHING_NEW"
+    missing = _finished_group("CLAIMABLE", connected=False)
+    missing["id"] = "group-missing"
+    del missing["rewards"][0]["distributionType"]
+    campaign["rewardGroups"] = [direct, unknown, missing]
+
+    drops = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert [drop[FINISHED_GROUP_KEY] for drop in drops] == [
+        {"status": "CLAIMABLE", "account_link_url": None}
+    ] * 3
+
+
+def test_in_progress_and_unknown_statuses_are_not_marked_finished():
+    # IN_PROGRESS says nothing reliable (unstarted campaigns report it with
+    # null minutes), even with the minutes in.
+    in_progress = _finished_group("IN_PROGRESS")
+    expired = _finished_group("EXPIRED")
+    expired["id"] = "group-expired"
+    no_self = _watch_group("group-no-self", 30, "reward-no-self")
+    no_self["self"] = None
+    campaign = _game_wide_campaign()
+    campaign["rewardGroups"] = [in_progress, expired, no_self]
+
+    drops = campaign_from_channel_progress(campaign)["timeBasedDrops"]
+
+    assert len(drops) == 3
+    for drop in drops:
+        assert FINISHED_GROUP_KEY not in drop
 
 
 def test_sub_badge_campaign_is_restricted_to_its_channel():

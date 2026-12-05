@@ -1842,6 +1842,10 @@ class TwitchChannelPointsMiner:
                 and category_refresh_interval_seconds > 0
                 else category_refresh_interval_seconds
             )
+            self.__note_channel_listing_refresh(
+                effective_category_refresh_seconds,
+                bool(categories or self.wildcard_categories),
+            )
             next_category_refresh_at = (
                 time.time()
                 + effective_category_refresh_seconds
@@ -1919,6 +1923,10 @@ class TwitchChannelPointsMiner:
                                 if self.twitch.twitchdrops_app_campaigns
                                 else category_refresh_interval_seconds
                             )
+                            self.__note_channel_listing_refresh(
+                                effective_category_refresh_seconds,
+                                bool(categories or self.wildcard_categories),
+                            )
                             next_category_refresh_at = (
                                 time.time()
                                 + effective_category_refresh_seconds
@@ -1946,6 +1954,19 @@ class TwitchChannelPointsMiner:
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
             self.save_finished_drops()
+
+    def __note_channel_listing_refresh(self, refresh_seconds, evaluates_categories):
+        """Tell Twitch the longest gap between two category evaluations,
+        each of which reads the campaign listings of the channels it checks:
+        the refresh interval plus its largest jitter, or None when no
+        evaluation repeats. It keeps a drop that waits for a game account
+        link counted finished until the next listing can confirm it (see
+        REWARD_GROUP_LINK_WAIT_SECONDS in classes/Twitch.py)."""
+        self.twitch.channel_listing_refresh_seconds = (
+            refresh_seconds + 5 * 60
+            if evaluates_categories and refresh_seconds > 0
+            else None
+        )
 
     def __wait_for_next_pass(self) -> bool:
         """Wait for the main loop's next pass, 20 to 60 seconds away.
