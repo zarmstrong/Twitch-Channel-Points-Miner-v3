@@ -1448,8 +1448,10 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     assert "showConfigValue('#history-import-analytics'" in history
 
     # Rows the tab rebuilds get the user's values back.
+    # A list whose redraw throws keeps its old rows: none is emptied first.
     for name in (
         "renderConfiguredStreamers",
+        "renderConfiguredCategories",
         "renderSourceSettings",
         "renderNotificationSettings",
     ):
@@ -1459,6 +1461,8 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     for name in (
         "renderConfiguredStreamers",
         "buildConfiguredStreamers",
+        "renderConfiguredCategories",
+        "buildConfiguredCategories",
         "renderSourceSettings",
         "renderNotificationSettings",
         "drawNotificationCard",

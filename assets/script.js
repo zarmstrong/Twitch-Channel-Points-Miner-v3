@@ -1394,13 +1394,15 @@ function configFields(container) {
     return elementFields($(container).find('[data-edit-key]').get());
 }
 
-// Empties container and draws its rows again with build(edited), where
+// Takes container's rows out and draws them again with build(edited), where
 // edited holds the user's own elements for the fields they changed, by key
 // (rebuildRows() in config_edits.js). Those elements go back into the rebuilt
 // rows, keeping what the user entered; a field that can't be changed any more
 // shows what config.py holds instead. The old rows are detached rather than
-// emptied, so the user's elements keep their data, and if build() throws they
-// are put back as they were.
+// emptied, so the user's elements keep their data and handlers, and if
+// build() throws they are put back as they were (and whatever build() drew
+// is dropped). Every Config tab list is redrawn this way, so a list whose
+// redraw throws keeps showing its old rows.
 function rebuildConfigRows(container, build) {
     rebuildRows(configEdits, {
         fields: function () {
@@ -1477,9 +1479,10 @@ function reopenConfigRows(container, name, open) {
 
 // Redraws the Config tab from config, the settings as config.py holds them.
 // Fields the user changed since they were last drawn keep what they entered.
-// Each section is drawn on its own: one that throws keeps what it showed,
-// the others are still drawn from config, and the first error is thrown
-// once they all are.
+// Each section is drawn on its own: one that throws keeps what it showed
+// (the lists' rows are rebuilt with rebuildConfigRows(), which puts the old
+// rows back), the others are still drawn from config, and the first error is
+// thrown once they all are.
 function renderWebConfig(config) {
     webConfigState = config;
     var failed = false;
@@ -1709,11 +1712,22 @@ function buildConfiguredStreamers(container, streamers) {
     });
 }
 
+// The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
+// rows shown before are put back, with their Remove buttons still working.
 function renderConfiguredCategories(categories) {
     categories = pendingOrders.arrange('categories', categories, function (category) {
         return category;
     });
-    var container = $('#configured-categories').empty();
+    var container = $('#configured-categories');
+    rebuildConfigRows(container, function () {
+        buildConfiguredCategories(container, categories);
+    });
+}
+
+// Draws the categories' rows into the emptied container and wires their
+// Remove buttons. Only the new rows' buttons are wired, so the old rows keep
+// theirs until the new rows have been drawn in full.
+function buildConfiguredCategories(container, categories) {
     if (!configuredCategoriesSortable) {
         configuredCategoriesSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-categories .config-item-name').map(function () {
@@ -1744,7 +1758,7 @@ function renderConfiguredCategories(categories) {
         row.append(actions);
         container.append(row);
     });
-    $('.remove-category').off('click').on('click', function () {
+    container.find('.remove-category').on('click', function () {
         var category = $(this).closest('.config-category').find('.config-item-name').text();
         showConfirmDialog({
             title: 'Remove category?',

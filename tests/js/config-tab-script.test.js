@@ -484,6 +484,7 @@ const TAB_FUNCTIONS = [
   'makeSortable',
   'renderConfiguredStreamers',
   'renderConfiguredCategories',
+  'buildConfiguredCategories',
   'renderSourceSettings',
   'buildConfiguredStreamers',
   'renderHistorySettings',
@@ -1343,4 +1344,144 @@ test('a section that cannot be drawn leaves the others drawn from the reply', as
   assert.equal(tab.messages[1].isError, true);
   assert.equal(tab.errors.length, 1);
   assert.equal(tab.errors[0][1], broken);
+});
+
+// The row of #configured-categories that shows name.
+function categoryRow(tab, name) {
+  const rows = tab.field('#configured-categories').children.filter((row) => CATEGORY_ROW(row) === name);
+  assert.equal(rows.length, 1, name);
+  return rows[0];
+}
+
+// The user clicks the Remove button of the category row that shows name;
+// returns the dialogs it opened.
+function clickRemoveCategory(tab, name) {
+  const dialogs = [];
+  tab.context.showConfirmDialog = (options) => dialogs.push(options);
+  const button = categoryRow(tab, name).descendants().find((node) => node.matches('.remove-category'));
+  const handlers = button.handlers.filter((item) => item.events.includes('click'));
+  assert.equal(handlers.length, 1, `the Remove button of ${name} has one click handler`);
+  handlers[0].handler.call(button, {});
+  return dialogs;
+}
+
+// A reply with categories and other sections changed, to check they are drawn.
+function changedReply(categories) {
+  return configReply({
+    streamers: [{ username: 'bob', settings: {} }],
+    categories,
+    logging: { console_level: 'WARNING', file_level: 'INFO', daily_report: false, daily_report_time: '09:00' },
+    history: { retention_days: 60, import_analytics: true, retention_max_days: 3650 },
+    notifications: {
+      telegram: { enabled: false, fields: { chat_id: 456, events: [] }, secrets: { token: false }, test_available: false },
+    },
+  });
+}
+
+function assertOtherSectionsDrawn(tab) {
+  assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['bob']);
+  assert.equal(tab.field('#console-log-level').value, 'WARNING');
+  assert.equal(tab.field('#history-retention-days').value, '60');
+  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
+  assert.deepEqual(tab.rowNames('source-settings-list', (row) => row.getAttribute('data-source-row')),
+    ['streamers', 'followers', 'categories', 'badges', 'wildcard_categories']);
+}
+
+test('category rows that cannot be redrawn keep the old rows and their Remove buttons', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess', 'Art'] }));
+  const oldRows = tab.field('#configured-categories').children.slice();
+  assert.equal(oldRows.length, 2);
+
+  // Drawing the second new row throws, after the first one was drawn.
+  const wrapped = Object.getPrototypeOf(tab.$('#config-panel'));
+  const text = wrapped.text;
+  const broken = new Error('category row broke');
+  wrapped.text = function (...set) {
+    if (set[0] === 'Broken') throw broken;
+    return text.apply(this, set);
+  };
+  try {
+    assert.throws(() => tab.context.renderWebConfig(changedReply(['Music', 'Broken'])), (error) => error === broken);
+  } finally {
+    wrapped.text = text;
+  }
+
+  // The old rows are back, the same elements, and none of the new ones.
+  assert.deepEqual(tab.field('#configured-categories').children, oldRows);
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess', 'Art']);
+  assertOtherSectionsDrawn(tab);
+  // Their Remove buttons still work.
+  const dialogs = clickRemoveCategory(tab, 'Chess');
+  assert.equal(dialogs.length, 1);
+  assert.match(dialogs[0].message, /Remove Chess /);
+
+  // The next redraw draws the rows, and their Remove buttons work.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Music', 'Art'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Music', 'Art']);
+  assert.equal(oldRows.some((row) => tab.field('#configured-categories').children.includes(row)), false);
+  assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
+  assert.match(clickRemoveCategory(tab, 'Art')[0].message, /Remove Art /);
+  assert.equal(tab.errors.length, 0);
+});
+
+test('category rows keep the old rows when their Sortable cannot be created', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess'] }));
+  const oldRows = tab.field('#configured-categories').children.slice();
+  // As on a first draw: the Sortable is created now, and that throws.
+  tab.context.configuredCategoriesSortable = null;
+  const create = tab.context.Sortable.create;
+  const broken = new Error('no Sortable');
+  tab.context.Sortable.create = (container, options) => {
+    if (container.id === 'configured-categories') throw broken;
+    return create(container, options);
+  };
+
+  tab.context.loadWebConfig();
+  await tab.answer(changedReply(['Art']));
+  assert.deepEqual(tab.field('#configured-categories').children, oldRows);
+  assertOtherSectionsDrawn(tab);
+  assert.match(clickRemoveCategory(tab, 'Chess')[0].message, /Remove Chess /);
+  assert.equal(tab.context.configuredCategoriesSortable, null);
+  // The failure is reported like any redraw error.
+  assert.equal(tab.errors.length, 1);
+  assert.equal(tab.errors[0][1], broken);
+  assert.match(tab.messages[tab.messages.length - 1].message, /could not be fully redrawn/);
+
+  // Once the Sortable can be created, the rows are drawn and can be dragged.
+  tab.context.Sortable.create = create;
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Art', 'Music'] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art', 'Music']);
+  assert.notEqual(tab.context.configuredCategoriesSortable, null);
+  assert.match(clickRemoveCategory(tab, 'Music')[0].message, /Remove Music /);
+  tab.drag('configured-categories', ['Music', 'Art'], CATEGORY_ROW);
+  await tab.settle();
+  assert.deepEqual([...tab.sent[tab.sent.length - 1].payload.categories], ['Music', 'Art']);
+});
+
+test('no categories after a failed category redraw shows the empty note', async () => {
+  const tab = configTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: ['Chess'] }));
+  tab.context.configuredCategoriesSortable = null;
+  const create = tab.context.Sortable.create;
+  tab.context.Sortable.create = () => {
+    throw new Error('no Sortable');
+  };
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: [] }));
+  assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Chess']);
+
+  tab.context.Sortable.create = create;
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ categories: [] }));
+  const shown = tab.field('#configured-categories').children;
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].getAttribute('class'), 'config-empty');
+  assert.equal(shown[0].textContent, 'No categories configured.');
 });
