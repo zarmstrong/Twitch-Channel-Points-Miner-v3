@@ -867,22 +867,52 @@ def test_a_category_refresh_stops_stale_chats_after_the_reload_lock():
     assert chat.lock_free is True
 
 
-def test_a_chat_shutdown_took_is_left_to_shutdown():
-    # Shutdown takes the chats a reload hasn't stopped yet under the lock;
-    # the reload then leaves them to it.
+def test_a_chat_shutdown_stopped_is_left_to_shutdown():
+    # The chat is marked retired and queued under the lock; once shutdown
+    # has stopped it and dropped it from the queue, the reload skips it.
     miner = _miner(_followers_twitch())
     alpha = _followed("alpha")
     chat = _with_probe_chat(alpha, threading.Lock())
 
     with miner_module._config_reload_locked(miner):
         miner_module._retire_chat_after_unlock(miner, alpha)
+        assert chat.retired is True
         assert chat.stops == 0
-        assert miner.chats_to_retire == [alpha]
-        taken = miner_module._take_pending_chat_retirements(miner)
+        assert miner.chats_to_retire == [chat]
+        miner_module._finish_chat_retirement(miner, chat)
 
-    assert taken == [alpha]
     assert chat.stops == 0
     assert miner.chats_to_retire == []
+
+
+class _BlockingJoinChat(_LockProbeChat):
+    """A chat whose first join (the reload's) waits until the test releases
+    it; later joins return at once, as for a thread that has ended."""
+
+    def __init__(self, lock):
+        super().__init__(lock)
+        self.joins = 0
+        self.joining = threading.Event()
+        self.release = threading.Event()
+
+    def join(self, timeout=None):
+        self.joins += 1
+        super().join(timeout)
+        if self.joins == 1:
+            self.joining.set()
+            assert self.release.wait(5)
+
+
+def _retiring_reload(miner, streamers):
+    """A reload thread that retires `streamers` under config_reload_lock and
+    stops their chats once it is released."""
+
+    def retire():
+        with miner_module._config_reload_locked(miner):
+            for streamer in streamers:
+                miner_module._retire_chat_after_unlock(miner, streamer)
+
+    return threading.Thread(target=retire, daemon=True)
 
 
 def _stopping_miner():
@@ -917,12 +947,80 @@ def test_shutdown_stops_the_chats_a_reload_has_not_stopped_yet():
     miner = _stopping_miner()
     retired = _followed("alpha")
     chat = _with_probe_chat(retired, miner.config_reload_lock)
-    miner.chats_to_retire = [retired]
+    miner.chats_to_retire = [retired.mark_chat_retired()]
 
     _stop_workers(miner)
 
     assert chat.stops == 1
     assert chat.retired is True
+    assert miner.chats_to_retire == []
+
+
+def test_shutdown_stops_the_chats_of_a_reload_still_stopping_one():
+    # The reload's first chat takes long to stop. Shutdown still sees it and
+    # the chat queued after it, and stops both itself.
+    miner = _stopping_miner()
+    alpha = _followed("alpha")
+    alpha.settings.chat = ChatPresence.ALWAYS
+    first = alpha.irc_chat = _BlockingJoinChat(miner.config_reload_lock)
+    beta = _followed("beta")
+    second = _with_probe_chat(beta, miner.config_reload_lock)
+    reload = _retiring_reload(miner, [alpha, beta])
+
+    reload.start()
+    try:
+        assert first.joining.wait(5)
+        assert miner.chats_to_retire == [first, second]
+
+        _stop_workers(miner)
+
+        assert second.retired is True
+        assert second.stops == 1
+        assert second.lock_free is True
+        # Stopped again and waited for by shutdown too.
+        assert first.stops == 2
+        assert first.joins == 2
+        assert miner.chats_to_retire == []
+    finally:
+        first.release.set()
+        reload.join(timeout=5)
+    assert not reload.is_alive()
+    # The reload leaves the chat shutdown stopped alone.
+    assert second.stops == 1
+    assert miner.chats_to_retire == []
+
+
+def test_a_streamer_added_back_keeps_its_new_chat_from_an_old_retirement():
+    # The reload queued beta's chat; beta is added back (a new chat) before
+    # the reload gets to stopping it. The old chat stops, the new one is
+    # neither retired nor stopped.
+    miner = _miner(_followers_twitch())
+    miner.config_reload_lock = threading.RLock()
+    alpha = _followed("alpha")
+    alpha.settings.chat = ChatPresence.ALWAYS
+    first = alpha.irc_chat = _BlockingJoinChat(miner.config_reload_lock)
+    beta = _followed("beta")
+    old_chat = _with_probe_chat(beta, miner.config_reload_lock)
+    reload = _retiring_reload(miner, [alpha, beta])
+
+    reload.start()
+    try:
+        assert first.joining.wait(5)
+        assert old_chat.retired is True
+
+        miner.add_streamers([beta])
+
+        new_chat = beta.irc_chat
+        assert new_chat is not old_chat
+        assert new_chat.retired is False
+    finally:
+        first.release.set()
+        reload.join(timeout=5)
+    assert not reload.is_alive()
+    assert old_chat.stops == 1
+    assert beta.irc_chat is new_chat
+    assert new_chat.retired is False
+    assert new_chat._stop_event.is_set() is False
     assert miner.chats_to_retire == []
 
 

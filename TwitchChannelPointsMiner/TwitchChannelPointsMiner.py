@@ -32,6 +32,7 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
     StreamerSettings,
     discovery_sources,
+    stop_retired_chat,
 )
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
@@ -315,10 +316,11 @@ def _config_reload_locked(miner):
     Streamer.retire_chat waits up to 5 s for each live chat to stop, and
     shutdown, scheduled category refreshes and other reloads wait for the
     lock. A retired streamer is out of the lists by then, and its chat's
-    `retired` flag, set when its chat is retired, keeps an online/offline
-    update still in flight from joining it again; one that joins it before
-    is stopped by the retirement. Module-level, so the reload tests that
-    call these methods on a SimpleNamespace miner reach it too.
+    `retired` flag, set under the lock when its chat is queued, keeps an
+    online/offline update still in flight from joining it again; one that
+    joined it before is stopped by the retirement. Module-level, so the
+    reload tests that call these methods on a SimpleNamespace miner reach it
+    too.
     """
     scopes = getattr(_chat_retirement_scopes, "scopes", None)
     if scopes is None:
@@ -343,56 +345,72 @@ def _config_reload_locked(miner):
 
 def _retire_chat_after_unlock(miner, streamer):
     """Retire a streamer's chat, after config_reload_lock is released when
-    this thread holds it through _config_reload_locked (now otherwise)."""
+    this thread holds it through _config_reload_locked (now otherwise).
+
+    The chat is marked retired at once and the chat object itself is queued,
+    not the streamer: a streamer added back before the queue runs gets a new
+    chat, which this retirement must not stop."""
     for owner, retiring in getattr(_chat_retirement_scopes, "scopes", None) or ():
         if owner is miner:
-            retiring.append(streamer)
-            # Also noted on the miner, under the lock, so shutdown, which
-            # takes its snapshot under the lock, retires the chats a reload
-            # has not retired yet.
+            irc_chat = streamer.mark_chat_retired()
+            if irc_chat is None:
+                return
+            retiring.append(irc_chat)
+            # Also noted on the miner, under the lock, until it has stopped,
+            # so shutdown, which takes its snapshot under the lock, stops
+            # every chat a reload has not finished stopping.
             pending = getattr(miner, "chats_to_retire", None)
             if pending is None:
                 pending = miner.chats_to_retire = []
-            pending.append(streamer)
+            pending.append(irc_chat)
             return
     streamer.retire_chat()
 
 
-def _take_pending_chat_retirements(miner, streamers=None):
-    """Take the chats waiting for _retire_deferred_chats (all of them, or
-    those of `streamers`), under config_reload_lock."""
+def _pending_chat_retirements(miner):
+    """The chats still waiting to stop, also those being stopped now; read
+    under config_reload_lock."""
+    return list(getattr(miner, "chats_to_retire", None) or ())
+
+
+def _chat_retirement_pending(miner, irc_chat):
+    return any(irc_chat is pending for pending in _pending_chat_retirements(miner))
+
+
+def _finish_chat_retirement(miner, irc_chat):
+    """Drop a chat that has stopped from the pending ones; under
+    config_reload_lock."""
     pending = getattr(miner, "chats_to_retire", None)
-    if not pending:
-        return []
-    if streamers is None:
-        taken = list(pending)
-    else:
-        taken = [
-            streamer
-            for streamer in pending
-            if any(streamer is wanted for wanted in streamers)
-        ]
-    pending[:] = [
-        streamer for streamer in pending if not any(streamer is done for done in taken)
-    ]
-    return taken
+    if pending:
+        pending[:] = [chat for chat in pending if chat is not irc_chat]
+
+
+def _stop_pending_chat(miner, irc_chat, timeout=5):
+    """Stop and wait for a queued chat, then drop it from the pending ones.
+    Shutdown and the reload that queued it may both stop it: ThreadChat.stop
+    acts once and joining twice is harmless."""
+    try:
+        stop_retired_chat(irc_chat, timeout=timeout)
+    except Exception as error:
+        # Already out of the lists: the other chats still stop.
+        logger.warning(
+            f"Unable to leave the chat of {getattr(irc_chat, 'channel', None)}: "
+            f"{error}",
+            extra={"emoji": ":warning:"},
+        )
+    finally:
+        lock = getattr(miner, "config_reload_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            _finish_chat_retirement(miner, irc_chat)
 
 
 def _retire_deferred_chats(miner, retiring):
-    if not retiring:
-        return
-    with miner.config_reload_lock:
-        # Shutdown retires those it took itself.
-        retiring = _take_pending_chat_retirements(miner, retiring)
-    for streamer in retiring:
-        try:
-            streamer.retire_chat()
-        except Exception as error:
-            # Already out of the lists: the other chats still stop.
-            logger.warning(
-                f"Unable to leave the chat of {streamer.username}: {error}",
-                extra={"emoji": ":warning:"},
-            )
+    for irc_chat in retiring:
+        with miner.config_reload_lock:
+            # Shutdown already stopped it and waited for it.
+            if not _chat_retirement_pending(miner, irc_chat):
+                continue
+        _stop_pending_chat(miner, irc_chat)
 
 
 def _exit_after_crash():
@@ -827,8 +845,9 @@ class TwitchChannelPointsMiner:
         self.badge_check_thread = None
         self.badge_check_threads = []
         self.badge_check_threads_lock = threading.Lock()
-        # Streamers retired under config_reload_lock whose chats are retired
-        # once it is released (_retire_chat_after_unlock); under that lock.
+        # Chats of streamers retired under config_reload_lock, marked retired
+        # and kept here until they have stopped once it is released
+        # (_retire_chat_after_unlock); under that lock.
         self.chats_to_retire = []
         self.auto_mine_badge_drops = False
         self.badge_inventory_state = None
@@ -4088,9 +4107,12 @@ class TwitchChannelPointsMiner:
         reload_lock = getattr(self, "config_reload_lock", None)
         with reload_lock if reload_lock is not None else contextlib.nullcontext():
             streamers = list(self.streamers)
-            # Retired by a reload that hasn't stopped their chats yet (it
-            # does that once it released the lock): stopped here instead.
-            streamers += _take_pending_chat_retirements(self)
+            # Retired by a reload that hasn't finished stopping them (it does
+            # that once it released the lock), also the one it is stopping
+            # now: stopped and waited for here as well.
+            retired_chats = _pending_chat_retirements(self)
+        for irc_chat in retired_chats:
+            _stop_pending_chat(self, irc_chat, timeout=10)
         for streamer in streamers:
             if (
                 streamer.irc_chat is not None

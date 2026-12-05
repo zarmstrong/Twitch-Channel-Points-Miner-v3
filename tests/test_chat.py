@@ -928,6 +928,43 @@ def test_streamer_added_back_with_a_new_chat_can_join(monkeypatch):
     assert fresh.ident is not None
 
 
+def test_a_retired_chat_marked_first_is_stopped_later_even_after_a_re_add():
+    # mark_chat_retired() returns the chat to stop; a new chat assigned to
+    # the streamer afterwards is neither retired nor stopped by it.
+    from TwitchChannelPointsMiner.classes.Chat import ChatPresence
+    from TwitchChannelPointsMiner.classes.entities.Streamer import (
+        Streamer,
+        stop_retired_chat,
+    )
+
+    streamer = Streamer(
+        "somechannel", settings=StreamerSettings(chat=ChatPresence.ALWAYS)
+    )
+    old = streamer.irc_chat = MagicMock(retired=False)
+    old.is_alive.return_value = True
+
+    assert streamer.mark_chat_retired() is old
+    assert old.retired is True
+    fresh = streamer.irc_chat = ThreadChat("u", "t", "somechannel")
+    stop_retired_chat(old, timeout=1)
+
+    old.stop.assert_called_once_with()
+    old.join.assert_called_once_with(timeout=1)
+    assert fresh.retired is False
+    assert fresh._stop_event.is_set() is False
+
+
+def test_stopping_a_chat_twice_leaves_its_irc_once():
+    # Shutdown and a reload can both stop the same retired chat.
+    chat = ThreadChat("u", "t", "c")
+    chat.chat_irc = MagicMock()
+
+    chat.stop()
+    chat.stop()
+
+    chat.chat_irc.die.assert_called_once_with()
+
+
 def test_thread_chat_is_a_daemon_thread():
     assert ThreadChat("u", "t", "c").daemon is True
 
