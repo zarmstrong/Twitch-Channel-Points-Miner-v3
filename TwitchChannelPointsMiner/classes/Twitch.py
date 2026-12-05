@@ -1767,23 +1767,58 @@ class Twitch(object):
             return False
         accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
         if is_claimed is None:
-            stored = next(
-                (
-                    drop
-                    for campaign in list(
-                        (getattr(self, "watch_reward_campaigns", None) or {}).values()
-                    )
-                    for drop in campaign.get("timeBasedDrops") or []
-                    if str(drop.get("id")) == drop_id
-                ),
-                None,
-            )
-            drop_self = (stored or {}).get("self") or {}
+            drop_self = (self.__stored_watch_reward_drop(drop_id) or {}).get(
+                "self"
+            ) or {}
             is_claimed = drop_self.get("isClaimed") is True
             instance_id = instance_id or drop_self.get("dropInstanceID")
         if is_claimed is True:
             return False
         return not (instance_id and instance_id in accepted_claims)
+
+    def __reward_row_claim_settled(self, drop_id) -> bool:
+        """Whether this session has seen the drop's reward claimed or its
+        claim accepted: the evidence a report row marked "awaiting_claim"
+        loses its marker on.
+
+        Not the same as the row no longer awaiting its claim: a drop of a
+        reward campaign this session has not listed (yet) is not a stored
+        reward drop at all, which says nothing about its claim. After a
+        restart the report's rows come back before the reward campaigns are
+        listed again, and an unrelated campaign's listing marks the earned
+        rows of the whole report (see __finish_earned_reward_rows): a row
+        whose marker went then would be saved as finished on the next
+        restart while its reward may still wait for a game account link.
+
+        Reads the stored records without the watch-reward lock, as
+        __reward_row_awaits_claim does."""
+        drop_id = str(drop_id or "")
+        if not drop_id:
+            return False
+        if drop_id in (getattr(self, "accepted_drop_ids", None) or ()):
+            return True
+        drop_self = (self.__stored_watch_reward_drop(drop_id) or {}).get("self") or {}
+        if drop_self.get("isClaimed") is True:
+            return True
+        instance_id = drop_self.get("dropInstanceID")
+        return bool(
+            instance_id
+            and instance_id in (getattr(self, "accepted_drop_claims", None) or {})
+        )
+
+    def __stored_watch_reward_drop(self, drop_id):
+        """The stored reward campaigns' drop with this ID, or None."""
+        return next(
+            (
+                drop
+                for campaign in list(
+                    (getattr(self, "watch_reward_campaigns", None) or {}).values()
+                )
+                for drop in campaign.get("timeBasedDrops") or []
+                if str(drop.get("id")) == str(drop_id)
+            ),
+            None,
+        )
 
     def __drop_variant_entries_from_drop(self, drop):
         variants = []
@@ -10919,10 +10954,12 @@ class Twitch(object):
                     if row.get("status") == "captured":
                         # A row marked awaiting its claim loses the marker
                         # once the record shows the drop claimed or its
-                        # claim was accepted (see __reward_row_awaits_claim).
+                        # claim was accepted, and only then: a row of a
+                        # campaign not listed this session keeps it (see
+                        # __reward_row_claim_settled).
                         if row.get(
                             "awaiting_claim"
-                        ) is True and not self.__reward_row_awaits_claim(drop_id):
+                        ) is True and self.__reward_row_claim_settled(drop_id):
                             del row["awaiting_claim"]
                             return True
                         return False
@@ -10935,10 +10972,15 @@ class Twitch(object):
                     if earned:
                         row["status"] = "captured"
                         row["failed_to_achieve"] = False
-                        # Twitch counting a reward is not its claim.
+                        # Twitch counting a reward is not its claim. A
+                        # marker goes only on evidence of the claim: the
+                        # record seen claimed, or the claim accepted.
                         if self.__reward_row_awaits_claim(drop_id):
                             row["awaiting_claim"] = True
-                        else:
+                        elif (
+                            drop_id,
+                            True,
+                        ) in pending or self.__reward_row_claim_settled(drop_id):
                             row.pop("awaiting_claim", None)
                     row["x"] = now_ms
                     row["datetime"] = now_dt

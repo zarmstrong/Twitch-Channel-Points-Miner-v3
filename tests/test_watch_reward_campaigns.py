@@ -4662,6 +4662,59 @@ def test_unclaimed_reward_report_row_is_not_saved_as_finished_on_a_restart(
     assert again._Twitch__finished_drop_ids() == frozenset({"inventory-drop"})
 
 
+def test_restored_reward_row_keeps_its_marker_through_an_unrelated_listing(
+    monkeypatch, tmp_path
+):
+    # After a restart the report's rows come back before the reward campaigns
+    # are listed again. An unrelated campaign's claimed reward marks the
+    # earned rows of the whole report: the restored row of a reward still
+    # waiting for its claim must keep its marker then, as nothing shows it
+    # claimed, or the next restart saves it as finished.
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        load_finished_drops,
+        save_finished_drops,
+    )
+
+    twitch = report_twitch(monkeypatch, tmp_path)
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMABLE"))
+    )
+    save_synced_rows(twitch)
+    snapshot = twitch.drop_report_snapshot()
+    assert report_rows(twitch, tmp_path)["group-claimable"]["awaiting_claim"] is True
+
+    # A restart: the report's rows are back, the campaign is not listed yet.
+    restarted = report_twitch(monkeypatch, tmp_path)
+    restarted.restore_drop_report_state(snapshot)
+    other = reward_campaign(_one_time_group("group-other", "CLAIMED"))
+    other["id"] = "quest-2"
+    restarted._Twitch__remember_watch_reward_campaign(
+        campaign_from_reward_groups(other, now=NOW)
+    )
+    assert ("group-other", True) in restarted.watch_reward_finished_rows
+
+    for rows in (report_rows(restarted), report_rows(restarted, tmp_path)):
+        assert rows["group-claimable"]["awaiting_claim"] is True
+    entries, _version = restarted.finished_drops_to_save() or ({}, None)
+    assert "group-claimable" not in entries
+    record_path = tmp_path / "finished_drops.viewer.json"
+    assert save_finished_drops(record_path, entries)
+
+    # Another restart, from the report this session would save.
+    again = bare_twitch()
+    again.restore_finished_drops(load_finished_drops(record_path))
+    again.restore_captured_drops(restarted.drop_report_snapshot())
+    entries, _version = again.finished_drops_to_save() or ({}, None)
+    assert "group-claimable" not in entries
+
+    # Once its own campaign's listing shows it claimed, the marker goes.
+    restarted._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMED"))
+    )
+    for rows in (report_rows(restarted), report_rows(restarted, tmp_path)):
+        assert "awaiting_claim" not in rows["group-claimable"]
+
+
 def test_finished_repeat_of_a_reward_is_not_kept_across_a_restart():
     # Its "#N" number is this session's and can name another repeat later.
     twitch = bare_twitch()
