@@ -264,6 +264,38 @@ def test_captured_report_rows_are_kept_as_finished_and_saved():
     assert twitch.restored_finished_drop_ids == frozenset({"won", "long"})
 
 
+def test_captured_report_row_awaiting_its_claim_is_finished_but_not_saved():
+    # A reward campaign's row marked awaiting its claim can be waiting for a
+    # game account link: finished for this session, as every captured row was
+    # before the record, but never saved for a year. A row an older version
+    # wrote has no marker and is saved as before.
+    twitch = _twitch()
+    now = time.time()
+    captured = {"x": round(now * 1000), "status": "captured"}
+    twitch.restore_captured_drops(
+        {
+            "awaiting": {**captured, "drop_id": "quest", "awaiting_claim": True},
+            "old-version": {**captured, "drop_id": "drop"},
+            # The same drop under another category, from before it was marked.
+            "other-category": {**captured, "drop_id": "quest-2"},
+            "other-category-marked": {
+                **captured,
+                "drop_id": "quest-2",
+                "awaiting_claim": True,
+            },
+        },
+        now=now,
+    )
+
+    entries, _version = twitch.finished_drops_to_save(now=now)
+    assert set(entries) == {"drop"}
+    assert twitch.restored_finished_drop_ids == frozenset({"quest", "quest-2", "drop"})
+
+    restarted = _twitch()
+    restarted.restore_finished_drops(entries)
+    assert restarted._Twitch__finished_drop_ids() == frozenset({"drop"})
+
+
 def test_finished_drop_is_kept_until_its_campaign_ends_not_its_own_end(
     monkeypatch,
 ):

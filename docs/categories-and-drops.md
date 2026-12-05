@@ -75,7 +75,9 @@ Known gaps:
   stops, but is not saved: Twitch can hold the reward until a game account is
   linked, and a saved Drop would keep its channel from being watched for the
   claim once it is. After a restart, the next listing of the group decides
-  again.
+  again. The same goes for its daily-report row: it says captured once the
+  minutes are in, but a restart doesn't save it until the Drop is claimed or
+  its claim accepted. A row written by an older version is saved as before.
 - Repeats of a repeating reward group (IDs ending in `#N`) are not saved: their
   numbering is per session and can name a different repeat after a restart.
   After a restart, a finished repeat is known again only once Twitch lists the

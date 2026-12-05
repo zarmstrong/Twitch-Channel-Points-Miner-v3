@@ -153,6 +153,9 @@ DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
 # with, and an ID already dropped can't be extended back.
 FINISHED_DROP_EXPIRY_GRACE = timedelta(days=365)
 FINISHED_DROP_UNKNOWN_END_SECONDS = 365 * 24 * 60 * 60
+# The saved status of a captured report row still awaiting its claim (see
+# Twitch.__save_drop_snapshot_if_new). Never written to the report itself.
+CAPTURED_AWAITING_CLAIM = "captured_awaiting_claim"
 # How long a change to the record waits for its lock before it is appended to
 # the unlocked updates instead. Held for no more than a dict copy, the lock is
 # only held longer by a thread a signal handler interrupted.
@@ -1023,8 +1026,13 @@ class Twitch(object):
         if minutes_watched > last_saved_minutes:
             return True
 
-        # Terminal state updates can happen without minute changes.
-        if status in ["captured", "failed"] and status != last_saved_status:
+        # Terminal state updates can happen without minute changes. A
+        # captured reward drop's claim is one too (see
+        # __save_drop_snapshot_if_new).
+        if (
+            status in ["captured", CAPTURED_AWAITING_CLAIM, "failed"]
+            and status != last_saved_status
+        ):
             return True
 
         return False
@@ -1128,9 +1136,16 @@ class Twitch(object):
             for earned_id, _ in getattr(self, "watch_reward_earned_rows", None) or ()
         )
 
-    def __save_drop_snapshot_if_new(self, tracking_key, minutes_watched, status, save):
+    def __save_drop_snapshot_if_new(
+        self, tracking_key, minutes_watched, status, save, awaiting_claim=False
+    ):
         """Call `save` to write this progress snapshot to the report if it
         is to be saved, recording it as saved. Returns whether it was.
+
+        A captured snapshot awaiting its claim (see __reward_row_awaits_claim)
+        is recorded as saved apart from a captured one, so that the row is
+        written again, without its marker, once the drop is claimed at the
+        same minutes.
 
         Decided, recorded and written in one step, under the report-order
         lock: the sync and the minute watcher work on copies of a reward
@@ -1153,14 +1168,21 @@ class Twitch(object):
                     str(tracking_key).split("|", 1)[0], minutes_watched, status
                 ):
                     return False
+                saved_status = (
+                    CAPTURED_AWAITING_CLAIM
+                    if awaiting_claim is True and status == "captured"
+                    else status
+                )
                 if (
                     self.__should_save_drop_snapshot(
-                        tracking_key, minutes_watched, status
+                        tracking_key, minutes_watched, saved_status
                     )
                     is False
                 ):
                     return False
-                self.__mark_drop_snapshot_saved(tracking_key, minutes_watched, status)
+                self.__mark_drop_snapshot_saved(
+                    tracking_key, minutes_watched, saved_status
+                )
             save()
             return True
 
@@ -1726,6 +1748,43 @@ class Twitch(object):
             for drop in campaign.get("timeBasedDrops") or []
         )
 
+    def __reward_row_awaits_claim(self, drop_id, is_claimed=None, instance_id=None):
+        """Whether a captured report row of this drop is of a stored reward
+        campaign's drop still to be claimed: not claimed, and Twitch has
+        accepted no claim of it. Such a row is marked "awaiting_claim", and
+        restore_captured_drops does not save it across restarts: Twitch can
+        hold a group's reward until a game account is linked (see
+        __finished_reward_drops). Without is_claimed, the stored record
+        says whether the drop is claimed.
+
+        Reads the stored records without the watch-reward lock, as
+        __is_watch_reward_drop does: a report row is written under the
+        analytics mutex, which comes after that lock."""
+        drop_id = str(drop_id or "")
+        if not drop_id or not self.__is_watch_reward_drop(drop_id):
+            return False
+        if drop_id in (getattr(self, "accepted_drop_ids", None) or ()):
+            return False
+        accepted_claims = getattr(self, "accepted_drop_claims", None) or {}
+        if is_claimed is None:
+            stored = next(
+                (
+                    drop
+                    for campaign in list(
+                        (getattr(self, "watch_reward_campaigns", None) or {}).values()
+                    )
+                    for drop in campaign.get("timeBasedDrops") or []
+                    if str(drop.get("id")) == drop_id
+                ),
+                None,
+            )
+            drop_self = (stored or {}).get("self") or {}
+            is_claimed = drop_self.get("isClaimed") is True
+            instance_id = instance_id or drop_self.get("dropInstanceID")
+        if is_claimed is True:
+            return False
+        return not (instance_id and instance_id in accepted_claims)
+
     def __drop_variant_entries_from_drop(self, drop):
         variants = []
         benefit_edges = getattr(drop, "benefit_edges", []) or []
@@ -1829,6 +1888,12 @@ class Twitch(object):
         )
 
         effective_status = status_override or status
+        awaiting_claim = (
+            effective_status == "captured"
+            and self.__reward_row_awaits_claim(
+                drop.id, drop.is_claimed, drop.drop_instance_id
+            )
+        )
 
         for variant in self.__drop_variant_entries_from_drop(drop):
             variant_key = "|".join(
@@ -1854,6 +1919,7 @@ class Twitch(object):
                     benefit_override=variant.get("benefit"),
                     item_art_url_override=variant.get("item_art_url"),
                 ),
+                awaiting_claim=awaiting_claim,
             )
 
     def scrape_drop_progress_from_inventory(self, reason="startup"):
@@ -1912,6 +1978,12 @@ class Twitch(object):
                         if is_done is True
                         else ("failed" if is_expired else "in_progress")
                     )
+                    awaiting_claim = (
+                        status == "captured"
+                        and self.__reward_row_awaits_claim(
+                            drop.id, drop.is_claimed, drop.drop_instance_id
+                        )
+                    )
                     variant_saved = False
                     for variant in self.__drop_variant_entries_from_drop(drop):
                         variant_key = "|".join(
@@ -1937,6 +2009,7 @@ class Twitch(object):
                                 benefit_override=variant.get("benefit"),
                                 item_art_url_override=variant.get("item_art_url"),
                             ),
+                            awaiting_claim=awaiting_claim,
                         ):
                             variant_saved = True
 
@@ -10844,6 +10917,14 @@ class Twitch(object):
                     drop_id = str(row.get("drop_id") or "")
                     rows_found.add(drop_id)
                     if row.get("status") == "captured":
+                        # A row marked awaiting its claim loses the marker
+                        # once the record shows the drop claimed or its
+                        # claim was accepted (see __reward_row_awaits_claim).
+                        if row.get(
+                            "awaiting_claim"
+                        ) is True and not self.__reward_row_awaits_claim(drop_id):
+                            del row["awaiting_claim"]
+                            return True
                         return False
                     in_progress = row.get("status") == "in_progress"
                     earned = (drop_id, True) in pending or (
@@ -10854,6 +10935,11 @@ class Twitch(object):
                     if earned:
                         row["status"] = "captured"
                         row["failed_to_achieve"] = False
+                        # Twitch counting a reward is not its claim.
+                        if self.__reward_row_awaits_claim(drop_id):
+                            row["awaiting_claim"] = True
+                        else:
+                            row.pop("awaiting_claim", None)
                     row["x"] = now_ms
                     row["datetime"] = now_dt
                     row["current_minutes_watched"] = max(
@@ -13212,6 +13298,17 @@ class Twitch(object):
                 else (drop.item_art_url if self.track_drop_item_art is True else None)
             ),
         }
+        # A stored reward campaign's drop with its minutes in can still wait
+        # for its claim, possibly for a game account link: the row says so,
+        # and restore_captured_drops does not save it across restarts. The
+        # payload replaces the whole row, so a row written once the drop is
+        # claimed or its claim accepted has no marker.
+        if payload["status"] == "captured" and self.__reward_row_awaits_claim(
+            drop.id,
+            getattr(drop, "is_claimed", None),
+            getattr(drop, "drop_instance_id", None),
+        ):
+            payload["awaiting_claim"] = True
 
         report_key = self.__drop_report_identity_key(payload)
         with self.analytics_mutex:
@@ -13872,16 +13969,28 @@ class Twitch(object):
     def restore_captured_drops(self, snapshot, now=None):
         """Take the drops a saved daily-report snapshot shows captured as
         finished, and add them to the record saved across restarts, so they
-        stay finished once the daily report is turned off."""
+        stay finished once the daily report is turned off.
+
+        A row marked "awaiting_claim" (a stored reward campaign's drop not
+        yet claimed, see __reward_row_awaits_claim) is finished for this
+        session only, as every captured row was before the record: it is
+        not saved, since Twitch can hold its reward until a game account is
+        linked, and a drop saved as finished would not be handed back to
+        the claim then. A row an older version wrote has no marker and is
+        saved as before."""
         if not isinstance(snapshot, dict):
             return
         now = time.time() if now is None else now
         captured = {}
+        awaiting_claim = set()
         for payload in snapshot.values():
             if not isinstance(payload, dict) or payload.get("status") != "captured":
                 continue
             drop_id = payload.get("drop_id")
             if drop_id in [None, ""] or is_repeat_drop_id(drop_id):
+                continue
+            if payload.get("awaiting_claim") is True:
+                awaiting_claim.add(str(drop_id))
                 continue
             recorded_ms = payload.get("x")
             expires_at = self.__finished_drop_expiry(
@@ -13897,13 +14006,23 @@ class Twitch(object):
                 captured[str(drop_id)] = max(
                     expires_at, captured.get(str(drop_id), expires_at)
                 )
-        if not captured:
+        # A drop with rows under several categories is saved only when none
+        # of them awaits its claim.
+        captured = {
+            drop_id: expires_at
+            for drop_id, expires_at in captured.items()
+            if drop_id not in awaiting_claim
+        }
+        if not captured and not awaiting_claim:
             return
-        self.__record_finished_drops(captured)
+        if captured:
+            self.__record_finished_drops(captured)
         with self.__finished_drop_record_lock():
-            self.restored_finished_drop_ids = frozenset(
-                getattr(self, "restored_finished_drop_ids", None) or ()
-            ) | frozenset(captured)
+            self.restored_finished_drop_ids = (
+                frozenset(getattr(self, "restored_finished_drop_ids", None) or ())
+                | frozenset(captured)
+                | frozenset(awaiting_claim)
+            )
 
     def finished_drops_to_save(self, now=None):
         """(entries, version) when the record changed since it was last

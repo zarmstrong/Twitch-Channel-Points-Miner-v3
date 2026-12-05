@@ -4478,6 +4478,190 @@ def test_light_pass_never_saves_a_fully_watched_reward_drop():
     assert twitch.finished_drops_to_save() is None
 
 
+def _inventory_drop(drop_id="inventory-drop"):
+    """A Drop of an ordinary inventory campaign, all minutes in."""
+    drop = Drop(
+        {
+            "id": drop_id,
+            "name": "Inventory reward",
+            "benefitEdges": [{"benefit": {"name": "Badge"}}],
+            "minutesWatched": 0,
+            "requiredMinutesWatched": 60,
+            "startAt": "2020-01-01T00:00:00Z",
+            "endAt": "2099-01-01T00:00:00Z",
+        }
+    )
+    drop.update(
+        {
+            "currentMinutesWatched": 60,
+            "dropInstanceID": f"instance-{drop_id}",
+            "isClaimed": False,
+            "hasPreconditionsMet": True,
+        }
+    )
+    return drop
+
+
+def test_report_row_of_an_unclaimed_reward_is_marked_awaiting_its_claim(
+    monkeypatch, tmp_path
+):
+    # A claimable group can wait for a game account link: its captured row is
+    # marked, so a restart does not save it as finished (see
+    # restore_captured_drops). A claimed or accepted one, and an inventory
+    # drop, are not marked.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    twitch.accepted_drop_ids = frozenset({"group-accepted"})
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            _one_time_group("group-claimable", "CLAIMABLE"),
+            _one_time_group("group-claimed", "CLAIMED"),
+            _one_time_group("group-accepted", "CLAIMABLE"),
+        )
+    )
+
+    save_synced_rows(twitch)
+    twitch._Twitch__save_drop_claim_analytics(
+        _inventory_drop(), category_name_override="Example Game"
+    )
+
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        assert {drop_id: row["status"] for drop_id, row in rows.items()} == {
+            "group-claimable": "captured",
+            "group-claimed": "captured",
+            "group-accepted": "captured",
+            "inventory-drop": "captured",
+        }
+        assert rows["group-claimable"]["awaiting_claim"] is True
+        for drop_id in ("group-claimed", "group-accepted", "inventory-drop"):
+            assert "awaiting_claim" not in rows[drop_id]
+        # The marker changes nothing the report shows a row by.
+        assert twitch._Twitch__drop_report_identity_key(
+            rows["group-claimable"]
+        ) == twitch._Twitch__drop_report_identity_key(
+            {
+                key: value
+                for key, value in rows["group-claimable"].items()
+                if key != "awaiting_claim"
+            }
+        )
+
+
+def test_reward_row_loses_its_marker_once_the_reward_is_claimed(monkeypatch, tmp_path):
+    # Claimed at the same minutes, the row is still captured: written again
+    # all the same, so the marker says what the row's latest state is.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMABLE"))
+    )
+    save_synced_rows(twitch)
+    assert report_rows(twitch, tmp_path)["group-claimable"]["awaiting_claim"] is True
+
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMED"))
+    )
+    save_synced_rows(twitch)
+
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        assert rows["group-claimable"]["status"] == "captured"
+        assert "awaiting_claim" not in rows["group-claimable"]
+
+
+def test_captured_snapshot_is_saved_again_when_it_no_longer_awaits_its_claim():
+    # Same minutes, still captured: without this the row would keep its
+    # marker until the minutes changed, which they no longer do.
+    twitch = snapshot_twitch()
+    key = "group-claimable|art|Reward|Launch Celebration|Example Game|x|"
+
+    assert twitch._Twitch__save_drop_snapshot_if_new(
+        key, 60, "captured", lambda: None, awaiting_claim=True
+    )
+    assert not twitch._Twitch__save_drop_snapshot_if_new(
+        key, 60, "captured", lambda: None, awaiting_claim=True
+    )
+    assert twitch._Twitch__save_drop_snapshot_if_new(key, 60, "captured", lambda: None)
+    assert not twitch._Twitch__save_drop_snapshot_if_new(
+        key, 60, "captured", lambda: None
+    )
+
+
+def test_reward_row_loses_its_marker_once_its_claim_is_accepted(monkeypatch, tmp_path):
+    # The claim thread writes the row once Twitch accepts the claim.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    stored = twitch._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMABLE"))
+    )
+    save_synced_rows(twitch)
+    assert report_rows(twitch)["group-claimable"]["awaiting_claim"] is True
+
+    [drop_dict] = stored["timeBasedDrops"]
+    drop = Drop(drop_dict)
+    drop.update(drop_dict["self"])
+    twitch.accepted_drop_ids = frozenset({"group-claimable"})
+    twitch._Twitch__save_drop_claim_analytics(
+        drop,
+        campaign_name_override=stored["name"],
+        category_name_override="Example Game",
+    )
+
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        assert rows["group-claimable"]["status"] == "captured"
+        assert "awaiting_claim" not in rows["group-claimable"]
+
+
+def test_unclaimed_reward_report_row_is_not_saved_as_finished_on_a_restart(
+    monkeypatch, tmp_path
+):
+    # The daily report counts a drop captured once its minutes are in. Moved
+    # to the finished-drops record on a restart, a reward waiting for a game
+    # account link would stay out of the watch set for a year, and no channel
+    # check would hand it back to the claim once the account is linked. Like
+    # every captured row before the record, it is finished for that session.
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        load_finished_drops,
+        save_finished_drops,
+    )
+
+    twitch = report_twitch(monkeypatch, tmp_path)
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(_one_time_group("group-claimable", "CLAIMABLE"))
+    )
+    save_synced_rows(twitch)
+    twitch._Twitch__save_drop_claim_analytics(
+        _inventory_drop(), category_name_override="Example Game"
+    )
+    snapshot = twitch.drop_report_snapshot()
+    assert {row["drop_id"]: row.get("awaiting_claim") for row in snapshot.values()} == {
+        "group-claimable": True,
+        "inventory-drop": None,
+    }
+    report_path = tmp_path / "daily_report.viewer.json"
+    assert miner_module._save_daily_report_state(report_path, None, {}, {}, snapshot)
+    record_path = tmp_path / "finished_drops.viewer.json"
+    assert save_finished_drops(record_path, {})
+
+    # A restart: the miner restores the record and the report's captured rows.
+    restarted = bare_twitch()
+    restarted.restore_finished_drops(load_finished_drops(record_path))
+    report_state = miner_module._load_daily_report_state(report_path)
+    for saved in (report_state["drop_progress"], report_state["drop_progress_latest"]):
+        restarted.restore_captured_drops(saved)
+
+    assert restarted._Twitch__finished_drop_ids() >= {
+        "group-claimable",
+        "inventory-drop",
+    }
+    entries, _version = restarted.finished_drops_to_save()
+    assert set(entries) == {"inventory-drop"}
+    assert save_finished_drops(record_path, entries)
+
+    # Another restart, the daily-report state gone: only the record is left.
+    report_path.unlink()
+    again = bare_twitch()
+    again.restore_finished_drops(load_finished_drops(record_path))
+
+    assert again._Twitch__finished_drop_ids() == frozenset({"inventory-drop"})
+
+
 def test_finished_repeat_of_a_reward_is_not_kept_across_a_restart():
     # Its "#N" number is this session's and can name another repeat later.
     twitch = bare_twitch()
