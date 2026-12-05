@@ -736,11 +736,11 @@ class Twitch(object):
         # __note_groups_word).
         self.watch_reward_groups_word = {}
         # Of each quest an account-wide listing named: the request order of
-        # the newest listing to name it, whether that one named it as closed,
-        # the name it gave, whether a listing tagged it as a quest, its end
-        # date, and when a listing last named it (see __note_listing_word).
-        # The only place that says whether Twitch closed a quest ahead of
-        # its end date.
+        # the newest listing to name it, whether that one named it as not
+        # open (closed early or ended), the name it gave, whether a listing
+        # tagged it as a quest, its end date, and when a listing last named
+        # it (see __note_listing_word). The only place that says whether
+        # Twitch closed a quest ahead of the end date its record has.
         self.watch_reward_listing_word = {}
         self.watch_reward_claim_thread = None
         # Held from choosing a waiting reward to the answer to its claim
@@ -3677,10 +3677,11 @@ class Twitch(object):
         stored_at_conversion = dict(self.__watch_reward_campaigns())
         for campaign_id, stored in stored_at_conversion.items():
             if campaign_id in closed_quests:
-                # Named as closed is not the same as not named: Twitch ended
-                # it ahead of the end date the stored record still has. That
-                # holds for the listings after it that leave the campaign
-                # out, until one names it as open again.
+                # Named as not open is not the same as not named: closed
+                # early (ahead of the end date the stored record still has)
+                # or ended, it can't be earned any more. That holds for the
+                # listings after it that leave the campaign out, until one
+                # names it as open again.
                 if campaign_id not in campaigns_by_id:
                     campaigns_by_id[campaign_id] = _closed_quest(stored)
                 continue
@@ -12219,7 +12220,8 @@ class Twitch(object):
     def __note_listing_word(self, listing_order, campaigns):
         """Record what an account-wide listing (the Drops dashboard, or the
         listing query), requested as listing_order, says of the campaigns it
-        returned: whether it names each as open or as closed. Each listing
+        returned: whether it names each as open or as not open (closed early
+        or ended; this is what "named closed" means elsewhere). Each listing
         helper returns one entry per ID. One that has not started yet is
         not named: Twitch has not closed it.
 
@@ -12250,7 +12252,20 @@ class Twitch(object):
         listings still return keeps its word, so the two listings' writes
         don't drop and restore it in turn. A word with no end date is kept,
         as is an untagged one on a campaign that has not ended yet, which
-        counts once the campaign is known as a quest."""
+        counts once the campaign is known as a quest.
+
+        Each word in watch_reward_listing_word is a tuple of, in order:
+        the order of the newest listing to name the campaign; not_open,
+        whether that listing named it as not open; the name a listing gave
+        it; whether a listing tagged it as a quest; its end date; and when a
+        listing last named it.
+
+        "Not open" covers a quest Twitch closed ahead of its end date and
+        one whose end date has passed. The listings can't tell the two
+        apart: they return quests with status UNKNOWN, ended ones included,
+        so a past end date is the only sign of the latter. Either way the
+        quest can't be earned any more, and a channel whose last check
+        counted it is to be checked again."""
         now = utc_now()
         named = {}
         for campaign in campaigns or []:
@@ -12262,8 +12277,10 @@ class Twitch(object):
             )
             if starts_at is not None and now < starts_at:
                 continue
+            # Closed early or ended: see the docstring.
+            not_open = self.__is_open_drop_campaign(campaign) is not True
             named[campaign_id] = (
-                self.__is_open_drop_campaign(campaign) is not True,
+                not_open,
                 campaign.get("name"),
                 campaign.get("_is_reward_campaign") is True,
                 self.__parse_twitch_datetime(
@@ -12289,7 +12306,7 @@ class Twitch(object):
             # Replaced, never changed in place: readers take it without a
             # lock (see __quest_named_closed).
             words = dict(getattr(self, "watch_reward_listing_word", None) or {})
-            for campaign_id, (closed, name, tagged, ends_at) in named.items():
+            for campaign_id, (not_open, name, tagged, ends_at) in named.items():
                 previous = words.get(campaign_id)
                 if previous is not None and previous[0] > listing_order:
                     # Whether it is a quest doesn't change between listings:
@@ -12307,7 +12324,7 @@ class Twitch(object):
                     continue
                 words[campaign_id] = (
                     listing_order,
-                    closed,
+                    not_open,
                     name if name is not None else (previous or (0, False, None))[2],
                     tagged or (previous is not None and previous[3]),
                     (
@@ -12317,7 +12334,7 @@ class Twitch(object):
                     ),
                     now,
                 )
-                if (previous is not None and previous[1]) is not closed:
+                if (previous is not None and previous[1]) is not not_open:
                     changed.append(campaign_id)
             self.__prune_listing_words(words, now)
             self.watch_reward_listing_word = words
@@ -12368,8 +12385,8 @@ class Twitch(object):
         )
 
     def __quests_named_closed(self) -> dict:
-        """The quests the newest listing to name them named as closed, by ID,
-        with the name a listing gave each."""
+        """The quests the newest listing to name them named as not open
+        (closed early or ended), by ID, with the name a listing gave each."""
         words = getattr(self, "watch_reward_listing_word", None) or {}
         return {
             campaign_id: word[2]
@@ -12379,9 +12396,9 @@ class Twitch(object):
 
     def __without_quests_named_closed(self, campaigns) -> list:
         """`campaigns` (dicts or Campaign entities) without the quests the
-        newest listing to name them named as closed: their stored records
-        may still have an end date to come, and a channel may still list
-        them, but Twitch ended them."""
+        newest listing to name them named as not open (closed early or
+        ended): a channel may still list them, and a stored record may still
+        have an end date to come, but they can't be earned any more."""
         return [
             campaign
             for campaign in campaigns
@@ -12393,8 +12410,9 @@ class Twitch(object):
         ]
 
     def __quest_named_closed(self, campaign_id) -> bool:
-        """Whether the newest listing to name the quest named it as closed:
-        Twitch ended it ahead of the end date its record may still have.
+        """Whether the newest listing to name the quest named it as not
+        open: closed early (ahead of the end date its record may still
+        have) or ended (see __note_listing_word).
 
         Read without a lock, so that any thread can ask whatever locks it
         holds: the record is replaced whole, never changed in place (see

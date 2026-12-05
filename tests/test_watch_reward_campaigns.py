@@ -2024,6 +2024,57 @@ def test_failed_channel_check_keeps_no_campaign_resolved_for_another_game(
     assert streamer.stream.campaigns_ids_game_slug == "example-game"
 
 
+@pytest.mark.parametrize("between", [None, "failed", "answered"])
+def test_failed_check_back_on_a_game_keeps_nothing_resolved_before_another_game(
+    between,
+):
+    # The channel's check on Example Game counted a quest of that game (one
+    # that counts in Other Game too) and a campaign of unknown game. The
+    # quest is named closed; the channel switches to Other Game, gets a
+    # check there, and switches back, where its check fails.
+    answering = [False]
+
+    def channel_query(channel_id):
+        if not answering[0]:
+            raise RetryError("DropChannelCampaignsProgress", [])
+        return SimpleNamespace(campaigns=[], campaigns_available=True)
+
+    twitch = bare_twitch(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=channel_query,
+            get_available_drops=channel_query,
+        )
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(
+                progress(minutes=12, window=open_window()),
+                categories=[CATEGORY, OTHER_CATEGORY],
+            )
+        )
+    )
+    streamer = quest_channel(("quest-1", "unknown-campaign"))
+    streamer.channel_id = "4242"
+    twitch.discovered_open_drop_campaigns = []
+    name_closed(twitch)
+    if between is not None:
+        streamer.stream.game_name = lambda: "Other Game"
+        answering[0] = between == "answered"
+        twitch._update_stream_campaigns(streamer)
+        assert streamer.stream.campaigns_ids_game_slug == "other-game"
+        answering[0] = False
+        streamer.stream.game_name = lambda: "Example Game"
+
+    twitch._update_stream_campaigns(streamer)
+
+    # With no check in between, the IDs were resolved for this game and are
+    # kept. After one on another game, nothing resolved for this game is.
+    assert streamer.stream.campaigns_ids == (
+        ["quest-1", "unknown-campaign"] if between is None else []
+    )
+    assert streamer.stream.campaigns_ids_game_slug == "example-game"
+
+
 def test_quest_named_closed_is_no_inventory_entry_of_the_sync():
     # Its record keeps the end date it was stored with.
     twitch = bare_twitch()
@@ -2075,6 +2126,98 @@ def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched()
 
     assert twitch._Twitch__category_drops_condition(streamer) is True
     assert refreshes == [True]
+
+
+def quest_category_search(monkeypatch):
+    """Twitch whose last evaluation filed the stored quest under Example Game
+    as open to every channel, where two channels are live and none carries
+    the Drops tag."""
+    twitch = bare_twitch(
+        SimpleNamespace(
+            post_gql_request_raw=lambda operation, request: {
+                "data": {
+                    "game": {
+                        "id": "777",
+                        "streams": {"edges": [], "pageInfo": {"hasNextPage": False}},
+                    }
+                }
+            }
+        )
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch.active_drop_campaigns = {
+        "example-game": [
+            {
+                "id": "quest-1",
+                "name": "Launch Celebration",
+                "all_channels": True,
+                "channels": [],
+            }
+        ]
+    }
+    twitch.twitchdrops_app_game_names = {}
+    live = {"big": 300, "mid": 200}
+
+    def helix_get(self, endpoint, params):
+        if endpoint == "search/categories":
+            return {"data": [{"id": "777", "name": "Example Game"}]}
+        if "after" in params or "user_login" in params:
+            return {"data": []}
+        return {
+            "data": [
+                {"user_login": login, "game_id": "777", "viewer_count": viewers}
+                for login, viewers in live.items()
+            ],
+            "pagination": {"cursor": "next-page"},
+        }
+
+    monkeypatch.setattr(Twitch, "_Twitch__helix_get", helix_get)
+    monkeypatch.setattr(Twitch, "_Twitch__log_category", lambda *args, **kwargs: None)
+    return twitch
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_category_search_leaves_out_a_quest_named_closed(monkeypatch, closed):
+    # Any channel of the category counts toward an open quest, Drops tag or
+    # not. Named closed, the quest is no campaign of the category: with
+    # nothing else running there, no channel is picked for it.
+    twitch = quest_category_search(monkeypatch)
+    if closed:
+        name_closed(twitch)
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Example Game", drops_enabled=True, limit=2
+    )
+
+    expected = [] if closed else ["big", "mid"]
+    assert usernames == expected
+    assert twitch.category_campaign_eligibility == {
+        ("example-game", login): (1, 1) for login in expected
+    }
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_drops_description_leaves_out_a_quest_named_closed(closed):
+    # The last evaluation filed the quest under the channel's game, open to
+    # every channel; no check of the channel has counted its campaigns yet.
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    twitch.active_drop_campaigns = {
+        "example-game": [
+            {"id": "quest-1", "name": "Launch Celebration", "all_channels": True}
+        ]
+    }
+    twitch.discovered_open_drop_campaigns = []
+    if closed:
+        name_closed(twitch)
+
+    description = twitch._Twitch__streamer_drops_description(quest_channel(()))
+
+    assert description == (None if closed else "Example Game drops")
 
 
 @pytest.mark.parametrize("counted_by", ["the channel's check", "discovery"])
@@ -2262,6 +2405,37 @@ def test_startup_listings_say_which_quests_are_closed(monkeypatch):
 
     campaigns, _, _ = twitch._Twitch__get_campaigns_from_channel_id("1")
     assert [campaign["id"] for campaign in campaigns] == ["drop-campaign"]
+
+
+def test_startup_listing_naming_a_stored_quest_closed_updates_the_progress_cache(
+    monkeypatch,
+):
+    # The channel pick reads the progress cache, which only an inventory
+    # read rebuilds: the quest's rows go as soon as the listing names it.
+    twitch = bare_twitch()
+    twitch._Twitch__cache_drop_inventory_progress({})
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    [row] = twitch.drop_inventory_progress["example-game"]
+    assert row[0] == "quest-1"
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status=None, return_raw=False: ([CLOSED_LISTINGS[0]], {}),
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], {})
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_inventory",
+        lambda self, *args, **kwargs: pytest.fail("no inventory read is needed"),
+    )
+
+    assert twitch.log_open_drop_campaigns() == []
+
+    assert "example-game" not in twitch.drop_inventory_progress
 
 
 def test_stored_quest_named_closed_is_left_out_of_a_channel_listing(monkeypatch):
