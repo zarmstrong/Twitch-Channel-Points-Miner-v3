@@ -287,7 +287,13 @@ selected window. A streamer last seen before the longest window (one year), or
 one with only events (such as predictions) and no watch time or points, isn't
 in it. Select **show every streamer with History** above the table to list
 every streamer History holds anything for, with when it last saw them,
-whatever the window; **show this window only** goes back. Selecting a streamer
+whatever the window; **show this window only** goes back. The **Streamer**
+filter applies to both lists: with a streamer selected, either shows only that
+streamer. The list of every streamer reads all of History, so it is read again
+when you press **Refresh**, switch to it or change the selection, and otherwise
+at most every 5 minutes; the tab's other panels still refresh every minute. If
+it can't be read, the **Streamers** box says so (the other panels still show
+their data) and still offers **show this window only**. Selecting a streamer
 in either list, in the drops list or in **Recent events** opens their
 drill-down. A drill-down for a streamer with nothing in the window shows empty
 window totals, but still their all-time totals.

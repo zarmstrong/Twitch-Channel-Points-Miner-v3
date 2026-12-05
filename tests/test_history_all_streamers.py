@@ -16,6 +16,7 @@ from TwitchChannelPointsMiner.history import web as history_web
 from TwitchChannelPointsMiner.history.importer import JournalImporter
 from TwitchChannelPointsMiner.history.journal import Journal
 from TwitchChannelPointsMiner.history.store import (
+    _STREAMER_LAST_SEEN,
     _STREAMER_TABLES,
     HistoryStore,
     day_start,
@@ -123,6 +124,42 @@ def _row_count(store, streamer):
             ).fetchone()[0]
             for table in _STREAMER_TABLES
         )
+
+
+# Schema tables with a ``streamer`` column that hold no streamer's History.
+_NOT_STREAMER_HISTORY = {
+    # Where a delete records its cutoff: it outlives the delete on purpose,
+    # so the journal's older records of the streamer stay deleted, and a
+    # streamer listed by it alone has nothing left to delete.
+    "deleted_streamers",
+}
+
+
+def test_listed_tables_are_the_tables_a_delete_clears(store):
+    # The list reads exactly the tables a delete clears, so it lists a
+    # streamer while a delete has rows to remove for it, and no longer after.
+    assert [table for table, _, _ in _STREAMER_LAST_SEEN] == list(_STREAMER_TABLES)
+    assert {table for table, _, _ in _STREAMER_LAST_SEEN} == set(_STREAMER_TABLES)
+
+    with store._read_connection() as connection:
+        tables = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        with_streamer = set()
+        for table in tables:
+            columns = connection.execute(f"PRAGMA table_info({table})")
+            if "streamer" in [column[1] for column in columns]:
+                with_streamer.add(table)
+
+    # Every listed table is real and has a streamer column, and a new
+    # per-streamer table can't be left out of both lists unnoticed.
+    assert set(_STREAMER_TABLES) <= with_streamer
+    assert with_streamer - _NOT_STREAMER_HISTORY == set(_STREAMER_TABLES)
+    assert _NOT_STREAMER_HISTORY <= set(tables)
 
 
 def test_windowed_list_misses_old_and_event_only_streamers(client):

@@ -17,17 +17,24 @@
     var IMPORT_IDLE_MS = 30000;
     var IMPORT_RETRY_MS = 15000;
     var REQUEST_TIMEOUT_MS = 30000;
+    // How long the Streamers box's list of every streamer is reused by
+    // timed refreshes before it is read again (it reads every History
+    // table); Refresh and any selection change read it at once.
+    var ALL_STREAMERS_MAX_AGE_MS = 5 * 60 * 1000;
     var DAY_OPTIONS = [7, 30, 90, 365];
     var numberFormat = new Intl.NumberFormat();
 
     // Node loads this file only for the delete flow's decisions, the
-    // import note, the Import button and the streamer lists' markup
-    // (tested in tests/js/); the tab
-    // itself needs a browser.
+    // import note, the Import button, the streamer lists' markup and when
+    // the list of every streamer is read again (tested in tests/js/); the
+    // tab itself needs a browser.
     if (typeof window === 'undefined') {
         if (typeof module === 'object' && module.exports) {
             module.exports = {
+                ALL_STREAMERS_MAX_AGE_MS: ALL_STREAMERS_MAX_AGE_MS,
                 REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
+                allStreamersBoxHtml: allStreamersBoxHtml,
+                allStreamersFetchNeeded: allStreamersFetchNeeded,
                 allStreamersHtml: allStreamersHtml,
                 deleteButtonState: deleteButtonState,
                 eventsHtml: eventsHtml,
@@ -40,6 +47,7 @@
                 gameLabel: gameLabel,
                 gamesNoteText: gamesNoteText,
                 importNoteText: importNoteText,
+                markHistoryStale: markHistoryStale,
                 runDelete: runDelete
             };
         }
@@ -61,6 +69,9 @@
         request: null,
         loadedAt: 0,
         loadedKey: '',
+        // The last list of every streamer read ({ payload, fetchedAt }), or
+        // null; see allStreamersFetchNeeded.
+        allStreamers: null,
         timer: null,
         // The one pending retry while History is starting.
         retryTimer: null,
@@ -208,9 +219,20 @@
     }
 
     // The all-time list (GET /history/streamers/all): each name opens the
-    // drill-down.  format turns a Unix time into text.
-    function allStreamersHtml(payload, format) {
+    // drill-down.  format turns a Unix time into text.  selected is the
+    // Streamer filter ('' for none): like the window's list, the box then
+    // shows only that streamer's row.
+    function allStreamersHtml(payload, format, selected) {
         var items = (payload && payload.streamers) || [];
+        if (selected) {
+            items = items.filter(function (item) {
+                return sameStreamer(item.streamer, selected);
+            });
+            if (!items.length) {
+                return '<p class="history-empty">The Streamer filter is set to ' +
+                    escapeHtml(selected) + ', who has no History.</p>';
+            }
+        }
         if (!items.length) {
             return '<p class="history-empty">No streamer has History.</p>';
         }
@@ -221,6 +243,42 @@
         return '<table class="table is-fullwidth is-narrow is-hoverable history-table">' +
             '<thead><tr><th>Streamer</th><th>Last seen</th></tr></thead>' +
             '<tbody>' + rows + '</tbody></table>';
+    }
+
+    // The Streamers box while it lists every streamer.  result is
+    // { payload } (GET /history/streamers/all's body) or { error } (why
+    // that one request failed): the other panels still render, and the
+    // scope line stays so the box can go back to the window's list.
+    function allStreamersBoxHtml(result, format, selected) {
+        var line = streamersScopeLine('all');
+        if (result && result.error) {
+            var message = String(result.error).replace(/[\s.]+$/, '');
+            return line + '<div class="notification is-danger is-light" role="alert">' +
+                'Could not load every streamer: ' + escapeHtml(message) +
+                '. Try Refresh.</div>';
+        }
+        return line + allStreamersHtml(result && result.payload, format, selected);
+    }
+
+    // Whether a refresh reads GET /history/streamers/all again rather than
+    // reusing cache ({ payload, fetchedAt }, or null when there is none):
+    // only while the box lists every streamer, and then on Refresh or a
+    // selection change (replace), when nothing is cached, or once the copy
+    // is ALL_STREAMERS_MAX_AGE_MS old.  The list reads every History table,
+    // so the minute's timed refresh doesn't ask for it each time.
+    function allStreamersFetchNeeded(scope, cache, replace, now) {
+        if (scope !== 'all') return false;
+        if (replace || !cache) return true;
+        return now - cache.fetchedAt >= ALL_STREAMERS_MAX_AGE_MS;
+    }
+
+    // History changed (a delete here or on the Points tab): the next
+    // refresh reads everything again, even a timed one or the one
+    // showHistory() starts.
+    function markHistoryStale(s) {
+        s.loadedAt = 0;
+        s.loadedKey = '';
+        s.allStreamers = null;
     }
 
     // The Recent events list; each streamer's name opens their drill-down.
@@ -884,6 +942,24 @@
 
         var params = { days: selection.days };
         var filtered = { days: selection.days, streamer: selection.streamer };
+        // The Streamers box's list of every streamer: null for the window's
+        // list, else { payload } (with fetchedAt when read now) or { error }.
+        // Its failure is shown in the box alone, but a cancelled batch still
+        // fails as a whole below.
+        var allStreamers = Promise.resolve(null);
+        if (selection.scope === 'all') {
+            var cached = state.allStreamers;
+            allStreamers = allStreamersFetchNeeded(selection.scope, cached, replace, Date.now())
+                ? fetchJson('streamers/all', null, request).then(function (payload) {
+                    return { payload: payload, fetchedAt: Date.now() };
+                }, function (error) {
+                    if (request.controller && request.controller.signal.aborted) {
+                        throw error;
+                    }
+                    return { error: error && error.message ? error.message : String(error) };
+                })
+                : Promise.resolve({ payload: cached.payload });
+        }
         request.run([
             fetchJson('overview', params, request),
             fetchJson('streamers', params, request),
@@ -907,12 +983,18 @@
                 game: selection.game,
                 limit: 100
             }, request),
-            // Read only while the Streamers box lists every streamer.
-            selection.scope === 'all'
-                ? fetchJson('streamers/all', null, request)
-                : Promise.resolve(null)
+            allStreamers
         ]).then(function (results) {
             if (state.request !== request) return;
+            if (results[8] && results[8].fetchedAt) {
+                state.allStreamers = {
+                    payload: results[8].payload,
+                    fetchedAt: results[8].fetchedAt
+                };
+            } else if (results[8] && results[8].error) {
+                // Not kept, so the next refresh asks again.
+                state.allStreamers = null;
+            }
             renderImportNote(results[0]);
             renderCards(results[0]);
             renderStreamerOptions(results[1], selection.streamer);
@@ -1174,14 +1256,14 @@
             '<tbody>' + body.join('') + '</tbody></table></div>';
     }
 
-    // allPayload is GET /history/streamers/all's body when the box lists
-    // every streamer, otherwise null.
-    function renderStreamers(streamersPayload, selected, allPayload) {
+    // allResult is what the refresh got for the list of every streamer
+    // (see allStreamersBoxHtml) when the box lists every streamer,
+    // otherwise null.
+    function renderStreamers(streamersPayload, selected, allResult) {
         var container = byId('history-streamers');
         if (!container) return;
-        if (allPayload) {
-            container.innerHTML = streamersScopeLine('all') +
-                allStreamersHtml(allPayload, formatTime);
+        if (allResult) {
+            container.innerHTML = allStreamersBoxHtml(allResult, formatTime, selected);
             return;
         }
         var scopeLine = streamersScopeLine('window');
@@ -1556,8 +1638,7 @@
         renderHead: function () { renderDetailHead(); },
         status: function () { setStatus(''); },
         reload: function () {
-            state.loadedAt = 0;
-            state.loadedKey = '';
+            markHistoryStale(state);
             refreshHistory(true);
         },
         forget: function (streamer) { forgetStreamers([streamer]); },
@@ -1575,8 +1656,9 @@
         var gone = names.map(function (name) {
             return String(name).replace(/\.json$/i, '').toLowerCase();
         });
-        state.loadedAt = 0;
-        state.loadedKey = '';
+        // While the tab is hidden, the refresh showHistory() starts is not a
+        // replace one, so the list of every streamer must go too.
+        markHistoryStale(state);
         if (state.detailStreamer && gone.indexOf(state.detailStreamer.toLowerCase()) !== -1) {
             closeStreamerDetail();
         }

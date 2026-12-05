@@ -51,23 +51,11 @@ SESSION_GAP_SECONDS = 180
 # from the dashboard's Drops data (which can list a drop under more than
 # one), a journalled one, and one recorded as deleted.
 
-# Tables holding per-streamer rows, cleared by a delete.
-_STREAMER_TABLES = (
-    "points",
-    "events",
-    "watch_sessions",
-    "streams",
-    "daily_stats",
-    "points_keys",
-    "spend_keys",
-    "counted_broadcasts",
-    "daily_game_stats",
-    "drops",
-)
-
-# When each of _STREAMER_TABLES last saw a streamer, for ``all_streamers``:
-# (table, an epoch time column or None, a ``YYYY-MM-DD`` day column or None).
-# A table with neither only proves the streamer has History.
+# The tables holding per-streamer rows, in the order a delete clears them,
+# each with when it last saw a streamer (for ``all_streamers``): (table, an
+# epoch time column or None, a ``YYYY-MM-DD`` day column or None).  A table
+# with neither only proves the streamer has History.  ``deleted_streamers``
+# is not one of them: it is where a delete records itself.
 _STREAMER_LAST_SEEN = (
     ("points", "MAX(ts)", None),
     ("events", "MAX(ts)", None),
@@ -80,6 +68,11 @@ _STREAMER_LAST_SEEN = (
     ("daily_game_stats", None, "MAX(day)"),
     ("drops", "MAX(ts)", None),
 )
+
+# Tables holding per-streamer rows, cleared by a delete.  Taken from
+# _STREAMER_LAST_SEEN, so the list of every streamer reads exactly the
+# tables a delete clears.
+_STREAMER_TABLES = tuple(table for table, _, _ in _STREAMER_LAST_SEEN)
 
 
 def utc_day(timestamp):

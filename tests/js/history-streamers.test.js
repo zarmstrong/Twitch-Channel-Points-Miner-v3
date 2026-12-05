@@ -10,8 +10,12 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const path = require('node:path');
 const {
+  ALL_STREAMERS_MAX_AGE_MS,
+  allStreamersBoxHtml,
+  allStreamersFetchNeeded,
   allStreamersHtml,
   eventsHtml,
+  markHistoryStale,
   streamersScopeLine,
 } = require(path.join(__dirname, '..', '..', 'assets', 'history.js'));
 
@@ -81,4 +85,82 @@ test('the scope line switches between the window and every streamer', () => {
   assert.doesNotMatch(streamersScopeLine('window'), /data-history-streamers-scope="window"/);
   assert.match(streamersScopeLine('all'), /data-history-streamers-scope="window"/);
   assert.doesNotMatch(streamersScopeLine('all'), /data-history-streamers-scope="all"/);
+});
+
+const everyone = {
+  streamers: [
+    { streamer: 'alice', last_seen: 300 },
+    { streamer: 'Bob', last_seen: 100 },
+  ],
+};
+
+test('the all-time list honours the Streamer filter, ignoring case', () => {
+  assert.deepEqual(linkedStreamers(allStreamersHtml(everyone, format, 'bob')), ['Bob']);
+  assert.deepEqual(linkedStreamers(allStreamersHtml(everyone, format, '')), ['alice', 'Bob']);
+
+  const html = allStreamersHtml(everyone, format, '<carol>');
+  assert.deepEqual(linkedStreamers(html), []);
+  assert.match(html, /Streamer filter is set to &lt;carol&gt;, who has no History/);
+  assert.doesNotMatch(html, /<carol>/);
+});
+
+test('the box shows the list, or why it could not be read, under the scope line', () => {
+  const line = streamersScopeLine('all');
+
+  const listed = allStreamersBoxHtml({ payload: everyone }, format, 'alice');
+  assert.ok(listed.startsWith(line));
+  assert.deepEqual(linkedStreamers(listed), ['alice']);
+
+  // A failed read leaves the way back to the window's list.
+  const failed = allStreamersBoxHtml({ error: 'HTTP 500' }, format, '');
+  assert.ok(failed.startsWith(line));
+  assert.match(failed, /data-history-streamers-scope="window"/);
+  assert.match(failed, /Could not load every streamer: HTTP 500\. Try Refresh\./);
+  assert.deepEqual(linkedStreamers(failed), []);
+
+  // The message is escaped, and its own full stop isn't doubled.
+  const escaped = allStreamersBoxHtml({ error: '<b>busy</b>' }, format, '');
+  assert.doesNotMatch(escaped, /<b>/);
+  assert.match(escaped, /Could not load every streamer: &lt;b&gt;busy&lt;\/b&gt;\. Try Refresh\./);
+  assert.match(
+    allStreamersBoxHtml({ error: 'History is busy.' }, format, ''),
+    /: History is busy\. Try Refresh\./,
+  );
+});
+
+test('the list of every streamer is read only when it is needed', () => {
+  const now = 1_000_000_000;
+  const fresh = { payload: everyone, fetchedAt: now - 60000 };
+  const old = { payload: everyone, fetchedAt: now - ALL_STREAMERS_MAX_AGE_MS };
+
+  assert.equal(ALL_STREAMERS_MAX_AGE_MS, 5 * 60 * 1000);
+  // Never for the window's list.
+  assert.equal(allStreamersFetchNeeded('window', null, true, now), false);
+  // Refresh, a scope switch or another selection change reads it at once.
+  assert.equal(allStreamersFetchNeeded('all', fresh, true, now), true);
+  // A timed refresh reuses a fresh copy ...
+  assert.equal(allStreamersFetchNeeded('all', fresh, false, now), false);
+  // ... but reads it when there is none (a failed read isn't kept) or the
+  // copy is five minutes old.
+  assert.equal(allStreamersFetchNeeded('all', null, false, now), true);
+  assert.equal(allStreamersFetchNeeded('all', old, false, now), true);
+});
+
+test('a delete makes the next refresh read every streamer again', () => {
+  // A delete on the Points tab while History is hidden: showHistory()'s
+  // refresh is a timed one, so a kept copy would still list the streamer.
+  const now = 1_000_000_000;
+  const s = {
+    loadedAt: now,
+    loadedKey: '30||watch||all',
+    allStreamers: { payload: everyone, fetchedAt: now },
+  };
+  assert.equal(allStreamersFetchNeeded('all', s.allStreamers, false, now), false);
+
+  markHistoryStale(s);
+
+  assert.equal(s.loadedAt, 0);
+  assert.equal(s.loadedKey, '');
+  assert.equal(s.allStreamers, null);
+  assert.equal(allStreamersFetchNeeded('all', s.allStreamers, false, now), true);
 });
