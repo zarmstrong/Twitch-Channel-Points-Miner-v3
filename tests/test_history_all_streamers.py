@@ -15,7 +15,9 @@ from flask import Flask
 from TwitchChannelPointsMiner.history import web as history_web
 from TwitchChannelPointsMiner.history.importer import JournalImporter
 from TwitchChannelPointsMiner.history.journal import Journal
+from TwitchChannelPointsMiner.history.journal import read_deleted_drops
 from TwitchChannelPointsMiner.history.store import (
+    _STREAMER_KEY_TABLES,
     _STREAMER_LAST_SEEN,
     _STREAMER_TABLES,
     HistoryStore,
@@ -135,11 +137,16 @@ _NOT_STREAMER_HISTORY = {
 }
 
 
-def test_listed_tables_are_the_tables_a_delete_clears(store):
-    # The list reads exactly the tables a delete clears, so it lists a
-    # streamer while a delete has rows to remove for it, and no longer after.
-    assert [table for table, _, _ in _STREAMER_LAST_SEEN] == list(_STREAMER_TABLES)
-    assert {table for table, _, _ in _STREAMER_LAST_SEEN} == set(_STREAMER_TABLES)
+def test_listed_tables_are_the_tables_a_delete_clears_but_the_keys(store):
+    # The list reads the tables a delete clears except the dedupe key
+    # tables, whose streamers are always in daily_stats too (see
+    # _STREAMER_KEY_TABLES and test_streamers_with_key_rows_are_listed...).
+    listed = [table for table, _, _ in _STREAMER_LAST_SEEN]
+    assert _STREAMER_KEY_TABLES == ("points_keys", "spend_keys")
+    assert len(set(_STREAMER_TABLES)) == len(_STREAMER_TABLES)
+    assert set(listed) == set(_STREAMER_TABLES) - set(_STREAMER_KEY_TABLES)
+    assert set(_STREAMER_KEY_TABLES) <= set(_STREAMER_TABLES)
+    assert "daily_stats" in listed
 
     with store._read_connection() as connection:
         tables = [
@@ -155,8 +162,8 @@ def test_listed_tables_are_the_tables_a_delete_clears(store):
             if "streamer" in [column[1] for column in columns]:
                 with_streamer.add(table)
 
-    # Every listed table is real and has a streamer column, and a new
-    # per-streamer table can't be left out of both lists unnoticed.
+    # Every table a delete clears is real and has a streamer column, and a
+    # new per-streamer table can't be left out of the delete unnoticed.
     assert set(_STREAMER_TABLES) <= with_streamer
     assert with_streamer - _NOT_STREAMER_HISTORY == set(_STREAMER_TABLES)
     assert _NOT_STREAMER_HISTORY <= set(tables)
@@ -185,15 +192,16 @@ def test_all_streamers_lists_every_streamer_with_history(client, store, now):
 def test_all_streamers_uses_day_only_tables_and_lists_timeless_rows(store, now):
     old_day = utc_day(now - 500 * DAY)
     with store.transaction() as connection:
-        # A streamer only a day-keyed table and a key table still name.
+        # A streamer only a day-keyed table still names.
         connection.execute(
             "INSERT INTO counted_broadcasts (streamer, broadcast_id, day) "
             "VALUES ('dave', 'd1', ?)",
             (old_day,),
         )
+        # One whose only row has no time that can be read.
         connection.execute(
-            "INSERT INTO spend_keys (spend_key, streamer, run) "
-            "VALUES ('s1', 'erin', 1)"
+            "INSERT INTO counted_broadcasts (streamer, broadcast_id, day) "
+            "VALUES ('erin', 'e1', 'not a day')"
         )
         # A drop with no channel is nobody's History.
         connection.execute(
@@ -243,6 +251,187 @@ def test_old_and_event_only_streamers_open_and_delete(client, store, name):
     assert name not in {event["streamer"] for event in events}
     # The other streamers keep their History.
     assert "alice" in _names(client.get("/history/streamers/all"))
+
+
+def test_streamers_with_key_rows_are_listed_through_daily_stats(tmp_path, now):
+    # The list does not read points_keys or spend_keys (they carry no time
+    # and are not indexed by streamer).  The importer writes a key row only
+    # with a daily_stats row for the same streamer, which retention keeps,
+    # so a streamer with key rows is listed even once its points are pruned.
+    folder = str(tmp_path / "history")
+    clock = {"wall": now, "mono": 0.0}
+    journal = Journal(clock=lambda: clock["wall"], monotonic=lambda: clock["mono"])
+    journal.start(folder)
+    frank = _streamer("frank", online=False)
+    # A balance-only message (no delta), with an upstream time far from the
+    # journal's, and an earn.
+    journal.record_points_message(
+        frank, "points-spent", {"timestamp": now - 30 * DAY, "balance": {"balance": 9}}
+    )
+    journal.record_points_message(
+        frank,
+        "points-earned",
+        {
+            "timestamp": now,
+            "balance": {"balance": 19},
+            "point_gain": {"reason_code": "WATCH", "total_points": 10},
+        },
+    )
+    journal.record_spend(frank, "redemption", 0, "redemption:r1")
+    instance = HistoryStore(tmp_path / "history.sqlite3")
+    instance.initialize()
+    JournalImporter(instance, folder).poll()
+    journal.stop()
+
+    def count(table):
+        with instance._read_connection() as connection:
+            return connection.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE streamer = 'frank'"
+            ).fetchone()[0]
+
+    assert count("points_keys") == 2
+    assert count("spend_keys") == 1
+    assert [item["streamer"] for item in instance.all_streamers()] == ["frank"]
+
+    # Retention prunes the raw rows, not the keys or the daily totals.
+    instance.apply_retention(now=now + 1000 * DAY, retention_days=30)
+    assert count("points") == 0
+    assert count("points_keys") == 2
+    assert count("daily_stats") >= 1
+    items = instance.all_streamers()
+    assert [item["streamer"] for item in items] == ["frank"]
+    assert items[0]["last_seen"] == pytest.approx(now)
+
+    # Delete still clears the keys.
+    counts = instance.delete_streamer("frank", "", 0)
+    assert counts["points_keys"] == 2
+    assert counts["spend_keys"] == 1
+    assert instance.all_streamers() == []
+
+
+def test_key_rows_alone_are_not_read_by_the_list(store):
+    # A state the importer never leaves (see the test above): the list does
+    # not scan the key tables, so it does not list such a streamer.
+    with store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO spend_keys (spend_key, streamer, run) "
+            "VALUES ('s1', 'erin', 1)"
+        )
+        connection.execute(
+            "INSERT INTO points_keys (msg_key, streamer, run) "
+            "VALUES ('m1', 'erin', 1)"
+        )
+
+    assert "erin" not in [item["streamer"] for item in store.all_streamers()]
+    # A delete still clears them.
+    assert store.delete_streamer("erin", "", 0) == {"points_keys": 1, "spend_keys": 1}
+
+
+def _insert_legacy_rows(store, now):
+    """Rows an earlier build might have stored without cleaning the name."""
+
+    with store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO points (streamer, ts, balance, delta, reason, dedupe_key) "
+            "VALUES (' Alice ', ?, 1, 1, 'WATCH', 'legacy:1')",
+            (now + 500,),
+        )
+        connection.execute(
+            "INSERT INTO daily_stats (day, streamer, first_seen, last_seen) "
+            "VALUES (?, 'ALICE', ?, ?)",
+            (utc_day(now - 3 * DAY), now - 3 * DAY, now - 3 * DAY),
+        )
+        connection.execute(
+            "INSERT INTO drops (ts, streamer, drop_id, game, dedupe_key) "
+            "VALUES (?, 'Alice', 'legacy-drop', 'Game', 'drop:legacy')",
+            (now - DAY,),
+        )
+        # Non-ASCII spaces and case, which SQLite's TRIM and LOWER keep.
+        connection.execute(
+            "INSERT INTO events (streamer, ts, type, dedupe_key) "
+            "VALUES (?, ?, 'win', 'legacy:2')",
+            ("　ZOË ", now - 2 * DAY),
+        )
+        connection.execute(
+            "INSERT INTO spend_keys (spend_key, streamer, run) "
+            "VALUES ('legacy:s', ' Alice ', 1)"
+        )
+        # Spaces only: nobody's.
+        connection.execute(
+            "INSERT INTO events (streamer, ts, type, dedupe_key) "
+            "VALUES ('  ', ?, 'win', 'legacy:3')",
+            (now,),
+        )
+
+
+def test_legacy_names_are_listed_cleaned_and_merged(store, now):
+    _insert_legacy_rows(store, now)
+
+    items = store.all_streamers()
+
+    names = [item["streamer"] for item in items]
+    assert sorted(names) == ["alice", "bob", "carol", "zoë"]
+    by_name = {item["streamer"]: item for item in items}
+    # alice's newest time is the legacy points row's.
+    assert by_name["alice"]["last_seen"] == pytest.approx(now + 500)
+    assert by_name["zoë"]["last_seen"] == pytest.approx(now - 2 * DAY)
+    assert names[0] == "alice"
+
+
+def test_listed_legacy_names_open_and_delete(client, store, now, tmp_path):
+    _insert_legacy_rows(store, now)
+
+    for name in ("alice", "zoë"):
+        assert name in _names(client.get("/history/streamers/all"))
+        # The drill-down still opens (it shows the rows stored as listed).
+        response = client.get(f"/history/streamer/{name}?days=365")
+        assert response.status_code == 200
+
+        response = client.delete(f"/history/streamer/{name}")
+        assert response.status_code == 200
+        assert response.get_json()["deleted"]
+        assert name not in _names(client.get("/history/streamers/all"))
+
+    with store._read_connection() as connection:
+        left = {
+            row[0]
+            for table in _STREAMER_TABLES
+            for row in connection.execute(f"SELECT DISTINCT streamer FROM {table}")
+        }
+        deleted = {
+            row[0]: row[1]
+            for row in connection.execute(
+                "SELECT streamer, segment FROM deleted_streamers"
+            )
+        }
+        deleted_drops = [
+            row[0]
+            for row in connection.execute("SELECT drop_id FROM deleted_drop_keys")
+        ]
+    # Every spelling is gone, and the rest is kept.
+    assert left == {"bob", "carol", "  "}
+    # The deletes are recorded under the cleaned names, which the journal
+    # import compares records with.
+    assert set(deleted) == {"alice", "zoë"}
+    # The legacy claim is recorded as deleted, in the database and beside
+    # the journal, so it is not counted again.
+    assert deleted_drops == ["legacy-drop"]
+    assert [drop[1] for drop in read_deleted_drops(str(tmp_path / "history"))] == [
+        "legacy-drop"
+    ]
+
+
+def test_delete_counts_include_legacy_rows(store, now):
+    _insert_legacy_rows(store, now)
+    with store.transaction() as connection:
+        claims = store.drop_claims_of(" ALICE", connection)
+        counts = store.delete_streamer("alice", "", 0, connection=connection)
+
+    assert [claim[1] for claim in claims] == ["legacy-drop"]
+    assert counts["drops"] == 1
+    assert counts["spend_keys"] == 1
+    assert counts["daily_stats"] >= 2  # the journal's row and 'ALICE'
+    assert counts["points"] >= 1
 
 
 def test_all_streamers_returns_503_until_history_is_ready(monkeypatch):
