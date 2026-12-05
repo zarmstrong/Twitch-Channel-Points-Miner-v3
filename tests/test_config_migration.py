@@ -569,6 +569,35 @@ def test_version_thirteen_migration_leaves_a_list_with_another_attribute(holder)
     assert _followers_streaks(namespace) is True
 
 
+@pytest.mark.parametrize("setting", ["", '"followers_watch_streak": True, '])
+def test_version_thirteen_migration_adds_no_members_after_another_attribute(setting):
+    # sources.preferred comes first, so the members the list lacks would be
+    # written as sources.STREAMERS..., which don't exist: the list stays as
+    # written and the config still loads.
+    priority = "[sources.preferred, StreamerSource.FOLLOWERS]"
+    source = (
+        _VERSION_THIRTEEN.format(priority=f', "streamer_source_priority": {priority}')
+        .replace(
+            "MINER_CONFIG = ",
+            "class sources:\n    preferred = StreamerSource.BADGES\nMINER_CONFIG = ",
+        )
+        .replace(
+            'MINE_CONFIG = {"followers"', "MINE_CONFIG = {" + setting + '"followers"'
+        )
+    )
+    original = {}
+    exec(source, original)
+    assert _followers_streaks(original) is True
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert f'"streamer_source_priority": {priority}' in migrated
+    assert "sources.STREAMERS" not in migrated
+    assert _followers_streaks(namespace) is True
+
+
 def test_version_thirteen_migration_leaves_a_list_of_a_rebound_enum():
     # StreamerSource here is the file's own class, whose BADGES is the
     # real FOLLOWERS: the migration can't read the list.

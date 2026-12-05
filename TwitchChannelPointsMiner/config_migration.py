@@ -368,23 +368,35 @@ def _followers_watch_streak_default(tree, config):
     # attribute (sources.preferred) or a StreamerSource the file binds itself
     # could be anything.
     enum_names = _streamer_source_names(tree)
-
-    def member(item):
-        return (
-            isinstance(item, ast.Attribute)
-            and isinstance(item.value, ast.Name)
-            and item.value.id in enum_names
-        )
-
-    if any(member(item) and item.attr == "FOLLOWERS" for item in priority.elts):
-        return "True"
-    if not all(
-        member(item) or isinstance(item, ast.Constant) for item in priority.elts
+    if any(
+        _source_member(item, enum_names) and item.attr == "FOLLOWERS"
+        for item in priority.elts
     ):
+        return "True"
+    if not _source_members_only(tree, priority):
         # A name, call or other attribute could hold StreamerSource.FOLLOWERS.
         return None
     # An empty list is the default order, which includes Followers.
     return "False" if priority.elts else "True"
+
+
+def _source_member(item, enum_names):
+    """Whether item is <name>.<member> with name in enum_names."""
+    return (
+        isinstance(item, ast.Attribute)
+        and isinstance(item.value, ast.Name)
+        and item.value.id in enum_names
+    )
+
+
+def _source_members_only(tree, node):
+    """Whether a literal priority list holds only StreamerSource members (see
+    _streamer_source_names) and constants, which the miner skips."""
+    enum_names = _streamer_source_names(tree)
+    return all(
+        _source_member(item, enum_names) or isinstance(item, ast.Constant)
+        for item in node.elts
+    )
 
 
 def _streamer_source_names(tree):
@@ -1203,6 +1215,9 @@ def migrate_config_source(source, source_name="config.py", legacy_sources=False)
     if (
         isinstance(source_priority, (ast.List, ast.Tuple))
         and source_priority.elts
+        # The members added are written with the prefix of the list's
+        # entries, which must be StreamerSource's (not sources.preferred).
+        and _source_members_only(tree, source_priority)
         and _followers_watch_streak_set(tree, mine_config, followers_watch_streak)
     ):
         missing = _enum_list_additions(
