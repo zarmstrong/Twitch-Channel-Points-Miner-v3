@@ -8425,6 +8425,239 @@ def test_quest_named_open_again_costs_no_write_once_its_row_is_back(
     assert report_rows(twitch, tmp_path)["group-watch#0"] == back
 
 
+def other_watch_group():
+    """A second group the listings keep reporting progress on, so a record
+    that leaves out the first still has progress to store."""
+    return watch_group(progress(minutes=5, window=open_window()), times=1) | {
+        "id": "group-other",
+        "name": "Other Chest",
+    }
+
+
+def watcher_reports_drop(twitch, drop_id, minutes):
+    """watcher_reports for one drop of a quest with several."""
+    campaign = Campaign(copy.deepcopy(twitch.watch_reward_campaigns["quest-1"]))
+    [drop] = [drop for drop in campaign.drops if drop.id == drop_id]
+    drop.current_minutes_watched = minutes
+    assert (
+        twitch._Twitch__save_watched_drop_progress_if_new(
+            drop,
+            lambda: twitch._Twitch__save_drop_progress_analytics(
+                drop, campaign=campaign, streamer_username="streamer"
+            ),
+        )
+        is not None
+    )
+
+
+def leave_out_the_watch_group(twitch):
+    """Store a listing that reports no progress on group-watch: its drop is
+    kept as last listed, in earlier_drops."""
+    stored = twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(None), other_watch_group())
+    )
+    assert [drop["id"] for drop in stored["timeBasedDrops"]] == ["group-other"]
+    return stored["_watch_reward"]["earlier_drops"]["group-watch"]
+
+
+def file_rows(tmp_path):
+    return json.loads((tmp_path / "drops_by_category.json").read_text())["drops"]
+
+
+@pytest.mark.parametrize("watched", [None, 45], ids=["record", "watcher-45"])
+def test_row_of_a_group_left_out_is_failed_when_its_quest_closes(
+    monkeypatch, tmp_path, watched
+):
+    # The group's row is in progress when Twitch stops reporting progress on
+    # it: its drop moves to earlier_drops. Reconciling only the listed drops,
+    # the quest's closure left that row in progress, its end date to come,
+    # for good.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    if watched is not None:
+        watcher_reports_drop(twitch, "group-watch#0", watched)
+    minutes = watched or 20
+    leave_out_the_watch_group(twitch)
+    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "in_progress"
+
+    before = utc_now() - timedelta(seconds=1)
+    note_listing(twitch, listing(status="EXPIRED"))
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert (row["status"], row["current_minutes_watched"]) == ("failed", minutes)
+        assert row["failed_to_achieve"] is True
+        assert stamp(before) <= row["drop_end_at"] <= stamp(utc_now())
+    # The row the sync wrote is the one failed, not a second one.
+    assert len(file_rows(tmp_path)) == 2
+
+    # Named open again, its deadline still to come: back in progress, with
+    # its own end date, although its group is still left out.
+    note_listing(twitch, listing())
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert (row["status"], row["current_minutes_watched"]) == (
+            "in_progress",
+            minutes,
+        )
+        assert row["failed_to_achieve"] is False
+        assert row["drop_end_at"] == open_window()["expiresAt"]
+    assert len(file_rows(tmp_path)) == 2
+
+
+def test_row_of_a_group_left_out_past_its_deadline_is_left_when_its_quest_closes(
+    monkeypatch, tmp_path
+):
+    # The group's window closed while Twitch said nothing of it: it may have
+    # been counted, or started over in a window not seen. Its row is not
+    # failed on the word of a closure that came after.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    retained = leave_out_the_watch_group(twitch)
+    retained["endAt"] = stamp(utc_now() - timedelta(minutes=5))
+    reported = report_rows(twitch, tmp_path)["group-watch#0"]
+
+    note_listing(twitch, listing(status="EXPIRED"))
+
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == reported
+    assert report_rows(twitch, tmp_path)["group-other"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("watched", [45, 60], ids=["watcher-45", "watcher-60"])
+def test_group_back_in_a_later_window_is_failed_at_the_new_window_s_minutes(
+    monkeypatch, tmp_path, watched
+):
+    # The watcher reported 45 or all 60 minutes of a window the record had
+    # at 20. Twitch then stopped reporting progress on the group, and
+    # reports it again in a later window, 30 minutes in, under the same
+    # drop ID. Compared only with the listing before (which left it out),
+    # the window did not look started over: the closure failed it at 45, or
+    # took the 60 minutes of the window before for its own and left it.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    watcher_reports_drop(twitch, "group-watch#0", watched)
+    retained = leave_out_the_watch_group(twitch)
+    # Its window's deadline passes while it is left out.
+    retained["endAt"] = stamp(utc_now() - timedelta(minutes=5))
+    next_window = {
+        "startedAt": stamp(NOW),
+        "expiresAt": stamp(NOW + timedelta(hours=24)),
+    }
+    stored = twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(progress(minutes=30, window=next_window)),
+            other_watch_group(),
+        )
+    )
+    assert [drop["id"] for drop in stored["timeBasedDrops"]] == [
+        "group-watch#0",
+        "group-other",
+    ]
+    save_synced_rows(twitch)
+    row = report_rows(twitch, tmp_path)["group-watch#0"]
+    assert (row["status"], row["current_minutes_watched"]) == ("in_progress", 30)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert (row["status"], row["current_minutes_watched"]) == ("failed", 30)
+        assert row["failed_to_achieve"] is True
+
+
+def test_earlier_repeat_earned_keeps_its_row_when_a_group_left_out_closes(
+    monkeypatch, tmp_path
+):
+    # Repeat 1 is earned and counted; repeat 2 is in progress when Twitch
+    # stops reporting the group. The closure fails repeat 2's row only, and
+    # the reopening puts it back; repeat 1's captured row is left as it is
+    # throughout.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=59, window=open_window())),
+        other_watch_group(),
+    )
+    for group_self in (
+        progress(minutes=60, grants=1, window=open_window()),
+        progress(minutes=10, grants=1, window=open_window()),
+    ):
+        stored = twitch._Twitch__remember_watch_reward_campaign(
+            convert(watch_group(group_self), other_watch_group())
+        )
+    assert [drop["id"] for drop in stored["timeBasedDrops"]] == [
+        "group-watch#1",
+        "group-other",
+    ]
+    save_synced_rows(twitch)
+    earned = report_rows(twitch, tmp_path)["group-watch#0"]
+    assert earned["status"] == "captured"
+    assert report_rows(twitch, tmp_path)["group-watch#1"]["status"] == "in_progress"
+    assert leave_out_the_watch_group(twitch)["id"] == "group-watch#1"
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == earned
+    assert report_rows(twitch)["group-watch#0"] == earned
+    assert (
+        report_rows(twitch, tmp_path)["group-watch#1"]["status"],
+        report_rows(twitch, tmp_path)["group-watch#1"]["current_minutes_watched"],
+    ) == ("failed", 10)
+
+    note_listing(twitch, listing())
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == earned
+    assert report_rows(twitch)["group-watch#0"] == earned
+    assert report_rows(twitch, tmp_path)["group-watch#1"]["status"] == "in_progress"
+    assert len(file_rows(tmp_path)) == 3
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["claimable", "accepted"])
+def test_repeat_of_a_group_left_out_that_was_earned_is_not_failed_on_closure(
+    monkeypatch, tmp_path, accepted
+):
+    # The group was last listed with its repeat waiting to be claimed (and
+    # its claim since accepted, or not yet): its minutes are in, and its row
+    # is not failed when the quest closes.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(progress(status="CLAIMABLE", minutes=60, grants=1)),
+            other_watch_group(),
+        )
+    )
+    if accepted:
+        twitch.accepted_drop_ids = {"group-watch#0"}
+    retained = leave_out_the_watch_group(twitch)
+    assert retained["_reward_group"]["claimable"] is True
+    reported = report_rows(twitch, tmp_path)["group-watch#0"]
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    note_listing(twitch, listing())
+
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == reported
+    assert report_rows(twitch, tmp_path)["group-other"]["status"] == "in_progress"
+
+
 def test_repeat_whose_window_has_not_opened_gets_no_row(monkeypatch, tmp_path):
     # The first repeat is in and counted; the second cannot be earned before
     # the window ends. A row for it at 0 minutes reads as a reward the miner

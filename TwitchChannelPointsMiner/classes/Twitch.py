@@ -11438,7 +11438,12 @@ class Twitch(object):
         before, which has passed. What was saved for the drop is of the
         window before either way, the minute watcher's minutes (which can
         be ahead of the record) too, and a closed quest's drop is failed at
-        the most minutes saved for it (see __newest_saved_drop_minutes)."""
+        the most minutes saved for it (see __newest_saved_drop_minutes).
+
+        A group the listing before left out (see __keep_repeat_drop_ids) is
+        compared with its drop as last listed: back in a later window, its
+        drop keeps its ID, and what was saved for it is of the window
+        before. The previous listing's own drops come first."""
         if previous is None:
             return
         before = {
@@ -11446,7 +11451,10 @@ class Twitch(object):
                 (drop.get("self") or {}).get("currentMinutesWatched") or 0,
                 self.__parse_twitch_datetime(drop.get("endAt")),
             )
-            for drop in previous.get("timeBasedDrops") or []
+            for drop in [
+                *(previous["_watch_reward"].get("earlier_drops") or {}).values(),
+                *(previous.get("timeBasedDrops") or []),
+            ]
         }
         read_at = utc_now()
 
@@ -12552,7 +12560,10 @@ class Twitch(object):
         Either row has the newest minutes saved for the drop in this window
         (see __newest_saved_drop_minutes): the minute watcher can be ahead
         of the record. A drop captured, waiting to be claimed, with its
-        claim accepted, or known as earned is left as it is.
+        claim accepted, or known as earned is left as it is. The drop of a
+        group the newest listing left out, as last listed, is included (see
+        __omitted_quest_drops), under the same campaign and category, so
+        its row is the one the sync or the watcher wrote.
 
         Each row is written once: a snapshot already saved with the same
         status and minutes is not saved again (see
@@ -12576,19 +12587,23 @@ class Twitch(object):
             return
         campaign_id = str(campaign_id)
         closed = self.__quest_named_closed(campaign_id)
+        closed_at = self.__quest_closed_at(campaign_id)
         with _watch_reward_lock(self):
             stored = self.__watch_reward_campaigns().get(campaign_id)
-            if stored is None or (
-                not closed
-                and not any(
-                    self.__drop_saved_as_failed(str(drop["id"]))
-                    for drop in stored.get("timeBasedDrops") or []
-                )
+            if stored is None:
+                return
+            drops = [
+                *(stored.get("timeBasedDrops") or []),
+                *self.__omitted_quest_drops(stored, closed_at if closed else None),
+            ]
+            if not closed and not any(
+                self.__drop_saved_as_failed(str(drop["id"])) for drop in drops
             ):
                 # Open, with no row failed: nothing to put back.
                 return
-            entries = self.__watch_reward_category_entries(stored)
-        closed_at = self.__quest_closed_at(campaign_id)
+            entries = self.__watch_reward_category_entries(
+                {**stored, "timeBasedDrops": drops}
+            )
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         for entry in entries:
             game = entry.get("game") or {}
@@ -12665,6 +12680,32 @@ class Twitch(object):
                             + f": {error}",
                             level=logging.DEBUG,
                         )
+
+    def __omitted_quest_drops(self, stored, closed_at=None) -> list:
+        """The drops of the stored quest's groups the newest listing left
+        out (Twitch reported no progress on them), as last listed (see
+        __keep_repeat_drop_ids), whose rows __reconcile_quest_rows brings in
+        line too: nothing else writes them while the group is left out, and
+        a closed quest's would stay in progress for good.
+
+        `earlier_drops` holds one drop per group left out: the repeat it was
+        on when it was last listed. Earlier repeats of a group are not in
+        it, and neither is a group listed now. A drop waiting to be claimed,
+        claimed or known as earned is left out by the caller's own checks.
+
+        With `closed_at` (the quest named as not open), only a drop whose
+        window was still open when the quest closed: one whose deadline
+        passed before, while Twitch said nothing of its group, may have
+        been counted, or started over in a window not seen, and its row is
+        left as it is. Called with the watch-reward lock held."""
+        drops = []
+        for drop in (stored["_watch_reward"].get("earlier_drops") or {}).values():
+            if closed_at is not None:
+                ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+                if ends_at is not None and ends_at < closed_at:
+                    continue
+            drops.append(drop)
+        return drops
 
     def __reconcile_quests_rows(self, campaign_ids=None):
         """__reconcile_quest_rows for each stored quest, of `campaign_ids`
