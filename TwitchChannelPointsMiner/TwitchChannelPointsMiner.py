@@ -1480,7 +1480,9 @@ class TwitchChannelPointsMiner:
             )
 
             # If we have at least one streamer with settings = claim_drops True
-            # Spawn a thread for sync inventory and dashboard
+            # Spawn a thread for sync inventory and dashboard. Also when
+            # finished drops were restored and category discovery tracks no
+            # channel (see __restored_drops_need_claim_worker).
             if at_least_one_value_in_settings_is(
                 self.streamers, "claim_drops", True
             ) is True or self.__restored_drops_need_claim_worker(
@@ -2909,14 +2911,22 @@ class TwitchChannelPointsMiner:
     def __restored_drops_need_claim_worker(
         self, drops_enabled, categories, wildcard_categories
     ):
-        """Whether to start the inventory claim worker with no channel added.
+        """Whether finished drops restored from an earlier session start the
+        inventory claim worker while category discovery tracks no channel.
 
-        A previous session's finished drops can keep every category out of
-        discovery, so no channel starts that worker. One of them may still
-        be fully watched and unclaimed, its campaign missing from an
-        inventory read, and only that worker's claim pass claims it. Only
-        while category channels claim drops: that pass claims for the whole
-        account."""
+        True when category Drops are on, categories or wildcard categories
+        are configured, the default streamer settings claim drops, at least
+        one finished drop was restored, and no channel found by category or
+        wildcard-category discovery is among the streamers (badge Drop
+        channels don't count: they claim drops and start the worker when
+        added). Restored finished drops can keep every category out of
+        discovery, leaving no channel to start that worker, and one of them
+        may be fully watched but unclaimed, its campaign missing from an
+        inventory read, which only that worker's claim pass claims. This
+        doesn't check that a restored drop is why discovery found no
+        channel, or that its campaign is still running. Claiming has to be
+        on by default, as category channels take that setting and the pass
+        claims for the whole account."""
         return bool(
             drops_enabled
             and (categories or wildcard_categories)
@@ -2925,7 +2935,28 @@ class TwitchChannelPointsMiner:
             )
             is True
             and getattr(self.twitch, "restored_finished_drop_ids", None)
+            and not self.__discovery_channels_tracked()
         )
+
+    def __discovery_channels_tracked(self):
+        """Whether a channel found by category or wildcard-category discovery
+        is among the streamers, whichever pass added it. Badge Drop channels
+        also carry from_category but aren't counted (see discovery_sources).
+        Iterating takes one snapshot of the list, so no lock is needed."""
+        return any(
+            StreamerSource.CATEGORIES in sources
+            or StreamerSource.WILDCARD_CATEGORIES in sources
+            for sources in map(discovery_sources, self.streamers)
+        )
+
+    def __claim_worker_may_start(self):
+        """False once the workers are stopping or the miner has stopped, so a
+        path that starts the inventory claim worker doesn't start it after
+        shutdown has looked for it. Checked under config_reload_lock."""
+        stopping = getattr(self, "workers_stopping", None)
+        if stopping is not None and stopping.is_set():
+            return False
+        return getattr(self, "running", True) is not False
 
     def __start_claim_worker_for_late_restored_drops(self, drops_enabled, categories):
         """Start the inventory claim worker for finished drops restored late.
@@ -2933,8 +2964,9 @@ class TwitchChannelPointsMiner:
         A finished-drops file unreadable at startup restores its drops on a
         later save, after startup and possibly every category refresh have
         decided not to start that worker. Called from the main loop; the
-        config watcher's category refresh starts it under config_reload_lock,
-        so it is checked again under that lock before starting."""
+        config watcher's category refresh adds channels and starts it under
+        config_reload_lock, so everything is checked again under that lock
+        before starting, and nothing starts once the workers are stopping."""
         if not (
             self.sync_campaigns_thread is None
             and self.__restored_drops_need_claim_worker(
@@ -2943,7 +2975,13 @@ class TwitchChannelPointsMiner:
         ):
             return
         with self.config_reload_lock:
-            if self.sync_campaigns_thread is not None:
+            if not (
+                self.sync_campaigns_thread is None
+                and self.__claim_worker_may_start()
+                and self.__restored_drops_need_claim_worker(
+                    drops_enabled, categories, self.wildcard_categories
+                )
+            ):
                 return
             self.sync_campaigns_thread = threading.Thread(
                 target=self.twitch.sync_campaigns,
@@ -3185,12 +3223,19 @@ class TwitchChannelPointsMiner:
                 wildcard_discovered_usernames, wildcard=True
             )
 
+        # Checked after the reconcile above: a channel an earlier pass added
+        # and this one kept is still tracked, and one it retired is not. Both
+        # callers hold config_reload_lock.
         if (
-            added > 0
-            or self.__restored_drops_need_claim_worker(
-                drops_enabled, categories, wildcard_categories
+            (
+                added > 0
+                or self.__restored_drops_need_claim_worker(
+                    drops_enabled, categories, wildcard_categories
+                )
             )
-        ) and self.sync_campaigns_thread is None:
+            and self.sync_campaigns_thread is None
+            and self.__claim_worker_may_start()
+        ):
             self.sync_campaigns_thread = threading.Thread(
                 target=self.twitch.sync_campaigns,
                 args=(self.streamers,),
@@ -3590,7 +3635,14 @@ class TwitchChannelPointsMiner:
 
     def _finished_drops_changed(self):
         """Wake the saver (starting it the first time). Called by Twitch with
-        its inventory or claim lock possibly held, so it never waits."""
+        its inventory or claim lock possibly held, so it never waits for a
+        save or for disk I/O: the saver saves on its own thread, and
+        finished_drops_saver_lock is held only here, to check the saver and
+        start it, so this waits at most for another caller doing the same
+        (and Thread.start for the new thread to begin). The wake is set
+        first, so a saver still running picks the change up either way.
+        Shutdown, which can run as a signal handler, never takes that lock:
+        it sets finished_drops_saver_stopped, which is checked first."""
         wake = getattr(self, "finished_drops_wake", None)
         if wake is None or getattr(self, "finished_drops_saver_stopped", True):
             return

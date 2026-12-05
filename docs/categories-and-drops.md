@@ -69,7 +69,13 @@ Known gaps:
 - A drop fully watched but not yet claimed is saved as finished, as the daily
   report counts it captured, so its channel isn't watched for it again. Its
   claim is still sent from the inventory: a saved drop is not taken as an
-  accepted claim.
+  accepted claim. The inventory is checked by the thread that syncs campaigns,
+  which starts when the miner starts with a channel that claims Drops or adds a
+  category or badge Drop channel later. Saved Drops can keep
+  every category out of discovery, so that thread also starts when the miner
+  restored saved Drops, category Drops are on, `claim_drops` is on in the
+  default streamer settings, and no channel found by category or wildcard
+  category discovery is being tracked.
 - A reward campaign's Drop is saved only once it is claimed or its claim is
   accepted. One that is only claimable counts as finished until the miner
   stops, but is not saved: Twitch can hold the reward until a game account is

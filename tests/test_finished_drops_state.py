@@ -6,6 +6,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from TwitchChannelPointsMiner.FinishedDropsState import (
     FINISHED_DROPS_STATE_VERSION,
     load_finished_drops,
@@ -986,6 +988,8 @@ def test_state_read_late_starts_the_claim_worker_once(tmp_path, monkeypatch):
     miner = _construct_miner(tmp_path, monkeypatch)
     miner.twitch.finished_drops_listener = None
     monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    # The main loop makes this check only while the miner runs.
+    miner.running = True
     assert miner.sync_campaigns_thread is None
     started = []
 
@@ -1023,6 +1027,126 @@ def test_state_read_late_starts_the_claim_worker_once(tmp_path, monkeypatch):
     assert loop.index(
         "self.__start_claim_worker_for_late_restored_drops("
     ) == loop.index("self.", saved + 1)
+
+
+def _late_restore_miner(tmp_path, monkeypatch):
+    """A running miner whose finished-drops file couldn't be read at
+    startup, and a function that lets it read and runs the main loop's save
+    and claim worker check. Returns the miner, that function and the list
+    of thread targets started."""
+    import sys
+
+    path = tmp_path / "logs" / ".state" / "finished_drops.someone.json"
+    assert save_finished_drops(path, {"old": time.time() + 3600})
+    allow_reading = _deny_reading(monkeypatch, path)
+    miner = _construct_miner(tmp_path, monkeypatch)
+    miner.twitch.finished_drops_listener = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    miner.running = True
+    started = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), **kwargs):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    monkeypatch.setattr(miner_module.threading, "Thread", RecordingThread)
+
+    def restore_late():
+        allow_reading()
+        miner.save_finished_drops()
+        assert "old" in miner.twitch.restored_finished_drop_ids
+        miner._TwitchChannelPointsMiner__start_claim_worker_for_late_restored_drops(
+            True, ["finished-game"]
+        )
+
+    return miner, restore_late, started
+
+
+def _tracked_channel(kind):
+    # Not claiming drops itself, so nothing else would start the worker.
+    return SimpleNamespace(
+        username=f"{kind}-channel",
+        from_category=True,
+        from_wildcard_category=kind == "wildcard",
+        from_badge_campaign=kind == "badge",
+        from_followers=False,
+        explicitly_configured=False,
+        settings=SimpleNamespace(claim_drops=False),
+    )
+
+
+@pytest.mark.parametrize("kind", ["category", "wildcard"])
+def test_state_read_late_leaves_the_claim_worker_to_discovered_channels(
+    tmp_path, monkeypatch, kind
+):
+    # Discovery tracks a channel, so the restored drops didn't keep every
+    # category out of it: they don't start the worker.
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    miner.streamers[:] = [_tracked_channel(kind)]
+
+    restore_late()
+    assert started == []
+    assert miner.sync_campaigns_thread is None
+
+    # Once discovery tracks none, the next pass starts it.
+    miner.streamers[:] = []
+    miner._TwitchChannelPointsMiner__start_claim_worker_for_late_restored_drops(
+        True, ["finished-game"]
+    )
+    assert started == [miner.twitch.sync_campaigns]
+
+
+def test_state_read_late_starts_the_claim_worker_with_only_a_badge_channel(
+    tmp_path, monkeypatch
+):
+    # A badge Drop channel carries from_category too, but isn't one category
+    # discovery found.
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    miner.streamers[:] = [_tracked_channel("badge")]
+
+    restore_late()
+    assert started == [miner.twitch.sync_campaigns]
+
+
+@pytest.mark.parametrize("stopped", ["workers_stopping", "not_running"])
+def test_state_read_late_starts_no_claim_worker_once_stopping(
+    tmp_path, monkeypatch, stopped
+):
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    if stopped == "workers_stopping":
+        miner.workers_stopping.set()
+    else:
+        miner.running = False
+
+    restore_late()
+    assert started == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_state_read_late_checks_channels_again_under_the_reload_lock(
+    tmp_path, monkeypatch
+):
+    # The config watcher's category refresh adds channels under the reload
+    # lock: one it added while the main loop waited for that lock counts.
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    real_lock = miner.config_reload_lock
+
+    class AddsWhileWaited:
+        def __enter__(self):
+            real_lock.acquire()
+            miner.streamers[:] = [_tracked_channel("category")]
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    miner.config_reload_lock = AddsWhileWaited()
+    restore_late()
+    assert started == []
+    assert miner.sync_campaigns_thread is None
 
 
 def test_blocked_save_warns_once_and_keeps_migrated_rows_unsaved(
@@ -1245,3 +1369,65 @@ def test_expired_unlocked_updates_are_left_out_until_folded(tmp_path, monkeypatc
     miner = _miner(tmp_path, twitch)
     miner.save_finished_drops()
     assert set(load_finished_drops(miner.finished_drops_state_path)) == {"kept"}
+
+
+def test_expired_unlocked_updates_are_pruned_without_the_record_lock(
+    tmp_path, monkeypatch
+):
+    # The record lock is held throughout, as by a thread end() interrupted:
+    # every change is an unlocked update, and none is folded. The fully
+    # expired ones go, from the same list; the live entries still reach a
+    # save made without the lock.
+    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+
+    monkeypatch.setattr(twitch_module, "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS", 0.01)
+    clock = [time.time()]
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock[0])
+    twitch = _twitch()
+    expired = {"expired": clock[0] + 60}
+    partly = {"partly-expired": clock[0] + 60, "partly-kept": clock[0] + 3600}
+    live = {"live": clock[0] + 3600}
+    updates = [expired, partly, live]
+    twitch.finished_drop_unlocked_updates = updates
+    clock[0] += 120
+    new = {"new": clock[0] + 3600}
+    miner = _miner(tmp_path, twitch)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def interrupted():
+        with twitch._Twitch__finished_drop_record_lock():
+            holding.set()
+            release.wait(timeout=5)
+
+    holder = threading.Thread(target=interrupted, daemon=True)
+    holder.start()
+    try:
+        assert holding.wait(timeout=5)
+        twitch._Twitch__record_finished_drops(new)
+        # The same list, without the expired update only: a partly expired
+        # one stays whole.
+        assert twitch.finished_drop_unlocked_updates is updates
+        assert updates == [partly, live, new]
+        miner.save_finished_drops()
+        assert load_finished_drops(miner.finished_drops_state_path) == {
+            "partly-kept": partly["partly-kept"],
+            "live": live["live"],
+            "new": new["new"],
+        }
+        assert twitch.finished_drops_to_save() is None
+
+        # Once they have all expired, the next unlocked change removes them,
+        # one that adds nothing new too.
+        clock[0] += 3600
+        twitch._Twitch__record_finished_drops({"new": clock[0] - 1})
+        assert updates == []
+        later = {"later": clock[0] + 3600}
+        twitch._Twitch__record_finished_drops(later)
+        assert updates == [later]
+        miner.save_finished_drops()
+        assert load_finished_drops(miner.finished_drops_state_path) == later
+    finally:
+        release.set()
+        holder.join(timeout=5)
+    assert not holder.is_alive()

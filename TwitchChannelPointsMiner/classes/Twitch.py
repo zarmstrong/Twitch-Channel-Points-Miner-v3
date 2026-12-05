@@ -13943,11 +13943,14 @@ class Twitch(object):
         expired in between.
 
         An update's entry already expired is left out: only the next change
-        made with the lock folds the updates in, and nothing prunes them
-        until then. The version still holds it, so that read and a later one
-        with the same version differ only by entries expired since, which no
-        save writes anyway (see finished_drops_to_save). The record's own
-        expired entries are left in, as before, for the save to filter.
+        made with the lock folds the updates in, and until then only the next
+        update made without it removes those that have fully expired (see
+        __prune_expired_unlocked_updates). The version still holds an entry
+        left in, so that read and a later one with the same version differ
+        only by entries expired since, which no save writes anyway (see
+        finished_drops_to_save). A removed update changes the version. The
+        record's own expired entries are left in, as before, for the save to
+        filter.
 
         The updates are read before the record: a fold assigns the record
         before it removes the updates it took, so read in this order each is
@@ -14028,6 +14031,22 @@ class Twitch(object):
                     pass
             return True
 
+    @staticmethod
+    def __prune_expired_unlocked_updates(updates):
+        """Remove the unlocked updates whose entries have all expired, in
+        place and without the record lock. Partly expired ones are left
+        whole: a save may be reading them, and the reads leave out their
+        expired entries anyway (see __finished_drop_entries)."""
+        now = time.time()
+        for pending in tuple(updates):
+            if all(expires_at <= now for expires_at in pending.values()):
+                # By value, like a fold: any update equal to it has expired
+                # too, and one a fold already removed is simply gone.
+                try:
+                    updates.remove(pending)
+                except ValueError:
+                    pass
+
     def __record_finished_drops(self, expiries):
         """Add finished drops to the record saved across restarts. An ID
         already there takes a new expiry only when it is more than
@@ -14053,9 +14072,25 @@ class Twitch(object):
             finally:
                 lock.release()
         else:
-            # Appended, never replaced, so two such changes can't overwrite
-            # each other or one made under the lock; every save reads them,
-            # and the next change made with the lock folds them in.
+            updates = getattr(self, "finished_drop_unlocked_updates", None)
+            if updates is None:
+                updates = self.finished_drop_unlocked_updates = []
+            # Only the next change made with the lock folds these in, and
+            # that can be far off, so the ones that have fully expired are
+            # dropped here to keep the list bounded, and an entry already
+            # expired is never added. Each goes with one list.remove, which
+            # another thread's append or a fold's own removal can't
+            # interleave with, and the list stays the same object. A save
+            # needn't see an expired entry anywhere, and the version holds
+            # the updates themselves, so a read after this one has another
+            # version (or the same entries).
+            self.__prune_expired_unlocked_updates(updates)
+            now = time.time()
+            expiries = {
+                drop_id: expires_at
+                for drop_id, expires_at in expiries.items()
+                if expires_at > now
+            }
             record, _version = self.__finished_drop_entries()
             changed = any(
                 drop_id not in record
@@ -14064,9 +14099,10 @@ class Twitch(object):
                 for drop_id, expires_at in expiries.items()
             )
             if changed:
-                updates = getattr(self, "finished_drop_unlocked_updates", None)
-                if updates is None:
-                    updates = self.finished_drop_unlocked_updates = []
+                # Appended, never replaced, so two such changes can't
+                # overwrite each other or one made under the lock; every save
+                # reads them, and the next change made with the lock folds
+                # them in.
                 updates.append(expiries)
         # Outside the record lock. The miner's listener only wakes its saver,
         # so callers holding the inventory or claim lock never wait on disk.
