@@ -230,7 +230,8 @@ mark, still stops, because that change is saved first.
   explicitly configured streamer also removes its loaded state, chat connection,
   and channel PubSub subscriptions. A channel discovered from another enabled
   source, including a followed channel loaded at startup, remains loaded under
-  that source and keeps its `STREAMERS` settings until a restart.
+  that source. Its watch streak follows that source, as at startup; its
+  other `STREAMERS` settings stay until a restart.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled` and `wildcard_categories` are
@@ -240,8 +241,20 @@ mark, still stops, because that change is saved first.
   the mined categories straight away, so a channel that is live in one of
   them stays loaded from there. Turning `categories_enabled` off works like
   emptying `MINE_CONFIG["categories"]`.
-- `followers`, `followers_watch_streak`, `auto_mine_badge_drops` and the
-  order in `streamer_source_priority` apply after a restart.
+- `followers`, `followers_watch_streak` and `auto_mine_badge_drops` are also
+  applied without a restart. Turning `followers` on loads your followed
+  channels as startup does, and turning it off removes the channels that
+  only Followers loaded; a channel another source still loads stays under
+  that source, and the miner looks for the removed ones in the mined
+  categories straight away. `followers_watch_streak` changes the watch
+  streak of the loaded followed channels that aren't in `STREAMERS`.
+  Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
+  and turning it off removes the channels that only a badge campaign loaded.
+  A channel loaded by one source and picked up by another this way takes
+  that source's watch streak rule but keeps its other settings until a
+  restart.
+- `followers_order` and the order in `streamer_source_priority` apply after
+  a restart.
 - Changes to existing streamer settings, `MINER_CONFIG`, `ANALYTICS_CONFIG`, and
   non-category `MINE_CONFIG` options require a restart.
 - Invalid configuration is logged and ignored. The watcher retries after the

@@ -1119,6 +1119,16 @@ def _watch_reloads(monkeypatch, initial, *updates):
         refresh_categories=lambda config: calls.append(
             ("refresh", config.get("categories_enabled"))
         ),
+        refresh_followers=lambda config: calls.append(
+            (
+                "followers",
+                config.get("followers"),
+                config.get("followers_watch_streak"),
+            )
+        ),
+        refresh_badge_drops=lambda config: calls.append(
+            ("badges", config.get("auto_mine_badge_drops"))
+        ),
     )
     digests = iter([b"initial", *(bytes([index]) for index in range(len(updates)))])
     loads = iter(updates)
@@ -1222,12 +1232,81 @@ def test_reload_applies_the_categories_switch_without_a_restart(monkeypatch, cap
     assert "require a restart" not in caplog.text
 
 
-def test_reload_asks_for_a_restart_for_the_followers_watch_streak(monkeypatch, caplog):
+def test_reload_applies_the_followers_watch_streak(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
         calls = _watch_reloads(
             monkeypatch,
             _loaded({"categories": []}),
             _loaded({"categories": [], "followers_watch_streak": False}),
+        )
+
+    assert calls == [("followers", False, False)]
+    assert "require a restart" not in caplog.text
+
+
+def test_reload_turns_followers_and_badges_on_and_off(monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        calls = _watch_reloads(
+            monkeypatch,
+            _loaded({"categories": []}),
+            _loaded(
+                {"categories": [], "followers": True, "auto_mine_badge_drops": True}
+            ),
+            _loaded({"categories": [], "followers": True}),
+            _loaded({"categories": []}),
+        )
+
+    assert calls == [
+        ("followers", True, None),
+        ("badges", True),
+        ("badges", False),
+        ("followers", False, None),
+    ]
+    assert "require a restart" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "turned_off", [{"followers": True}, {"auto_mine_badge_drops": True}]
+)
+def test_turning_followers_or_badges_off_looks_in_the_mined_categories(
+    monkeypatch, turned_off
+):
+    # Startup would load a channel that only left with the source from a
+    # mined category that also finds it.
+    mine = {"categories": ["rust"]}
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({**mine, **turned_off}),
+        _loaded(mine),
+    )
+
+    assert calls[-1] == ("refresh", True)
+    assert len(calls) == 2
+
+
+def test_reload_turns_followers_on_between_additions_and_removals(monkeypatch):
+    # An added channel is loaded with its STREAMERS settings before
+    # Followers could load it as a followed one, and a removed one that is
+    # followed is still known to be followed when it is removed.
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({"categories": []}, streamers=("one", "two")),
+        _loaded({"categories": [], "followers": True}, streamers=("two", "three")),
+    )
+
+    assert calls == [
+        ("add", ["three"]),
+        ("followers", True, None),
+        ("remove", ["one"]),
+    ]
+
+
+def test_followers_order_still_asks_for_a_restart(monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        calls = _watch_reloads(
+            monkeypatch,
+            _loaded({"categories": []}),
+            _loaded({"categories": [], "followers_order": "DESC"}),
         )
 
     assert calls == []
