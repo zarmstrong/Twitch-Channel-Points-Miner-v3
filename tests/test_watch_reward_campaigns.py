@@ -2307,7 +2307,11 @@ def test_listing_words_on_long_ended_campaigns_are_dropped(monkeypatch):
                 endsAt=stamp(start + timedelta(hours=2)),
             ),
             listing(id="open-untagged", _is_reward_campaign=False),
+            # No end date: kept only while named, or while it has a record.
             listing(id="no-end", endsAt=None),
+            listing(id="no-end-stored", endsAt=None),
+            listing(id="no-end-unwatchable", endsAt=None),
+            listing(id="no-end-named-again", endsAt=None),
         ],
     )
     words = twitch.watch_reward_listing_word
@@ -2319,9 +2323,24 @@ def test_listing_words_on_long_ended_campaigns_are_dropped(monkeypatch):
         "recent-quest",
         "open-untagged",
         "no-end",
+        "no-end-stored",
+        "no-end-unwatchable",
+        "no-end-named-again",
     }
     # A listing that names an ended campaign keeps its word for now.
     assert twitch._Twitch__quest_named_closed("tagged-quest")
+
+    # Stored after the listing named them, as a channel's listing does.
+    twitch.watch_reward_campaigns = {"no-end-stored": {"id": "no-end-stored"}}
+    twitch.watch_reward_unwatchable = {
+        **twitch.watch_reward_unwatchable,
+        "no-end-unwatchable": {"groups": None},
+    }
+    clock[0] = start + timedelta(hours=5)
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [listing(id="no-end-named-again", endsAt=None)],
+    )
 
     clock[0] = start + timedelta(hours=25)
     twitch._Twitch__note_listing_word(
@@ -2338,12 +2357,25 @@ def test_listing_words_on_long_ended_campaigns_are_dropped(monkeypatch):
         "recent-quest",
         # Has not ended: counts once the campaign is known as a quest.
         "open-untagged",
-        # No end date.
-        "no-end",
+        # No end date, but a stored record (either kind).
+        "no-end-stored",
+        "no-end-unwatchable",
+        # No end date, last named 20 hours ago.
+        "no-end-named-again",
+        # Gone: "no-end", with no end date, no record and not named for 25
+        # hours, as "tagged-quest" and "untagged", which ended long ago.
     }
     assert not twitch._Twitch__quest_named_closed("tagged-quest")
     assert twitch._Twitch__quest_named_closed("stored-quest")
     assert twitch._Twitch__quest_named_closed("recent-quest")
+
+    # A word that doesn't say when a listing last named it is kept.
+    assert (
+        twitch._Twitch__stale_listing_words(
+            {"unknown": (0, True, None, True, None, None)}, clock[0]
+        )
+        == []
+    )
 
 
 @pytest.mark.parametrize("later_listing", ["empty", "not started"])
@@ -2357,15 +2389,24 @@ def test_listing_words_are_dropped_by_a_listing_naming_no_started_campaign(
     start = clock[0]
     long_ended = stamp(start - timedelta(days=2))
     twitch = bare_twitch()
+    no_end = ["no-end", "no-end-stored", "no-end-unwatchable", "no-end-named-again"]
     twitch._Twitch__note_listing_word(
         next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
         [
             listing(id="tagged-quest", endsAt=long_ended),
-            listing(id="no-end", endsAt=None),
+            *(listing(id=campaign_id, endsAt=None) for campaign_id in no_end),
         ],
     )
-    assert set(twitch.watch_reward_listing_word) == {"tagged-quest", "no-end"}
+    assert set(twitch.watch_reward_listing_word) == {"tagged-quest", *no_end}
     assert twitch._Twitch__quest_named_closed("tagged-quest")
+
+    twitch.watch_reward_campaigns = {"no-end-stored": {"id": "no-end-stored"}}
+    twitch.watch_reward_unwatchable = {"no-end-unwatchable": {"groups": None}}
+    clock[0] = start + timedelta(hours=5)
+    twitch._Twitch__note_listing_word(
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+        [listing(id="no-end-named-again", endsAt=None)],
+    )
 
     clock[0] = start + timedelta(hours=25)
     later = (
@@ -2383,9 +2424,15 @@ def test_listing_words_are_dropped_by_a_listing_naming_no_started_campaign(
         next(twitch_module._WATCH_REWARD_REQUEST_ORDER), later
     )
 
-    # Long ended, unrecorded and not named since: dropped. No end date: kept.
+    # Long ended, unrecorded and not named since: dropped, as is one with no
+    # end date, no record and not named since. One with no end date stays
+    # while it has a record, or while a listing named it within the grace.
     # The campaign that has not started is not recorded.
-    assert set(twitch.watch_reward_listing_word) == {"no-end"}
+    assert set(twitch.watch_reward_listing_word) == {
+        "no-end-stored",
+        "no-end-unwatchable",
+        "no-end-named-again",
+    }
     assert not twitch._Twitch__quest_named_closed("tagged-quest")
 
 
@@ -10162,6 +10209,62 @@ def drop_campaign_loop(monkeypatch, twitch):
         ),
     )
     return loop
+
+
+@pytest.mark.parametrize("left", ["captured and closed", "closed", "captured"])
+def test_sync_says_why_each_campaign_left_a_category_channel(monkeypatch, caplog, left):
+    # The channel held a Drop campaign, a quest, or both. Before the next
+    # pass the Drop campaign's drops are all captured, the quest is named
+    # closed, or both: each is named with its own reason, and the quest is
+    # never said to be captured nor the Drop campaign to have ended.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    held = {
+        "captured and closed": ["campaign-1", "quest-1"],
+        "closed": ["quest-1"],
+        "captured": ["campaign-1"],
+    }[left]
+    loop.streamer.stream.campaigns_ids = list(held)
+
+    def drops_captured_or_quest_closed():
+        if "closed" in left:
+            name_closed(twitch)
+        if "captured" in left:
+            for campaign in loop.synced:
+                if campaign.id == "campaign-1":
+                    for drop in campaign.drops:
+                        drop.is_claimed = True
+
+    loop.before_pass[1] = drops_captured_or_quest_closed
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert sorted(campaign.id for campaign in loop.stream_campaigns[0]) == held
+    assert loop.stream_campaigns[1] == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert not [line for line in messages if "checking the channel again" in line]
+    [line] = [line for line in messages if "Stopped watching" in line]
+    reason = line.split(" because ", 1)[1]
+    captured = (
+        "all drops were captured for Example Game drop campaign 'Example Campaign'"
+    )
+    ended = "drop campaign 'Launch Celebration' ended"
+    if left == "captured and closed":
+        assert reason.startswith(f"{captured} and ")
+        assert re.search(rf"and .*{ended}", reason)
+        assert "Launch Celebration" not in reason.split(" and ", 1)[0]
+    elif left == "closed":
+        assert re.search(rf"^.*{ended}", reason)
+        assert "captured" not in reason
+    else:
+        assert reason.startswith(captured)
+        assert "ended" not in reason and "Launch Celebration" not in reason
 
 
 def test_drop_campaigns_are_synced_the_same_beside_a_reward_campaign(monkeypatch):

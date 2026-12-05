@@ -141,9 +141,9 @@ DROP_FULL_INVENTORY_SYNC_SECONDS = 15 * 60
 DROP_SESSION_BREAKER_SECONDS = 60 * 60
 # How long a pending claim survives Inventory reads that do not list its drop.
 DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
-# How long a listing's word on a campaign is kept after its end date and
-# after the last listing to name it, when no stored record of it remains
-# (see __note_listing_word).
+# How long a listing's word on a campaign is kept after the last listing to
+# name it and after its end date (if it has one), when no stored record of
+# it remains (see __note_listing_word).
 WATCH_REWARD_LISTING_WORD_GRACE = timedelta(hours=24)
 # How long a light pass's minutes stay comparable with a late Inventory reply.
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
@@ -12245,14 +12245,15 @@ class Twitch(object):
         Each word keeps the campaign's end date and when a listing last
         named it, so that the record doesn't grow with every campaign any
         listing ever returned: each listing, even one that is empty or names
-        only campaigns that have not started, drops the words on campaigns
-        that ended more than WATCH_REWARD_LISTING_WORD_GRACE ago, that no
-        listing has named for as long, and that have no stored record (in
-        watch_reward_campaigns or watch_reward_unwatchable). A campaign the
-        listings still return keeps its word, so the two listings' writes
-        don't drop and restore it in turn. A word with no end date is kept,
-        as is an untagged one on a campaign that has not ended yet, which
-        counts once the campaign is known as a quest.
+        only campaigns that have not started, drops the words that no
+        listing has named for more than WATCH_REWARD_LISTING_WORD_GRACE, on
+        campaigns that have no stored record (in watch_reward_campaigns or
+        watch_reward_unwatchable) and that ended more than as long ago or
+        have no end date. A campaign the listings still return keeps its
+        word, so the two listings' writes don't drop and restore it in turn.
+        So does one with a stored record, and one whose end date is still
+        to come or within the grace, such as an untagged word, which counts
+        once the campaign is known as a quest.
 
         Each word in watch_reward_listing_word is a tuple of, in order:
         the order of the newest listing to name the campaign; not_open,
@@ -12347,11 +12348,14 @@ class Twitch(object):
 
     def __stale_listing_words(self, words, now) -> list:
         """The IDs in `words` (a listing-word dict, read under the
-        watch_reward lock) of campaigns that ended more than
-        WATCH_REWARD_LISTING_WORD_GRACE before `now`, that no listing has
-        named for as long, and that have no stored record: Twitch ended
-        them, by their end date if not before, and no record of the miner
-        reads them any more. A word with no end date is never stale."""
+        watch_reward lock) of campaigns that no listing has named for more
+        than WATCH_REWARD_LISTING_WORD_GRACE before `now`, that have no
+        stored record, and that ended more than as long ago or have no end
+        date: Twitch ended them, by their end date if not before, or the
+        listings stopped returning them, and no record of the miner reads
+        them any more. A campaign with an end date still to come (or within
+        the grace) keeps its word however long the listings leave it out.
+        A word that doesn't say when a listing last named it is kept."""
         cutoff = now - WATCH_REWARD_LISTING_WORD_GRACE
         records = [
             getattr(self, "watch_reward_campaigns", None) or {},
@@ -12360,9 +12364,9 @@ class Twitch(object):
         return [
             campaign_id
             for campaign_id, word in words.items()
-            if word[4] is not None
-            and word[4] < cutoff
+            if word[5] is not None
             and word[5] < cutoff
+            and (word[4] is None or word[4] < cutoff)
             and not any(campaign_id in stored for stored in records)
         ]
 
@@ -15755,23 +15759,30 @@ class Twitch(object):
                                         **SKIP_NOTIFICATIONS,
                                     },
                                 )
-                            elif (
-                                previous_signature != ""
-                                and current_signature == ""
-                                and closed_campaigns
-                            ):
-                                # Left out because Twitch closed it, not
-                                # because its drops were captured.
-                                logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {self.__describe_campaigns(closed_campaigns)} ended{Fore.RESET}",
-                                    extra={
-                                        "event": Events.DROP_STATUS,
-                                        **SKIP_NOTIFICATIONS,
-                                    },
-                                )
                             elif previous_signature != "" and current_signature == "":
+                                # The closed quests were left out because
+                                # Twitch closed them; the other campaigns
+                                # because their drops were captured. Each is
+                                # named with its own reason.
+                                closed_campaign_ids = {
+                                    campaign.id for campaign in closed_campaigns
+                                }
+                                captured_campaigns = [
+                                    campaign
+                                    for campaign in previous_campaigns
+                                    if campaign.id not in closed_campaign_ids
+                                ]
+                                reasons = []
+                                if captured_campaigns:
+                                    reasons.append(
+                                        f"all drops were captured for {self.__describe_campaigns(captured_campaigns)}"
+                                    )
+                                if closed_campaigns:
+                                    reasons.append(
+                                        f"{self.__describe_campaigns(closed_campaigns)} ended"
+                                    )
                                 logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because all drops were captured for {self.__describe_campaigns(previous_campaigns)}{Fore.RESET}",
+                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {' and '.join(reasons)}{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,
