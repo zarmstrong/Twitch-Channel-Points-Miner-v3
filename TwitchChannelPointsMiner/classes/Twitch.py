@@ -391,6 +391,7 @@ class Twitch(object):
         "channel_points_semaphore",
         "drop_progress_last_saved",
         "drop_status_last_saved",
+        "drop_window_minutes_saved",
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
@@ -561,6 +562,9 @@ class Twitch(object):
         self.channel_points_semaphore = BoundedSemaphore(CHANNEL_POINTS_MAX_CONCURRENCY)
         self.drop_progress_last_saved = {}
         self.drop_status_last_saved = {}
+        # The most minutes saved to the report for each drop in its current
+        # window (see __note_drop_window_minutes).
+        self.drop_window_minutes_saved = {}
         # The last "Watching for points" line logged at INFO and when, so an
         # unchanged line is repeated only after watch_status_interval_minutes.
         self.last_watch_status = None
@@ -1048,6 +1052,39 @@ class Twitch(object):
     def __mark_drop_snapshot_saved(self, tracking_key, minutes_watched, status):
         self.drop_progress_last_saved[tracking_key] = minutes_watched
         self.drop_status_last_saved[tracking_key] = status
+        self.__note_drop_window_minutes(tracking_key, minutes_watched)
+
+    def __note_drop_window_minutes(self, tracking_key, minutes_watched):
+        """Keep the most minutes saved to the report for the drop in its
+        current window. Unlike what was last saved for it, which a quest
+        named open again forgets so that its row is written again (see
+        __report_quest_listing_word), these are only forgotten when the
+        window starts over (see __forget_snapshots_of_restarted_drops): the
+        minute watcher can be ahead of the stored record, and the minutes it
+        reported are still the window's. One entry per drop ID, like
+        drop_progress_last_saved. Called with the report-order and
+        watch-reward locks held."""
+        window_minutes = getattr(self, "drop_window_minutes_saved", None)
+        if window_minutes is None:
+            # A Twitch built without __init__.
+            window_minutes = self.drop_window_minutes_saved = {}
+        # Keyed as __forget_saved_drop_snapshots says.
+        drop_id = str(tracking_key).split("|", 1)[0]
+        window_minutes[drop_id] = max(window_minutes.get(drop_id, -1), minutes_watched)
+
+    def __unsaved_drop_window_minutes(self, drop_id) -> int:
+        """The most minutes saved for the drop in its current window (see
+        __note_drop_window_minutes) when nothing is recorded as saved for it
+        now (-1 when something is, or none were saved): its row is written
+        afresh, after a quest named open again forgot what was saved, or a
+        write that did not go through. Called with the report-order and
+        watch-reward locks held."""
+        if any(
+            str(key).split("|", 1)[0] == drop_id
+            for key in getattr(self, "drop_progress_last_saved", None) or {}
+        ):
+            return -1
+        return (getattr(self, "drop_window_minutes_saved", None) or {}).get(drop_id, -1)
 
     def __reward_snapshot_is_stale(
         self, drop_id, minutes_watched, status="in_progress"
@@ -1208,6 +1245,9 @@ class Twitch(object):
                     return None
                 self.drop_progress_last_saved[progress_key] = (
                     drop.current_minutes_watched
+                )
+                self.__note_drop_window_minutes(
+                    progress_key, drop.current_minutes_watched
                 )
             save()
             return last_saved_minutes
@@ -1800,6 +1840,44 @@ class Twitch(object):
         if not isinstance(drop_self, dict):
             return
 
+        # Decided and written under the report-order lock, which
+        # __save_drop_snapshot_if_new takes too (it is reentrant): the
+        # minutes read below are still those of the drop's window when its
+        # row is written.
+        with _drop_report_order_lock(self):
+            if isinstance(drop_dict.get("_reward_group"), dict):
+                # A reward drop's row written afresh (see
+                # __unsaved_drop_window_minutes) keeps the minutes saved for
+                # it in this window: the minute watcher can be ahead of the
+                # record, and the row would go back to the record's.
+                with _watch_reward_lock(self):
+                    newest = self.__unsaved_drop_window_minutes(
+                        str(drop_dict.get("id"))
+                    )
+                if newest > (drop_self.get("currentMinutesWatched") or 0):
+                    drop_self = {**drop_self, "currentMinutesWatched": newest}
+            self.__save_drop_snapshot_of(
+                drop_dict,
+                drop_self,
+                campaign=campaign,
+                streamer_username=streamer_username,
+                campaign_name_override=campaign_name_override,
+                category_name_override=category_name_override,
+                status_override=status_override,
+            )
+
+    def __save_drop_snapshot_of(
+        self,
+        drop_dict,
+        drop_self,
+        campaign=None,
+        streamer_username=None,
+        campaign_name_override=None,
+        category_name_override=None,
+        status_override=None,
+    ):
+        """__save_drop_snapshot_from_dict's snapshot of `drop_dict` with
+        progress `drop_self`. Called with the report-order lock held."""
         try:
             drop = Drop(drop_dict)
             drop.update(drop_self)
@@ -11443,6 +11521,11 @@ class Twitch(object):
             **{drop_id: now for drop_id in restarted},
         }
         self.__forget_saved_drop_snapshots(restarted)
+        # The minutes of the window before are not this one's (see
+        # __note_drop_window_minutes).
+        window_minutes = getattr(self, "drop_window_minutes_saved", None) or {}
+        for drop_id in restarted:
+            window_minutes.pop(drop_id, None)
 
     def __forget_saved_drop_snapshots(self, drop_ids):
         """Forget what was last saved to the report for these drops, so
@@ -12487,7 +12570,11 @@ class Twitch(object):
         drops not earned are reported failed (see
         __fail_rows_of_closed_quest). Named as open again, what was saved
         for them is forgotten: the sync writes them again, in progress and
-        with their own end date, although their minutes have not moved.
+        with their own end date, although their minutes have not moved. The
+        most minutes saved for each in this window are kept (see
+        __note_drop_window_minutes): the rows written again start from them,
+        not from the record's, and a closure after this one fails a drop at
+        them, or leaves it be once they are all in.
 
         Called with no lock held, once the listing's word is stored, like
         __publish_watch_reward_progress."""
@@ -12627,19 +12714,25 @@ class Twitch(object):
 
     def __newest_saved_drop_minutes(self, drop_id) -> int:
         """The most minutes saved to the report for the drop, by the sync
-        or the minute watcher (-1 for none). Only of its window: a listing
-        that finds the window started over forgets what was saved for it
-        (see __forget_snapshots_of_restarted_drops), and a copy from before
-        that is not saved after it (see __reward_snapshot_is_stale). Called
-        with the report-order and watch-reward locks held."""
+        or the minute watcher (-1 for none), kept when a quest named open
+        again forgets what was last saved (see __note_drop_window_minutes).
+        Only of its window: a listing that finds the window started over
+        forgets them (see __forget_snapshots_of_restarted_drops), and a copy
+        from before that is not saved after it (see
+        __reward_snapshot_is_stale). Called with the report-order and
+        watch-reward locks held."""
         return max(
-            (
-                minutes
-                for key, minutes in self.drop_progress_last_saved.items()
-                # Keyed as __forget_saved_drop_snapshots says.
-                if str(key).split("|", 1)[0] == drop_id
-            ),
-            default=-1,
+            [
+                (getattr(self, "drop_window_minutes_saved", None) or {}).get(
+                    drop_id, -1
+                ),
+                *(
+                    minutes
+                    for key, minutes in self.drop_progress_last_saved.items()
+                    # Keyed as __forget_saved_drop_snapshots says.
+                    if str(key).split("|", 1)[0] == drop_id
+                ),
+            ]
         )
 
     def __saved_drop_snapshot_marks(self, drop_id) -> tuple:
