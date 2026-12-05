@@ -2132,7 +2132,7 @@ function restartMiner() {
                 showConfigMessage("Waiting for the Config tab's saves to finish before restarting...", false);
             }
             configRequests.after(function () {
-                sendRestartRequest(button, restartRequested);
+                return sendRestartRequest(button, restartRequested);
             }).then(null, function (error) {
                 console.error('The restart could not be requested:', error);
                 button.prop('disabled', false);
@@ -2143,15 +2143,35 @@ function restartMiner() {
 }
 
 // Asks the miner to restart; restartRequested(acceptedBy) runs once it has
-// accepted (see restartMiner()).
+// accepted (see restartMiner()). Returns a promise that resolves once the
+// request is answered (or fails), or after CONFIG_REQUEST_TIMEOUT_MS if it
+// never is, so the Config tab's saves made after it wait for it without
+// being held up for good. It never rejects: the handlers below report the
+// outcome.
 function sendRestartRequest(button, restartRequested) {
+    var finished = false;
+    var timer = null;
+    var resolveSettled;
+    var settled = new Promise(function (resolve) {
+        resolveSettled = resolve;
+    });
+    function settle() {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clearTimeout(timer);
+        resolveSettled();
+    }
     $.ajax({
         url: '/config/restart',
         method: 'POST',
+        // Each handler settles first, so a handler that throws still lets
+        // the saves after the restart go.
         success: function (data, status, xhr) {
+            settle();
             restartRequested(minerInstanceOf(xhr, data));
         },
         error: function (xhr) {
+            settle();
             if (xhr.status === 0) {
                 // No answer at all: the request may never have
                 // reached the miner, or the response was lost after
@@ -2173,6 +2193,14 @@ function sendRestartRequest(button, restartRequested) {
                 ? xhr.responseJSON.error : 'Unable to request a restart.', true);
         }
     });
+    // Not started when the request was answered at once.
+    if (!finished) {
+        timer = setTimeout(function () {
+            timer = null;
+            settle();
+        }, CONFIG_REQUEST_TIMEOUT_MS);
+    }
+    return settled;
 }
 
 function saveSourceSettings(event) {

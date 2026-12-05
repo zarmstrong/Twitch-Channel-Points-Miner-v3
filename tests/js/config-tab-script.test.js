@@ -1229,6 +1229,70 @@ test('a restart with no Config requests waiting is sent without a waiting messag
   assert.equal(tab.sent[1].url, '/config/restart');
 });
 
+// The restart was accepted, or got no answer at all (status 0).
+for (const [outcome, settleRestart] of [
+  ['accepted', (tab) => tab.answer({ ok: true })],
+  ['unanswered', (tab) => tab.fail({ status: 0 })],
+]) {
+  test(`a save made after a restart waits until the restart is ${outcome}`, async () => {
+    const tab = await loadedTab();
+    tab.context.showConfirmDialog = (options) => options.onConfirm();
+    const probes = [];
+    tab.context.minerInstanceOf = () => 'accepting-instance';
+    tab.context.waitForMinerRestart = (previousInstance) => probes.push(previousInstance);
+    tab.context.restartMiner();
+    await tab.settle();
+    assert.deepEqual(tab.sent.map((request) => request.url), ['/config', '/config/restart']);
+    tab.submit('logging-settings-form', 'saveLoggingSettings');
+    await tab.settle();
+    // The save is not sent while the restart is unanswered.
+    assert.equal(tab.sent.length, 2);
+    await settleRestart(tab);
+    assert.equal(probes.length, 1);
+    assert.equal(tab.sent.length, 3);
+    assert.equal(tab.sent[2].payload.action, 'update_logging');
+  });
+}
+
+test('a restart that never answers lets the saves after it go after the request timeout', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.equal(tab.sent[1].url, '/config/restart');
+  const timer = tab.timers[tab.timers.length - 1];
+  assert.equal(timer.ms, 60 * 1000);
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  assert.equal(tab.sent.length, 2);
+  const messagesBefore = tab.messages.length;
+  timer.callback();
+  await tab.settle();
+  assert.equal(tab.sent.length, 3);
+  assert.equal(tab.sent[2].payload.action, 'update_logging');
+  // The restart itself is still waited for: nothing is reported, and the
+  // button stays disabled.
+  assert.deepEqual(tab.messages.slice(messagesBefore), []);
+  assert.equal(tab.field('#restart-miner').props.disabled, true);
+});
+
+test('a restart that throws re-enables the button and lets the saves after it go', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  const ajax = tab.$.ajax;
+  tab.$.ajax = () => {
+    throw new Error('no ajax');
+  };
+  tab.context.restartMiner();
+  await tab.settle();
+  tab.$.ajax = ajax;
+  assert.equal(tab.field('#restart-miner').props.disabled, false);
+  assert.deepEqual(tab.messages[tab.messages.length - 1], { message: 'Unable to request a restart.', isError: true });
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  assert.equal(tab.sent[tab.sent.length - 1].payload.action, 'update_logging');
+});
+
 test('a section that cannot be drawn leaves the others drawn from the reply', async () => {
   const tab = await loadedTab();
   tab.change(STREAMER_POINTS, '250');
