@@ -8075,6 +8075,152 @@ def test_row_of_a_quest_named_closed_is_written_once(monkeypatch, tmp_path):
     )
 
 
+def watcher_reports(twitch, minutes):
+    """Have the minute watcher, from a copy of the stored record taken while
+    the quest is open, report the drop at `minutes`."""
+    campaign = Campaign(copy.deepcopy(twitch.watch_reward_campaigns["quest-1"]))
+    [drop] = campaign.drops
+    drop.current_minutes_watched = minutes
+    assert (
+        twitch._Twitch__save_watched_drop_progress_if_new(
+            drop,
+            lambda: twitch._Twitch__save_drop_progress_analytics(
+                drop, campaign=campaign, streamer_username="streamer"
+            ),
+        )
+        is not None
+    )
+
+
+def test_row_of_a_quest_named_closed_keeps_the_minutes_the_watcher_reported(
+    monkeypatch, tmp_path
+):
+    # The record is at 20 minutes; the watcher has since reported 45. Failed
+    # at the record's 20, the row would lose 25 minutes the account watched.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 45)
+    assert (
+        report_rows(twitch, tmp_path)["group-watch#0"]["current_minutes_watched"] == 45
+    )
+
+    before = utc_now() - timedelta(seconds=1)
+    note_listing(twitch, listing(status="EXPIRED"))
+
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert row["status"] == "failed"
+        assert row["failed_to_achieve"] is True
+        assert row["current_minutes_watched"] == 45
+        assert stamp(before) <= row["drop_end_at"] <= stamp(utc_now())
+
+
+def test_drop_the_watcher_reported_earned_is_not_failed_when_its_quest_closes(
+    monkeypatch, tmp_path
+):
+    # The watcher has all 60 minutes in; the record, at 20, is behind.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 60)
+    reported = report_rows(twitch, tmp_path)["group-watch#0"]
+
+    note_listing(twitch, listing(status="EXPIRED"))
+
+    assert report_rows(twitch)["group-watch#0"] == reported
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == reported
+
+
+def fail_one_replace(monkeypatch):
+    """Have the next os.replace fail, and the ones after it go through.
+    Returns the calls made, by whether each failed."""
+    calls = []
+    replace = twitch_module.os.replace
+
+    def flaky_replace(*args, **kwargs):
+        calls.append(not calls)
+        if calls[-1]:
+            raise OSError("disk unavailable")
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(twitch_module.os, "replace", flaky_replace)
+    return calls
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_failed_row_of_a_closed_quest_that_was_not_written_is_tried_again(
+    monkeypatch, tmp_path, retry
+):
+    # The write of the failed row did not go through; the listings that
+    # follow name the quest closed as before, and the sync leaves it out.
+    # Nothing would write the row again, and the file would keep it in
+    # progress, with an end date to come, for good.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    calls = fail_one_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [True]
+    assert report_rows(twitch)["group-watch#0"]["status"] == "failed"
+    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "in_progress"
+
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing(status="EXPIRED"))
+
+    assert calls == [True, False]
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert row["status"] == "failed"
+        assert row["current_minutes_watched"] == 20
+
+
+def test_failed_write_of_a_closed_quest_keeps_the_minutes_the_watcher_reported(
+    monkeypatch, tmp_path
+):
+    # What was saved for the drop is put back as it was, the watcher's 45
+    # minutes with it: forgotten, the retry would write the record's 20.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 45)
+    calls = fail_one_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    note_listing(twitch, listing(status="EXPIRED"))
+
+    assert calls == [True, False]
+    row = report_rows(twitch, tmp_path)["group-watch#0"]
+    assert (row["status"], row["current_minutes_watched"]) == ("failed", 45)
+
+
+def test_closed_quest_costs_no_write_once_its_failed_row_is_written(
+    monkeypatch, tmp_path
+):
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 45)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    note_listing(twitch, listing(status="EXPIRED"))
+    failed = report_rows(twitch, tmp_path)["group-watch#0"]
+    assert failed["status"] == "failed"
+
+    replaced = []
+    monkeypatch.setattr(
+        twitch_module.os, "replace", lambda *args, **kwargs: replaced.append(args)
+    )
+    for _ in range(3):
+        twitch._Twitch__sync_campaigns([])
+        note_listing(twitch, listing(status="EXPIRED"))
+        note_listing(twitch, CLOSED_LISTINGS[0])
+
+    assert replaced == []
+    assert report_rows(twitch, tmp_path)["group-watch#0"] == failed
+
+
 def test_row_an_earlier_session_left_is_failed_when_a_closed_quest_is_stored(
     monkeypatch, tmp_path
 ):
