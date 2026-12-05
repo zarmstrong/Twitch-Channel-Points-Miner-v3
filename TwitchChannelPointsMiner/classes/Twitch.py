@@ -431,6 +431,7 @@ class Twitch(object):
         "reward_group_link_warned",
         "channel_listing_refresh_seconds",
         "reward_group_latest_status",
+        "reward_group_prune_at",
         "drop_watch_health",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
@@ -600,11 +601,15 @@ class Twitch(object):
         self.accepted_drop_ids = frozenset()
         # Drop IDs a channel's campaign progress listing reports finished
         # (see __remember_finished_reward_groups), the newest such listing's
-        # (request order, status, game account link to ask for) by drop ID,
-        # and the campaigns already warned about a game account to link.
+        # (request order, status, game account link to ask for, when it was
+        # read, campaign ID, end time) by drop ID, the campaigns already
+        # warned about a game account to link, and the earliest end time
+        # among those entries, when the ended ones are pruned (see
+        # __prune_ended_reward_groups).
         self.reward_group_finished_ids = frozenset()
         self.reward_group_latest_status = {}
         self.reward_group_link_warned = frozenset()
+        self.reward_group_prune_at = None
         # The longest the miner goes between two account-wide category
         # evaluations, jitter included (None when it never repeats one); see
         # REWARD_GROUP_LINK_WAIT_SECONDS.
@@ -13638,10 +13643,14 @@ class Twitch(object):
         # Drop-eligible when Twitch never confirms the claim (for example,
         # when the game account is not linked).
         #
-        # Not all of it is finished for good: the drops in
-        # __reward_group_link_waiting_ids count only while listings keep
-        # confirming them. Anything that saves these IDs to restore them
-        # later must leave those out (or apply the same lapse when saving).
+        # Not all of it is finished for good: a drop a listing reports
+        # claimable but waiting for a game account link counts only while
+        # listings keep confirming it (see __reward_group_finished_ids).
+        # Nothing that carries finished drops across a restart may record
+        # it: today that is only a captured report row, which
+        # restore_drop_report_state turns into restored_finished_drop_ids,
+        # and such a row comes from a drop's own minutes or claim, never
+        # from these IDs.
         return (
             frozenset(getattr(self, "drop_inventory_finished_ids", None) or ())
             | frozenset(getattr(self, "accepted_drop_ids", None) or ())
@@ -13660,44 +13669,87 @@ class Twitch(object):
             return max(REWARD_GROUP_LINK_WAIT_SECONDS, 2 * refresh)
         return REWARD_GROUP_LINK_WAIT_SECONDS
 
-    def __reward_group_counted_ids(self):
-        """(the drops channel listings report finished, the part of them
-        counted only because a listing says the drop waits for a game account
-        link). A link-waiting drop no listing has confirmed for
-        __reward_group_link_wait_seconds is in neither: counted finished for
-        good, a drop whose account gets linked could be left unclaimed once
-        no channel the miner loads lists its campaign any more."""
-        if not getattr(self, "reward_group_finished_ids", None):
-            return frozenset(), frozenset()
+    def __reward_group_finished_ids(self):
+        """The drops channel listings report finished (see
+        __remember_finished_reward_groups).
+
+        One a listing reports claimed is finished for good. One it reports
+        claimable but waiting for a game account link is finished only for
+        now: no listing confirming it for __reward_group_link_wait_seconds,
+        it no longer counts, or a drop whose account gets linked could be
+        left unclaimed once no channel the miner loads lists its campaign
+        any more. So anything that persists finished drop IDs (today only
+        the captured report rows restore_drop_report_state reads) must not
+        record these.
+
+        Entries whose campaign has ended are pruned here too, once the
+        earliest end among them has passed (reward_group_prune_at), so the
+        listings' memory stays bounded when no new listing arrives."""
+        finished = getattr(self, "reward_group_finished_ids", None)
+        if not finished and not getattr(self, "reward_group_latest_status", None):
+            return frozenset()
         now = time.monotonic()
         wait = self.__reward_group_link_wait_seconds()
         with self.__drop_state_lock("reward_group_finished_lock"):
-            finished = frozenset(self.reward_group_finished_ids)
+            due = getattr(self, "reward_group_prune_at", None)
+            if due is not None:
+                today = utc_now()
+                if today > due:
+                    self.__prune_ended_reward_groups(today)
+            finished = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
             latest = getattr(self, "reward_group_latest_status", None) or {}
-        link_waiting = frozenset(
+        lapsed = frozenset(
             drop_id
             for drop_id in finished
-            if drop_id in latest and latest[drop_id][1] == CLAIMABLE_GROUP_STATUS
+            if drop_id in latest
+            and latest[drop_id][1] == CLAIMABLE_GROUP_STATUS
+            and now - latest[drop_id][3] >= wait
         )
-        lapsed = frozenset(
-            drop_id for drop_id in link_waiting if now - latest[drop_id][3] >= wait
+        return finished - lapsed if lapsed else finished
+
+    def __prune_ended_reward_groups(self, now):
+        """Forget the listings' word for drops whose campaign has ended by
+        `now` (a naive UTC datetime), and the link warnings of campaigns
+        with no drop left. Called under the leaf reward_group_finished_lock.
+
+        Nothing watches an ended campaign (the evaluations skip a drop past
+        its endAt), so its drops need not count finished any more, and
+        nothing lists it again for a warning to repeat. An entry without an
+        end time is never pruned: kept as it is, a claimed drop stays
+        finished and a link-waiting one still lapses. Every converted
+        listing has one (campaign_from_channel_progress drops a campaign
+        whose endAt does not parse), so none is kept for good in practice.
+        Sets reward_group_prune_at to the earliest end left."""
+        latest = getattr(self, "reward_group_latest_status", None) or {}
+        ended = {
+            drop_id
+            for drop_id, entry in latest.items()
+            if entry[5] is not None and now > entry[5]
+        }
+        if ended:
+            kept = {
+                drop_id: entry
+                for drop_id, entry in latest.items()
+                if drop_id not in ended
+            }
+            self.reward_group_latest_status = kept
+            self.reward_group_finished_ids = (
+                frozenset(getattr(self, "reward_group_finished_ids", None) or ())
+                - ended
+            )
+            # A campaign with a drop still remembered keeps its warning:
+            # its drops share the campaign's end in practice anyway.
+            ended_campaigns = {latest[drop_id][4] for drop_id in ended} - {
+                entry[4] for entry in kept.values()
+            }
+            warned = frozenset(getattr(self, "reward_group_link_warned", None) or ())
+            if warned & ended_campaigns:
+                self.reward_group_link_warned = warned - ended_campaigns
+            latest = kept
+        self.reward_group_prune_at = min(
+            (entry[5] for entry in latest.values() if entry[5] is not None),
+            default=None,
         )
-        return finished - lapsed, link_waiting - lapsed
-
-    def __reward_group_finished_ids(self):
-        """The drops channel listings report finished (see
-        __remember_finished_reward_groups and __reward_group_counted_ids).
-        Those in __reward_group_link_waiting_ids among them are finished only
-        for now: whatever saves finished drop IDs across restarts must leave
-        them out, or apply the same lapse when it saves."""
-        return self.__reward_group_counted_ids()[0]
-
-    def __reward_group_link_waiting_ids(self):
-        """The drops __reward_group_finished_ids counts finished only because
-        a listing reports them claimable but waiting for a game account link,
-        and only until that word lapses. A drop a listing reports claimed is
-        finished for good and is not among them."""
-        return self.__reward_group_counted_ids()[1]
 
     def __remember_finished_reward_groups(self, campaigns, requested=None):
         """Count finished the drops a channel's DropChannelCampaignsProgress
@@ -13724,8 +13776,14 @@ class Twitch(object):
         Twitch accepted the drop's claim (the reward went out) or a refused
         claim already warned about the campaign (see
         __record_unlinked_claim). reward_group_finished_lock is a leaf lock:
-        it covers both checks, so the two paths can't both warn."""
+        it covers both checks, so the two paths can't both warn.
+
+        Each drop's entry keeps its end time, and the entries of campaigns
+        that have ended are pruned (see __prune_ended_reward_groups): a drop
+        already past its end is neither recorded nor warned about."""
+        now = utc_now()
         found = {}
+        ends = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict):
                 continue
@@ -13735,8 +13793,19 @@ class Twitch(object):
                 mark = drop.get(FINISHED_GROUP_KEY)
                 drop_id = str(drop.get("id") or "")
                 if drop_id and isinstance(mark, dict):
+                    ends_at = self.__parse_twitch_datetime(
+                        drop.get("endAt") or campaign.get("endAt")
+                    )
+                    if ends_at is not None and now > ends_at:
+                        continue
                     found[drop_id] = (campaign, drop, mark)
+                    ends[drop_id] = ends_at
         if not found:
+            # Nothing to record, but what has ended is still pruned.
+            due = getattr(self, "reward_group_prune_at", None)
+            if due is not None and now > due:
+                with self.__drop_state_lock("reward_group_finished_lock"):
+                    self.__prune_ended_reward_groups(now)
             return
         if requested is None:
             requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
@@ -13745,26 +13814,34 @@ class Twitch(object):
         with self.__drop_state_lock("reward_group_finished_lock"):
             latest = dict(getattr(self, "reward_group_latest_status", None) or {})
             newest = set()
-            for drop_id, (_, _, mark) in found.items():
+            for drop_id, (campaign, _, mark) in found.items():
                 previous = latest.get(drop_id)
                 # The request counter, not the clock: a clock set back
                 # would otherwise keep a newer listing from replacing an
                 # older one until it caught up.
                 if previous is None or previous[0][1] <= requested[1]:
+                    # (request order, status, link to ask for, when it was
+                    # read, campaign ID, end time or None)
                     latest[drop_id] = (
                         requested,
                         mark.get("status"),
                         mark.get("account_link_url"),
                         time.monotonic(),
+                        str(campaign.get("id") or ""),
+                        ends[drop_id],
                     )
                     newest.add(drop_id)
             self.reward_group_latest_status = latest
+            # Before `known` is read: a drop of an ended campaign is no
+            # longer finished, and is not newly finished either.
+            self.__prune_ended_reward_groups(now)
+            latest = self.reward_group_latest_status
             known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())
             finished = frozenset(
                 drop_id
-                for drop_id, (_, status, link_url, _) in latest.items()
-                if status in CLAIMED_GROUP_STATUSES
-                or (status == CLAIMABLE_GROUP_STATUS and link_url)
+                for drop_id, entry in latest.items()
+                if entry[1] in CLAIMED_GROUP_STATUSES
+                or (entry[1] == CLAIMABLE_GROUP_STATUS and entry[2])
             )
             newly_finished = sorted(finished - known)
             self.reward_group_finished_ids = finished
@@ -14834,12 +14911,15 @@ class Twitch(object):
             self.__publish_pending_drop_claims(pending)
             if any(entry["instance_id"] for entry in pending.values()):
                 return "pending_claim"
-            if any(
-                drop.is_claimable is True
-                and str(drop.id) not in self.__finished_drop_ids()
+            claimable = [
+                str(drop.id)
                 for campaign in campaigns
                 for drop in campaign.drops
-            ):
+                if drop.is_claimable is True
+            ]
+            # Read once, and only when a drop is claimable: it is built
+            # from several sets.
+            if claimable and not self.__finished_drop_ids().issuperset(claimable):
                 return "pending_claim"
             if any(
                 entry["last_full"] is None

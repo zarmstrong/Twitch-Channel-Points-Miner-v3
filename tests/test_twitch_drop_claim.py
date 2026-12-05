@@ -2483,7 +2483,7 @@ def _age_reward_group_listing(twitch, drop_id, seconds):
     entry = twitch.reward_group_latest_status[drop_id]
     twitch.reward_group_latest_status = {
         **twitch.reward_group_latest_status,
-        drop_id: (*entry[:3], entry[3] - seconds),
+        drop_id: (*entry[:3], entry[3] - seconds, *entry[4:]),
     }
 
 
@@ -2585,13 +2585,15 @@ def test_unlinked_reward_not_held_for_a_link_is_left_to_the_claim(
         1,
     )
     assert twitch._Twitch__finished_drop_ids() == frozenset()
-    assert twitch._Twitch__reward_group_link_waiting_ids() == frozenset()
+    assert twitch.reward_group_finished_ids == frozenset()
     assert link_required_events(caplog) == []
 
 
-def test_link_waiting_ids_are_only_drops_counted_for_a_link(monkeypatch):
-    # Whatever saves finished drop IDs across restarts must leave these out:
-    # they count finished only while listings keep confirming them.
+def test_claimed_drops_count_for_good_and_link_waiting_ones_until_the_lapse(
+    monkeypatch,
+):
+    # A drop waiting for a link counts finished only while listings keep
+    # confirming it; a claimed one stays finished.
     twitch = bare_twitch(monkeypatch)
     twitch._Twitch__remember_finished_reward_groups(
         [
@@ -2608,11 +2610,166 @@ def test_link_waiting_ids_are_only_drops_counted_for_a_link(monkeypatch):
     )
     _age_reward_group_listing(twitch, "lapsed-group", REWARD_GROUP_LINK_WAIT_SECONDS)
 
-    assert twitch._Twitch__reward_group_link_waiting_ids() == frozenset(
-        {"waiting-group"}
-    )
     assert twitch._Twitch__reward_group_finished_ids() == frozenset(
         {"claimed-group", "waiting-group"}
+    )
+    # All three still recorded: a lapsed drop is only not counted.
+    assert twitch.reward_group_finished_ids == frozenset(
+        {"claimed-group", "waiting-group", "lapsed-group"}
+    )
+
+    for drop_id in ("claimed-group", "waiting-group"):
+        _age_reward_group_listing(twitch, drop_id, REWARD_GROUP_LINK_WAIT_SECONDS)
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset({"claimed-group"})
+
+
+def _twitch_clock(monkeypatch, now):
+    # The miner reads utc_now for campaign ends; move it from the test.
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    clock = {"now": now}
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock["now"])
+    return clock
+
+
+def _ending_campaign(status, campaign_id, ends_at):
+    raw = _channel_progress_campaign(status, campaign_id=campaign_id)
+    raw["endAt"] = ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return campaign_from_channel_progress(raw)
+
+
+def test_ended_campaign_listing_entries_are_pruned(monkeypatch, caplog):
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    twitch = bare_twitch(monkeypatch)
+    ends_at = start + timedelta(hours=1)
+
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                _ending_campaign("CLAIMED", "ending-claimed", ends_at),
+                _ending_campaign("CLAIMABLE", "ending-waiting", ends_at),
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", campaign_id="running")
+                ),
+            ]
+        )
+    assert twitch._Twitch__finished_drop_ids() == frozenset(
+        {"ending-claimed-group", "ending-waiting-group", "running-group"}
+    )
+    assert twitch.reward_group_link_warned == frozenset({"ending-waiting", "running"})
+    assert twitch.reward_group_prune_at == ends_at
+
+    # At its end the campaign is still running.
+    clock["now"] = ends_at
+    assert "ending-claimed-group" in twitch._Twitch__finished_drop_ids()
+
+    # Past it, the read prunes it with no new listing: nothing watches an
+    # ended campaign, so its drops need not count finished any more.
+    clock["now"] = ends_at + timedelta(seconds=1)
+
+    assert twitch._Twitch__finished_drop_ids() == frozenset({"running-group"})
+    assert twitch._Twitch__completed_drop_ids_from_inventory({}) == {"running-group"}
+    assert set(twitch.reward_group_latest_status) == {"running-group"}
+    assert twitch.reward_group_finished_ids == frozenset({"running-group"})
+    assert twitch.reward_group_link_warned == frozenset({"running"})
+    # The running campaign ends in 2099; the next prune waits for it.
+    assert twitch.reward_group_prune_at == datetime(2099, 1, 1)
+
+    # The running campaign is still warned about once.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                campaign_from_channel_progress(
+                    _channel_progress_campaign("CLAIMABLE", campaign_id="running")
+                )
+            ]
+        )
+    assert link_required_events(caplog) == []
+
+
+def test_listings_of_ended_campaigns_do_not_grow_the_memory(monkeypatch, caplog):
+    start = datetime(2030, 1, 1, 12, 0, 0)
+    clock = _twitch_clock(monkeypatch, start)
+    twitch = bare_twitch(monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        for hour in range(1, 6):
+            # Each listing names a campaign ending within the hour; by the
+            # next one it has ended and is pruned when that one is stored.
+            clock["now"] = start + timedelta(hours=hour)
+            twitch._Twitch__remember_finished_reward_groups(
+                [
+                    _ending_campaign(
+                        "CLAIMABLE",
+                        f"campaign-{hour}",
+                        clock["now"] + timedelta(minutes=30),
+                    )
+                ]
+            )
+            assert set(twitch.reward_group_latest_status) == {f"campaign-{hour}-group"}
+            assert twitch.reward_group_link_warned == frozenset({f"campaign-{hour}"})
+
+        # A listing that still names a campaign past its end records nothing,
+        # and warns about nothing.
+        caplog.clear()
+        clock["now"] = start + timedelta(hours=7)
+        twitch._Twitch__remember_finished_reward_groups(
+            [_ending_campaign("CLAIMABLE", "late", start + timedelta(hours=6))]
+        )
+
+    assert twitch.reward_group_latest_status == {}
+    assert twitch.reward_group_finished_ids == frozenset()
+    assert twitch.reward_group_link_warned == frozenset()
+    assert twitch.reward_group_prune_at is None
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert link_required_events(caplog) == []
+
+
+def test_link_waiting_drop_is_not_saved_as_finished_across_a_restart(monkeypatch):
+    # The drop report snapshot is all that carries finished drops across a
+    # restart (restore_drop_report_state reads its captured rows): a drop a
+    # listing counts finished only while it waits for a link must not be in
+    # it as captured, or a linked account could never claim it.
+    twitch = _channel_progress_twitch(
+        monkeypatch, _channel_progress_campaign("CLAIMABLE")
+    )
+    twitch.analytics_mutex = Lock()
+    twitch.drop_report_state = {
+        "campaign-link-group|watched": {
+            "drop_id": "campaign-link-group",
+            "status": "in_progress",
+            "current_minutes_watched": 20,
+            "minutes_required": 60,
+        },
+        "other-drop|captured": {
+            "drop_id": "other-drop",
+            "status": "captured",
+            "current_minutes_watched": 30,
+            "minutes_required": 30,
+        },
+    }
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+    assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
+
+    snapshot = twitch.drop_report_snapshot()
+    assert not [
+        row
+        for row in snapshot.values()
+        if row.get("drop_id") == "campaign-link-group"
+        and row.get("status") == "captured"
+    ]
+
+    restarted = bare_twitch(monkeypatch)
+    restarted.analytics_mutex = Lock()
+    restarted.drop_report_state = {}
+    restarted.restore_drop_report_state(snapshot)
+
+    assert restarted._Twitch__finished_drop_ids() == frozenset({"other-drop"})
+    assert "campaign-link-group" not in (
+        restarted._Twitch__completed_drop_ids_from_inventory({})
     )
 
 
@@ -2626,12 +2783,10 @@ def test_link_wait_lasts_twice_the_category_refresh_interval(monkeypatch):
     )
     _age_reward_group_listing(twitch, "campaign-link-group", 2 * 60 * 60)
     assert "campaign-link-group" in twitch._Twitch__finished_drop_ids()
-    assert "campaign-link-group" in twitch._Twitch__reward_group_link_waiting_ids()
 
     _age_reward_group_listing(twitch, "campaign-link-group", 10 * 60 * 60)
 
     assert "campaign-link-group" not in twitch._Twitch__finished_drop_ids()
-    assert twitch._Twitch__reward_group_link_waiting_ids() == frozenset()
 
 
 @pytest.mark.parametrize("refresh_seconds", [None, 0, 10 * 60])
