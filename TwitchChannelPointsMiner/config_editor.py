@@ -23,6 +23,7 @@ from TwitchChannelPointsMiner.config_migration import (
     import_binding,
     module_header_end,
     name_may_change,
+    read_followers_flag,
     rebound_names,
 )
 from TwitchChannelPointsMiner.history import (
@@ -2307,15 +2308,15 @@ def _update_sources(config_path, payload):
             )
             mine_values[FOLLOWERS_WATCH_STREAK_KEY] = "False"
     if (
-        new_priority is None
-        and followers_on
+        followers_on
         and not followers_was_on
         and _followers_watch_streak_unset(mine_node)
-        and _followers_unlisted(priority_node)
     ):
         # Turning Followers on used to add it to the list, which gave its
-        # channels watch streaks; the list now stays as written, so the
-        # setting does that.
+        # channels watch streaks; the setting does that now. Also with a new
+        # order that names Followers: a running miner keeps reading the list
+        # it started with until a restart, while it applies this setting on
+        # reload.
         _require_dict_edit_allowed(mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY)
         mine_values[FOLLOWERS_WATCH_STREAK_KEY] = "True"
     if new_priority is not None:
@@ -2388,11 +2389,9 @@ def _migrate_legacy_sources(config_path, payload):
     }
     if override_streamer_drops is not None:
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
-    mine_node = _assignment(tree, "MINE_CONFIG")
+    # As the miner gets it; None when that can't be read from the file.
     followers_on = (
-        values["followers"]
-        if "followers" in values
-        else _source_flag_true(mine_node, "followers")
+        values["followers"] if "followers" in values else read_followers_flag(tree)
     )
     streaks = _legacy_followers_watch_streak(tree, priority, followers_on)
     if streaks is not None:
@@ -2425,7 +2424,12 @@ def _legacy_followers_watch_streak(tree, priority, followers_on=True):
         _require_dict_edit_allowed(mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY)
     except ConfigEditError:
         return None
-    return repr(followers_on is not True or not priority or "FOLLOWERS" in priority)
+    if not priority or "FOLLOWERS" in priority:
+        return "True"
+    if followers_on is None:
+        # Whether Followers runs can't be read: the list keeps deciding.
+        return None
+    return repr(followers_on is not True)
 
 
 def _write_logger_settings(config_path, values):

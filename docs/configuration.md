@@ -108,9 +108,10 @@ list that left out `StreamerSource.FOLLOWERS` while Followers is on and
 `followers_watch_streak` is missing, the save also writes
 `"followers_watch_streak": False`, so followed channels keep their watch
 streaks off. When a save turns Followers on and `followers_watch_streak` is
-missing, followed channels get their watch streaks, as they did when the
-switch added Followers to the list: a save that keeps such a list writes
-`"followers_watch_streak": True`. When `streamer_source_priority` isn't a
+missing, it also writes `"followers_watch_streak": True`, so followed channels
+get their watch streaks, as they did when the switch added Followers to the
+list (a running miner applies the setting on reload, while a new order waits
+for a restart). When `streamer_source_priority` isn't a
 plain list of `StreamerSource` values, or a source's `MINE_CONFIG` setting
 isn't a plain `True` or `False`, or `config.py` uses or replaces
 `MINER_CONFIG` or `MINE_CONFIG` after building it (even only to read it, such

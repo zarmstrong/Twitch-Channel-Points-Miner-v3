@@ -935,9 +935,46 @@ def test_turning_followers_on_brings_their_watch_streaks(tmp_path, reorder):
 
     executed = _executed_config(config)
     assert executed["MINE_CONFIG"]["followers"] is True
-    assert executed["MINE_CONFIG"].get("followers_watch_streak", True) is True
+    # Also with a new order that names Followers: a running miner keeps the
+    # list it started with until a restart, but applies the setting.
+    assert executed["MINE_CONFIG"]["followers_watch_streak"] is True
     assert _followers_get_streaks(config) is True
     assert read_managed_web_config(config)["followers_without_watch_streaks"] is False
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+def test_followers_turned_on_in_the_dashboard_get_streaks_on_reload(tmp_path, reorder):
+    # The running miner keeps the priority list it started with (no
+    # FOLLOWERS) and applies the saved MINE_CONFIG on reload.
+    config = tmp_path / "config.py"
+    _edited_config(config)
+    startup = _executed_config(config)
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
+    twitch.get_followers = lambda order=None: ["followed"]
+    miner = _bare_miner(twitch)
+    miner.running = True
+    miner.watch_streak_cache = None
+    miner.followers_enabled = False
+    miner.followers_watch_streak = None
+    miner.followed_usernames = frozenset()
+    miner.configured_source_priority = list(
+        startup["MINER_CONFIG"]["streamer_source_priority"]
+    )
+    order = list(read_managed_web_config(config)["source_order"])
+    if reorder:
+        order.remove("followers")
+        order.insert(0, "followers")
+
+    _save_shown(
+        config,
+        order=order,
+        values={"followers": True, "badges": False, "wildcard_categories": False},
+    )
+    miner.refresh_followers(_executed_config(config)["MINE_CONFIG"])
+
+    (followed,) = miner.streamers
+    assert followed.from_followers is True
+    assert followed.settings.watch_streak is True
 
 
 def test_a_reorder_with_followers_off_then_on_keeps_their_watch_streaks(tmp_path):
@@ -1569,6 +1606,39 @@ def test_startup_migrations_keep_watch_streaks_of_a_legacy_sources_save(
     assert loaded.MINE_CONFIG["followers_watch_streak"] is streaks
     assert _followers_get_streaks(config) is streaks
     assert not (tmp_path / "web-config.json").exists()
+
+
+@pytest.mark.parametrize(
+    "value, defined, setting",
+    [
+        # Read through the name, as the miner gets it: Followers runs.
+        ("FOLLOW", "FOLLOW = True\n", False),
+        # Can't be read: writing True would turn on streaks the list kept
+        # off, so the setting is left out and the list decides.
+        ("bool(1)", "", None),
+    ],
+    ids=["named", "computed"],
+)
+def test_legacy_sources_save_reads_followers_as_the_miner_gets_it(
+    tmp_path, value, defined, setting
+):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        ("import logging\n", "CONFIG_VERSION = 13\nimport logging\n"),
+        ("MINE_CONFIG = {", defined + "MINE_CONFIG = {"),
+        ('"followers": False,', f'"followers": {value},'),
+    )
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"sources": {"badges": True}}), encoding="utf-8"
+    )
+    assert _followers_get_streaks(config) is False
+
+    loaded = runner._load_config(config)
+
+    assert loaded.MINE_CONFIG["followers"] is True
+    assert loaded.MINE_CONFIG.get("followers_watch_streak") is setting
+    assert _followers_get_streaks(config) is False
 
 
 @pytest.mark.parametrize("setting", ["False", "True", "None"])

@@ -348,15 +348,18 @@ def _followers_watch_streak_default(tree, config, mine_config=None):
     streaks = _followers_listed_streaks(tree, config)
     if streaks != "False":
         return streaks
-    followers = _followers_flag(tree, mine_config)
+    followers = read_followers_flag(tree, mine_config)
     if followers is None:
         return None
     return "False" if followers else "True"
 
 
-def _followers_flag(tree, mine_config):
+def read_followers_flag(tree, mine_config=None):
     """Whether MINE_CONFIG["followers"] is True as the miner gets it, or None
-    when that can't be read from the file."""
+    when that can't be read from the file. mine_config is MINE_CONFIG's
+    resolved value, read from tree when not given."""
+    if mine_config is None:
+        mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if not _dict_has_literal_string_keys(mine_config) or _value_may_change(
         tree, "MINE_CONFIG"
     ):
