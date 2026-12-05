@@ -12365,8 +12365,9 @@ class Twitch(object):
             # Nothing to record, but the stale words still go: a listing
             # that is empty, or names only campaigns that have not started,
             # would otherwise keep them for as long as no other listing
-            # names a started campaign. Replaced only when one goes.
-            with _watch_reward_lock(self):
+            # names a started campaign. Replaced only when one goes. Under
+            # the report-order lock too, as below.
+            with _drop_report_order_lock(self), _watch_reward_lock(self):
                 current = getattr(self, "watch_reward_listing_word", None) or {}
                 stale = self.__stale_listing_words(current, now)
                 if stale:
@@ -12376,7 +12377,13 @@ class Twitch(object):
                     self.watch_reward_listing_word = words
             return
         changed = []
-        with _watch_reward_lock(self):
+        # Under the report-order lock too: a quest's report rows are decided
+        # on its word (see __reconcile_quest_rows), and a row checked against
+        # it is written before the word changes, as for a stored record (see
+        # __remember_watch_reward_campaign). So a listing waits for a row
+        # being written; the publish and reconcile below come after both
+        # locks are released.
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
             # Replaced, never changed in place: readers take it without a
             # lock (see __quest_named_closed).
             words = dict(getattr(self, "watch_reward_listing_word", None) or {})
@@ -12606,7 +12613,10 @@ class Twitch(object):
         changes it, and runs this itself afterwards: each row is written
         only while both are as they were read, and this gives up at the
         first that is not, so a closure read before a reopening never fails
-        a row by its own closure time after a later one.
+        a row by its own closure time after a later one. Both are stored
+        under the report-order lock (see __note_listing_word and
+        __remember_watch_reward_campaign), so neither changes between the
+        check and the write.
 
         Called with no lock held: the write takes the report's locks in
         order (see __save_drop_snapshot_if_new)."""
@@ -12684,6 +12694,12 @@ class Twitch(object):
                             # itself, once it has stored its word or record.
                             return
                         if not closed and not self.__drop_saved_as_failed(drop_id):
+                            continue
+                        if drop_id in (
+                            getattr(self, "accepted_drop_ids", None) or ()
+                        ) or self.__is_reward_row_known_earned(drop_id):
+                            # Earned since it was read above: a claim Twitch
+                            # accepted meanwhile writes its own row.
                             continue
                         minutes = max(
                             drop_self.get("currentMinutesWatched") or 0,

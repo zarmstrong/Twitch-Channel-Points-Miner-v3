@@ -8736,6 +8736,122 @@ def test_reconcile_of_a_closure_reopened_and_closed_again_meanwhile_gives_up(
     assert report_rows(twitch, tmp_path)["group-watch#0"] == reported
 
 
+class WatchedOrderLock:
+    """The report-order lock (reentrant), which sets `reached` once the
+    named thread comes to it, before it waits for it."""
+
+    def __init__(self, watched_thread_name):
+        self.lock = threading.RLock()
+        self.watched_thread_name = watched_thread_name
+        self.reached = threading.Event()
+
+    def __enter__(self):
+        if threading.current_thread().name == self.watched_thread_name:
+            self.reached.set()
+        self.lock.acquire()
+
+    def __exit__(self, *error):
+        self.lock.release()
+
+
+def test_listing_word_waits_for_a_reconcile_past_its_check_to_write_its_row(
+    monkeypatch, tmp_path
+):
+    # A reconcile of the quest's first closure found the listings' word as
+    # it had read it, under the report-order lock, and was writing the
+    # left-out group's row as failed. Meanwhile a listing named the quest
+    # open, and another closed it again after that group's window ended.
+    # Stored under the watch-reward lock alone, both words went in while the
+    # row was being written: the reconciles they ran found nothing to put
+    # right (the first, no row failed yet; the second, the group left out by
+    # its deadline), and the row stayed failed by the first closure's time.
+    clock = [utc_now()]
+    first_closure = clock[0]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    own_locks(twitch)
+    retained = leave_out_the_watch_group(twitch)
+    retained["endAt"] = stamp(first_closure + timedelta(minutes=5))
+    # The listed group's claim was accepted: no reconcile writes its row, so
+    # the left-out group's is the only one written.
+    twitch.accepted_drop_ids = frozenset({"group-other"})
+
+    # The first closure's word, its reconcile left to the stale thread.
+    with monkeypatch.context() as no_reconcile:
+        no_reconcile.setattr(
+            Twitch, "_Twitch__reconcile_quest_rows", lambda self, campaign_id: None
+        )
+        note_listing(twitch, listing(status="EXPIRED"))
+    first_generation = twitch._Twitch__quest_listing_generation("quest-1")
+    assert first_generation[0] is True
+
+    # The stale reconcile stops as it starts writing the left-out group's
+    # row: past its check of the word, holding the report-order lock.
+    at_write = threading.Event()
+    let_write = threading.Event()
+    save = Twitch._Twitch__save_drop_snapshot_from_dict
+
+    def gated_save(self, drop_dict, *args, **kwargs):
+        if (
+            threading.current_thread().name == "stale-reconcile"
+            and str(drop_dict["id"]) == "group-watch#0"
+            and not at_write.is_set()
+        ):
+            at_write.set()
+            let_write.wait(timeout=5)
+        return save(self, drop_dict, *args, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__save_drop_snapshot_from_dict", gated_save)
+    twitch.drop_report_order_lock = WatchedOrderLock("listings")
+    stale = threading.Thread(
+        target=twitch._Twitch__reconcile_quest_rows,
+        args=("quest-1",),
+        name="stale-reconcile",
+        daemon=True,
+    )
+
+    def reopen_and_close_again():
+        try:
+            # Named open before the group's window ends, then closed again
+            # after it did.
+            clock[0] = first_closure + timedelta(minutes=1)
+            note_listing(twitch, listing())
+            clock[0] = first_closure + timedelta(minutes=10)
+            note_listing(twitch, listing(status="EXPIRED"))
+        finally:
+            twitch.drop_report_order_lock.reached.set()
+
+    listings = threading.Thread(
+        target=reopen_and_close_again, name="listings", daemon=True
+    )
+    stale.start()
+    try:
+        assert at_write.wait(timeout=5)
+        listings.start()
+        # Waiting for the report-order lock (or, without it, done).
+        assert twitch.drop_report_order_lock.reached.wait(timeout=5)
+        # No word went in while the row is being written.
+        assert twitch._Twitch__quest_listing_generation("quest-1") == (first_generation)
+    finally:
+        let_write.set()
+        stale.join(timeout=5)
+        listings.join(timeout=5)
+    assert not stale.is_alive()
+    assert not listings.is_alive()
+
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        # Its window ended before the newest closure: the reopening put back
+        # the row the first closure failed, and the newest left it so.
+        assert rows["group-watch#0"]["status"] == "in_progress"
+        assert rows["group-watch#0"]["failed_to_achieve"] is False
+        assert rows["group-watch#0"]["drop_end_at"] == retained["endAt"]
+
+
 @pytest.mark.parametrize("watched", [45, 60], ids=["watcher-45", "watcher-60"])
 def test_group_back_in_a_later_window_is_failed_at_the_new_window_s_minutes(
     monkeypatch, tmp_path, watched
