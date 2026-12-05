@@ -732,6 +732,34 @@ function setupConfirmDialog() {
     $(document).on('keydown', function (event) {
         if (event.key === 'Escape' && $('#confirm-modal').hasClass('is-active')) cancelConfirmDialog();
     });
+    $('#confirm-modal').on('keydown', keepConfirmDialogFocus);
+}
+
+// Tab and Shift+Tab stay on the question's buttons while it is shown, alone
+// or over the Configure dialog (whose own Tab handling leaves the keys to
+// it then, keepStreamerSettingsFocus()): the focus can't leave an
+// aria-modal dialog for the page or the browser's controls.
+function keepConfirmDialogFocus(event) {
+    var modal = $('#confirm-modal');
+    if (event.key !== 'Tab' || !modal.hasClass('is-active')) return;
+    var focusable = modal.find('button, input, select, textarea, a[href]').filter(function () {
+        return !this.disabled && this.offsetParent !== null;
+    }).get();
+    if (!focusable.length) {
+        event.preventDefault();
+        return;
+    }
+    var first = focusable[0];
+    var last = focusable[focusable.length - 1];
+    var at = focusable.indexOf(document.activeElement);
+    if (event.shiftKey && at <= 0) {
+        // From the first button, or from the dialog itself: the last.
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && (at === -1 || at === focusable.length - 1)) {
+        event.preventDefault();
+        first.focus();
+    }
 }
 
 // options: title, message, confirmLabel, onConfirm, and optionally onCancel
@@ -2369,7 +2397,8 @@ function showStreamerSettingsBusy(saving) {
 }
 
 // Tab and Shift+Tab stay inside the dialog while it is open, unless the
-// discard question is shown over it.
+// discard question is shown over it: keepConfirmDialogFocus() keeps them on
+// the question then.
 function keepStreamerSettingsFocus(event) {
     if (event.key !== 'Tab' || !streamerSettingsDialog) return;
     if ($('#confirm-modal').hasClass('is-active')) return;

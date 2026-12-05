@@ -619,6 +619,7 @@ const TAB_FUNCTIONS = [
   'saveCategorySettings',
   'saveLoggingSettings',
   'setupConfirmDialog',
+  'keepConfirmDialogFocus',
   'showConfirmDialog',
   'closeConfirmDialog',
   'cancelConfirmDialog',
@@ -1796,6 +1797,95 @@ test('the discard question takes the clicks and keys over the Configure dialog, 
   assert.equal(panel.inert, false);
   assert.equal(tab.$(CONFIRM).hasClass('is-stacked'), false);
   assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
+});
+
+// The user presses Tab (or Shift+Tab) on the confirmation dialog; returns
+// whether its handler kept the browser from moving the focus itself.
+function tabOnConfirm(tab, shiftKey) {
+  const confirm = tab.field(CONFIRM);
+  const handlers = confirm.handlers.filter((item) => item.events.includes('keydown'));
+  assert.equal(handlers.length, 1);
+  let prevented = false;
+  handlers[0].handler.call(confirm, { key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
+  return prevented;
+}
+
+test('Tab and Shift+Tab stay on the discard question shown over the Configure dialog', async () => {
+  const tab = await dialogTab();
+  const cancel = tab.field('#confirm-modal-cancel');
+  const discard = tab.field('#confirm-modal-confirm');
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  tab.click('#streamer-settings-close');
+  assert.equal(confirmOpen(tab), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+
+  // From the last button, Tab goes to the first, and Shift+Tab back.
+  tab.context.document.focused = discard;
+  assert.equal(tabOnConfirm(tab, false), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+  assert.equal(tabOnConfirm(tab, true), true);
+  assert.equal(tab.context.document.activeElement, discard);
+  // Between them the browser moves the focus.
+  tab.context.document.focused = cancel;
+  assert.equal(tabOnConfirm(tab, false), false);
+  assert.equal(tab.context.document.activeElement, cancel);
+  tab.context.document.focused = discard;
+  assert.equal(tabOnConfirm(tab, true), false);
+  // From the dialog itself, Tab goes to the first button, Shift+Tab to the last.
+  tab.context.document.focused = tab.field(CONFIRM);
+  assert.equal(tabOnConfirm(tab, false), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+  tab.context.document.focused = tab.field(CONFIRM);
+  assert.equal(tabOnConfirm(tab, true), true);
+  assert.equal(tab.context.document.activeElement, discard);
+  // A disabled button is skipped.
+  discard.props.disabled = true;
+  tab.context.document.focused = cancel;
+  assert.equal(tabOnConfirm(tab, false), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+  assert.equal(tabOnConfirm(tab, true), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+  discard.props.disabled = false;
+
+  // The Configure dialog's own handler leaves the keys to the question.
+  const modal = tab.field(DIALOG);
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  let prevented = false;
+  tab.context.document.focused = discard;
+  keydown.handler.call(modal, { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.equal(tab.context.document.activeElement, discard);
+
+  // Once the question is answered, the handler does nothing.
+  tab.click('#confirm-modal-cancel');
+  assert.equal(confirmOpen(tab), false);
+  tab.context.document.focused = discard;
+  assert.equal(tabOnConfirm(tab, false), false);
+  assert.equal(tab.context.document.activeElement, discard);
+});
+
+test('Tab and Shift+Tab stay on a confirmation shown on its own', async () => {
+  const tab = await dialogTab();
+  const cancel = tab.field('#confirm-modal-cancel');
+  const remove = tab.field('#confirm-modal-confirm');
+  tab.click(`${ALICE_ROW} .remove-streamer`);
+  assert.equal(confirmOpen(tab), true);
+  assert.equal(tab.field('#confirm-modal-title').textContent, 'Remove streamer?');
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(tab.context.document.activeElement, cancel);
+  assert.equal(tabOnConfirm(tab, true), true);
+  assert.equal(tab.context.document.activeElement, remove);
+  assert.equal(tabOnConfirm(tab, false), true);
+  assert.equal(tab.context.document.activeElement, cancel);
+  // Other keys are left alone.
+  const confirm = tab.field(CONFIRM);
+  let prevented = false;
+  confirm.handlers.find((item) => item.events.includes('keydown'))
+    .handler.call(confirm, { key: 'Enter', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  tab.click('#confirm-modal-cancel');
+  assert.equal(confirmOpen(tab), false);
 });
 
 test('a discard question outlived by its dialog closes nothing else', async () => {
