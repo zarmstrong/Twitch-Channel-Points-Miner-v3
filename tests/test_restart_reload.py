@@ -480,6 +480,14 @@ global.minerInstance = "page";
 global.minerProbeUrl = "/assets/style.css";
 global.showConfigMessage = () => {};
 global.showConfirmDialog = (options) => options.onConfirm();
+// No Config tab saves are waiting, so the restart is sent at once
+// (tests/js/config-tab-script.test.js covers it waiting for them).
+global.configRequests = {
+  after(job) {
+    job();
+    return Promise.resolve();
+  },
+};
 const element = { prop() { return element; } };
 global.$ = (selector) => element;
 global.$.ajax = (options) => {
