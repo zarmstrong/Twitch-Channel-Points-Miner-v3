@@ -1361,6 +1361,40 @@ def test_reload_turns_followers_on_between_additions_and_removals(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    "key, before, after, expected",
+    [
+        # The miner turns a switch on only when it is True: 1 is off.
+        ("followers", 1, True, [("followers", True, None)]),
+        ("followers", True, 1, [("followers", 1, None), ("refresh", True)]),
+        (
+            "followers_watch_streak",
+            1,
+            True,
+            [("followers", False, True)],
+        ),
+        ("auto_mine_badge_drops", 1, True, [("badges", True, True)]),
+        (
+            "auto_mine_badge_drops",
+            True,
+            1,
+            [("badges", 1, False), ("refresh", True)],
+        ),
+        ("categories_enabled", True, 1, [("refresh", 1)]),
+        ("categories_enabled", 1, True, [("refresh", True)]),
+    ],
+)
+def test_reload_tells_true_from_one(monkeypatch, key, before, after, expected):
+    mine = {"categories": ["rust"]}
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({**mine, key: before}),
+        _loaded({**mine, key: after}),
+    )
+
+    assert calls == expected
+
+
 def test_followers_order_still_asks_for_a_restart(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=runner.logger.name):
         calls = _watch_reloads(

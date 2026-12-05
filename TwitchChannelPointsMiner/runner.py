@@ -262,7 +262,10 @@ def _config_digest(path):
 
 
 def _freeze(value):
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if isinstance(value, bool):
+        # Apart from 1 and 0, which the miner doesn't read as on and off.
+        return ("bool", value)
+    if value is None or isinstance(value, (int, float, str)):
         return value
     if isinstance(value, dict):
         return tuple(sorted((key, _freeze(item)) for key, item in value.items()))
@@ -295,7 +298,19 @@ def _mined_streamers(config):
 
 
 def _settings(mine_config, defaults):
-    return tuple(mine_config.get(key, default) for key, default in defaults.items())
+    """The settings' values with their types: the miner turns a switch on
+    only when it `is True`, so 1 -> True is a change although 1 == True."""
+    return tuple(
+        (type(value), value)
+        for value in (
+            mine_config.get(key, default) for key, default in defaults.items()
+        )
+    )
+
+
+def _switch_on(settings):
+    """Whether the first of _settings' values turns its switch on."""
+    return settings[0][1] is True
 
 
 def _watch_config(path, miner, initial_config, interval):
@@ -385,8 +400,8 @@ def _watch_config(path, miner, initial_config, interval):
                         key, default
                     )
                 miner.refresh_followers(initial_config.MINE_CONFIG)
-                followers_turned_off = (
-                    live_followers[0] is True and updated_followers[0] is not True
+                followers_turned_off = _switch_on(live_followers) and not _switch_on(
+                    updated_followers
                 )
                 live_followers = updated_followers
             removals = set(known_streamers) - set(updated_streamers)
@@ -395,8 +410,8 @@ def _watch_config(path, miner, initial_config, interval):
             known_streamers = set(updated_streamers)
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
             badges_switched = updated_badges != live_badges
-            badges_on = updated_badges[0] is True
-            badges_turned_off = live_badges[0] is True and not badges_on
+            badges_on = _switch_on(updated_badges)
+            badges_turned_off = _switch_on(live_badges) and not badges_on
             if badges_switched:
                 for key, default in badge_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(

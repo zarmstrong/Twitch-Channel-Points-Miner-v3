@@ -8,6 +8,8 @@ loads.
 """
 
 import threading
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -23,7 +25,8 @@ from TwitchChannelPointsMiner.classes.Settings import (
 )
 from tests.test_auto_mine_badge_drops import FakeCatalog
 from tests.test_auto_mine_badge_drops import FakeTwitch as BadgeTwitch
-from tests.test_wildcard_categories import FakeTwitch, _bare_miner
+from tests.test_wildcard_categories import FakeIrcChat, FakeTwitch, _bare_miner
+from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
 
 def _followers_twitch(followed=("alpha", "beta", "listed", "found", "banned")):
@@ -356,6 +359,88 @@ def test_a_badge_check_running_when_the_miner_stops_adds_nothing():
 
     assert miner.streamers == []
     assert miner.ws_pool.topics == []
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_badge_check_adds_nothing_once_shutdown_began(when):
+    # Shutdown sets workers_stopping before it retires the chats and clears
+    # running, so a check that looks or waits meanwhile must not add
+    # channels it would miss.
+    miner = _badge_miner(True)
+    miner.workers_stopping = threading.Event()
+    if when == "before":
+        miner.workers_stopping.set()
+    else:
+        lookup = miner.twitch.get_live_streamers_for_category
+
+        def shutdown_began(selector, **kwargs):
+            miner.workers_stopping.set()
+            return lookup(selector, **kwargs)
+
+        miner.twitch.get_live_streamers_for_category = shutdown_began
+
+    miner._TwitchChannelPointsMiner__run_badge_check()
+
+    assert miner.running is True
+    assert miner.streamers == []
+    assert miner.ws_pool.topics == []
+
+
+def test_shutdown_retires_the_chat_of_a_channel_a_badge_check_is_adding():
+    # The check holds config_reload_lock while it adds a channel; shutdown
+    # takes its snapshot under the lock, so the channel is in it and its
+    # chat is retired with the others.
+    miner = object.__new__(TwitchChannelPointsMiner)
+    miner.streamers = []
+    miner.running = True
+    miner.twitch = SimpleNamespace(running=True)
+    miner.ws_pool = None
+    miner.minute_watcher_thread = None
+    miner.sync_campaigns_thread = None
+    miner.drop_badge_catalog_thread = None
+    miner.drop_badge_catalog_stop_event = threading.Event()
+    miner.workers_stopping = threading.Event()
+    miner.config_reload_lock = threading.RLock()
+    added = Streamer(
+        "badge-channel",
+        settings=StreamerSettings(chat=ChatPresence.ALWAYS),
+        from_category=True,
+        from_badge_campaign=True,
+    )
+    added.irc_chat = FakeIrcChat()
+    adding = threading.Event()
+    stop_started = threading.Event()
+
+    def badge_check():
+        with miner.config_reload_lock:
+            adding.set()
+            assert stop_started.wait(5)
+            # Shutdown is waiting for the lock now; the check adds its find.
+            miner.streamers.append(added)
+
+    check = threading.Thread(target=badge_check)
+    check.start()
+    assert adding.wait(5)
+    miner.workers_stopping.set()
+
+    def save_state(retire_all=False):
+        stop_started.set()
+
+    with (
+        patch.object(
+            TwitchChannelPointsMiner, "_TwitchChannelPointsMiner__stop_history_journal"
+        ),
+        patch.object(
+            TwitchChannelPointsMiner,
+            "_TwitchChannelPointsMiner__save_daily_report_state_safely",
+            side_effect=save_state,
+        ),
+    ):
+        miner._TwitchChannelPointsMiner__stop_workers_now()
+    check.join(5)
+
+    assert added.irc_chat.stopped is True
+    assert miner.running is False
 
 
 def test_badge_checks_run_one_at_a_time():

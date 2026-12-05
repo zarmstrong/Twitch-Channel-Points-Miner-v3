@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import contextlib
 import copy
 import json
 import logging
@@ -2096,6 +2097,13 @@ class TwitchChannelPointsMiner:
                     next_catalog_refresh = time.monotonic() + refresh_seconds
                 self.__run_badge_check()
 
+    def _stopping(self):
+        """Whether the miner stopped or its shutdown began."""
+        stopping = getattr(self, "workers_stopping", None)
+        return getattr(self, "running", True) is False or (
+            stopping is not None and stopping.is_set()
+        )
+
     def __badge_check_lock(self):
         # Created lazily for miners built without __init__ (tests).
         lock = getattr(self, "badge_check_lock", None)
@@ -2114,6 +2122,7 @@ class TwitchChannelPointsMiner:
         with self.__badge_check_lock():
             if (
                 getattr(self, "running", False) is True
+                and not self._stopping()
                 and getattr(self, "auto_mine_badge_drops", False) is True
             ):
                 self.__auto_mine_badge_campaigns()
@@ -2342,13 +2351,13 @@ class TwitchChannelPointsMiner:
         with self.config_reload_lock:
             if (
                 getattr(self, "auto_mine_badge_drops", True) is not True
-                or getattr(self, "running", True) is False
+                or self._stopping()
             ):
                 # A config reload turned Badge campaigns off during this
-                # check and retired its channels, or the miner stopped and
-                # shutdown retired their chats: adding the ones found would
-                # bring them back. (Unset only on stand-ins that run the
-                # check directly.)
+                # check and retired its channels, or shutdown began and
+                # retires the chats of the channels it finds tracked:
+                # adding the ones found would bring them back. (Unset only
+                # on stand-ins that run the check directly.)
                 return
             # Bounded like the category lookups: a game whose lookup never
             # recovers must not keep its stale channels forever.
@@ -3653,6 +3662,9 @@ class TwitchChannelPointsMiner:
 
     def __track_followed_streamers(self, followed):
         """Followers turned on: track the followed channels not tracked yet."""
+        if self._stopping():
+            # Shutdown retires the chats of the channels it finds tracked.
+            return
         tracked = {streamer.username: streamer for streamer in self.streamers}
         added = []
         for username in followed:
@@ -3809,7 +3821,12 @@ class TwitchChannelPointsMiner:
     def __stop_workers_now(self):
         self.__save_daily_report_state_safely(retire_all=True)
         # Snapshot: the badge Drop thread may still be retiring streamers.
-        streamers = list(self.streamers)
+        # Taken under config_reload_lock, so a badge check or reload that is
+        # adding channels finishes first and is in it, and one that takes
+        # the lock later sees workers_stopping and adds none.
+        reload_lock = getattr(self, "config_reload_lock", None)
+        with reload_lock if reload_lock is not None else contextlib.nullcontext():
+            streamers = list(self.streamers)
         for streamer in streamers:
             if (
                 streamer.irc_chat is not None
