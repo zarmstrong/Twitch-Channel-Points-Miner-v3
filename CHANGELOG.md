@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.25.3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.2...3.25.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* 443: Config: turn each stream source on and off with its own setting, in config.py and the Config tab ([#482](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/482)) ([a4dda48](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a4dda48f6dd2cde4833a638fc467e0eb88a0cba9))
+* **drops:** write the Drops report files outside the in-memory report's lock ([#467](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/467)) ([9ec571b](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9ec571b5698108418d54105f56deee41b70d78e5))
+
+
+### Documentation
+
+* **agents:** call the captured-row case the other lock-order exception ([#485](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/485)) ([4ca0e4c](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4ca0e4cda17ec1181b88722939cc0bc8ca7919d9))
+
 ## [3.25.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.1...3.25.2) (2026-12-03)
 
 
