@@ -1608,7 +1608,7 @@ class TwitchChannelPointsMiner:
                         self.__refresh_channel_points_context()
 
                     # Read each pass: a config reload can turn the Categories
-                    # source on or off.
+                    # source on or off. Read again under the lock below.
                     categories = self._enabled_categories(configured_categories)
                     if (
                         (categories or self.wildcard_categories)
@@ -1618,25 +1618,16 @@ class TwitchChannelPointsMiner:
                         # Reschedule even if the refresh fails, so a failing refresh
                         # waits for its next slot instead of retrying every pass.
                         try:
-                            with self.config_reload_lock:
-                                self.__refresh_category_streamers(
-                                    categories=categories,
-                                    blacklist=blacklist,
-                                    drops_enabled=category_drops_enabled,
-                                    limit=category_limit,
-                                    sort_by=category_sort,
-                                    campaign_order=category_campaign_order,
-                                    category_chat=category_chat,
-                                    category_log_level=category_log_level,
-                                    wildcard_categories=self.wildcard_categories,
-                                    wildcard_category_limit=self.wildcard_category_limit,
-                                    wildcard_category_streamer_limit=(
-                                        self.wildcard_category_streamer_limit
-                                    ),
-                                    wildcard_category_pin_active=(
-                                        self.wildcard_category_pin_active
-                                    ),
-                                )
+                            self.__refresh_scheduled_categories(
+                                configured_categories,
+                                blacklist=blacklist,
+                                drops_enabled=category_drops_enabled,
+                                limit=category_limit,
+                                sort_by=category_sort,
+                                campaign_order=category_campaign_order,
+                                category_chat=category_chat,
+                                category_log_level=category_log_level,
+                            )
                         finally:
                             # A refresh made for an opened reward window that
                             # evaluated nothing is made again before the
@@ -2878,6 +2869,29 @@ class TwitchChannelPointsMiner:
                     extra={"emoji": ":cry:"},
                 )
         return added
+
+    def __refresh_scheduled_categories(self, configured_categories, **options):
+        """The main loop's scheduled category refresh.
+
+        The Categories and Wildcard switches are read under
+        config_reload_lock: a reload that turned them off while this waited
+        for the lock has already retired their channels, and a refresh with
+        what was read before would add them back.
+        """
+        with self.config_reload_lock:
+            categories = self._enabled_categories(configured_categories)
+            if not (categories or self.wildcard_categories):
+                return
+            self.__refresh_category_streamers(
+                categories=categories,
+                wildcard_categories=self.wildcard_categories,
+                wildcard_category_limit=self.wildcard_category_limit,
+                wildcard_category_streamer_limit=(
+                    self.wildcard_category_streamer_limit
+                ),
+                wildcard_category_pin_active=self.wildcard_category_pin_active,
+                **options,
+            )
 
     def __refresh_category_streamers(
         self,

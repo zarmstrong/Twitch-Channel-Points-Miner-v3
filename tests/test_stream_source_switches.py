@@ -7,6 +7,7 @@ sets only the order (#443).
 import importlib
 import json
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     TwitchChannelPointsMiner,
     _normalize_streamer_source_priority,
 )
+from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 from TwitchChannelPointsMiner.config_editor import (
     SOURCE_ENUM_BY_NAME,
@@ -1027,6 +1029,80 @@ def test_reload_applies_the_categories_switch(enabled):
     assert twitch.configured_category_slugs == ({"rust"} if on else set())
     # The list itself is kept for when the source is turned back on.
     assert mine_config["categories"] == ["rust"]
+
+
+class _LockAfterReload:
+    """config_reload_lock that runs one config reload on its own thread, to
+    the end, just before the next acquire: the reload wins the race for the
+    lock."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.reload = None
+
+    def __enter__(self):
+        reload, self.reload = self.reload, None
+        if reload is not None:
+            thread = threading.Thread(target=reload, daemon=True)
+            thread.start()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc_info):
+        return self.lock.__exit__(*exc_info)
+
+
+@pytest.mark.parametrize("reload_turns_categories_off", [True, False])
+def test_scheduled_refresh_after_a_reload_keeps_the_categories_switch(
+    reload_turns_categories_off,
+):
+    # The main loop decides a refresh is due, then waits for the lock while a
+    # reload turns Categories off and retires their channels. The refresh
+    # must not add them back with the categories it read before.
+    twitch = FakeTwitch(eligible_categories=["rust"], wildcard_categories=[])
+    lookup = twitch.filter_categories_with_active_drops
+    # Only the categories asked about can have an active campaign.
+    twitch.filter_categories_with_active_drops = lambda categories, **kwargs: [
+        category for category in lookup(categories, **kwargs) if category in categories
+    ]
+    miner = _bare_miner(twitch)
+    lock = miner.config_reload_lock = _LockAfterReload()
+    configured = ["rust"]
+    miner.refresh_categories({"categories": configured})
+    assert [streamer.username for streamer in miner.streamers] == ["rust-streamer"]
+
+    reloaded = []
+    if reload_turns_categories_off:
+
+        def reload():
+            miner.refresh_categories(
+                {"categories": configured, "categories_enabled": False}
+            )
+            reloaded.append([streamer.username for streamer in miner.streamers])
+
+        lock.reload = reload
+    lookups = len(twitch.filter_calls)
+
+    miner._TwitchChannelPointsMiner__refresh_scheduled_categories(
+        configured,
+        blacklist=[],
+        drops_enabled=True,
+        limit=30,
+        sort_by="VIEWERS_DESC",
+        campaign_order="ORDER",
+        category_chat=ChatPresence.NEVER,
+        category_log_level=logging.INFO,
+    )
+
+    if reload_turns_categories_off:
+        assert reloaded == [[]]
+        assert miner.streamers == []
+        # The reload's lookup only: the scheduled refresh made none.
+        assert len(twitch.filter_calls) == lookups + 1
+    else:
+        assert [streamer.username for streamer in miner.streamers] == ["rust-streamer"]
+        assert len(twitch.filter_calls) == lookups + 1
 
 
 def _watch_reloads(monkeypatch, initial, *updates):

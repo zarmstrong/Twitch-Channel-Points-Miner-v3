@@ -283,6 +283,30 @@ def _followers_watch_streak_default(tree, config):
     return "False" if priority.elts else "True"
 
 
+def _followers_watch_streak_set(tree, mine_config, default):
+    """Whether MINE_CONFIG holds a Boolean followers_watch_streak once the
+    migration has run: one already there, or default (see
+    _followers_watch_streak_default) added to it.
+
+    Without one, the miner decides followed channels' streaks from whether
+    streamer_source_priority names StreamerSource.FOLLOWERS, so the list
+    must stay as it is.
+    """
+    # A ** unpacking could replace the value.
+    if not _dict_has_literal_string_keys(mine_config):
+        return False
+    entries = [
+        value
+        for key, value in zip(mine_config.keys, mine_config.values)
+        if key.value == FOLLOWERS_WATCH_STREAK_KEY
+    ]
+    if not entries:
+        return default is not None
+    # Python keeps the last of repeated keys.
+    value = _resolve_value(tree, entries[-1])
+    return isinstance(value, ast.Constant) and isinstance(value.value, bool)
+
+
 def _missing_call_defaults(call, call_name, defaults):
     if (
         not isinstance(call, ast.Call)
@@ -1022,11 +1046,18 @@ def migrate_config_source(source, source_name="config.py"):
 
     # Read before the additions below name every source in the list.
     followers_watch_streak = _followers_watch_streak_default(tree, config)
+    mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
     )
-    # An empty list is the default order and stays [].
-    if isinstance(source_priority, (ast.List, ast.Tuple)) and source_priority.elts:
+    # An empty list is the default order and stays []. Without a Boolean
+    # followers_watch_streak the list still decides followed channels'
+    # streaks, and adding StreamerSource.FOLLOWERS would turn them on.
+    if (
+        isinstance(source_priority, (ast.List, ast.Tuple))
+        and source_priority.elts
+        and _followers_watch_streak_set(tree, mine_config, followers_watch_streak)
+    ):
         missing = _enum_list_additions(
             source,
             tree,
@@ -1043,7 +1074,6 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, source_priority, missing)
             )
 
-    mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if isinstance(mine_config, ast.Dict):
         mine_names = _dict_names(mine_config)
         mine_defaults = [
