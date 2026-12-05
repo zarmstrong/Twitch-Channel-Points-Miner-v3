@@ -145,6 +145,8 @@ function elementFields(elements) {
 function createConfigRequests(options) {
     var edits = options.edits;
     var tail = Promise.resolve();
+    // How many jobs are running or waiting their turn (see pending()).
+    var queued = 0;
     var startTimer = options.setTimeout || function (callback, ms) { return setTimeout(callback, ms); };
     var stopTimer = options.clearTimeout || function (timer) { clearTimeout(timer); };
 
@@ -168,9 +170,15 @@ function createConfigRequests(options) {
     }
 
     // Runs job() once the jobs before it are done; job returns a promise.
+    // The job counts as queued from now until that promise settles, or until
+    // job throws (tail.then() turns that into a rejection).
     function enqueue(job) {
+        queued += 1;
+        function done() {
+            queued -= 1;
+        }
         var run = tail.then(job);
-        tail = run.then(function () {}, function () {});
+        tail = run.then(done, done);
         return run;
     }
 
@@ -268,7 +276,14 @@ function createConfigRequests(options) {
         return enqueue(job);
     }
 
-    return { load: load, save: save, after: after };
+    // True while a load, save or after() job is running or waiting its turn,
+    // so a job queued now would not run straight away. A failed save counts
+    // until its reload (and the delay before it) is done.
+    function pending() {
+        return queued > 0;
+    }
+
+    return { load: load, save: save, after: after, pending: pending };
 }
 
 // True when a /config request got no answer from the miner, so the miner may

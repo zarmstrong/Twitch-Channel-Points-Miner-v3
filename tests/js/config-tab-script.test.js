@@ -1200,6 +1200,35 @@ test('a restart waits for the saves made before it', async () => {
   assert.equal(tab.sent[3].url, '/config/restart');
 });
 
+const WAITING_TO_RESTART = "Waiting for the Config tab's saves to finish before restarting...";
+
+test('a restart behind a save in flight says it is waiting for it', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  const messagesBefore = tab.messages.length;
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.deepEqual(tab.messages.slice(messagesBefore), [{ message: WAITING_TO_RESTART, isError: false }]);
+  // The restart is not sent until the save is answered.
+  assert.deepEqual(tab.sent.map((request) => request.url), ['/config', '/config']);
+  await tab.answer(configReply());
+  assert.equal(tab.sent.length, 3);
+  assert.equal(tab.sent[2].url, '/config/restart');
+});
+
+test('a restart with no Config requests waiting is sent without a waiting message', async () => {
+  const tab = await loadedTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  await tab.settle();
+  tab.context.restartMiner();
+  await tab.settle();
+  assert.deepEqual(tab.messages.filter((item) => item.message === WAITING_TO_RESTART), []);
+  assert.equal(tab.sent.length, 2);
+  assert.equal(tab.sent[1].url, '/config/restart');
+});
+
 test('a section that cannot be drawn leaves the others drawn from the reply', async () => {
   const tab = await loadedTab();
   tab.change(STREAMER_POINTS, '250');

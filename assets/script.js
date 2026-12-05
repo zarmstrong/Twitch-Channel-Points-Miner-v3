@@ -2125,7 +2125,12 @@ function restartMiner() {
         onConfirm: function () {
             var button = $('#restart-miner').prop('disabled', true);
             // Sent once the Config tab's saves made before it are answered,
-            // so the miner restarts with them written.
+            // so the miner restarts with them written. A save can take up to
+            // its timeout (and the reload after it), so say why nothing
+            // happens yet.
+            if (typeof configRequests.pending === 'function' && configRequests.pending()) {
+                showConfigMessage("Waiting for the Config tab's saves to finish before restarting...", false);
+            }
             configRequests.after(function () {
                 sendRestartRequest(button, restartRequested);
             }).then(null, function (error) {
