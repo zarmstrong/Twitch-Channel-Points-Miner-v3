@@ -3209,6 +3209,10 @@ class TwitchChannelPointsMiner:
         what was read before would add them back.
         """
         with _config_reload_locked(self):
+            if self._stopping():
+                # Shutdown took its snapshot under the lock and won't
+                # retire a channel discovered after it.
+                return
             categories = self._enabled_categories(configured_categories)
             if not (categories or self.wildcard_categories):
                 return
@@ -3507,6 +3511,10 @@ class TwitchChannelPointsMiner:
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         with self.config_reload_lock:
+            if self._stopping():
+                # Shutdown took its snapshot under the lock and won't
+                # retire a channel added after it.
+                return
             self._add_streamers(streamers)
 
     def remove_streamers(self, usernames):
@@ -3672,6 +3680,11 @@ class TwitchChannelPointsMiner:
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""
         with _config_reload_locked(self):
+            if self._stopping():
+                # A reload the watcher applies after shutdown began (also
+                # one that waited for a deferred chat retirement): shutdown
+                # won't retire a channel discovered after its snapshot.
+                return
             self.twitch.category_drops_override_streamers = (
                 mine_config.get("category_drops_override_streamers", False) is True
             )

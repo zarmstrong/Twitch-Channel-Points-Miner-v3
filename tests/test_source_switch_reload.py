@@ -1052,6 +1052,77 @@ def test_shutdown_stops_the_chats_of_a_reload_still_stopping_one():
     assert miner.chats_to_retire == []
 
 
+def test_a_category_fallback_after_shutdown_began_adds_nothing():
+    # Followers off: the reload's deferred chat stop blocks, shutdown begins,
+    # and then the watcher's category fallback runs. Shutdown already took
+    # its snapshot, so the refresh must add no channel (with a chat and
+    # topics shutdown would never retire).
+    miner = _miner(_switching_twitch(), followers=True)
+    miner.config_reload_lock = threading.RLock()
+    miner.workers_stopping = threading.Event()
+    alpha = _followed("alpha")
+    alpha.settings.chat = ChatPresence.ALWAYS
+    first = alpha.irc_chat = _BlockingJoinChat(miner.config_reload_lock)
+    miner.streamers[:] = [alpha]
+    miner.original_streamers[:] = [1]
+    reload = threading.Thread(
+        target=miner.refresh_followers, args=({"followers": False},), daemon=True
+    )
+
+    reload.start()
+    try:
+        assert first.joining.wait(5)
+        assert miner.streamers == []
+        miner.workers_stopping.set()
+        topics = list(miner.ws_pool.topics)
+
+        miner.refresh_categories({"categories": ["game"]})
+
+        assert miner.streamers == []
+        assert miner.ws_pool.topics == topics
+    finally:
+        first.release.set()
+        reload.join(timeout=5)
+    assert not reload.is_alive()
+    assert miner.streamers == []
+
+
+def test_a_scheduled_category_refresh_after_shutdown_began_adds_nothing():
+    miner = _miner(_switching_twitch())
+    miner.workers_stopping = threading.Event()
+    miner.categories_enabled = True
+    miner.wildcard_categories = True
+    miner.wildcard_category_limit = 10
+    miner.wildcard_category_streamer_limit = 1
+    miner.wildcard_category_pin_active = True
+    miner.workers_stopping.set()
+
+    miner._TwitchChannelPointsMiner__refresh_scheduled_categories(
+        ["game"],
+        blacklist=[],
+        drops_enabled=True,
+        limit=30,
+        sort_by="VIEWERS_DESC",
+        campaign_order="ORDER",
+        category_chat=ChatPresence.NEVER,
+        category_log_level=20,
+    )
+
+    assert miner.streamers == []
+    assert miner.twitch.filter_calls == []
+
+
+def test_adding_streamers_after_shutdown_began_adds_nothing():
+    miner = _miner(_followers_twitch())
+    miner.workers_stopping = threading.Event()
+    miner.workers_stopping.set()
+
+    miner.add_streamers(["listed"])
+
+    assert miner.streamers == []
+    assert miner.ws_pool.topics == []
+
+
 def test_a_streamer_added_back_keeps_its_new_chat_from_an_old_retirement():
     # The reload queued beta's chat; beta is added back (a new chat) before
     # the reload gets to stopping it. The old chat stops, the new one is
