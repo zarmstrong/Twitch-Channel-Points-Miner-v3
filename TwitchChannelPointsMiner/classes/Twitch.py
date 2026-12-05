@@ -1747,14 +1747,22 @@ class Twitch(object):
 
     def __is_watch_reward_drop(self, drop_id) -> bool:
         """Whether the drop is a group of a stored reward campaign, whichever
-        of its repeats."""
+        of its repeats. A group the newest listing left out, kept as last
+        listed (see __keep_repeat_drop_ids), is one too: its row is named
+        for the group and its repeat when __reconcile_quest_rows writes it,
+        as when the sync and the watcher did, so they keep one dedupe key."""
         group_id = str(drop_id).split("#", 1)[0]
         return any(
             drop["_reward_group"]["id"] == group_id
             for campaign in list(
                 (getattr(self, "watch_reward_campaigns", None) or {}).values()
             )
-            for drop in campaign.get("timeBasedDrops") or []
+            for drop in [
+                *(campaign.get("timeBasedDrops") or []),
+                *(
+                    (campaign.get("_watch_reward") or {}).get("earlier_drops") or {}
+                ).values(),
+            ]
         )
 
     def __drop_variant_entries_from_drop(self, drop):
@@ -12570,8 +12578,12 @@ class Twitch(object):
         __should_save_drop_snapshot), so this costs no write once it has
         gone through, and is called for every listing naming a stored quest
         and every sync pass (see __reconcile_quests_rows). A write that
-        fails leaves what was saved for the drop as it was before, so the
-        next of them tries it again.
+        fails leaves what was saved for the drop, and its rows in the
+        in-memory report, as they were before (see
+        __restore_drop_report_rows), as the file is: the next of them tries
+        it again, and memory never holds a status the file does not, which
+        no later reconcile would put right once the quest's word turned
+        back.
 
         Called with no lock held: the write takes the report's locks in
         order (see __save_drop_snapshot_if_new)."""
@@ -12647,6 +12659,7 @@ class Twitch(object):
                             self.__newest_saved_drop_minutes(drop_id),
                         )
                         marks = self.__saved_drop_snapshot_marks(drop_id)
+                        rows = self.__drop_report_rows_of(drop_id)
                     if (
                         closed
                         and minutes >= (drop_dict.get("requiredMinutesWatched") or 0)
@@ -12666,10 +12679,15 @@ class Twitch(object):
                             status_change=not closed,
                         )
                     except (OSError, ValueError) as error:
-                        # Recorded as saved before the write was tried: left
-                        # so, the next try would pass for one already made.
+                        # Recorded as saved, and stored in memory, before the
+                        # write was tried. Both are put back as they were,
+                        # like the file: left so, the next try would pass for
+                        # one already made, and memory would keep a status
+                        # the file does not have even once the quest's word
+                        # turns back (nothing is to be written then).
                         with _watch_reward_lock(self):
                             self.__restore_saved_drop_snapshot_marks(drop_id, marks)
+                            self.__restore_drop_report_rows(drop_id, rows)
                         self.__log_drop_check(
                             f"unable to report the drop {drop_id} of "
                             + (
@@ -12771,6 +12789,50 @@ class Twitch(object):
                 if str(key).split("|", 1)[0] == drop_id and key not in before:
                     del saved[key]
             saved.update(before)
+
+    def __drop_report_rows_of(self, drop_id) -> dict:
+        """Copies of the drop's rows in the in-memory report, by report key,
+        for __restore_drop_report_rows. Called with the report-order and
+        watch-reward locks held."""
+        with self.analytics_mutex:
+            return {
+                key: row.copy()
+                for key, row in self.drop_report_state.items()
+                if isinstance(row, dict) and str(row.get("drop_id") or "") == drop_id
+            }
+
+    def __restore_drop_report_rows(self, drop_id, before):
+        """Put the drop's rows in the in-memory report back as
+        __drop_report_rows_of read them, after a write of the drop that did
+        not reach the file: memory holds what the file does, and the next
+        reconcile writes both (see __reconcile_quest_rows).
+
+        Called with the report-order lock held since they were read, so no
+        progress snapshot of the drop was stored meanwhile (the sync and the
+        minute watcher store theirs under it), and the watch-reward lock. A
+        row captured in this session meanwhile (an accepted claim, or a row
+        finished as earned, neither of which takes that lock) is kept: no
+        write of the drop replaces it (see __save_drop_claim_analytics)."""
+        with self.analytics_mutex:
+            captured_keys = getattr(self, "drop_report_captured_keys", None) or ()
+            state = self.drop_report_state
+            for key, row in list(state.items()):
+                if (
+                    isinstance(row, dict)
+                    and str(row.get("drop_id") or "") == drop_id
+                    and key not in before
+                    and key not in captured_keys
+                ):
+                    del state[key]
+            for key, row in before.items():
+                current = state.get(key)
+                if (
+                    key in captured_keys
+                    and isinstance(current, dict)
+                    and current.get("status") == "captured"
+                ):
+                    continue
+                state[key] = row.copy()
 
     def __claim_watch_reward_drops_soon(self, campaign):
         """Claim the stored campaigns' waiting rewards on a thread of their

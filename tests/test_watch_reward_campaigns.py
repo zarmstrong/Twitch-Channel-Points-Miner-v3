@@ -8195,8 +8195,9 @@ def test_failed_row_of_a_closed_quest_that_was_not_written_is_tried_again(
 
     note_listing(twitch, listing(status="EXPIRED"))
     assert calls == [True]
-    assert report_rows(twitch)["group-watch#0"]["status"] == "failed"
-    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "in_progress"
+    # Memory is put back as the file is (see
+    # test_closure_not_written_leaves_memory_as_the_file_when_reopened).
+    assert_row_in_memory_and_file(twitch, tmp_path, "in_progress", 20)
 
     if retry == "sync":
         twitch._Twitch__sync_campaigns([])
@@ -8384,8 +8385,9 @@ def test_row_named_open_again_that_was_not_written_is_tried_again(
 
     note_listing(twitch, listing())
     assert calls == [True]
-    assert report_rows(twitch)["group-watch#0"]["status"] == "in_progress"
-    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "failed"
+    # Memory is put back as the file is (see
+    # test_reopening_not_written_leaves_memory_as_the_file_when_closed_again).
+    assert_row_in_memory_and_file(twitch, tmp_path, "failed", 45)
 
     twitch._Twitch__sync_campaigns([])
 
@@ -8397,6 +8399,77 @@ def test_row_named_open_again_that_was_not_written_is_tried_again(
         assert (row["status"], row["current_minutes_watched"]) == ("in_progress", 45)
         assert row["drop_end_at"] == open_window()["expiresAt"]
         assert row["failed_to_achieve"] is False
+
+
+def assert_row_in_memory_and_file(twitch, tmp_path, status, minutes):
+    """The drop's row in this session's report and in the saved file are
+    the same, at `status` and `minutes`."""
+    row = report_rows(twitch)["group-watch#0"]
+    assert row == report_rows(twitch, tmp_path)["group-watch#0"]
+    assert (row["status"], row["current_minutes_watched"]) == (status, minutes)
+    assert row["failed_to_achieve"] is (status == "failed")
+    return row
+
+
+def test_closure_not_written_leaves_memory_as_the_file_when_reopened(
+    monkeypatch, tmp_path
+):
+    # The write failing the row did not go through: memory kept failed, the
+    # file in progress. Named open again, nothing was saved as failed, so
+    # nothing was put back, and memory kept failed for good.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 45)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    calls = fail_one_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [True]
+    assert_row_in_memory_and_file(twitch, tmp_path, "in_progress", 45)
+
+    note_listing(twitch, listing())
+    twitch._Twitch__sync_campaigns([])
+    assert calls == [True]
+    row = assert_row_in_memory_and_file(twitch, tmp_path, "in_progress", 45)
+    assert row["drop_end_at"] == open_window()["expiresAt"]
+
+    # Named closed again, the write goes through.
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [True, False]
+    assert_row_in_memory_and_file(twitch, tmp_path, "failed", 45)
+
+
+def test_reopening_not_written_leaves_memory_as_the_file_when_closed_again(
+    monkeypatch, tmp_path
+):
+    # The write putting the failed row back in progress did not go through:
+    # memory kept in progress, the file failed. Named closed again, the row
+    # was still saved as failed, so nothing was written, and memory kept in
+    # progress, with an end date to come, for good.
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    watcher_reports(twitch, 45)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    note_listing(twitch, listing(status="EXPIRED"))
+    failed = assert_row_in_memory_and_file(twitch, tmp_path, "failed", 45)
+    calls = fail_one_replace(monkeypatch)
+
+    note_listing(twitch, listing())
+    assert calls == [True]
+    assert assert_row_in_memory_and_file(twitch, tmp_path, "failed", 45) == failed
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    twitch._Twitch__sync_campaigns([])
+    assert calls == [True]
+    assert assert_row_in_memory_and_file(twitch, tmp_path, "failed", 45) == failed
+
+    # Named open again, the write goes through.
+    note_listing(twitch, listing())
+    assert calls == [True, False]
+    row = assert_row_in_memory_and_file(twitch, tmp_path, "in_progress", 45)
+    assert row["drop_end_at"] == open_window()["expiresAt"]
 
 
 def test_quest_named_open_again_costs_no_write_once_its_row_is_back(
@@ -8493,6 +8566,9 @@ def test_row_of_a_group_left_out_is_failed_when_its_quest_closes(
         assert (row["status"], row["current_minutes_watched"]) == ("failed", minutes)
         assert row["failed_to_achieve"] is True
         assert stamp(before) <= row["drop_end_at"] <= stamp(utc_now())
+        # Named for the group and its repeat, as the sync and the watcher
+        # name it, not for the reward ("Chest").
+        assert row["item_name"] == "Daily Chest (repeat 1 of 6)"
     # The row the sync wrote is the one failed, not a second one.
     assert len(file_rows(tmp_path)) == 2
 
@@ -8510,6 +8586,47 @@ def test_row_of_a_group_left_out_is_failed_when_its_quest_closes(
         assert row["failed_to_achieve"] is False
         assert row["drop_end_at"] == open_window()["expiresAt"]
     assert len(file_rows(tmp_path)) == 2
+
+
+def test_group_left_out_back_in_the_same_window_keeps_the_newest_minutes(
+    monkeypatch, tmp_path
+):
+    # The record had 20 minutes, the watcher reported 45, and Twitch then
+    # stopped reporting progress on the group. Its closure and reopening
+    # wrote its row under the reward's name ("Chest"), a row the sync does
+    # not write: back in the same window at 30 minutes, the group's own row
+    # was still at the record's 20, and the sync wrote 30 over the 45.
+    twitch = closed_quest_report(
+        monkeypatch,
+        tmp_path,
+        watch_group(progress(minutes=20, window=open_window())),
+        other_watch_group(),
+    )
+    watcher_reports_drop(twitch, "group-watch#0", 45)
+    leave_out_the_watch_group(twitch)
+    note_listing(twitch, listing(status="EXPIRED"))
+    note_listing(twitch, listing())
+
+    stored = twitch._Twitch__remember_watch_reward_campaign(
+        convert(
+            watch_group(progress(minutes=30, window=open_window())),
+            other_watch_group(),
+        )
+    )
+    assert [drop["id"] for drop in stored["timeBasedDrops"]] == [
+        "group-watch#0",
+        "group-other",
+    ]
+    save_synced_rows(twitch)
+
+    for row in (
+        report_rows(twitch)["group-watch#0"],
+        report_rows(twitch, tmp_path)["group-watch#0"],
+    ):
+        assert (row["status"], row["current_minutes_watched"]) == ("in_progress", 45)
+        assert row["item_name"] == "Daily Chest (repeat 1 of 6)"
+        assert row["drop_end_at"] == open_window()["expiresAt"]
+    assert [row["drop_id"] for row in file_rows(tmp_path)].count("group-watch#0") == 1
 
 
 def test_row_of_a_group_left_out_past_its_deadline_is_left_when_its_quest_closes(
