@@ -1832,6 +1832,15 @@
     buildTabButton();
     wrapTabSwitcher();
 
+    // Only tests set window.__historyTestHooks: tests/js/history-refresh.test.js
+    // loads this file into a fake page and drives the refresh flow with these.
+    if (window.__historyTestHooks && typeof window.__historyTestHooks === 'object') {
+        window.__historyTestHooks.state = state;
+        window.__historyTestHooks.refreshHistory = refreshHistory;
+        window.__historyTestHooks.showHistory = showHistory;
+        window.__historyTestHooks.hideHistory = hideHistory;
+    }
+
     // A Config tab change may add a streamer to import; the miner loads it
     // within seconds (script.js dispatches this after a save).
     window.addEventListener('web-config-updated', function () {
