@@ -160,6 +160,17 @@ DROP_PROGRESS_EVENT_REORDER_SECONDS = 60
 # watch before the next listing could confirm it (see
 # __reward_group_link_wait_seconds).
 REWARD_GROUP_LINK_WAIT_SECONDS = 60 * 60
+# A channel listing's word for a drop is forgotten only this long after its
+# campaign ended, not at the end itself. The campaign sync's entities decide
+# whether a streamer still has drops to watch, and their dates are checked
+# when they are built: an ended campaign stays watchable in them until the
+# next refresh of the campaigns (sync_campaigns, every 15 minutes, a failed
+# one retried every 5 while the old entities stay) leaves it out. Forgotten
+# before that, its drops would stop counting finished and the stale entity
+# would hand the channel the Drops slot again. Like the link wait, it is at
+# least twice the category refresh interval when that is longer (see
+# __reward_group_prune_grace_seconds).
+REWARD_GROUP_PRUNE_GRACE_SECONDS = 60 * 60
 _drop_progress_lock_init = Lock()
 # How often a continuing gist stand-down is reported again at full level.
 GIST_STAND_DOWN_REMINDER_SECONDS = 3600
@@ -603,8 +614,8 @@ class Twitch(object):
         # (see __remember_finished_reward_groups), the newest such listing's
         # (request order, status, game account link to ask for, when it was
         # read, campaign ID, end time) by drop ID, the campaigns already
-        # warned about a game account to link, and the earliest end time
-        # among those entries, when the ended ones are pruned (see
+        # warned about a game account to link, and when the next entry is
+        # pruned: the earliest end time among them plus the prune grace (see
         # __prune_ended_reward_groups).
         self.reward_group_finished_ids = frozenset()
         self.reward_group_latest_status = {}
@@ -13669,6 +13680,16 @@ class Twitch(object):
             return max(REWARD_GROUP_LINK_WAIT_SECONDS, 2 * refresh)
         return REWARD_GROUP_LINK_WAIT_SECONDS
 
+    def __reward_group_prune_grace_seconds(self):
+        """How long after its campaign's end a listing's entry is kept:
+        REWARD_GROUP_PRUNE_GRACE_SECONDS, or twice the longest gap between
+        the miner's category evaluations when that is longer (see
+        REWARD_GROUP_PRUNE_GRACE_SECONDS)."""
+        refresh = getattr(self, "channel_listing_refresh_seconds", None) or 0
+        if refresh > 0:
+            return max(REWARD_GROUP_PRUNE_GRACE_SECONDS, 2 * refresh)
+        return REWARD_GROUP_PRUNE_GRACE_SECONDS
+
     def __reward_group_finished_ids(self):
         """The drops channel listings report finished (see
         __remember_finished_reward_groups).
@@ -13682,9 +13703,10 @@ class Twitch(object):
         the captured report rows restore_drop_report_state reads) must not
         record these.
 
-        Entries whose campaign has ended are pruned here too, once the
-        earliest end among them has passed (reward_group_prune_at), so the
-        listings' memory stays bounded when no new listing arrives."""
+        Entries whose campaign ended more than the prune grace ago are
+        pruned here too, once the earliest end among them plus the grace
+        has passed (reward_group_prune_at), so the listings' memory stays
+        bounded when no new listing arrives."""
         finished = getattr(self, "reward_group_finished_ids", None)
         if not finished and not getattr(self, "reward_group_latest_status", None):
             return frozenset()
@@ -13708,23 +13730,29 @@ class Twitch(object):
         return finished - lapsed if lapsed else finished
 
     def __prune_ended_reward_groups(self, now):
-        """Forget the listings' word for drops whose campaign has ended by
-        `now` (a naive UTC datetime), and the link warnings of campaigns
-        with no drop left. Called under the leaf reward_group_finished_lock.
+        """Forget the listings' word for drops whose campaign ended more
+        than the prune grace before `now` (a naive UTC datetime), and the
+        link warnings of campaigns with no drop left. Called under the leaf
+        reward_group_finished_lock.
 
-        Nothing watches an ended campaign (the evaluations skip a drop past
-        its endAt), so its drops need not count finished any more, and
-        nothing lists it again for a warning to repeat. An entry without an
-        end time is never pruned: kept as it is, a claimed drop stays
-        finished and a link-waiting one still lapses. Every converted
+        Nothing watches an ended campaign once the campaign sync's next
+        refresh has left it out (the evaluations skip a drop past its endAt
+        themselves), so after the grace its drops need not count finished
+        any more, and nothing lists it again for a warning to repeat. Until
+        then the entity the sync built while it ran still says it is running
+        (see REWARD_GROUP_PRUNE_GRACE_SECONDS), so the entry stays. An entry
+        without an end time is never pruned: kept as it is, a claimed drop
+        stays finished and a link-waiting one still lapses. Every converted
         listing has one (campaign_from_channel_progress drops a campaign
         whose endAt does not parse), so none is kept for good in practice.
-        Sets reward_group_prune_at to the earliest end left."""
+        Sets reward_group_prune_at to the earliest end left plus the
+        grace."""
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
         latest = getattr(self, "reward_group_latest_status", None) or {}
         ended = {
             drop_id
             for drop_id, entry in latest.items()
-            if entry[5] is not None and now > entry[5]
+            if entry[5] is not None and now > entry[5] + grace
         }
         if ended:
             kept = {
@@ -13746,9 +13774,12 @@ class Twitch(object):
             if warned & ended_campaigns:
                 self.reward_group_link_warned = warned - ended_campaigns
             latest = kept
-        self.reward_group_prune_at = min(
+        earliest_end = min(
             (entry[5] for entry in latest.values() if entry[5] is not None),
             default=None,
+        )
+        self.reward_group_prune_at = (
+            None if earliest_end is None else earliest_end + grace
         )
 
     def __remember_finished_reward_groups(self, campaigns, requested=None):
@@ -13779,9 +13810,13 @@ class Twitch(object):
         it covers both checks, so the two paths can't both warn.
 
         Each drop's entry keeps its end time, and the entries of campaigns
-        that have ended are pruned (see __prune_ended_reward_groups): a drop
-        already past its end is neither recorded nor warned about."""
+        that ended more than the prune grace ago are pruned (see
+        __prune_ended_reward_groups). A drop just past its end is still
+        recorded, so the campaign sync's entity of it, built while it ran,
+        doesn't read as watchable again; one past its end plus the grace is
+        neither recorded nor warned about."""
         now = utc_now()
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
         found = {}
         ends = {}
         for campaign in campaigns or []:
@@ -13796,12 +13831,13 @@ class Twitch(object):
                     ends_at = self.__parse_twitch_datetime(
                         drop.get("endAt") or campaign.get("endAt")
                     )
-                    if ends_at is not None and now > ends_at:
+                    if ends_at is not None and now > ends_at + grace:
                         continue
                     found[drop_id] = (campaign, drop, mark)
                     ends[drop_id] = ends_at
         if not found:
-            # Nothing to record, but what has ended is still pruned.
+            # Nothing to record, but what ended more than the grace ago is
+            # still pruned.
             due = getattr(self, "reward_group_prune_at", None)
             if due is not None and now > due:
                 with self.__drop_state_lock("reward_group_finished_lock"):
@@ -13832,8 +13868,9 @@ class Twitch(object):
                     )
                     newest.add(drop_id)
             self.reward_group_latest_status = latest
-            # Before `known` is read: a drop of an ended campaign is no
-            # longer finished, and is not newly finished either.
+            # Before `known` is read: a drop of a campaign that ended more
+            # than the grace ago is no longer finished, and is not newly
+            # finished either.
             self.__prune_ended_reward_groups(now)
             latest = self.reward_group_latest_status
             known = frozenset(getattr(self, "reward_group_finished_ids", None) or ())

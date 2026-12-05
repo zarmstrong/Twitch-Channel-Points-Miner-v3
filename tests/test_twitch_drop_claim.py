@@ -18,6 +18,7 @@ from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
     REWARD_GROUP_LINK_WAIT_SECONDS,
+    REWARD_GROUP_PRUNE_GRACE_SECONDS,
     Twitch,
 )
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -2658,15 +2659,24 @@ def test_ended_campaign_listing_entries_are_pruned(monkeypatch, caplog):
         {"ending-claimed-group", "ending-waiting-group", "running-group"}
     )
     assert twitch.reward_group_link_warned == frozenset({"ending-waiting", "running"})
-    assert twitch.reward_group_prune_at == ends_at
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    assert twitch.reward_group_prune_at == ends_at + grace
 
-    # At its end the campaign is still running.
-    clock["now"] = ends_at
-    assert "ending-claimed-group" in twitch._Twitch__finished_drop_ids()
+    # Past its end, but within the grace, the entries stay: the campaign
+    # sync's entities of the campaign may still say it is running.
+    for moment in (ends_at, ends_at + timedelta(seconds=1), ends_at + grace):
+        clock["now"] = moment
+        assert twitch._Twitch__finished_drop_ids() == frozenset(
+            {"ending-claimed-group", "ending-waiting-group", "running-group"}
+        )
+        assert twitch.reward_group_link_warned == frozenset(
+            {"ending-waiting", "running"}
+        )
 
-    # Past it, the read prunes it with no new listing: nothing watches an
-    # ended campaign, so its drops need not count finished any more.
-    clock["now"] = ends_at + timedelta(seconds=1)
+    # Past the grace, the read prunes them with no new listing: nothing
+    # watches the ended campaign any more, so its drops need not count
+    # finished.
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
 
     assert twitch._Twitch__finished_drop_ids() == frozenset({"running-group"})
     assert twitch._Twitch__completed_drop_ids_from_inventory({}) == {"running-group"}
@@ -2674,7 +2684,7 @@ def test_ended_campaign_listing_entries_are_pruned(monkeypatch, caplog):
     assert twitch.reward_group_finished_ids == frozenset({"running-group"})
     assert twitch.reward_group_link_warned == frozenset({"running"})
     # The running campaign ends in 2099; the next prune waits for it.
-    assert twitch.reward_group_prune_at == datetime(2099, 1, 1)
+    assert twitch.reward_group_prune_at == datetime(2099, 1, 1) + grace
 
     # The running campaign is still warned about once.
     caplog.clear()
@@ -2693,30 +2703,52 @@ def test_listings_of_ended_campaigns_do_not_grow_the_memory(monkeypatch, caplog)
     start = datetime(2030, 1, 1, 12, 0, 0)
     clock = _twitch_clock(monkeypatch, start)
     twitch = bare_twitch(monkeypatch)
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    step = grace + timedelta(hours=1)
 
     with caplog.at_level(logging.WARNING):
-        for hour in range(1, 6):
+        for index in range(1, 6):
             # Each listing names a campaign ending within the hour; by the
-            # next one it has ended and is pruned when that one is stored.
-            clock["now"] = start + timedelta(hours=hour)
+            # next one it ended more than the grace ago and is pruned when
+            # that one is stored.
+            clock["now"] = start + index * step
             twitch._Twitch__remember_finished_reward_groups(
                 [
                     _ending_campaign(
                         "CLAIMABLE",
-                        f"campaign-{hour}",
+                        f"campaign-{index}",
                         clock["now"] + timedelta(minutes=30),
                     )
                 ]
             )
-            assert set(twitch.reward_group_latest_status) == {f"campaign-{hour}-group"}
-            assert twitch.reward_group_link_warned == frozenset({f"campaign-{hour}"})
+            assert set(twitch.reward_group_latest_status) == {f"campaign-{index}-group"}
+            assert twitch.reward_group_link_warned == frozenset({f"campaign-{index}"})
 
-        # A listing that still names a campaign past its end records nothing,
-        # and warns about nothing.
-        caplog.clear()
-        clock["now"] = start + timedelta(hours=7)
+        # A listing naming a campaign that has just ended is still recorded:
+        # the campaign sync's entity of it may still say it is running.
+        clock["now"] = start + 6 * step
         twitch._Twitch__remember_finished_reward_groups(
-            [_ending_campaign("CLAIMABLE", "late", start + timedelta(hours=6))]
+            [
+                _ending_campaign(
+                    "CLAIMED", "just-ended", clock["now"] - timedelta(minutes=1)
+                )
+            ]
+        )
+        assert set(twitch.reward_group_latest_status) == {"just-ended-group"}
+        assert twitch._Twitch__finished_drop_ids() == frozenset({"just-ended-group"})
+
+        # One that names a campaign past its end plus the grace records
+        # nothing, and warns about nothing.
+        caplog.clear()
+        clock["now"] = start + 8 * step
+        twitch._Twitch__remember_finished_reward_groups(
+            [
+                _ending_campaign(
+                    "CLAIMABLE",
+                    "late",
+                    clock["now"] - grace - timedelta(seconds=1),
+                )
+            ]
         )
 
     assert twitch.reward_group_latest_status == {}
@@ -2725,6 +2757,75 @@ def test_listings_of_ended_campaigns_do_not_grow_the_memory(monkeypatch, caplog)
     assert twitch.reward_group_prune_at is None
     assert twitch._Twitch__finished_drop_ids() == frozenset()
     assert link_required_events(caplog) == []
+
+
+def test_finished_drop_of_an_ended_campaign_stays_unwatchable_within_the_grace(
+    monkeypatch,
+):
+    # The campaign sync builds its entities while the campaign runs, and
+    # their dates are checked only then: until its next refresh leaves the
+    # ended campaign out, the entity still says it is running. Forgetting
+    # the listing at the campaign's end would make it watchable again.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    real_now = utc_now()
+    ends_at = (real_now + timedelta(hours=1)).replace(microsecond=0)
+    data = campaign_data()
+    data["id"] = "ending"
+    data["endAt"] = ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    data["timeBasedDrops"] = [
+        {
+            **data["timeBasedDrops"][0],
+            "id": "ending-group",
+            "endAt": data["endAt"],
+        }
+    ]
+    entity = Campaign(data)
+    assert entity.dt_match is True
+    assert entity.has_watchable_drops() is True
+
+    clock = _twitch_clock(monkeypatch, real_now)
+    twitch = bare_twitch(monkeypatch)
+    twitch.drop_inventory_progress_updated_at = time.time()
+    twitch._Twitch__remember_finished_reward_groups(
+        [_ending_campaign("CLAIMED", "ending", ends_at)]
+    )
+    streamer = SimpleNamespace(
+        settings=SimpleNamespace(claim_drops=True),
+        is_online=True,
+        stream=SimpleNamespace(campaigns_ids=["ending"], campaigns=[]),
+    )
+
+    def sync_pass():
+        # What each pass of the campaign sync gives the streamer, from the
+        # entities its last refresh built (not rebuilt here).
+        streamer.stream.campaigns = twitch._Twitch__without_unclaimable_finished_drops(
+            [entity]
+        )
+        return Streamer.drops_condition(streamer)
+
+    assert sync_pass() is False
+
+    grace = timedelta(seconds=REWARD_GROUP_PRUNE_GRACE_SECONDS)
+    for moment in (
+        ends_at + timedelta(seconds=1),
+        ends_at + timedelta(minutes=15),
+        ends_at + grace,
+    ):
+        clock["now"] = moment
+        # The stale entity still reads as running ...
+        assert entity.dt_match is True
+        # ... but its drop still counts finished, so nothing is watched.
+        assert sync_pass() is False
+        assert streamer.stream.campaigns == []
+        assert set(twitch.reward_group_latest_status) == {"ending-group"}
+
+    # Past the grace the entry is pruned: by then the campaign sync's
+    # refresh has left the ended campaign out.
+    clock["now"] = ends_at + grace + timedelta(seconds=1)
+    assert twitch._Twitch__finished_drop_ids() == frozenset()
+    assert twitch.reward_group_latest_status == {}
+    assert twitch.reward_group_prune_at is None
 
 
 def test_link_waiting_drop_is_not_saved_as_finished_across_a_restart(monkeypatch):
