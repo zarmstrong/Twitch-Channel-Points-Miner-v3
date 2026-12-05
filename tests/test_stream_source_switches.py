@@ -20,6 +20,7 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
 )
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Settings import StreamerSource
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.config_editor import (
     SOURCE_ENUM_BY_NAME,
     ConfigEditError,
@@ -1191,3 +1192,108 @@ def test_reload_asks_for_a_restart_for_the_followers_watch_streak(monkeypatch, c
 
     assert calls == []
     assert "require a restart" in caplog.text
+
+
+def test_turning_streamers_off_keeps_a_channel_that_is_also_followed(
+    tmp_path, monkeypatch
+):
+    # "followed" is in STREAMERS and followed: startup builds it as a
+    # configured streamer, without from_followers. Turning the Explicit
+    # streamers source off removes STREAMERS, but the channel is still
+    # followed, so it stays, as a restart would load it.
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (
+            'STREAMERS = [Streamer("one", settings=StreamerSettings(favorite=True)), '
+            '"two"]',
+            'STREAMERS = ["Followed", "two"]',
+        ),
+        ('"followers": False,', '"followers": True,'),
+    )
+    started, loaded, _ = _started(monkeypatch, config)
+    assert loaded == ["followed", "two"]
+
+    followed = Streamer("followed", explicitly_configured=True)
+    listed = Streamer("two", explicitly_configured=True)
+    websocket_pool = SimpleNamespace(removed=[])
+    websocket_pool.remove_streamer_topics = websocket_pool.removed.append
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=websocket_pool,
+        config_reload_lock=threading.RLock(),
+        streamers=[followed, listed],
+        original_streamers=[100, 200],
+        followed_usernames=started.followed_usernames,
+        _record_daily_report_retirements=lambda retained: None,
+    )
+
+    calls = _watch_reloads(
+        monkeypatch,
+        _loaded({"categories": []}, streamers=("Followed", "two")),
+        _loaded(
+            {"categories": [], "streamers_enabled": False},
+            streamers=("Followed", "two"),
+        ),
+    )
+    assert calls == [("remove", ["followed", "two"])]
+    TwitchChannelPointsMiner.remove_streamers(miner, calls[0][1])
+
+    assert miner.streamers == [followed]
+    assert miner.original_streamers == [100]
+    assert websocket_pool.removed == [listed]
+    assert followed.explicitly_configured is False
+    assert followed.from_followers is True
+
+
+def _legacy_thirteen_config(tmp_path, sources, mine_extra=""):
+    """A version 13 config.py whose list leaves Followers out, with a
+    web-config.json saved before the sources had their own settings."""
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        ("import logging\n", "CONFIG_VERSION = 13\nimport logging\n"),
+        ('"followers": False,', '"followers": False,' + mine_extra),
+    )
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"sources": sources}), encoding="utf-8"
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    "sources, streaks",
+    [
+        # Followers added to the list: their streaks came on with it.
+        ({"followers": True}, True),
+        ({"followers": True, "badges": True}, True),
+        # The list still leaves Followers out.
+        ({"badges": True}, False),
+        ({"followers": False}, False),
+    ],
+)
+def test_startup_migrations_keep_watch_streaks_of_a_legacy_sources_save(
+    tmp_path, sources, streaks
+):
+    config = _legacy_thirteen_config(tmp_path, sources)
+
+    loaded = runner._load_config(config)
+
+    assert loaded.MINE_CONFIG["followers"] is sources.get("followers", False)
+    assert loaded.MINE_CONFIG["followers_watch_streak"] is streaks
+    assert _followers_get_streaks(config) is streaks
+    assert not (tmp_path / "web-config.json").exists()
+
+
+@pytest.mark.parametrize("setting", ["False", "True", "None"])
+def test_startup_migrations_keep_an_explicit_followers_watch_streak(tmp_path, setting):
+    config = _legacy_thirteen_config(
+        tmp_path,
+        {"followers": True},
+        mine_extra='\n    "followers_watch_streak": ' + setting + ",",
+    )
+
+    loaded = runner._load_config(config)
+
+    assert loaded.MINE_CONFIG["followers"] is True
+    assert repr(loaded.MINE_CONFIG["followers_watch_streak"]) == setting

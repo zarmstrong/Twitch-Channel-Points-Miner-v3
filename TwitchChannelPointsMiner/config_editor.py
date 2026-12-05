@@ -19,8 +19,10 @@ import tokenize
 from pathlib import Path
 
 from TwitchChannelPointsMiner.config_migration import (
+    WEB_CONFIG_FILENAME,
     import_binding,
     module_header_end,
+    name_may_change,
     rebound_names,
 )
 from TwitchChannelPointsMiner.history import (
@@ -45,7 +47,6 @@ HISTORY_RETENTION_ENV_VAR = RETENTION_ENV_VAR
 # but can't be typed in the box.
 HISTORY_RETENTION_MAX_DAYS = 36500
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
-WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTING_DEFAULTS = {
     "favorite": False,
     "make_predictions": True,
@@ -323,69 +324,14 @@ def _source_flag_true(mine_node, key, default=False):
     return isinstance(value, ast.Constant) and value.value is True
 
 
-# Calls that can set a module name from a string, which no binding check sees.
-_NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
-
-
-def _bound_names(node):
-    """The names a statement or expression node binds without an ast.Name."""
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return [node.name]
-    if isinstance(node, ast.alias) and node.name != "*":
-        return [node.asname or node.name.split(".")[0]]
-    if isinstance(node, (ast.Global, ast.Nonlocal)):
-        return list(node.names)
-    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-        return [node.name] if node.name else []
-    if isinstance(node, ast.MatchMapping):
-        return [node.rest] if node.rest else []
-    return []
-
-
 def _require_config_dicts_unchanged(tree, names=("MINER_CONFIG", "MINE_CONFIG")):
     """Refuse when config.py may change a settings dict after building it.
 
     The dashboard reads and edits the dict's literal entries, but the miner
-    gets the dict as the whole file leaves it: a later MINE_CONFIG["x"] = ...,
-    MINE_CONFIG.update(...), an alias, an import or a function that changes
-    or replaces it wins. Any mention or binding of the name besides the one
-    assignment counts, as do a wildcard import after it and calls such as
-    exec() or globals() that can set it from a string.
+    gets the dict as the whole file leaves it (see name_may_change).
     """
-    nodes = list(ast.walk(tree))
-    dynamic = any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in _NAMESPACE_CALLS
-        for node in nodes
-    ) or any(
-        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
-    )
     for name in names:
-        assigned = next(
-            (
-                node
-                for node in tree.body
-                if isinstance(node, ast.Assign)
-                and any(
-                    isinstance(target, ast.Name) and target.id == name
-                    for target in node.targets
-                )
-            ),
-            None,
-        )
-        mentions = sum(
-            isinstance(node, ast.Name) and node.id == name for node in nodes
-        ) + sum(_bound_names(node).count(name) for node in nodes)
-        # A = MINE_CONFIG = {...} binds A to the same dict.
-        aliased = assigned is not None and len(assigned.targets) > 1
-        wildcard = assigned is not None and any(
-            isinstance(node, ast.ImportFrom)
-            and any(alias.name == "*" for alias in node.names)
-            and node.lineno > assigned.lineno
-            for node in nodes
-        )
-        if mentions > 1 or aliased or wildcard or dynamic:
+        if name_may_change(tree, name):
             raise ConfigEditError(
                 f"config.py uses or replaces {name} after setting it, so the "
                 "dashboard can't tell which stream source settings the miner "
@@ -2419,8 +2365,36 @@ def _migrate_legacy_sources(config_path, payload):
     }
     if override_streamer_drops is not None:
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
+    streaks = _legacy_followers_watch_streak(tree, priority)
+    if streaks is not None:
+        mine_values[FOLLOWERS_WATCH_STREAK_KEY] = streaks
     if mine_values:
         _set_dict_items(config_path, "MINE_CONFIG", mine_values)
+
+
+def _legacy_followers_watch_streak(tree, priority):
+    """The followers_watch_streak to write after a legacy sources save, or None.
+
+    The schema migration leaves the setting out while such a save is pending
+    (it changes the list the value is read from), so it is read here from
+    the list the save leaves, as the miner read it before the setting: on
+    unless a non-empty list leaves StreamerSource.FOLLOWERS out. None when
+    config.py already has the setting, which is kept, or when the miner might
+    get other dicts than the literal ones; the miner then still reads the
+    list itself.
+    """
+    mine_node = _assignment(tree, "MINE_CONFIG")
+    if not isinstance(mine_node, ast.Dict) or FOLLOWERS_WATCH_STREAK_KEY in {
+        key.value for key in mine_node.keys if isinstance(key, ast.Constant)
+    }:
+        return None
+    if any(name_may_change(tree, name) for name in ("MINER_CONFIG", "MINE_CONFIG")):
+        return None
+    try:
+        _require_dict_edit_allowed(mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY)
+    except ConfigEditError:
+        return None
+    return repr(not priority or "FOLLOWERS" in priority)
 
 
 def _write_logger_settings(config_path, values):

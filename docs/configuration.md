@@ -71,7 +71,12 @@ non-empty `streamer_source_priority` that left out `StreamerSource.FOLLOWERS`
 turned those streaks off. The miner keeps that rule while
 `followers_watch_streak` is missing or `None`, and the configuration upgrade
 writes the setting with the value the list gave: `False` for such a list,
-`True` otherwise. Followed channels are mined either way while `followers` is
+`True` otherwise. The upgrade leaves the setting out, so the older rule keeps
+applying, when it can't tell which list the miner gets, for example when
+`config.py` changes `MINER_CONFIG` after building it. When a `web-config.json`
+from an older dashboard still has stream sources to move into `config.py`,
+that move writes the setting from the list it leaves, unless `config.py`
+already sets it. Followed channels are mined either way while `followers` is
 `True`.
 
 The `priority` rules are applied globally; source priority breaks ties within
@@ -224,7 +229,8 @@ mark, still stops, because that change is saved first.
 - New entries in `STREAMERS` are applied without a restart. Removing an
   explicitly configured streamer also removes its loaded state, chat connection,
   and channel PubSub subscriptions. A channel discovered from another enabled
-  source remains loaded under that source.
+  source, including a followed channel loaded at startup, remains loaded under
+  that source and keeps its `STREAMERS` settings until a restart.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled` and `wildcard_categories` are

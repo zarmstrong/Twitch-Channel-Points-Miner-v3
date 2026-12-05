@@ -7,6 +7,7 @@ import builtins
 import contextlib
 import errno
 import hashlib
+import json
 import logging
 import os
 import re
@@ -23,6 +24,8 @@ _ENCODING_DECLARATION = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
 _BLANK_OR_COMMENT_LINE = re.compile(r"[ \t\f]*(?:#|$)")
 
 CONFIG_VERSION = 14
+# The dashboard's settings file from before they were saved in config.py.
+WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTINGS_DEFAULTS = (
     ("make_predictions", "True"),
     ("follow_raid", "True"),
@@ -245,6 +248,88 @@ def _resolve_value(tree, node):
     return node
 
 
+# Calls that can set a module-level name from a string.
+NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
+
+
+def bound_names(node):
+    """The names a statement or expression node binds without an ast.Name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias) and node.name != "*":
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    return []
+
+
+def name_may_change(tree, name, reads=0):
+    """Whether config.py may change or replace what a top-level name holds
+    after its assignment.
+
+    Only the file's literal value is read, but the miner gets the value as
+    the whole file leaves it: a later NAME["x"] = ..., NAME.update(...), an
+    alias, an import or a function that changes or replaces it wins. Any
+    mention or binding of the name besides the assignment and `reads` plain
+    reads counts, as do a wildcard import after it and calls such as exec()
+    or globals() that can set it from a string.
+    """
+    nodes = list(ast.walk(tree))
+    dynamic = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in NAMESPACE_CALLS
+        for node in nodes
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
+    )
+    assigned = next(
+        (
+            node
+            for node in tree.body
+            if any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in (
+                    node.targets
+                    if isinstance(node, ast.Assign)
+                    else [node.target] if isinstance(node, ast.AnnAssign) else []
+                )
+            )
+        ),
+        None,
+    )
+    mentions = sum(isinstance(node, ast.Name) and node.id == name for node in nodes)
+    mentions += sum(bound_names(node).count(name) for node in nodes)
+    # A = NAME = {...} binds A to the same value.
+    aliased = isinstance(assigned, ast.Assign) and len(assigned.targets) > 1
+    wildcard = assigned is not None and any(
+        isinstance(node, ast.ImportFrom)
+        and any(alias.name == "*" for alias in node.names)
+        and node.lineno > assigned.lineno
+        for node in nodes
+    )
+    return mentions > 1 + reads or aliased or wildcard or dynamic
+
+
+def _value_may_change(tree, name, reads=0):
+    """name_may_change for name and each name its value is read from."""
+    seen = set()
+    while name not in seen:
+        seen.add(name)
+        if name_may_change(tree, name, reads):
+            return True
+        value = _assignment_value(tree, name)
+        if not isinstance(value, ast.Name):
+            return False
+        # MINER_CONFIG = BASE reads BASE once.
+        name, reads = value.id, 1
+    return True
+
+
 def _followers_watch_streak_default(tree, config):
     """The followers_watch_streak value that keeps followed channels' streaks.
 
@@ -256,6 +341,10 @@ def _followers_watch_streak_default(tree, config):
     """
     if not _dict_has_literal_string_keys(config):
         return None
+    # A later MINER_CONFIG["streamer_source_priority"] = ... (or an update(),
+    # alias...) would give the miner another list than the literal one.
+    if _value_may_change(tree, "MINER_CONFIG"):
+        return None
     entries = [
         value
         for key, value in zip(config.keys, config.values)
@@ -263,7 +352,12 @@ def _followers_watch_streak_default(tree, config):
     ]
     if not entries:
         return "True"
-    # Python keeps the last of repeated keys.
+    # Python keeps the last of repeated keys. A list held in a name can be
+    # changed through it (PRIORITY.append(...)).
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return None
     priority = _resolve_value(tree, entries[-1])
     if isinstance(priority, ast.Constant) and priority.value is None:
         return "True"
@@ -865,7 +959,15 @@ def _checked_output(migrated, source_name):
     return migrated
 
 
-def migrate_config_source(source, source_name="config.py"):
+def migrate_config_source(source, source_name="config.py", legacy_sources=False):
+    """Upgrade config.py's source to CONFIG_VERSION.
+
+    legacy_sources: a web-config.json "sources" entry is still to be moved
+    into config.py. That changes streamer_source_priority the old way, so the
+    followers_watch_streak value read from the list now could be wrong; it is
+    left out, and the dashboard's migration writes it from the list it leaves
+    (see config_editor._migrate_legacy_sources).
+    """
     try:
         tree = ast.parse(source, filename=source_name)
         # The compiler also rejects some files ast.parse accepts, such as a
@@ -1045,7 +1147,9 @@ def migrate_config_source(source, source_name="config.py"):
             )
 
     # Read before the additions below name every source in the list.
-    followers_watch_streak = _followers_watch_streak_default(tree, config)
+    followers_watch_streak = (
+        None if legacy_sources else _followers_watch_streak_default(tree, config)
+    )
     mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
@@ -1165,6 +1269,21 @@ def _backup_version(backup, config_name):
     return (0, int(version)) if version.isdigit() else (-1, 0)
 
 
+def _legacy_sources_pending(path):
+    """Whether web-config.json next to config.py still has a "sources" entry
+    for the dashboard's migration to move into config.py."""
+    web_config = path.with_name(WEB_CONFIG_FILENAME)
+    if not web_config.is_file():
+        return False
+    try:
+        data = json.loads(web_config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # The dashboard's migration refuses it too, so it may still be fixed
+        # and moved: decide nothing from the list until then.
+        return True
+    return not isinstance(data, dict) or "sources" in data
+
+
 def migrate_config(config_path):
     path = Path(config_path)
     if path.is_symlink():
@@ -1178,8 +1297,11 @@ def migrate_config(config_path):
     current_source = current_source.removeprefix("\ufeff")
     source = current_source
     recovery_backup = None
+    legacy_sources = _legacy_sources_pending(path)
     try:
-        migrated, old_version, new_version = migrate_config_source(source, path.name)
+        migrated, old_version, new_version = migrate_config_source(
+            source, path.name, legacy_sources
+        )
     except ConfigMigrationError as error:
         # Recover from a backup only when config.py itself doesn't parse. A
         # valid file the migration can't handle must stay as it is: recovering
@@ -1200,7 +1322,9 @@ def migrate_config(config_path):
             raise
         recovery_backup = backups[-1]
         source = recovery_backup.read_text(encoding="utf-8").removeprefix("\ufeff")
-        migrated, old_version, new_version = migrate_config_source(source, path.name)
+        migrated, old_version, new_version = migrate_config_source(
+            source, path.name, legacy_sources
+        )
     if migrated == current_source and not had_bom:
         return False
     # Dropping the BOM is a re-save, not a migration: the version is unchanged,

@@ -483,6 +483,7 @@ class TwitchChannelPointsMiner:
         "wildcard_category_pin_active",
         "categories_enabled",
         "followers_watch_streak",
+        "followed_usernames",
         "watch_streak_cache",
         "daily_report_date",
         "daily_report_streamers",
@@ -672,6 +673,9 @@ class TwitchChannelPointsMiner:
         # None: MINE_CONFIG has no followers_watch_streak, so the configured
         # streamer_source_priority decides (see _followers_source_enabled).
         self.followers_watch_streak = None
+        # The followed channels loaded at startup, also those in STREAMERS
+        # (built as configured streamers, without from_followers).
+        self.followed_usernames = frozenset()
 
         if not hasattr(Settings, "config_path"):
             Settings.config_path = os.path.abspath(
@@ -1152,6 +1156,14 @@ class TwitchChannelPointsMiner:
                         streamers_name.append(username)
                         streamers_dict[username] = username.lower().strip()
                         follower_usernames.add(username)
+                # Followers aren't loaded again on reload, so a channel in
+                # STREAMERS that is also followed stays mined as a followed
+                # channel when STREAMERS stops listing it.
+                self.followed_usernames = frozenset(
+                    username.lower().strip()
+                    for username in followers_array
+                    if username not in blacklist
+                )
 
             # Fetch the drops inventory once and share it between the
             # preferred and wildcard passes below (both would otherwise
@@ -3176,6 +3188,7 @@ class TwitchChannelPointsMiner:
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         requested = {str(username).lower().strip() for username in usernames}
+        followed = getattr(self, "followed_usernames", frozenset())
         with self.config_reload_lock:
             retained = []
             retained_baselines = []
@@ -3189,8 +3202,15 @@ class TwitchChannelPointsMiner:
                     retained.append(streamer)
                     retained_baselines.append(baseline)
                     continue
+                # A followed channel in STREAMERS was built without
+                # from_followers (see mine()).
+                followed_only = (
+                    streamer.from_followers is not True
+                    and streamer.username in followed
+                )
                 kept = (
                     streamer.from_followers
+                    or followed_only
                     or streamer.from_category
                     or streamer.from_badge_campaign
                 )
@@ -3198,6 +3218,10 @@ class TwitchChannelPointsMiner:
                     # A channel kept for Drops leaves History here.
                     with history_journal.JOURNAL.eligibility_change(streamer):
                         streamer.explicitly_configured = False
+                        if followed_only:
+                            # Its settings stay as STREAMERS gave them until
+                            # a restart, as for a channel kept for Drops.
+                            streamer.from_followers = True
                     retained.append(streamer)
                     retained_baselines.append(baseline)
                     continue
