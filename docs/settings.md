@@ -31,6 +31,18 @@ watch slots for favorites first.
 See [Watch streaks](watch-streak.md) for the pending-streak checks, logical
 streams, and the `streak_only` option.
 
+## Stream sources
+
+Each stream source has its own on/off setting in `MINE_CONFIG`:
+`streamers_enabled` (Explicit streamers, on when missing), `followers`,
+`categories_enabled` (Categories, on when missing), `auto_mine_badge_drops`
+and `wildcard_categories`. `MINER_CONFIG["streamer_source_priority"]` is a
+separate setting that only orders the sources: a source it leaves out still
+runs, after the listed ones. `MINE_CONFIG["followers_watch_streak"]` decides
+whether followed channels that aren't in `STREAMERS` get watch streaks. See
+[Stream sources](configuration.md#stream-sources) for the details, the
+dashboard's switches, and how older configurations are upgraded.
+
 Channels where your account is banned or timed out are skipped for both
 points and Drops. This covers configured streamers, followed channels and
 discovered channels alike. The miner checks each live channel when it first

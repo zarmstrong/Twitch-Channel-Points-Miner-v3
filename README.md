@@ -266,6 +266,11 @@ values. See [config.example.py](config.example.py) for the complete annotated
 configuration, including logger integrations, per-streamer settings, predictions,
 categories, and analytics.
 
+Each stream source (configured streamers, followed channels, categories, badge
+campaigns and wildcard categories) is turned on or off with its own
+`MINE_CONFIG` setting, and `MINER_CONFIG["streamer_source_priority"]` only sets
+their order. See [Stream sources](docs/configuration.md#stream-sources).
+
 ### Documentation
 
 | Guide | Covers |

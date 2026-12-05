@@ -7,6 +7,7 @@ import builtins
 import contextlib
 import errno
 import hashlib
+import json
 import logging
 import os
 import re
@@ -22,7 +23,9 @@ _LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _ENCODING_DECLARATION = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
 _BLANK_OR_COMMENT_LINE = re.compile(r"[ \t\f]*(?:#|$)")
 
-CONFIG_VERSION = 13
+CONFIG_VERSION = 14
+# The dashboard's settings file from before they were saved in config.py.
+WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTINGS_DEFAULTS = (
     ("make_predictions", "True"),
     ("follow_raid", "True"),
@@ -110,10 +113,16 @@ MINER_CONFIG_DEFAULTS = (
     ("streams_watched", "2"),
     ("android_login", "False"),
 )
+# followers_watch_streak's value depends on streamer_source_priority; see
+# _followers_watch_streak_default.
+FOLLOWERS_WATCH_STREAK_KEY = "followers_watch_streak"
 MINE_CONFIG_DEFAULTS = (
+    ("streamers_enabled", "True"),
     ("blacklist", "[]"),
     ("followers", "False"),
     ("followers_order", '"ASC"'),
+    (FOLLOWERS_WATCH_STREAK_KEY, "True"),
+    ("categories_enabled", "True"),
     ("categories", "[]"),
     ("category_drops_enabled", "True"),
     ("category_limit", "30"),
@@ -237,6 +246,262 @@ def _resolve_value(tree, node):
             break
         node = resolved
     return node
+
+
+# Calls that can set a module-level name from a string.
+NAMESPACE_CALLS = {"exec", "eval", "globals", "locals", "vars", "setattr"}
+
+
+def bound_names(node):
+    """The names a statement or expression node binds without an ast.Name."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias) and node.name != "*":
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    return []
+
+
+def name_may_change(tree, name, reads=0):
+    """Whether config.py may change or replace what a top-level name holds
+    after its assignment.
+
+    Only the file's literal value is read, but the miner gets the value as
+    the whole file leaves it: a later NAME["x"] = ..., NAME.update(...), an
+    alias, an import or a function that changes or replaces it wins. Any
+    mention or binding of the name besides the assignment and `reads` plain
+    reads counts, as do a wildcard import after it and calls such as exec()
+    or globals() that can set it from a string.
+    """
+    nodes = list(ast.walk(tree))
+    dynamic = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in NAMESPACE_CALLS
+        for node in nodes
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in nodes
+    )
+    assigned = next(
+        (
+            node
+            for node in tree.body
+            if any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in (
+                    node.targets
+                    if isinstance(node, ast.Assign)
+                    else [node.target] if isinstance(node, ast.AnnAssign) else []
+                )
+            )
+        ),
+        None,
+    )
+    mentions = sum(isinstance(node, ast.Name) and node.id == name for node in nodes)
+    mentions += sum(bound_names(node).count(name) for node in nodes)
+    # A = NAME = {...} binds A to the same value.
+    aliased = isinstance(assigned, ast.Assign) and len(assigned.targets) > 1
+    wildcard = assigned is not None and any(
+        isinstance(node, ast.ImportFrom)
+        and any(alias.name == "*" for alias in node.names)
+        and node.lineno > assigned.lineno
+        for node in nodes
+    )
+    return mentions > 1 + reads or aliased or wildcard or dynamic
+
+
+def _value_may_change(tree, name, reads=0):
+    """name_may_change for name and each name its value is read from."""
+    seen = set()
+    while name not in seen:
+        seen.add(name)
+        if name_may_change(tree, name, reads):
+            return True
+        value = _assignment_value(tree, name)
+        if not isinstance(value, ast.Name):
+            return False
+        # MINER_CONFIG = BASE reads BASE once.
+        name, reads = value.id, 1
+    return True
+
+
+def _followers_watch_streak_default(tree, config, mine_config=None):
+    """The followers_watch_streak value that keeps followed channels' streaks.
+
+    Before the setting, a non-empty streamer_source_priority that left
+    StreamerSource.FOLLOWERS out turned off watch streaks for followed
+    channels not in STREAMERS. Returns "False" for such a list while
+    Followers is on, "True" for an empty list or one that names
+    StreamerSource.FOLLOWERS, and None otherwise: the setting is then left
+    out (and the list kept as it is, see _followers_watch_streak_set), so
+    the miner still reads the list.
+
+    That includes such a list while Followers is off (or can't be read),
+    where neither value keeps what the list did. Turning Followers on by
+    hand in config.py kept the streaks off, which "True" would undo; turning
+    it on in the dashboard added it to the list, which brought them back,
+    which "False" would undo (that save writes "True" only while the setting
+    is unset, see config_editor._update_sources). Left out, both still
+    happen.
+    """
+    streaks = _followers_listed_streaks(tree, config)
+    if streaks != "False":
+        return streaks
+    return "False" if read_followers_flag(tree, mine_config) is True else None
+
+
+def read_followers_flag(tree, mine_config=None):
+    """Whether MINE_CONFIG["followers"] is True as the miner gets it, or None
+    when that can't be read from the file. mine_config is MINE_CONFIG's
+    resolved value, read from tree when not given."""
+    if mine_config is None:
+        mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
+    if not _dict_has_literal_string_keys(mine_config) or _value_may_change(
+        tree, "MINE_CONFIG"
+    ):
+        return None
+    entries = [
+        value
+        for key, value in zip(mine_config.keys, mine_config.values)
+        if key.value == "followers"
+    ]
+    if not entries:
+        # The miner's default.
+        return False
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return None
+    value = _resolve_value(tree, entries[-1])
+    if not isinstance(value, ast.Constant):
+        return None
+    # The miner mines followed channels only when it is True itself.
+    return value.value is True
+
+
+def _followers_listed_streaks(tree, config):
+    """followers_watch_streak as the list alone gives it (see
+    _followers_watch_streak_default)."""
+    if not _dict_has_literal_string_keys(config):
+        return None
+    # A later MINER_CONFIG["streamer_source_priority"] = ... (or an update(),
+    # alias...) would give the miner another list than the literal one.
+    if _value_may_change(tree, "MINER_CONFIG"):
+        return None
+    entries = [
+        value
+        for key, value in zip(config.keys, config.values)
+        if key.value == "streamer_source_priority"
+    ]
+    if not entries:
+        return "True"
+    # Python keeps the last of repeated keys. A list held in a name can be
+    # changed through it (PRIORITY.append(...)).
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return None
+    priority = _resolve_value(tree, entries[-1])
+    if isinstance(priority, ast.Constant) and priority.value is None:
+        return "True"
+    if not isinstance(priority, (ast.List, ast.Tuple)):
+        return None
+    # Only <name>.<member>, with the name bound by an import of
+    # StreamerSource and nothing else, is known to be a member: another
+    # attribute (sources.preferred) or a StreamerSource the file binds itself
+    # could be anything.
+    enum_names = _streamer_source_names(tree)
+    if any(
+        _source_member(item, enum_names) and item.attr == "FOLLOWERS"
+        for item in priority.elts
+    ):
+        return "True"
+    if not _source_members_only(tree, priority):
+        # A name, call or other attribute could hold StreamerSource.FOLLOWERS.
+        return None
+    # An empty list is the default order, which includes Followers.
+    return "False" if priority.elts else "True"
+
+
+def _source_member(item, enum_names):
+    """Whether item is <name>.<member> with name in enum_names."""
+    return (
+        isinstance(item, ast.Attribute)
+        and isinstance(item.value, ast.Name)
+        and item.value.id in enum_names
+    )
+
+
+def _source_members_only(tree, node):
+    """Whether a literal priority list holds only StreamerSource members (see
+    _streamer_source_names) and constants, which the miner skips."""
+    enum_names = _streamer_source_names(tree)
+    return all(
+        _source_member(item, enum_names) or isinstance(item, ast.Constant)
+        for item in node.elts
+    )
+
+
+def _streamer_source_names(tree):
+    """The names that only a top-level import binds to StreamerSource
+    (`from TwitchChannelPointsMiner.classes.Settings import StreamerSource`,
+    also `as SS`), and StreamerSource itself unless the file binds it some
+    other way: a file that uses it without the import gets the import added
+    (see the runner's late-import repair)."""
+    names = set() if "StreamerSource" in rebound_names(tree) else {"StreamerSource"}
+    expected = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        for alias in node.names:
+            binding = import_binding(node, alias)
+            if binding[:3] == (
+                0,
+                "TwitchChannelPointsMiner.classes.Settings",
+                "StreamerSource",
+            ):
+                expected[binding[3]] = binding
+    return names | (set(expected) - rebound_names(tree, expected=expected))
+
+
+def _followers_watch_streak_set(tree, mine_config, default):
+    """Whether MINE_CONFIG holds a Boolean followers_watch_streak once the
+    migration has run: one already there, or default (see
+    _followers_watch_streak_default) added to it.
+
+    Without one, the miner decides followed channels' streaks from whether
+    streamer_source_priority names StreamerSource.FOLLOWERS, so the list
+    must stay as it is.
+    """
+    # A ** unpacking could replace the value.
+    if not _dict_has_literal_string_keys(mine_config):
+        return False
+    # A later MINE_CONFIG = ..., MINE_CONFIG.update(...), alias... can drop
+    # or replace the setting in the literal dict, so the miner might not see
+    # it.
+    if _value_may_change(tree, "MINE_CONFIG"):
+        return False
+    entries = [
+        value
+        for key, value in zip(mine_config.keys, mine_config.values)
+        if key.value == FOLLOWERS_WATCH_STREAK_KEY
+    ]
+    if not entries:
+        return default is not None
+    # Python keeps the last of repeated keys. A name read here can be bound
+    # again after the assignment _resolve_value reads (STREAK = False, then
+    # STREAK = None), so its value may not be that one.
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return False
+    value = _resolve_value(tree, entries[-1])
+    return isinstance(value, ast.Constant) and isinstance(value.value, bool)
 
 
 def _missing_call_defaults(call, call_name, defaults):
@@ -797,7 +1062,15 @@ def _checked_output(migrated, source_name):
     return migrated
 
 
-def migrate_config_source(source, source_name="config.py"):
+def migrate_config_source(source, source_name="config.py", legacy_sources=False):
+    """Upgrade config.py's source to CONFIG_VERSION.
+
+    legacy_sources: a web-config.json "sources" entry is still to be moved
+    into config.py. That changes streamer_source_priority the old way, so the
+    followers_watch_streak value read from the list now could be wrong; it is
+    left out, and the dashboard's migration writes it from the list it leaves
+    (see config_editor._migrate_legacy_sources).
+    """
     try:
         tree = ast.parse(source, filename=source_name)
         # The compiler also rejects some files ast.parse accepts, such as a
@@ -976,10 +1249,27 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, priority, missing)
             )
 
+    # Read before the additions below name every source in the list.
+    mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
+    followers_watch_streak = (
+        None
+        if legacy_sources
+        else _followers_watch_streak_default(tree, config, mine_config)
+    )
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
     )
-    if isinstance(source_priority, (ast.List, ast.Tuple)):
+    # An empty list is the default order and stays []. Without a Boolean
+    # followers_watch_streak the list still decides followed channels'
+    # streaks, and adding StreamerSource.FOLLOWERS would turn them on.
+    if (
+        isinstance(source_priority, (ast.List, ast.Tuple))
+        and source_priority.elts
+        # The members added are written with the prefix of the list's
+        # entries, which must be StreamerSource's (not sources.preferred).
+        and _source_members_only(tree, source_priority)
+        and _followers_watch_streak_set(tree, mine_config, followers_watch_streak)
+    ):
         missing = _enum_list_additions(
             source,
             tree,
@@ -996,14 +1286,22 @@ def migrate_config_source(source, source_name="config.py"):
                 _closing_line_insertion(source, line_offsets, source_priority, missing)
             )
 
-    mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
     if isinstance(mine_config, ast.Dict):
         mine_names = _dict_names(mine_config)
+        mine_defaults = [
+            (
+                name,
+                followers_watch_streak if name == FOLLOWERS_WATCH_STREAK_KEY else value,
+            )
+            for name, value in MINE_CONFIG_DEFAULTS
+        ]
         missing_mine_options = (
             [
                 f"{name!r}: {value}"
-                for name, value in MINE_CONFIG_DEFAULTS
-                if name not in mine_names and not _uses_any(value, rebound)
+                for name, value in mine_defaults
+                if value is not None
+                and name not in mine_names
+                and not _uses_any(value, rebound)
             ]
             if _dict_has_literal_string_keys(mine_config)
             else []
@@ -1079,6 +1377,21 @@ def _backup_version(backup, config_name):
     return (0, int(version)) if version.isdigit() else (-1, 0)
 
 
+def _legacy_sources_pending(path):
+    """Whether web-config.json next to config.py still has a "sources" entry
+    for the dashboard's migration to move into config.py."""
+    web_config = path.with_name(WEB_CONFIG_FILENAME)
+    if not web_config.is_file():
+        return False
+    try:
+        data = json.loads(web_config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # The dashboard's migration refuses it too, so it may still be fixed
+        # and moved: decide nothing from the list until then.
+        return True
+    return not isinstance(data, dict) or "sources" in data
+
+
 def migrate_config(config_path):
     path = Path(config_path)
     if path.is_symlink():
@@ -1092,8 +1405,11 @@ def migrate_config(config_path):
     current_source = current_source.removeprefix("\ufeff")
     source = current_source
     recovery_backup = None
+    legacy_sources = _legacy_sources_pending(path)
     try:
-        migrated, old_version, new_version = migrate_config_source(source, path.name)
+        migrated, old_version, new_version = migrate_config_source(
+            source, path.name, legacy_sources
+        )
     except ConfigMigrationError as error:
         # Recover from a backup only when config.py itself doesn't parse. A
         # valid file the migration can't handle must stay as it is: recovering
@@ -1114,7 +1430,9 @@ def migrate_config(config_path):
             raise
         recovery_backup = backups[-1]
         source = recovery_backup.read_text(encoding="utf-8").removeprefix("\ufeff")
-        migrated, old_version, new_version = migrate_config_source(source, path.name)
+        migrated, old_version, new_version = migrate_config_source(
+            source, path.name, legacy_sources
+        )
     if migrated == current_source and not had_bom:
         return False
     # Dropping the BOM is a re-save, not a migration: the version is unchanged,
