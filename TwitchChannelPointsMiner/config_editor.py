@@ -10,12 +10,15 @@ import errno
 import functools
 import json
 import logging
+import math
 import os
 import re
 import stat
+import string
 import tempfile
 import threading
 import tokenize
+import types
 from pathlib import Path
 
 from TwitchChannelPointsMiner.config_migration import (
@@ -46,17 +49,104 @@ HISTORY_RETENTION_ENV_VAR = RETENTION_ENV_VAR
 HISTORY_RETENTION_MAX_DAYS = 36500
 STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 WEB_CONFIG_FILENAME = "web-config.json"
+# What StreamerSettings.default() and BetSettings.default() fill in for a
+# setting nothing sets. Kept here rather than imported, so reading config.py
+# doesn't load the miner's classes; tests check they match.
+DEFAULT_GIFT_SUB_MESSAGE = "Thanks for the sub!"
+MAX_GIFT_SUB_MESSAGE_LENGTH = 500
+BET_SETTING_DEFAULTS = {
+    "strategy": "SMART",
+    "percentage": 5,
+    "percentage_gap": 20,
+    "max_points": 50000,
+    "minimum_points": 0,
+    "stealth_mode": False,
+    "delay_mode": "FROM_END",
+    "delay": 6,
+    "filter_condition": None,
+}
+BET_SETTING_NAMES = set(BET_SETTING_DEFAULTS)
+# The bet fields the dialog can hand back to streamer_settings: None removes
+# the streamer's own value. A None filter is a value of its own (no filter,
+# unless streamer_settings sets one), so it isn't one of them.
+BET_INHERITABLE_FIELDS = BET_SETTING_NAMES - {"filter_condition"}
+# BetSettings' parameters in order, for a config that passes them positionally.
+BET_POSITIONAL_FIELDS = (
+    "strategy",
+    "percentage",
+    "percentage_gap",
+    "max_points",
+    "minimum_points",
+    "stealth_mode",
+    "filter_condition",
+    "delay",
+    "delay_mode",
+)
 STREAMER_SETTING_DEFAULTS = {
     "favorite": False,
     "make_predictions": True,
     "follow_raid": True,
     "claim_drops": True,
     "claim_moments": True,
+    "watch_streak": True,
+    "community_goals": False,
     "chat": "ONLINE",
+    "gift_sub_thanks": False,
+    "gift_sub_message": DEFAULT_GIFT_SUB_MESSAGE,
     "points_limit": None,
     "streak_only": False,
+    "bet": BET_SETTING_DEFAULTS,
 }
 STREAMER_SETTING_NAMES = set(STREAMER_SETTING_DEFAULTS)
+STREAMER_BOOLEAN_SETTINGS = {
+    "favorite",
+    "make_predictions",
+    "follow_raid",
+    "claim_drops",
+    "claim_moments",
+    "watch_streak",
+    "community_goals",
+    "gift_sub_thanks",
+}
+# The members of the enums in classes/entities/Bet.py a bet setting names.
+BET_STRATEGIES = (
+    "MOST_VOTED",
+    "HIGH_ODDS",
+    "PERCENTAGE",
+    "SMART_MONEY",
+    "SMART",
+    *(f"NUMBER_{number}" for number in range(1, 9)),
+)
+BET_DELAY_MODES = ("FROM_START", "FROM_END", "PERCENTAGE")
+BET_ENUM_FIELDS = {
+    "strategy": ("Strategy", BET_STRATEGIES),
+    "delay_mode": ("DelayMode", BET_DELAY_MODES),
+}
+# FilterCondition: by is an OutcomeKeys attribute (whose value is the
+# lower-case name) and where a Condition member.
+FILTER_OUTCOME_KEYS = (
+    "PERCENTAGE_USERS",
+    "ODDS_PERCENTAGE",
+    "ODDS",
+    "TOP_POINTS",
+    "TOTAL_USERS",
+    "TOTAL_POINTS",
+    "DECISION_USERS",
+    "DECISION_POINTS",
+)
+FILTER_CONDITIONS = ("GT", "LT", "GTE", "LTE")
+FILTER_CONDITION_FIELDS = ("by", "where", "value")
+BET_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.entities.Bet"
+STREAMER_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.entities.Streamer"
+CHAT_IMPORT_MODULE = "TwitchChannelPointsMiner.classes.Chat"
+BET_IMPORT_NAMES = (
+    "BetSettings",
+    "Condition",
+    "DelayMode",
+    "FilterCondition",
+    "OutcomeKeys",
+    "Strategy",
+)
 CATEGORY_SORTS = {
     "ORDER",
     "VIEWERS_DESC",
@@ -466,6 +556,63 @@ def read_config_literal(source, assignment_name, key=None, default=None):
         return default
 
 
+def _forget_unknown(settings, unknown, stand_ins):
+    """Give the settings the dashboard can't read the values of stand_ins
+    (a settings dict) instead of what was read: the dialog shows them as
+    unknown anyway, and a literal such as 1e999 would make the reply
+    invalid JSON."""
+    settings["bet"] = dict(settings["bet"])
+    for key in unknown:
+        if key.startswith("bet."):
+            field = key[len("bet.") :]
+            settings["bet"][field] = stand_ins["bet"][field]
+        else:
+            settings[key] = stand_ins[key]
+
+
+def _streamer_bet_node(node):
+    """The bet argument of a Streamer(...) entry's StreamerSettings(...), or
+    None. Read without refusing anything, for display."""
+    if not isinstance(node, ast.Call):
+        return None
+    keyword = _call_keyword(node, "settings")
+    settings = keyword.value if keyword is not None else None
+    if settings is None and len(node.args) > 1:
+        settings = node.args[1]
+    if not isinstance(settings, ast.Call):
+        return None
+    keyword = _call_keyword(settings, "bet")
+    return keyword.value if keyword is not None else None
+
+
+def _own_bet_fields(node):
+    """The bet fields a streamers entry sets itself (to something other than
+    None), or None when the dashboard can't tell which they are."""
+    if not isinstance(node, ast.Call):
+        # A plain username inherits every setting.
+        return set()
+    try:
+        settings = _settings_argument(node)
+    except ConfigEditError:
+        return None
+    if settings is None or _is_none(settings):
+        return set()
+    keyword = _call_keyword(settings, "bet")
+    keywords = _bet_keywords(keyword.value if keyword is not None else None)
+    if keywords is _UNREADABLE:
+        return None
+    return {field for field, value in (keywords or {}).items() if not _is_none(value)}
+
+
+def _inherited_bet_keys(node):
+    """The bet fields (as "bet.<field>") a streamers entry leaves to
+    streamer_settings, among those the dialog can hand back to it."""
+    own = _own_bet_fields(node)
+    if own is None:
+        return set()
+    return {f"bet.{field}" for field in BET_INHERITABLE_FIELDS - own}
+
+
 def _base_web_config(config_path):
     from TwitchChannelPointsMiner.classes.Settings import Events
 
@@ -479,10 +626,28 @@ def _base_web_config(config_path):
     effective_streamer_defaults.update(
         {
             name: global_streamer_settings[name]
-            for name in STREAMER_SETTING_NAMES
+            for name in STREAMER_SETTING_NAMES - {"bet"}
             if name in global_streamer_settings
             and global_streamer_settings[name] is not None
         }
+    )
+    inherited_unknown = _inherited_unknown_keys(tree)
+    # The bet's fields are inherited one by one (copy_values_if_none), so it
+    # is read from the source rather than as a single value.
+    defaults_node = _streamer_defaults_node(tree, require_readable=False)
+    effective_streamer_defaults["bet"] = {
+        **BET_SETTING_DEFAULTS,
+        **(
+            _read_bet(_default_setting_node(defaults_node, "bet"))
+            if isinstance(defaults_node, (ast.Dict, ast.Call))
+            else {}
+        ),
+    }
+    streamers_readable = _streamers_readable(tree) and _settings_names_trusted(
+        tree, _assignment(tree, "STREAMERS"), ("STREAMERS",)
+    )
+    _forget_unknown(
+        effective_streamer_defaults, inherited_unknown, STREAMER_SETTING_DEFAULTS
     )
     logger_settings = miner.get("logger_settings") or {}
     update_interval = miner.get("update_check_interval_hours", 24)
@@ -511,11 +676,33 @@ def _base_web_config(config_path):
         settings.update(
             {
                 name: explicit_settings[name]
-                for name in STREAMER_SETTING_NAMES
+                for name in STREAMER_SETTING_NAMES - {"bet"}
                 if name in explicit_settings and explicit_settings[name] is not None
             }
         )
-        streamers.append({"username": username, "settings": settings})
+        settings["bet"] = {
+            **effective_streamer_defaults["bet"],
+            **_read_bet(_streamer_bet_node(node)),
+        }
+        if streamers_readable:
+            unknown, locked = _streamer_access(node, inherited_unknown)
+            inherited = _inherited_bet_keys(node)
+        else:
+            unknown = locked = _setting_keys()
+            inherited = set()
+        _forget_unknown(settings, unknown, effective_streamer_defaults)
+        streamers.append(
+            {
+                "username": username,
+                "settings": settings,
+                # Settings whose value the dashboard can't read (shown as
+                # unknown) and those it can't change (refused on save).
+                "unknown": sorted(unknown),
+                "locked": sorted(locked),
+                # The bet fields its entry leaves to streamer_settings.
+                "inherited": sorted(inherited),
+            }
+        )
 
     categories = [
         node.value
@@ -611,6 +798,7 @@ def _base_web_config(config_path):
     return {
         "streamers": streamers,
         "streamer_defaults": effective_streamer_defaults,
+        "streamer_defaults_unknown": sorted(inherited_unknown),
         "categories": categories,
         "category": {
             "limit": mine.get("category_limit", 30),
@@ -1420,7 +1608,12 @@ def _write_call_keywords(
             _insert_config_item(config_path, call, f"{name}={rendered}")
 
 
-def _write_streamers(config_path, records, updated_usernames=None, always_write=None):
+def _write_streamers(
+    config_path, records, updated_usernames=None, always_write=None, pin_bet=None
+):
+    # pin_bet maps a username to the bet fields the user submitted for it:
+    # one its entry leaves to streamer_settings is written even when it
+    # equals the inherited value, since the user chose it for this streamer.
     if isinstance(updated_usernames, str):
         updated_usernames = {_username_key(updated_usernames)}
     else:
@@ -1428,7 +1621,8 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
             _username_key(username) for username in updated_usernames or ()
         }
     # Write only the settings that differ from what the streamer has now, so
-    # values it inherits from the global defaults stay inherited.
+    # values it inherits from the global defaults stay inherited (but see
+    # pin_bet).
     path = Path(config_path)
     # Read bytes, so CRLF line breaks are kept.
     original = _read_config_bytes(path)
@@ -1457,6 +1651,9 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
     # always_write maps a username to settings whose current value can't be
     # read, so they're written even when they look unchanged.
     always_write = always_write or {}
+    nodes = {}
+    for node in _streamers_list(original).elts:
+        nodes.setdefault(_streamer_key(node), node)
     settings_changes = {}
     seen = set()
     for record in records:
@@ -1466,11 +1663,33 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
         seen.add(key)
         effective = current.get(key, base["streamer_defaults"])
         forced = always_write.get(key, ())
-        changed = {
-            name: value
-            for name, value in (record.get("settings") or {}).items()
-            if effective.get(name) != value or name in forced
-        }
+        pinned = (pin_bet or {}).get(key, ())
+        # None hands a bet field back to streamer_settings: only a value the
+        # entry sets itself has anything to remove.
+        own_bet = _own_bet_fields(nodes[key]) if key in nodes else set()
+        changed = {}
+        for name, value in (record.get("settings") or {}).items():
+            if name == "bet":
+                effective_bet = effective.get("bet") or {}
+                bet_changes = {}
+                for field, field_value in (value or {}).items():
+                    if field_value is None and field in BET_INHERITABLE_FIELDS:
+                        if field in (own_bet or ()):
+                            bet_changes[field] = None
+                    elif (
+                        not _same_setting(effective_bet.get(field), field_value)
+                        or f"bet.{field}" in forced
+                        or (
+                            field in pinned
+                            and own_bet is not None
+                            and field in BET_INHERITABLE_FIELDS - own_bet
+                        )
+                    ):
+                        bet_changes[field] = field_value
+                if bet_changes:
+                    changed["bet"] = bet_changes
+            elif not _same_setting(effective.get(name), value) or name in forced:
+                changed[name] = value
         if changed:
             settings_changes[key] = changed
     encoded = original
@@ -1543,8 +1762,9 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
             order[slot] = source_index
         encoded = _reorder_list_items(encoded, streamers, order)
 
+    bet_names = set()
     for key, changed in settings_changes.items():
-        encoded = _set_streamer_settings(encoded, key, changed)
+        encoded = _set_streamer_settings(encoded, key, changed, bet_names)
 
     # Imports go in last: every edit above can still refuse, and a refused
     # edit must leave config.py untouched.
@@ -1555,6 +1775,8 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
                 "from TwitchChannelPointsMiner.classes.Chat import ChatPresence",
                 ("STREAMERS",),
             )
+        if bet_names:
+            encoded = _with_bet_import(encoded, bet_names)
         encoded = _with_config_import(
             encoded,
             "from TwitchChannelPointsMiner.classes.entities.Streamer import "
@@ -1565,6 +1787,36 @@ def _write_streamers(config_path, records, updated_usernames=None, always_write=
     if encoded != original:
         _require_parses(encoded)
         _store_config_bytes(path, encoded)
+
+
+def _same_setting(current, value):
+    """Whether a submitted setting equals the current one. True == 1 in
+    Python, but streak_only=1 is a one-minute window, not True."""
+    return current == value and isinstance(current, bool) == isinstance(value, bool)
+
+
+def _with_bet_import(encoded, names):
+    """Import the Bet names an edit wrote into STREAMERS, in one statement."""
+    names = [name for name in BET_IMPORT_NAMES if name in names]
+    tree = ast.parse(encoded)
+    # Refuse names config.py binds some other way, imported already or not.
+    _require_import_unshadowed(
+        tree, f"from {BET_IMPORT_MODULE} import {', '.join(names)}", ("STREAMERS",)
+    )
+    missing = [
+        name
+        for name in names
+        if not _has_config_import(
+            tree, f"from {BET_IMPORT_MODULE} import {name}", ("STREAMERS",)
+        )
+    ]
+    if not missing:
+        return encoded
+    return _with_config_import(
+        encoded,
+        f"from {BET_IMPORT_MODULE} import {', '.join(missing)}",
+        ("STREAMERS",),
+    )
 
 
 def _username_key(username):
@@ -1664,14 +1916,7 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
 
 def _comments(encoded):
     """(line, text) for every comment in encoded."""
-    # BytesIO.readline splits only at LF, so a file with CR line breaks
-    # would read as one line. bytes.splitlines() breaks where Python does.
-    lines = iter(encoded.splitlines(keepends=True))
-    return [
-        (token.start[0], token.string)
-        for token in tokenize.tokenize(lambda: next(lines, b""))
-        if token.type == tokenize.COMMENT
-    ]
+    return [(line, text) for line, (_column, text) in _comments_with_columns(encoded)]
 
 
 def _remove_list_item(encoded, container, index):
@@ -1880,15 +2125,214 @@ def _settings_argument(node):
     return settings
 
 
-def _readable_setting(value):
-    """Whether the dashboard shows this StreamerSettings value as written."""
-    if isinstance(value, ast.Constant):
+def _plain_call(node, name):
+    """Whether node is a call of the bare name without * or ** arguments."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+        and not _has_unpacking(node)
+    )
+
+
+def _is_none(node):
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _enum_member(node, enum_name, members):
+    """The member name of enum_name.MEMBER, or _UNREADABLE."""
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == enum_name
+        and node.attr in members
+    ):
+        return node.attr
+    return _UNREADABLE
+
+
+def _number(node):
+    """A number literal, signed or not (repr(-1) parses as a unary minus)."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        sign = -1 if isinstance(node.op, ast.USub) else 1
+        node = node.operand
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+        and _exact_in_javascript(node.value)
+        # 1e999 is a float Python reads as infinity, which JSON can't hold.
+        # (math.isfinite() of a huge int raises, so only floats get there.)
+        and (isinstance(node.value, int) or math.isfinite(node.value))
+    ):
+        return sign * node.value
+    return _UNREADABLE
+
+
+# The largest integer a JavaScript number holds exactly: the dashboard would
+# round a larger one and write it back changed.
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _exact_in_javascript(value):
+    return not isinstance(value, int) or abs(value) <= MAX_SAFE_INTEGER
+
+
+def _read_filter_condition(node):
+    """A FilterCondition(...) as {"by", "where", "value"}, None for None, or
+    _UNREADABLE when it isn't written with plain values."""
+    if _is_none(node):
+        return None
+    arguments = _filter_arguments(node)
+    if arguments is _UNREADABLE:
+        return _UNREADABLE
+    by = _enum_member(arguments["by"], "OutcomeKeys", FILTER_OUTCOME_KEYS)
+    if (
+        by is _UNREADABLE
+        and isinstance(arguments["by"], ast.Constant)
+        and isinstance(arguments["by"].value, str)
+        and arguments["by"].value.upper() in FILTER_OUTCOME_KEYS
+        and arguments["by"].value == arguments["by"].value.lower()
+    ):
+        # OutcomeKeys' attributes are these lower-case strings.
+        by = arguments["by"].value.upper()
+    where = _enum_member(arguments["where"], "Condition", FILTER_CONDITIONS)
+    value = _number(arguments["value"])
+    if any(item is _UNREADABLE for item in (by, where, value)):
+        return _UNREADABLE
+    return {"by": by, "where": where, "value": value}
+
+
+def _filter_arguments(node):
+    """FilterCondition(...)'s by, where and value nodes, given positionally or
+    by keyword, or _UNREADABLE."""
+    if not _plain_call(node, "FilterCondition") or len(node.args) > 3:
+        return _UNREADABLE
+    arguments = dict(zip(FILTER_CONDITION_FIELDS, node.args))
+    for keyword in node.keywords:
+        if keyword.arg == "decision":
+            # Accepted and ignored by FilterCondition.
+            continue
+        if keyword.arg not in FILTER_CONDITION_FIELDS or keyword.arg in arguments:
+            return _UNREADABLE
+        arguments[keyword.arg] = keyword.value
+    if set(arguments) != set(FILTER_CONDITION_FIELDS):
+        return _UNREADABLE
+    return arguments
+
+
+def _read_bet_field(name, node):
+    """A BetSettings keyword's value as the dashboard shows it (None when it
+    inherits), or _UNREADABLE."""
+    if _is_none(node):
+        return None
+    if name in BET_ENUM_FIELDS:
+        return _enum_member(node, *BET_ENUM_FIELDS[name])
+    if name == "filter_condition":
+        return _read_filter_condition(node)
+    if name == "stealth_mode":
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            return node.value
+        return _UNREADABLE
+    return _number(node)
+
+
+def _editable_bet_field(name, node):
+    """Whether the dashboard can replace a bet field's value without losing
+    what config.py says: one it reads, or a plain literal it can't show
+    (max_points=2**53 written out, strategy="SMART")."""
+    if _read_bet_field(name, node) is not _UNREADABLE:
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant)
+
+
+def _bet_keywords(node):
+    """The argument nodes of a bet setting, by field.
+
+    None when there is no bet (the setting is left out or None, so all of it
+    is inherited), and _UNREADABLE unless it is BetSettings(...) with
+    arguments the dashboard knows, positional (in BetSettings' order) or
+    keyword, none unpacked.
+    """
+    if node is None or _is_none(node):
+        return None
+    if not _plain_call(node, "BetSettings") or len(node.args) > len(
+        BET_POSITIONAL_FIELDS
+    ):
+        return _UNREADABLE
+    keywords = dict(zip(BET_POSITIONAL_FIELDS, node.args))
+    for keyword in node.keywords:
+        if keyword.arg not in BET_SETTING_NAMES or keyword.arg in keywords:
+            return _UNREADABLE
+        keywords[keyword.arg] = keyword.value
+    return keywords
+
+
+def _read_bet(node):
+    """The bet fields node sets, leaving out those it can't read or inherits."""
+    keywords = _bet_keywords(node)
+    if not isinstance(keywords, dict):
+        return {}
+    fields = {}
+    for name, value_node in keywords.items():
+        value = _read_bet_field(name, value_node)
+        if value is not _UNREADABLE and value is not None:
+            fields[name] = value
+    return fields
+
+
+def _editable_setting(value, name):
+    """Whether the dashboard can replace this StreamerSettings value without
+    losing what config.py says: a literal or a ChatPresence member."""
+    if name == "bet":
+        keywords = _bet_keywords(value)
+        return keywords is not _UNREADABLE and all(
+            _read_bet_field(field, node) is not _UNREADABLE
+            for field, node in (keywords or {}).items()
+        )
+    if isinstance(value, ast.Constant) or _number(value) is not _UNREADABLE:
         return True
     return (
-        isinstance(value, ast.Attribute)
-        and isinstance(value.value, ast.Name)
-        and value.value.id == "ChatPresence"
+        name == "chat"
+        and _enum_member(value, "ChatPresence", CHAT_PRESENCES) is not _UNREADABLE
     )
+
+
+def _readable_setting(value, name):
+    """Whether the dashboard reads this StreamerSettings value as the miner
+    uses it: None (inherited) or a value of the type the dialog shows.
+
+    A literal of another type, such as points_limit="1000" (which the miner
+    converts) or 1e999, is shown as unknown, but can still be replaced
+    (_editable_setting).
+    """
+    if name == "bet":
+        return _editable_setting(value, name)
+    if _is_none(value):
+        return True
+    if name == "chat":
+        return _enum_member(value, "ChatPresence", CHAT_PRESENCES) is not _UNREADABLE
+    constant = value.value if isinstance(value, ast.Constant) else _UNREADABLE
+    if name in STREAMER_BOOLEAN_SETTINGS:
+        return isinstance(constant, bool)
+    if name == "streak_only":
+        return isinstance(constant, bool) or (
+            isinstance(constant, int) and 0 < constant <= MAX_SAFE_INTEGER
+        )
+    if name == "points_limit":
+        return (
+            isinstance(constant, int)
+            and not isinstance(constant, bool)
+            and 0 <= constant <= MAX_SAFE_INTEGER
+        )
+    if name == "gift_sub_message":
+        # A line break or another character a text box can't show would be
+        # shown changed.
+        return isinstance(constant, str) and _single_line(constant)
+    return False
 
 
 _DYNAMIC_NAMES = {"globals", "vars", "locals", "exec", "eval", "setattr", "delattr"}
@@ -1979,33 +2423,278 @@ def _miner_config_readable(tree):
     return bindings == 1
 
 
+def _streamers_readable(tree):
+    """Whether STREAMERS is exactly its literal list when the miner runs.
+
+    That holds when it's bound once, to a list literal no walrus names a
+    part of, and nothing else in the file uses the name: a later
+    STREAMERS[0].settings.bet.percentage = 25, a loop over it, an alias,
+    globals() or exec may change the settings in ways the dashboard can't
+    follow.
+    """
+    streamers = _assignment(tree, "STREAMERS")
+    if not isinstance(streamers, ast.List):
+        return False
+    statement = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign) and node.value is streamers
+    )
+    if len(statement.targets) != 1 or any(
+        isinstance(node, ast.NamedExpr) for node in ast.walk(streamers)
+    ):
+        return False
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    bindings = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and _names_other_global(node, parents):
+            # globals()["MINER_CONFIG"]: another name's value.
+            continue
+        if (
+            (isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMES)
+            or (isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_NAMES)
+            or (isinstance(node, ast.alias) and node.name in _DYNAMIC_NAMES)
+        ):
+            return False
+        if (
+            isinstance(node, ast.alias)
+            and node.name == "*"
+            and parents[node].lineno > statement.lineno
+        ):
+            # A star import after STREAMERS = [...] may bind it again.
+            return False
+        if isinstance(node, ast.Name) and node.id == "STREAMERS":
+            if isinstance(node.ctx, ast.Load):
+                return False
+            bindings += 1
+            continue
+        # StreamerSource.STREAMERS is another object's attribute; any other
+        # node naming STREAMERS binds or declares it (an import alias, def,
+        # argument, global, ...).
+        if not isinstance(node, (ast.Name, ast.Constant, ast.Attribute)) and any(
+            value == "STREAMERS" or (isinstance(value, list) and "STREAMERS" in value)
+            for _field, value in ast.iter_fields(node)
+        ):
+            return False
+    return bindings == 1
+
+
+def _names_other_global(node, parents):
+    """Whether node is globals() (or vars(), locals()) in
+    globals()["NAME"] for a NAME other than STREAMERS."""
+    call = parents.get(node)
+    subscript = parents.get(call)
+    return (
+        node.id in ("globals", "vars", "locals")
+        and isinstance(call, ast.Call)
+        and call.func is node
+        and not call.args
+        and not call.keywords
+        and isinstance(subscript, ast.Subscript)
+        and subscript.value is call
+        and isinstance(subscript.slice, ast.Constant)
+        and isinstance(subscript.slice.value, str)
+        and subscript.slice.value != "STREAMERS"
+    )
+
+
+def _require_streamers_readable(tree):
+    if not _streamers_readable(tree):
+        raise ConfigEditError(
+            "config.py uses STREAMERS after setting it (or sets it more than "
+            "once), so the dashboard can't tell which settings the miner "
+            "gets. Edit the streamer settings in config.py instead."
+        )
+    _require_settings_names_trusted(
+        tree, _assignment(tree, "STREAMERS"), ("STREAMERS",)
+    )
+
+
+def _settings_import_module(name):
+    """The module config.py imports a name the settings use from, or None
+    for another name."""
+    if name in BET_IMPORT_NAMES:
+        return BET_IMPORT_MODULE
+    if name in ("Streamer", "StreamerSettings"):
+        return STREAMER_IMPORT_MODULE
+    if name == "ChatPresence":
+        return CHAT_IMPORT_MODULE
+    return None
+
+
+def _require_settings_names_trusted(tree, node, used_in):
+    """Refuse reading node's settings when config.py may bind a name they
+    use (BetSettings, Strategy, ...) to something other than the miner's
+    own, such as a wrapper that changes the values: the dashboard reads
+    BetSettings(percentage=5) as a percentage of 5."""
+    names = sorted(
+        {
+            item.id
+            for item in ast.walk(node)
+            if isinstance(item, ast.Name) and _settings_import_module(item.id)
+        }
+    )
+    for name in names:
+        _require_import_unshadowed(
+            tree, f"from {_settings_import_module(name)} import {name}", used_in
+        )
+
+
+def _settings_names_trusted(tree, node, used_in):
+    try:
+        _require_settings_names_trusted(tree, node, used_in)
+    except ConfigEditError:
+        return False
+    return True
+
+
 def _inherited_setting_unknown(tree, name):
     """Whether the global default for a streamer setting can't be read.
 
     The dashboard then shows the built-in default, which may be wrong.
     """
-    if not _miner_config_readable(tree):
+    defaults = _streamer_defaults_node(tree)
+    if defaults is _UNREADABLE:
         return True
-    defaults = _dict_item(_assignment(tree, "MINER_CONFIG"), "streamer_settings")
-    if defaults is None or (
-        isinstance(defaults, ast.Constant) and defaults.value is None
-    ):
+    if defaults is None:
         return False
+    value = _default_setting_node(defaults, name)
+    return value is not None and not _readable_setting(value, name)
+
+
+def _inherited_bet_field_unknown(tree, field):
+    """Whether the global default for one bet field can't be read."""
+    defaults = _streamer_defaults_node(tree)
+    if defaults is _UNREADABLE:
+        return True
+    if defaults is None:
+        return False
+    keywords = _bet_keywords(_default_setting_node(defaults, "bet"))
+    if keywords is _UNREADABLE:
+        return True
+    node = (keywords or {}).get(field)
+    return node is not None and _read_bet_field(field, node) is _UNREADABLE
+
+
+def _setting_keys():
+    """Every setting the dialog shows: a bet field as "bet.<field>"."""
+    return {name for name in STREAMER_SETTING_NAMES if name != "bet"} | {
+        f"bet.{field}" for field in BET_SETTING_NAMES
+    }
+
+
+def _inherited_unknown_keys(tree):
+    """The settings (as _setting_keys names them) whose global default
+    config.py sets in a way the dashboard can't read."""
+    defaults = _streamer_defaults_node(tree)
+    if defaults is _UNREADABLE:
+        return _setting_keys()
+    if defaults is None:
+        return set()
+    unknown = set()
+    for name in STREAMER_SETTING_NAMES - {"bet"}:
+        value = _default_setting_node(defaults, name)
+        if value is not None and not _readable_setting(value, name):
+            unknown.add(name)
+    keywords = _bet_keywords(_default_setting_node(defaults, "bet"))
+    if keywords is _UNREADABLE:
+        return unknown | {f"bet.{field}" for field in BET_SETTING_NAMES}
+    for field, node in (keywords or {}).items():
+        if _read_bet_field(field, node) is _UNREADABLE:
+            unknown.add(f"bet.{field}")
+    return unknown
+
+
+def _streamer_access(node, inherited_unknown):
+    """What the dashboard can't show or change for one streamers entry.
+
+    Returns (unknown, locked) as sets of _setting_keys names. unknown are
+    the settings whose value the dashboard can't read, set for the streamer
+    or inherited; locked are those the dashboard refuses to change because
+    the entry writes them in a way it can't edit.
+    """
+    if not isinstance(node, ast.Call):
+        return set(inherited_unknown), set()
+    try:
+        settings = _settings_argument(node)
+    except ConfigEditError:
+        return _setting_keys(), _setting_keys()
+    if not isinstance(settings, ast.Call):
+        return set(inherited_unknown), set()
+    unknown = set()
+    locked = set()
+    explicit = set()
+    for keyword in settings.keywords:
+        name = keyword.arg
+        if name == "bet":
+            fields = _bet_keywords(keyword.value)
+            if fields is _UNREADABLE:
+                bet_keys = {f"bet.{field}" for field in BET_SETTING_NAMES}
+                unknown |= bet_keys
+                locked |= bet_keys
+                explicit |= bet_keys
+                continue
+            for field, value in (fields or {}).items():
+                key = f"bet.{field}"
+                if _read_bet_field(field, value) is _UNREADABLE:
+                    unknown.add(key)
+                    explicit.add(key)
+                    if not _editable_bet_field(field, value):
+                        locked.add(key)
+                elif not _is_none(value):
+                    explicit.add(key)
+            continue
+        if name not in STREAMER_SETTING_NAMES:
+            continue
+        if not _readable_setting(keyword.value, name):
+            unknown.add(name)
+            explicit.add(name)
+            if not _editable_setting(keyword.value, name):
+                locked.add(name)
+        elif not _is_none(keyword.value):
+            explicit.add(name)
+    unknown |= set(inherited_unknown) - explicit
+    return unknown, locked
+
+
+def _streamer_defaults_node(tree, require_readable=True):
+    """MINER_CONFIG's streamer_settings: None when it sets none, and
+    _UNREADABLE when it isn't a literal the dashboard can read.
+
+    With require_readable, also _UNREADABLE when MINER_CONFIG itself may not
+    be what the miner runs with (_miner_config_readable).
+    """
+    if require_readable and not _miner_config_readable(tree):
+        return _UNREADABLE
+    defaults = _dict_item(_assignment(tree, "MINER_CONFIG"), "streamer_settings")
+    if defaults is None or _is_none(defaults):
+        return None
+    if require_readable and not _settings_names_trusted(
+        tree, defaults, ("MINER_CONFIG",)
+    ):
+        return _UNREADABLE
     if isinstance(defaults, ast.Dict):
-        if None in defaults.keys:
-            return True
-        value = _dict_item(defaults, name)
-        return value is not None and not _readable_setting(value)
-    if not (
+        return _UNREADABLE if None in defaults.keys else defaults
+    if (
         isinstance(defaults, ast.Call)
         and isinstance(defaults.func, ast.Name)
         and defaults.func.id in ("StreamerSettings", "dict")
         and not defaults.args
         and not _has_unpacking(defaults)
     ):
-        return True
+        return defaults
+    return _UNREADABLE
+
+
+def _default_setting_node(defaults, name):
+    """The node streamer_settings (a dict or a call) gives name, or None."""
+    if isinstance(defaults, ast.Dict):
+        return _dict_item(defaults, name)
     keyword = _call_keyword(defaults, name)
-    return keyword is not None and not _readable_setting(keyword.value)
+    return keyword.value if keyword is not None else None
 
 
 def _require_editable_settings(config_path, username, names):
@@ -2013,12 +2702,15 @@ def _require_editable_settings(config_path, username, names):
 
     The dashboard shows defaults for settings it can't read, so a submitted
     value that looks unchanged may still differ from config.py. names are
-    the settings the dashboard submitted. Returns the names whose inherited
-    value can't be read, which must be written even when they look
-    unchanged.
+    the settings the dashboard submitted (a dict, whose "bet" holds the bet
+    fields submitted). Returns the names whose inherited value can't be read,
+    which must be written even when they look unchanged: a bet field as
+    "bet.<field>".
     """
     if not names:
         return set()
+    bet_fields = names.get("bet") if isinstance(names, dict) else None
+    bet_fields = list(bet_fields) if isinstance(bet_fields, dict) else []
     encoded = _read_config_bytes(config_path)
     node = next(
         (
@@ -2029,75 +2721,450 @@ def _require_editable_settings(config_path, username, names):
         None,
     )
     tree = ast.parse(encoded)
-    if node is None:
-        # A streamer the edit adds inherits every setting.
-        return {name for name in names if _inherited_setting_unknown(tree, name)}
-    settings = _settings_argument(node) if isinstance(node, ast.Call) else None
+    settings = (
+        _settings_argument(node)
+        if node is not None and isinstance(node, ast.Call)
+        else None
+    )
     explicit = set()
+    explicit_bet = set()
+    forced = set()
     if isinstance(settings, ast.Call):
         for name in names:
             keyword = _call_keyword(settings, name)
             if keyword is None:
                 continue
-            if not _readable_setting(keyword.value):
+            if name == "bet":
+                explicit_bet, forced_bet = _require_editable_bet(
+                    _streamer_value(node), keyword.value, bet_fields
+                )
+                forced.update(f"bet.{field}" for field in forced_bet)
+                continue
+            if not _editable_setting(keyword.value, name):
                 raise ConfigEditError(
                     f"{name} for {_streamer_value(node)} in config.py isn't a "
                     "plain value, so the dashboard can't change it safely. "
                     "Edit it in config.py instead."
                 )
-            if not (
-                isinstance(keyword.value, ast.Constant) and keyword.value.value is None
-            ):
+            if not _is_none(keyword.value):
                 explicit.add(name)
-    return {
+                if not _readable_setting(keyword.value, name):
+                    # Shown with a stand-in (points_limit="1000"), so a
+                    # submitted value equal to that must still be written.
+                    forced.add(name)
+    # A streamer the edit adds, or a setting its entry leaves out, inherits.
+    unknown = {
         name
         for name in names
-        if name not in explicit and _inherited_setting_unknown(tree, name)
+        if name != "bet"
+        and name not in explicit
+        and _inherited_setting_unknown(tree, name)
     }
+    unknown.update(
+        f"bet.{field}"
+        for field in bet_fields
+        if field not in explicit_bet and _inherited_bet_field_unknown(tree, field)
+    )
+    return unknown | forced
 
 
-def _set_streamer_settings(encoded, key, changed):
+def _require_editable_bet(username, node, fields):
+    """Refuse changing the bet fields of a streamer's bet setting, node, that
+    the dashboard can't replace. Returns the fields it sets itself, and
+    those of them it can't read, which are written even when the value
+    submitted equals the one shown in their place."""
+    keywords = _bet_keywords(node)
+    if keywords is _UNREADABLE:
+        raise ConfigEditError(
+            f"The bet settings for {username} in config.py aren't written as "
+            "BetSettings(...) with plain values, so the dashboard can't change "
+            "them without losing settings. Edit them in config.py instead."
+        )
+    explicit = set()
+    forced = set()
+    for field in fields:
+        value = (keywords or {}).get(field)
+        if value is None:
+            continue
+        if not _editable_bet_field(field, value):
+            raise ConfigEditError(
+                f"The bet {field} for {username} in config.py isn't a plain "
+                "value, so the dashboard can't change it safely. Edit it in "
+                "config.py instead."
+            )
+        if not _is_none(value):
+            explicit.add(field)
+            if _read_bet_field(field, value) is _UNREADABLE:
+                forced.add(field)
+    return explicit, forced
+
+
+def _render_setting(name, value):
+    return f"ChatPresence.{value}" if name == "chat" else repr(value)
+
+
+def _render_bet_field(name, value, used_names):
+    """The source text for a bet field's value; adds the names it uses."""
+    if value is None:
+        return "None"
+    if name in BET_ENUM_FIELDS:
+        enum_name = BET_ENUM_FIELDS[name][0]
+        used_names.add(enum_name)
+        return f"{enum_name}.{value}"
+    if name == "filter_condition":
+        used_names.add("FilterCondition")
+        rendered = {
+            part: _render_filter_argument(part, value[part], used_names)
+            for part in FILTER_CONDITION_FIELDS
+        }
+        return (
+            f"FilterCondition(by={rendered['by']}, "
+            f"where={rendered['where']}, value={rendered['value']})"
+        )
+    return repr(value)
+
+
+def _render_filter_argument(part, value, used_names):
+    if part == "by":
+        used_names.add("OutcomeKeys")
+        return f"OutcomeKeys.{value}"
+    if part == "where":
+        used_names.add("Condition")
+        return f"Condition.{value}"
+    return repr(value)
+
+
+def _splice_filter_condition(encoded, node, value, used_names):
+    """Change only the arguments of the readable FilterCondition(...) node
+    that differ from value, keeping the rest of it as written."""
+    current = _read_filter_condition(node)
+    arguments = _filter_arguments(node)
+    keywords = {keyword.arg: keyword for keyword in node.keywords}
+    changed = [
+        part
+        for part in FILTER_CONDITION_FIELDS
+        if not _same_setting(current[part], value[part])
+    ]
+    # Last in the file first, so the earlier ones stay where they were.
+    for part in sorted(
+        changed,
+        key=lambda part: (arguments[part].lineno, arguments[part].col_offset),
+        reverse=True,
+    ):
+        encoded = _replace_value(
+            encoded,
+            arguments[part],
+            _render_filter_argument(part, value[part], used_names),
+            keyword=keywords.get(part),
+            label=f"bet filter's {part}",
+        )
+    return encoded
+
+
+def _comments_inside(encoded, start, end):
+    """The comments between byte offsets start and end, in order."""
+    encoded_lines = encoded.splitlines(keepends=True)
+    found = []
+    for lineno, text in _comments_with_columns(encoded):
+        line = encoded_lines[lineno - 1]
+        if lineno == 1 and line.startswith(codecs.BOM_UTF8):
+            line = line[len(codecs.BOM_UTF8) :]
+        column, text = text
+        # tokenize counts characters; ast and the offsets here count bytes.
+        offset = _byte_offset(
+            encoded_lines,
+            lineno,
+            len(line.decode("utf-8", "replace")[:column].encode("utf-8")),
+        )
+        if start <= offset < end:
+            found.append(text)
+    return found
+
+
+def _comments_with_columns(encoded):
+    """(line, (column, text)) for every comment in encoded; the column
+    counts characters."""
+    # BytesIO.readline splits only at LF, so a file with CR line breaks
+    # would read as one line. bytes.splitlines() breaks where Python does.
+    lines = iter(encoded.splitlines(keepends=True))
+    return [
+        (token.start[0], (token.start[1], token.string))
+        for token in tokenize.tokenize(lambda: next(lines, b""))
+        if token.type == tokenize.COMMENT
+    ]
+
+
+def _replace_value(encoded, value, rendered, keyword=None, label="setting"):
+    """Replace the node value with the source text rendered.
+
+    Comments inside the old value move to their own lines above keyword,
+    the keyword argument it is the value of. Without a keyword starting its
+    own line to put them above, an edit that would lose them is refused.
+    """
+    encoded_lines = encoded.splitlines(keepends=True)
+    start, end = _node_span(encoded_lines, value)
+    comments = _comments_inside(encoded, start, end)
+    updated = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
+    if not comments:
+        return updated
+    if keyword is not None:
+        line_start = _byte_offset(encoded_lines, keyword.lineno, 0)
+        keyword_start = _byte_offset(encoded_lines, keyword.lineno, keyword.col_offset)
+        indent = encoded[line_start:keyword_start]
+        if not indent.strip():
+            newline = _newline(encoded).encode("utf-8")
+            moved = b"".join(
+                indent + comment.encode("utf-8") + newline for comment in comments
+            )
+            return updated[:line_start] + moved + updated[line_start:]
+    raise ConfigEditError(
+        f"The {label} in config.py has comments inside it that the dashboard "
+        "would lose. Edit it in config.py instead."
+    )
+
+
+def _set_streamer_settings(encoded, key, changed, used_names=None):
+    """Write changed settings into the streamer's entry. used_names collects
+    the Bet names the written text refers to."""
+    used_names = set() if used_names is None else used_names
     for name, value in changed.items():
-        rendered = f"ChatPresence.{value}" if name == "chat" else repr(value)
-        streamers = _streamers_list(encoded)
-        node = next(node for node in streamers.elts if _streamer_key(node) == key)
-        encoded_lines = encoded.splitlines(keepends=True)
-        if isinstance(node, ast.Constant):
-            start, end = _node_span(encoded_lines, node)
-            # Keep the username literal exactly as written.
-            replacement = (
-                b"Streamer("
-                + encoded[start:end]
-                + f", settings=StreamerSettings({name}={rendered}))".encode("utf-8")
+        if name == "bet":
+            encoded = _set_bet_settings(encoded, key, value, used_names)
+        else:
+            encoded = _set_streamer_setting(
+                encoded, key, name, _render_setting(name, value)
             )
-            encoded = encoded[:start] + replacement + encoded[end:]
-            continue
-        settings = _settings_argument(node)
-        if isinstance(settings, ast.Constant):
-            # settings=None: replace the None, keyword or positional alike.
-            start, end = _node_span(encoded_lines, settings)
-            encoded = (
-                encoded[:start]
-                + f"StreamerSettings({name}={rendered})".encode("utf-8")
-                + encoded[end:]
+    return encoded
+
+
+def _streamer_settings_call(encoded, key):
+    """The streamer's entry and its StreamerSettings(...) node (or None)."""
+    node = next(
+        node for node in _streamers_list(encoded).elts if _streamer_key(node) == key
+    )
+    settings = _settings_argument(node) if isinstance(node, ast.Call) else None
+    return node, settings if isinstance(settings, ast.Call) else None
+
+
+def _set_bet_settings(encoded, key, changed, used_names):
+    fields = [field for field in BET_SETTING_DEFAULTS if field in changed]
+    # None hands the field back to streamer_settings (see BET_INHERITABLE_FIELDS).
+    inherited = [
+        field
+        for field in fields
+        if changed[field] is None and field in BET_INHERITABLE_FIELDS
+    ]
+    fields = [field for field in fields if field not in inherited]
+    _node, settings = _streamer_settings_call(encoded, key)
+    keyword = _call_keyword(settings, "bet") if settings is not None else None
+    if keyword is None or _is_none(keyword.value):
+        # The streamer inherits its whole bet already: there is nothing to
+        # remove, and a bet with the other fields is given to it.
+        if not fields:
+            return encoded
+        used_names.add("BetSettings")
+        arguments = ", ".join(
+            f"{field}={_render_bet_field(field, changed[field], used_names)}"
+            for field in fields
+        )
+        return _set_streamer_setting(encoded, key, "bet", f"BetSettings({arguments})")
+    for field in inherited:
+        encoded = _remove_bet_field(encoded, key, field)
+    for field in fields:
+        node, settings = _streamer_settings_call(encoded, key)
+        bet = _call_keyword(settings, "bet").value
+        arguments = _bet_keywords(bet)
+        if arguments is _UNREADABLE:
+            raise ConfigEditError(
+                f"The bet settings for {_streamer_value(node)} in config.py "
+                "aren't written as BetSettings(...) with plain values, so the "
+                "dashboard can't change them without losing settings. Edit "
+                "them in config.py instead."
+            )
+        current = arguments.get(field)
+        if (
+            field == "filter_condition"
+            and changed[field] is not None
+            and current is not None
+            and isinstance(_read_filter_condition(current), dict)
+        ):
+            encoded = _splice_filter_condition(
+                encoded, current, changed[field], used_names
             )
             continue
-        if settings is None:
-            encoded = _insert_item_bytes(
+        rendered = _render_bet_field(field, changed[field], used_names)
+        if current is not None:
+            # A keyword's value or a positional argument alike.
+            encoded = _replace_value(
                 encoded,
-                node,
-                f"settings=StreamerSettings({name}={rendered})",
-                inline=True,
+                current,
+                rendered,
+                keyword=_call_keyword(bet, field),
+                label=f"bet {field} for {_streamer_value(node)}",
             )
-            continue
-        keyword = _call_keyword(settings, name)
-        if keyword is not None:
-            start, end = _node_span(encoded_lines, keyword.value)
-            encoded = encoded[:start] + rendered.encode("utf-8") + encoded[end:]
         else:
             encoded = _insert_item_bytes(
-                encoded, settings, f"{name}={rendered}", inline=True
+                encoded, bet, f"{field}={rendered}", inline=True
             )
+    return encoded
+
+
+def _remove_bet_field(encoded, key, field):
+    """Remove the streamer's own value of a bet field, so it inherits the one
+    streamer_settings gives (copy_values_if_none). A field it doesn't set is
+    left as it is.
+
+    A keyword argument is removed. One given positionally becomes None, which
+    inherits the same way: removing it would move the arguments after it.
+    Comments the removal would take with it move to their own lines above
+    the keyword; when the keyword shares its line with something else, the
+    edit is refused instead.
+    """
+    node, bet, current = _bet_argument(encoded, key, field)
+    if current is None or _is_none(current):
+        return encoded
+    label = f"bet {field} for {_streamer_value(node)}"
+    keyword = _call_keyword(bet, field)
+    if keyword is None:
+        return _replace_value(encoded, current, "None", label=label)
+    comments = [text for _line, text in _comments(encoded)]
+    updated = _without_call_keyword(encoded, bet, keyword, label)
+    lost = _lost_comments(comments, updated)
+    if lost:
+        encoded_lines = encoded.splitlines(keepends=True)
+        line_start = _byte_offset(encoded_lines, keyword.lineno, 0)
+        keyword_start = _byte_offset(encoded_lines, keyword.lineno, keyword.col_offset)
+        indent = encoded[line_start:keyword_start]
+        if not indent.strip():
+            newline = _newline(encoded).encode("utf-8")
+            moved = b"".join(
+                indent + comment.encode("utf-8") + newline for comment in lost
+            )
+            encoded = encoded[:line_start] + moved + encoded[line_start:]
+            _node, bet, _current = _bet_argument(encoded, key, field)
+            updated = _without_call_keyword(
+                encoded, bet, _call_keyword(bet, field), label
+            )
+            lost = _lost_comments(comments, updated)
+    if lost:
+        raise ConfigEditError(
+            f"The {label} in config.py shares its line with comments that the "
+            "dashboard would lose. Edit it in config.py instead."
+        )
+    return updated
+
+
+def _bet_argument(encoded, key, field):
+    """The streamer's entry, its BetSettings(...) node and the node it gives
+    field (None when it doesn't give one)."""
+    node, settings = _streamer_settings_call(encoded, key)
+    bet = _call_keyword(settings, "bet").value
+    arguments = _bet_keywords(bet)
+    if arguments is _UNREADABLE:
+        raise ConfigEditError(
+            f"The bet settings for {_streamer_value(node)} in config.py "
+            "aren't written as BetSettings(...) with plain values, so the "
+            "dashboard can't change them without losing settings. Edit "
+            "them in config.py instead."
+        )
+    return node, bet, arguments.get(field)
+
+
+def _lost_comments(comments, updated):
+    """The comments, in order, that updated no longer has."""
+    remaining = collections.Counter(text for _line, text in _comments(updated))
+    lost = []
+    for text in comments:
+        if remaining[text]:
+            remaining[text] -= 1
+        else:
+            lost.append(text)
+    return lost
+
+
+def _without_call_keyword(encoded, call, keyword, label):
+    """encoded without the keyword argument of call, its comma and, when it
+    has its lines to itself, those lines (as _remove_list_item removes a
+    list's entry)."""
+    encoded_lines = encoded.splitlines(keepends=True)
+    items = sorted(
+        _container_children(call), key=lambda item: (item.lineno, item.col_offset)
+    )
+    # _remove_list_item starts the first item's search after the opening
+    # parenthesis, which follows the called name.
+    position = _byte_offset(
+        encoded_lines, call.func.end_lineno, call.func.end_col_offset
+    )
+    while encoded[position : position + 1] != b"(":
+        if encoded[position : position + 1] == b"#":
+            position += len(_line_tail(encoded, position))
+        else:
+            position += 1
+    lineno = _line_number(encoded, position)
+    arguments = types.SimpleNamespace(
+        elts=items,
+        lineno=lineno,
+        col_offset=position - _byte_offset(encoded_lines, lineno, 0),
+        end_lineno=call.end_lineno,
+        end_col_offset=call.end_col_offset,
+    )
+    try:
+        updated, _lines = _remove_list_item(encoded, arguments, items.index(keyword))
+        ast.parse(updated)
+    except (SyntaxError, ValueError, tokenize.TokenError, ConfigEditError):
+        raise ConfigEditError(
+            f"The {label} in config.py is written in a way the dashboard can't "
+            "remove it from. Edit it in config.py instead."
+        ) from None
+    return updated
+
+
+def _set_streamer_setting(encoded, key, name, rendered):
+    """Set one StreamerSettings keyword to the source text rendered."""
+    streamers = _streamers_list(encoded)
+    node = next(node for node in streamers.elts if _streamer_key(node) == key)
+    encoded_lines = encoded.splitlines(keepends=True)
+    if isinstance(node, ast.Constant):
+        start, end = _node_span(encoded_lines, node)
+        # Keep the username literal exactly as written.
+        replacement = (
+            b"Streamer("
+            + encoded[start:end]
+            + f", settings=StreamerSettings({name}={rendered}))".encode("utf-8")
+        )
+        encoded = encoded[:start] + replacement + encoded[end:]
+        return encoded
+    settings = _settings_argument(node)
+    if isinstance(settings, ast.Constant):
+        # settings=None: replace the None, keyword or positional alike.
+        start, end = _node_span(encoded_lines, settings)
+        encoded = (
+            encoded[:start]
+            + f"StreamerSettings({name}={rendered})".encode("utf-8")
+            + encoded[end:]
+        )
+        return encoded
+    if settings is None:
+        encoded = _insert_item_bytes(
+            encoded,
+            node,
+            f"settings=StreamerSettings({name}={rendered})",
+            inline=True,
+        )
+        return encoded
+    keyword = _call_keyword(settings, name)
+    if keyword is not None:
+        encoded = _replace_value(
+            encoded,
+            keyword.value,
+            rendered,
+            keyword=keyword,
+            label=f"{name} for {_streamer_value(node)}",
+        )
+    else:
+        encoded = _insert_item_bytes(
+            encoded, settings, f"{name}={rendered}", inline=True
+        )
     return encoded
 
 
@@ -2575,10 +3642,32 @@ def _ensure_config_import(config_path, statement, used_in=()):
         _store_config_bytes(path, updated)
 
 
-def _validate_streamer_settings(settings):
+def _is_integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and (isinstance(value, int) or math.isfinite(value))
+    )
+
+
+def _validate_streamer_settings(settings, partial_filter=False, inherit=False):
+    """Check submitted settings. With partial_filter, a bet filter may give
+    only the parts that change (update_streamer merges in the rest). With
+    inherit, a bet field of BET_INHERITABLE_FIELDS may be None, which hands
+    it back to streamer_settings."""
     if not isinstance(settings, dict) or set(settings) - STREAMER_SETTING_NAMES:
         raise ConfigEditError("Unsupported per-streamer setting.")
-    for name in STREAMER_SETTING_NAMES - {"chat", "points_limit", "streak_only"}:
+    if not _exact_numbers(settings):
+        # The dashboard would show it rounded, and write that back.
+        raise ConfigEditError(
+            f"Whole numbers in the streamer settings can be at most "
+            f"{MAX_SAFE_INTEGER}."
+        )
+    for name in STREAMER_BOOLEAN_SETTINGS:
         if name in settings and not isinstance(settings[name], bool):
             raise ConfigEditError(f"{name} must be true or false.")
     if "streak_only" in settings:
@@ -2590,15 +3679,249 @@ def _validate_streamer_settings(settings):
                 "streak_only must be true, false, or a positive integer "
                 "number of minutes."
             )
-    if "chat" in settings and settings["chat"] not in CHAT_PRESENCES:
+    if "chat" in settings and (
+        not isinstance(settings["chat"], str) or settings["chat"] not in CHAT_PRESENCES
+    ):
         raise ConfigEditError("Invalid chat presence.")
     points_limit = settings.get("points_limit")
-    if points_limit is not None and (
-        not isinstance(points_limit, int)
-        or isinstance(points_limit, bool)
-        or points_limit < 0
-    ):
+    if points_limit is not None and (not _is_integer(points_limit) or points_limit < 0):
         raise ConfigEditError("Points limit must be a non-negative integer or null.")
+    if "gift_sub_message" in settings:
+        _validate_gift_sub_message(settings["gift_sub_message"])
+    if "bet" in settings:
+        _validate_bet_settings(settings["bet"], partial_filter, inherit)
+
+
+def _validate_gift_sub_message(message):
+    if not isinstance(message, str) or not message.strip():
+        raise ConfigEditError("The gift sub message can't be empty.")
+    if len(message) > MAX_GIFT_SUB_MESSAGE_LENGTH:
+        raise ConfigEditError(
+            "The gift sub message can be at most "
+            f"{MAX_GIFT_SUB_MESSAGE_LENGTH} characters."
+        )
+    if not _single_line(message):
+        raise ConfigEditError(
+            "The gift sub message must be a single line without control " "characters."
+        )
+    if not _fillable_gift_sub_message(message):
+        # format_gift_sub_message() would send the default message instead.
+        raise ConfigEditError(
+            "The gift sub message has a { or } the miner can't fill. Use "
+            "{gifter}, {channel} or {tier}, and {{ or }} for a brace."
+        )
+
+
+class _SamplePlaceholders(dict):
+    # As Chat._KeepUnknownPlaceholders: an unknown {name} stays as typed.
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def _fillable_gift_sub_message(message):
+    """Whether Chat.format_gift_sub_message() fills the template rather than
+    falling back to the default: only plain {name} placeholders, which it
+    fills with text whatever the gifter's name."""
+    try:
+        fields = list(string.Formatter().parse(message))
+        for _literal, name, spec, _conversion in fields:
+            if name is None:
+                continue
+            if not name.isidentifier() or "{" in (spec or ""):
+                return False
+            # A width or precision past a chat message's length only pads
+            # or cuts, and a huge one would build a huge string.
+            if any(
+                int(number) > MAX_GIFT_SUB_MESSAGE_LENGTH
+                for number in re.findall(r"\d+", spec or "")
+            ):
+                return False
+        message.format_map(
+            _SamplePlaceholders(gifter="gifter", channel="channel", tier="Tier 1")
+        )
+    except Exception:
+        return False
+    return True
+
+
+def _exact_numbers(value):
+    """Whether every integer in value is one JavaScript holds exactly."""
+    if isinstance(value, dict):
+        return all(_exact_numbers(item) for item in value.values())
+    return _exact_in_javascript(value) or isinstance(value, bool)
+
+
+def _single_line(message):
+    return not any(
+        ord(character) < 32 or 0x7F <= ord(character) <= 0x9F for character in message
+    ) and not ("\u2028" in message or "\u2029" in message)
+
+
+def _validate_bet_settings(bet, partial_filter=False, inherit=False):
+    """Check the submitted bet fields on their own; _validate_bet_combination
+    checks them against the rest of the streamer's bet. With inherit, a
+    field of BET_INHERITABLE_FIELDS may be None."""
+    if not isinstance(bet, dict) or set(bet) - BET_SETTING_NAMES:
+        raise ConfigEditError("Unsupported bet setting.")
+    if inherit:
+        bet = {
+            field: value
+            for field, value in bet.items()
+            if not (value is None and field in BET_INHERITABLE_FIELDS)
+        }
+    for name, (_enum_name, members) in BET_ENUM_FIELDS.items():
+        if name in bet and (not isinstance(bet[name], str) or bet[name] not in members):
+            raise ConfigEditError(f"Invalid bet {name.replace('_', ' ')}.")
+    for name in ("percentage", "percentage_gap"):
+        if name in bet and (not _is_integer(bet[name]) or not 0 <= bet[name] <= 100):
+            raise ConfigEditError(
+                f"The bet {name.replace('_', ' ')} must be a whole number "
+                "from 0 to 100."
+            )
+    for name in ("max_points", "minimum_points"):
+        if name in bet and (not _is_integer(bet[name]) or bet[name] < 0):
+            raise ConfigEditError(
+                f"The bet {name.replace('_', ' ')} must be a non-negative "
+                "whole number."
+            )
+    if "stealth_mode" in bet and not isinstance(bet["stealth_mode"], bool):
+        raise ConfigEditError("stealth_mode must be true or false.")
+    if "delay" in bet and (not _is_number(bet["delay"]) or bet["delay"] < 0):
+        raise ConfigEditError("The bet delay must be a non-negative number.")
+    if "filter_condition" in bet:
+        condition = bet["filter_condition"]
+        if condition is None:
+            return
+        parts = set(condition) if isinstance(condition, dict) else None
+        if parts is None or (
+            parts != set(FILTER_CONDITION_FIELDS)
+            and not (partial_filter and parts and parts < set(FILTER_CONDITION_FIELDS))
+        ):
+            raise ConfigEditError(
+                "The bet filter needs by, where and value, or null for none."
+            )
+        if "by" in condition and (
+            not isinstance(condition["by"], str)
+            or condition["by"] not in FILTER_OUTCOME_KEYS
+        ):
+            raise ConfigEditError("Invalid bet filter value to compare.")
+        if "where" in condition and (
+            not isinstance(condition["where"], str)
+            or condition["where"] not in FILTER_CONDITIONS
+        ):
+            raise ConfigEditError("Invalid bet filter comparison.")
+        if "value" in condition and not _is_number(condition["value"]):
+            raise ConfigEditError("The bet filter value must be a number.")
+
+
+def _validate_bet_combination(
+    bet, submitted, inherited_bet, defaults_unknown=(), unknown=()
+):
+    """Check the submitted bet fields against the streamer's whole bet, bet
+    (as it is now).
+
+    inherited_bet is the bet streamer_settings gives (the streamer's fields
+    of None take theirs), and defaults_unknown the global defaults the
+    dashboard can't read ("bet.<field>"). unknown are the streamer's settings
+    the dashboard can't read, whose value in bet is only a stand-in. A
+    submitted None (BET_INHERITABLE_FIELDS) is checked as the value
+    streamer_settings gives.
+    """
+    handed_back = {
+        field
+        for field, value in submitted.items()
+        if value is None and field in BET_INHERITABLE_FIELDS
+    }
+    bet = {
+        **bet,
+        **submitted,
+        **{field: inherited_bet.get(field) for field in handed_back},
+    }
+    # What can't be read once the change is made.
+    unknown = (set(unknown) - {f"bet.{field}" for field in submitted}) | {
+        f"bet.{field}" for field in handed_back if f"bet.{field}" in defaults_unknown
+    }
+    for given, needed in (("delay", "delay_mode"), ("delay_mode", "delay")):
+        if (
+            given in submitted
+            and needed not in submitted
+            and f"bet.{needed}" in unknown
+            and (given == "delay" or submitted[given] == "PERCENTAGE")
+        ):
+            # Whether the delay fits depends on the mode, which the
+            # dashboard can't read.
+            raise ConfigEditError(
+                f"The bet {needed.replace('_', ' ')} in config.py isn't a "
+                f"plain value, so choose it too when changing the "
+                f"{given.replace('_', ' ')}."
+            )
+    if "delay" in submitted or "delay_mode" in submitted:
+        mode_unknown = "bet.delay_mode" in unknown
+        delay_unknown = "bet.delay" in unknown
+        share = not delay_unknown and 0 <= bet.get("delay", 0) <= 1
+        if (mode_unknown or bet.get("delay_mode") == "PERCENTAGE") and not share:
+            unread = (
+                "delay" if delay_unknown else "delay_mode" if mode_unknown else None
+            )
+            other = "delay mode" if unread == "delay" else "delay"
+            if unread in handed_back:
+                # Handed back to streamer_settings, which the dashboard
+                # can't read there.
+                raise ConfigEditError(
+                    f"The global bet {unread.replace('_', ' ')} in "
+                    "streamer_settings in config.py isn't a plain value, so "
+                    f"it can't be checked against the {other}. Choose a "
+                    f"{unread.replace('_', ' ')} for this streamer instead."
+                )
+            if unread is not None:
+                raise ConfigEditError(
+                    f"The bet {unread.replace('_', ' ')} in config.py isn't a "
+                    f"plain value, so choose it too when changing the {other}."
+                )
+            raise ConfigEditError(
+                "With the PERCENTAGE delay mode, the delay is the share of the "
+                "prediction window to wait, from 0 to 1."
+            )
+    if (
+        "filter_condition" in submitted
+        and submitted["filter_condition"] is None
+        and (
+            inherited_bet.get("filter_condition") is not None
+            or "bet.filter_condition" in defaults_unknown
+        )
+    ):
+        # A None filter inherits the global default's (copy_values_if_none),
+        # so it can't turn that one off.
+        raise ConfigEditError(
+            "The bet filter can't be turned off for one streamer while the "
+            "global streamer_settings in config.py sets one. Change that "
+            "filter instead."
+        )
+
+
+def _merged_filter(settings, streamer):
+    """settings with a bet filter that gives only the parts that change
+    completed from the streamer's filter in config.py now, so a part the
+    user left alone keeps what config.py says even if it changed since the
+    dialog opened."""
+    condition = (settings.get("bet") or {}).get("filter_condition")
+    if not isinstance(condition, dict) or set(condition) == set(
+        FILTER_CONDITION_FIELDS
+    ):
+        return settings
+    current = streamer["settings"]["bet"]["filter_condition"]
+    if not isinstance(current, dict) or "bet.filter_condition" in streamer.get(
+        "unknown", ()
+    ):
+        raise ConfigEditError(
+            "The bet filter in config.py is off now, or can't be read, so "
+            "the change can't be applied to it. Close the dialog and open it "
+            "again."
+        )
+    return {
+        **settings,
+        "bet": {**settings["bet"], "filter_condition": {**current, **condition}},
+    }
 
 
 def _valid_managed_category(value):
@@ -2655,6 +3978,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
     if not isinstance(payload, dict):
         raise ConfigEditError("The configuration update must be a JSON object.")
     action = payload.get("action")
+    if not isinstance(action, str):
+        # Unhashable values would fail the set lookups below.
+        raise ConfigEditError("Unsupported configuration action.")
     current = read_managed_web_config(config_path)
 
     if action in {"add", "remove"}:
@@ -2668,7 +3994,11 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                 else _valid_managed_category(value) if kind == "categories" else False
             )
         else:
-            valid = bool(value) and kind in {"streamers", "categories"}
+            valid = (
+                bool(value)
+                and isinstance(kind, str)
+                and kind in {"streamers", "categories"}
+            )
         if not valid:
             raise ConfigEditError("Invalid streamer username or category value.")
         items = list(current[kind])
@@ -2724,17 +4054,49 @@ def _update_managed_web_config(config_path, payload, migrating=False):
     elif action == "update_streamer":
         username = str(payload.get("username", "")).lower().strip()
         settings = payload.get("settings")
-        _validate_streamer_settings(settings)
+        _validate_streamer_settings(settings, partial_filter=True, inherit=True)
+        _require_streamers_readable(ast.parse(_read_config_bytes(config_path)))
         unknown = _require_editable_settings(config_path, username, settings)
+        defaults_unknown = set(current.get("streamer_defaults_unknown", ()))
+        if (
+            "points_limit" in settings
+            and settings["points_limit"] is None
+            and (
+                current["streamer_defaults"]["points_limit"] is not None
+                or "points_limit" in defaults_unknown
+            )
+        ):
+            # A None limit inherits the global one, so it can't remove that.
+            raise ConfigEditError(
+                "The points limit can't be removed for one streamer while the "
+                "global streamer_settings in config.py sets one. Change that "
+                "limit instead."
+            )
         streamers = list(current["streamers"])
         for streamer in streamers:
             if streamer["username"].lower() == username:
+                settings = _merged_filter(settings, streamer)
+                if "bet" in settings:
+                    _validate_bet_combination(
+                        streamer["settings"]["bet"],
+                        settings["bet"],
+                        current["streamer_defaults"]["bet"],
+                        defaults_unknown,
+                        streamer.get("unknown", ()),
+                    )
+                # Only the submitted bet fields: _write_streamers compares
+                # each the streamer sets itself with what it has now, and
+                # writes each it inherits (pin_bet).
                 streamer["settings"].update(settings)
                 break
         else:
             raise ConfigEditError("Streamer is not configured.")
         _write_streamers(
-            config_path, streamers, username, always_write={username: unknown}
+            config_path,
+            streamers,
+            username,
+            always_write={username: unknown},
+            pin_bet={username: set(settings.get("bet") or ())},
         )
     elif action == "update_category":
         values = payload.get("values") or {}
@@ -2747,7 +4109,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             or not 1 <= values["limit"] <= 100
         ):
             raise ConfigEditError("Category limit must be between 1 and 100.")
-        if "sort" in values and values["sort"] not in CATEGORY_SORTS:
+        if "sort" in values and (
+            not isinstance(values["sort"], str) or values["sort"] not in CATEGORY_SORTS
+        ):
             raise ConfigEditError("Invalid category sort.")
         if "refresh_interval_hours" in values and (
             not isinstance(values["refresh_interval_hours"], (int, float))
@@ -2802,7 +4166,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
             )
         order = payload.get("order")
         if order is not None and (
-            not isinstance(order, list) or sorted(order) != sorted(SOURCE_NAMES)
+            not isinstance(order, list)
+            or any(not isinstance(name, str) for name in order)
+            or sorted(order) != sorted(SOURCE_NAMES)
         ):
             raise ConfigEditError("Invalid stream source order.")
         if order is not None:
@@ -2971,7 +4337,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         if not isinstance(values, dict) or set(values) - allowed:
             raise ConfigEditError("Unsupported logging setting.")
         for name in ("console_level", "file_level"):
-            if name in values and values[name] not in LOG_LEVELS:
+            if name in values and (
+                not isinstance(values[name], str) or values[name] not in LOG_LEVELS
+            ):
                 raise ConfigEditError("Invalid logging level.")
         if "daily_report" in values and not isinstance(values["daily_report"], bool):
             raise ConfigEditError("Daily report must be true or false.")
@@ -3031,7 +4399,9 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         _set_dict_items(config_path, "ANALYTICS_CONFIG", rendered)
     elif action == "update_notification":
         provider = payload.get("provider")
-        schema = NOTIFICATION_SCHEMAS.get(provider)
+        schema = (
+            NOTIFICATION_SCHEMAS.get(provider) if isinstance(provider, str) else None
+        )
         values = payload.get("values") or {}
         if schema is None or not isinstance(values, dict):
             raise ConfigEditError("Invalid notification provider.")

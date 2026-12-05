@@ -430,6 +430,7 @@ $(document).ready(function () {
     $('#config-panel').on('change', '[data-notification-enabled]', function () {
         showNotificationEnabled($(this).closest('.notification-config'));
     });
+    setupStreamerSettingsDialog();
     $('#category-settings-form').submit(saveCategorySettings);
     $('#source-settings-form').submit(saveSourceSettings);
     $('#logging-settings-form').submit(saveLoggingSettings);
@@ -1594,15 +1595,16 @@ function makeSortable(containerEl, onEnd) {
 
 function renderConfiguredStreamers(streamers) {
     var container = $('#configured-streamers');
-    var open = openConfigRows(container, 'data-username');
     streamers = pendingOrders.arrange('streamers', streamers, function (streamer) {
         return streamer.username;
     });
     rebuildConfigRows(container, function () {
         buildConfiguredStreamers(container, streamers);
     });
-    reopenConfigRows(container, 'data-username', open);
-    $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
+    $('.configure-streamer').off('click').on('click', function () {
+        if (this.disabled) return;
+        openStreamerSettings($(this).closest('.config-streamer'), this);
+    });
     $('.remove-streamer').off('click').on('click', function () {
         var username = $(this).closest('.config-streamer').attr('data-username');
         showConfirmDialog({
@@ -1614,15 +1616,10 @@ function renderConfiguredStreamers(streamers) {
             }
         });
     });
-    // Prevent a plain click (no drag) on the handle from toggling the
-    // enclosing <details> row open/closed via its <summary> ancestor.
-    $('#configured-streamers .drag-handle').off('click').on('click', function (event) {
-        event.preventDefault();
-    });
 }
 
-// Draws the streamers' rows into the emptied container. An edited field
-// goes back afterwards as the user's own element (rebuildConfigRows()).
+// Draws the streamers' rows into the emptied container. Each row's settings
+// are edited in the Configure dialog (openStreamerSettings()).
 function buildConfiguredStreamers(container, streamers) {
     if (!configuredStreamersSortable) {
         configuredStreamersSortable = makeSortable(container[0], function () {
@@ -1646,70 +1643,67 @@ function buildConfiguredStreamers(container, streamers) {
         container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
         return;
     }
-    var entries = Object.create(null);
-    streamers.forEach(function (streamer) {
-        var settings = streamer.settings || {};
-        // A username config.py lists more than once gets a row per entry,
-        // each with its own keys.
-        var name = String(streamer.username).toLowerCase();
-        entries[name] = (entries[name] || 0) + 1;
-        var editKeyPrefix = entries[name] === 1 ? `streamer:${name}:` : `streamer:${name}#${entries[name]}:`;
-        var item = $('<details>').addClass('config-item config-streamer').attr('data-username', streamer.username);
-        var summary = $('<summary>');
-        summary.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
-        summary.append($('<strong>').text(streamer.username));
-        summary.append($('<span>').addClass('icon is-small').html('<i class="fas fa-cog" aria-hidden="true"></i>'));
-        item.append(summary);
-        var controls = $('<div>').addClass('streamer-settings config-settings-grid');
-        [
-            ['favorite', 'Favorite'],
-            ['make_predictions', 'Predictions'],
-            ['follow_raid', 'Follow raids'],
-            ['claim_drops', 'Claim Drops'],
-            ['claim_moments', 'Claim moments'],
-            ['streak_only', 'Streak only']
-        ].forEach(function (setting) {
-            var value = settings[setting[0]];
-            var editKey = editKeyPrefix + setting[0];
-            var labelText = setting[1];
-            // streak_only may be an integer custom window in config.py. Show
-            // it as checked and keep the configured value for saveStreamerSettings.
-            if (setting[0] === 'streak_only' && Number.isInteger(value) && value > 0) {
-                labelText += ` (${value} min)`;
-            }
-            var label = $('<label>').addClass('checkbox config-checkbox').text(` ${labelText}`);
-            label.prepend($('<input>')
-                .attr('type', 'checkbox')
-                .attr('data-setting', setting[0])
-                .attr('data-edit-key', editKey)
-                // An attribute, not jQuery data: a kept (edited) box takes the
-                // rebuilt box's attributes, so it saves the window its label shows.
-                .attr('data-configured-value', JSON.stringify(value === undefined ? null : value))
-                .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
-            controls.append(label);
-        });
-        var chat = $('<select>').attr({ 'data-setting': 'chat', 'data-edit-key': editKeyPrefix + 'chat' });
-        ['ALWAYS', 'NEVER', 'ONLINE', 'OFFLINE'].forEach(function (value) {
-            chat.append($('<option>').val(value).text(value));
-        });
-        chat.val(settings.chat || 'ONLINE');
-        controls.append($('<label>').addClass('label').text('Chat presence').append($('<span>').addClass('select is-fullwidth').append(chat)));
-        controls.append($('<label>').addClass('label').text('Points limit').append(
-            $('<input>').addClass('input').attr({
-                type: 'number',
-                min: 0,
-                placeholder: 'No limit',
-                'data-setting': 'points_limit',
-                'data-edit-key': editKeyPrefix + 'points_limit'
-            }).val(settings.points_limit)
-        ));
+    var duplicate = duplicateStreamerKey(streamers.map(function (streamer) {
+        return streamer.username;
+    }));
+    streamers.forEach(function (streamer, index) {
+        var item = $('<div>').addClass('config-item config-streamer')
+            .attr('data-username', streamer.username)
+            // The settings this row's dialog opens with: this reply's.
+            .data('streamer-settings', streamer.settings || {})
+            .data('streamer-access', {
+                unknown: streamer.unknown || [],
+                locked: streamer.locked || [],
+                inherited: streamer.inherited || []
+            });
+        item.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
+        item.append($('<strong>').addClass('config-item-name').text(streamer.username));
         var actions = $('<div>').addClass('config-item-actions');
-        actions.append($('<button>').addClass('button is-small is-link save-streamer-settings').attr('type', 'button').text('Save settings'));
+        var configure = $('<button>')
+            .addClass('button is-small is-link configure-streamer')
+            .attr({ type: 'button', 'aria-haspopup': 'dialog', 'aria-label': `Configure ${streamer.username}` })
+            .append($('<span>').addClass('icon is-small').html('<i class="fas fa-cog" aria-hidden="true"></i>'))
+            .append($('<span>').text('Configure'));
+        actions.append(configure);
+        if (duplicate !== null) {
+            // While any username is listed more than once, the server
+            // refuses every streamer's settings, so a dialog would only lose
+            // what is typed.
+            var note = duplicateStreamerMessage(duplicate);
+            var noteId = `configure-streamer-note-${index}`;
+            configure.prop('disabled', true).attr({ title: note, 'aria-describedby': noteId });
+            actions.append($('<span>').attr({ id: noteId, hidden: 'hidden' }).text(note));
+        }
         actions.append($('<button>').addClass('button is-small is-danger remove-streamer').attr('type', 'button').text('Remove'));
-        controls.append(actions);
-        item.append(controls);
+        item.append(actions);
         container.append(item);
     });
+}
+
+// How the server and the miner compare usernames (_username_key).
+function streamerKey(username) {
+    return String(username).trim().toLowerCase();
+}
+
+// The first username listed more than once in usernames, as streamerKey()
+// gives it (the server names it the same way), or null. A Map, so a name
+// like __proto__ or constructor is counted like any other.
+function duplicateStreamerKey(usernames) {
+    var seen = new Map();
+    var keys = usernames.map(streamerKey);
+    for (var index = 0; index < keys.length; index += 1) {
+        seen.set(keys[index], (seen.get(keys[index]) || 0) + 1);
+    }
+    for (var at = 0; at < keys.length; at += 1) {
+        if (seen.get(keys[at]) > 1) return keys[at];
+    }
+    return null;
+}
+
+// Why no streamer can be configured while username is listed more than
+// once, as the server says when it refuses the save.
+function duplicateStreamerMessage(username) {
+    return `${username} is listed more than once in STREAMERS in config.py. Remove the extra entry in config.py before configuring any streamer's settings.`;
 }
 
 // The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
@@ -1914,8 +1908,12 @@ function addWebConfigValue(kind, input) {
 // Saves one Config tab action. payload is the action, or a function that
 // builds it when it is sent (createConfigRequests()). section is the form or
 // row whose enabled fields the save sends: once it succeeds, they show what config.py now holds, while the
-// other sections keep the user's unsaved edits.
-function updateWebConfig(payload, successMessage, button, section) {
+// other sections keep the user's unsaved edits. Resolves with the request's
+// result (createConfigRequests()) once it has been reported. With
+// options.quietErrors, a failure (refused or unanswered) isn't reported:
+// the caller shows it itself.
+function updateWebConfig(payload, successMessage, button, section, options) {
+    var quiet = Boolean(options && options.quietErrors);
     if (button) button.prop('disabled', true);
     // A disabled field isn't sent (the update interval while startup-only is
     // on), so its edit stays.
@@ -1930,12 +1928,13 @@ function updateWebConfig(payload, successMessage, button, section) {
             window.dispatchEvent(new CustomEvent('web-config-updated'));
             showConfigMessage(successMessage, false);
             reportConfigRenderError(result);
-            return;
+            return result;
         }
         var xhr = result.error;
+        if (quiet) return result;
         if (configOutcomeUnknown(xhr)) {
             reportConfigOutcomeUnknown();
-            return;
+            return result;
         }
         // configRequests reloads the tab before the next request: the DOM
         // may show a change that wasn't saved (SortableJS moves a row before
@@ -1943,33 +1942,405 @@ function updateWebConfig(payload, successMessage, button, section) {
         // keep what the user entered.
         showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
             ? xhr.responseJSON.error : 'Unable to update configuration.', true);
+        return result;
     });
 }
 
-function saveStreamerSettings() {
-    var button = $(this);
-    var item = button.closest('.config-streamer');
-    var pointsValue = item.find('[data-setting="points_limit"]').val();
-    var settings = { points_limit: pointsValue === '' ? null : Number(pointsValue) };
-    item.find('input[type="checkbox"][data-setting]').each(function () {
-        var input = $(this);
-        var name = input.data('setting');
-        var configuredValue = JSON.parse(input.attr('data-configured-value') || 'null');
-        var checked = input.prop('checked');
-        // An untouched integer streak_only keeps its custom window instead of
-        // being rewritten to true/false just because another setting changed.
-        if (name === 'streak_only'
-            && Number.isInteger(configuredValue)
-            && configuredValue > 0
-            && checked === Boolean(configuredValue)) {
-            settings[name] = configuredValue;
-        } else {
-            settings[name] = checked;
-        }
+// The Configure dialog of a configured streamer (#streamer-settings-modal).
+// Its fields' names and how their values become settings are in
+// assets/streamer_settings.js. null while it is closed.
+var streamerSettingsDialog = null;
+
+// Fills the dialog's lists with the choices streamer_settings.js knows.
+function setupStreamerSettingsDialog() {
+    var form = $('#streamer-settings-form');
+    [
+        ['chat', STREAMER_CHAT_PRESENCES],
+        ['bet_strategy', BET_STRATEGIES],
+        ['bet_stealth_mode', BET_STEALTH_MODES],
+        ['bet_delay_mode', BET_DELAY_MODES],
+        ['filter_by', BET_FILTER_KEYS],
+        ['filter_where', BET_FILTER_CONDITIONS]
+    ].forEach(function (list) {
+        var select = form.find(`select[name="${list[0]}"]`).empty();
+        list[1].forEach(function (option) {
+            select.append($('<option>').val(option[0]).text(option[1]));
+        });
     });
-    settings.chat = item.find('[data-setting="chat"]').val();
-    var username = item.attr('data-username');
-    updateWebConfig({ action: 'update_streamer', username: username, settings: settings }, `${username} settings were saved.`, button, item);
+    // The hints the page gives, for fields that don't show an unknown value.
+    form.find('input[name]').each(function () {
+        $(this).data('placeholder', $(this).attr('placeholder') || '');
+    });
+    $('#streamer-settings-close').on('click', cancelStreamerSettings);
+    $('#streamer-settings-cancel').on('click', cancelStreamerSettings);
+    form.on('submit', saveStreamerSettingsDialog);
+    form.on('change', 'input, select', showStreamerSettingsControls);
+    // No click handler on the backdrop and none for Escape: the dialog
+    // closes only through its Close buttons, which ask before discarding
+    // changes, or a save.
+    $('#streamer-settings-modal').on('keydown', keepStreamerSettingsFocus);
+}
+
+// The Streamers list's rows for username, in order, its case and spaces
+// aside as the server matches it.
+function streamerRows(username) {
+    return $('#configured-streamers .config-streamer').filter(function () {
+        return streamerKey($(this).attr('data-username')) === streamerKey(username);
+    });
+}
+
+// duplicateStreamerKey() of the usernames the Streamers list shows now.
+function shownDuplicateStreamer() {
+    return duplicateStreamerKey($('#configured-streamers .config-streamer').map(function () {
+        return $(this).attr('data-username');
+    }).get());
+}
+
+// What the dialog may change for the streamer of row and what the global
+// defaults allow, as the tab shows them now.
+function streamerSettingsAccess(row) {
+    var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
+    var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
+    var access = row.data('streamer-access') || {};
+    // A global filter is on for every streamer; one config.py sets in a
+    // way the dashboard can't read may be.
+    var filterLocked = streamerFilterLocked(defaults);
+    var lockedFields = streamerSettingsFieldsOf(access.locked);
+    // What each field the dialog can hand back to the global defaults gets
+    // from them: { text } with null text when the dashboard can't read it.
+    var inheritable = {};
+    STREAMER_SETTING_FORM.forEach(function (setting) {
+        if (!setting.inherit) return;
+        inheritable[(setting.own || setting.fields)[0]] = {
+            text: streamerInheritedText(setting, defaults, defaultsUnknown)
+        };
+    });
+    return {
+        context: { unknown: access.unknown || [], defaults: defaults, defaultsUnknown: defaultsUnknown },
+        unknownFields: streamerSettingsFieldsOf(access.unknown),
+        inheritedFields: streamerSettingsFieldsOf(access.inherited),
+        lockedFields: lockedFields,
+        allLocked: streamerSettingsFields().get().every(function (node) {
+            return lockedFields.indexOf($(node).attr('name')) !== -1;
+        }),
+        filterLocked: filterLocked,
+        filterMaybeLocked: !filterLocked && streamerFilterLocked(defaults, defaultsUnknown),
+        pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown),
+        inheritable: inheritable
+    };
+}
+
+// Opens the dialog for the streamer of row, a .config-streamer, with the
+// settings that row was drawn with. opener gets the focus back on close.
+function openStreamerSettings(row, opener) {
+    // One at a time: the page behind an open dialog is inert anyway.
+    if (streamerSettingsDialog) return;
+    // The Restart button is disabled while a restart is pending, and the
+    // page reloads when the miner is back, which would drop the dialog.
+    if ($('#restart-miner').prop('disabled') === true) {
+        showConfigMessage('The miner is restarting. Configure the streamer once this page reloads.', true);
+        return;
+    }
+    var username = row.attr('data-username');
+    // Every Configure button is disabled then (buildConfiguredStreamers()).
+    if (shownDuplicateStreamer() !== null) return;
+    var access = row.data('streamer-access') || {};
+    var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown, access.inherited);
+    streamerSettingsDialog = Object.assign(streamerSettingsAccess(row), {
+        username: username,
+        initial: values,
+        // The unknown settings initial was read with: a reload behind the
+        // dialog doesn't change what its fields started from.
+        initialUnknown: access.unknown || [],
+        opener: opener,
+        saving: false,
+        inert: []
+    });
+    $('#streamer-settings-username').text(username);
+    writeStreamerSettingsForm(values);
+    // A global filter is on for every streamer. Set here, not when the
+    // controls are redrawn, so a redraw never changes what a field holds.
+    if (streamerSettingsDialog.filterLocked) {
+        $('#streamer-settings-form').find('[name="filter_enabled"]').prop('checked', true).prop('indeterminate', false);
+    }
+    showStreamerSettingsError(null);
+    showStreamerSettingsBusy(false);
+    showStreamerSettingsControls();
+    // What the fields hold now: a box drops what it can't show (a line
+    // break in a text box, say), and that isn't a change the user made.
+    streamerSettingsDialog.initial = readStreamerSettingsForm();
+    var modal = $('#streamer-settings-modal').addClass('is-active').attr('aria-hidden', 'false');
+    // The page behind takes no clicks, focus or keys until the dialog
+    // closes; the toasts stay readable and announced.
+    streamerSettingsDialog.inert = $(document.body).children().filter(function () {
+        return this !== modal[0] && this.id !== 'toast-container' && !this.inert;
+    }).get();
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = true; });
+    // The toasts stay readable, but their buttons are hidden (style.css).
+    $(document.body).addClass('streamer-settings-open');
+    var first = streamerSettingsFields().filter(function () { return !this.disabled; }).first();
+    // Read-only, it can only be closed.
+    (first.length ? first : $('#streamer-settings-cancel')).focus();
+}
+
+// The Close buttons: closes the dialog, once the user agrees to discard
+// what they changed in it, if anything.
+function cancelStreamerSettings() {
+    var dialog = streamerSettingsDialog;
+    if (!dialog || dialog.saving) return;
+    var values = readStreamerSettingsForm();
+    var changed = Object.keys(values).some(function (name) {
+        return values[name] !== dialog.initial[name];
+    });
+    if (changed && !window.confirm(`Discard your unsaved changes to ${dialog.username}'s settings?`)) return;
+    closeStreamerSettings();
+}
+
+// Closes the dialog without asking: after a save, or once the user agreed.
+function closeStreamerSettings() {
+    if (!streamerSettingsDialog || streamerSettingsDialog.saving) return;
+    var opener = streamerSettingsDialog.opener;
+    var username = streamerSettingsDialog.username;
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = false; });
+    $(document.body).removeClass('streamer-settings-open');
+    streamerSettingsDialog = null;
+    $('#streamer-settings-modal').removeClass('is-active').attr('aria-hidden', 'true');
+    showStreamerSettingsError(null);
+    if (!opener || !document.body.contains(opener) || opener.disabled) {
+        // A save redraws the rows: focus the streamer's new button, unless
+        // it is disabled (a username listed twice since).
+        opener = streamerRows(username).find('.configure-streamer').filter(function () {
+            return !this.disabled;
+        })[0];
+    }
+    if (opener) opener.focus();
+}
+
+function streamerSettingsFields() {
+    return $('#streamer-settings-form').find('input[name], select[name]');
+}
+
+// A field showing a value config.py sets in a way the dashboard can't
+// read: an indeterminate checkbox, an empty box saying so, or a list on its
+// Unknown choice.
+var STREAMER_SETTING_UNKNOWN = 'Unknown: set in config.py';
+
+// A bet field the streamer takes from the global defaults: an empty box
+// with this hint, or a list on this choice (STREAMER_SETTING_INHERIT).
+function streamerInheritedLabel(text, box) {
+    if (text === null) return box ? 'Global default: unknown, set in config.py' : 'Global default (unknown: set in config.py)';
+    return box ? `Global default: ${text}` : `Global default (${text})`;
+}
+
+function writeStreamerSettingsForm(values) {
+    var dialog = streamerSettingsDialog;
+    streamerSettingsFields().each(function () {
+        var field = $(this);
+        var name = field.attr('name');
+        if (!Object.prototype.hasOwnProperty.call(values, name)) return;
+        var inheritable = dialog.inheritable[name];
+        // Inherited, a field shows that even when the global value is unknown.
+        var unknown = dialog.unknownFields.indexOf(name) !== -1
+            && dialog.inheritedFields.indexOf(name) === -1;
+        if (field.attr('type') === 'checkbox') {
+            field.prop('checked', values[name] === true).prop('indeterminate', values[name] === null);
+            return;
+        }
+        if (field.is('select')) {
+            field.find('option[value=""]').remove();
+            field.find(`option[value="${STREAMER_SETTING_INHERIT}"]`).remove();
+            if (inheritable) {
+                field.prepend($('<option>').val(STREAMER_SETTING_INHERIT).text(streamerInheritedLabel(inheritable.text, false)));
+            }
+            if (unknown) field.prepend($('<option>').val('').text(STREAMER_SETTING_UNKNOWN));
+        } else {
+            var placeholder = field.data('placeholder') || '';
+            if (inheritable) placeholder = streamerInheritedLabel(inheritable.text, true);
+            field.attr('placeholder', unknown ? STREAMER_SETTING_UNKNOWN : placeholder);
+        }
+        field.val(values[name]);
+    });
+}
+
+function readStreamerSettingsForm() {
+    var values = {};
+    streamerSettingsFields().each(function () {
+        var field = $(this);
+        var value;
+        if (field.attr('type') === 'checkbox') {
+            value = field.prop('indeterminate') === true ? null : field.prop('checked') === true;
+        } else if (this.validity && this.validity.badInput) {
+            // A number box reads unfinished text such as "-" as empty:
+            // give the checks text that isn't a number instead.
+            value = 'not a number';
+        } else {
+            value = field.val();
+        }
+        values[field.attr('name')] = value;
+    });
+    return values;
+}
+
+// Enables the fields that apply to what the dialog shows now.
+function showStreamerSettingsControls() {
+    if (!streamerSettingsDialog) return;
+    var form = $('#streamer-settings-form');
+    var dialog = streamerSettingsDialog;
+    var field = function (name) { return form.find(`[name="${name}"]`); };
+    // Fields config.py writes in a way the dashboard can't change stay off.
+    var off = function (name, condition) {
+        field(name).prop('disabled', Boolean(condition) || dialog.saving || dialog.lockedFields.indexOf(name) !== -1);
+    };
+    streamerSettingsFields().each(function () { off($(this).attr('name'), false); });
+    var locked = dialog.filterLocked;
+    off('filter_enabled', locked);
+    $('#streamer-settings-filter-locked').prop('hidden', !locked);
+    $('#streamer-settings-filter-unknown').prop('hidden', !dialog.filterMaybeLocked);
+    var filtering = field('filter_enabled').prop('checked') === true;
+    ['filter_by', 'filter_where', 'filter_value'].forEach(function (name) {
+        off(name, !filtering);
+    });
+    off('streak_only_minutes', field('streak_only').prop('checked') !== true);
+    off('points_limit', field('no_points_limit').prop('checked') === true);
+    // A streamer's limit of None takes the global one, so No limit is only
+    // a choice when none is set there.
+    off('no_points_limit', dialog.pointsLimit !== null && field('no_points_limit').prop('checked') !== true);
+    $('#streamer-settings-points-limit-note')
+        .text(dialog.pointsLimit === undefined
+            ? 'The global streamer_settings in config.py may set a limit, so this streamer can have its own limit but not none.'
+            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}, so this streamer can have its own limit but not none.`)
+        .prop('hidden', dialog.pointsLimit === null);
+    $('#streamer-settings-locked')
+        .text(dialog.allLocked
+            ? 'config.py sets this streamer\'s settings in a way the dashboard can\'t change. Edit them in config.py.'
+            : 'The settings shown disabled are set in config.py in a way the dashboard can\'t change. Edit them in config.py.')
+        .prop('hidden', !dialog.lockedFields.length);
+    $('#streamer-settings-save').prop('disabled', dialog.saving || dialog.allLocked);
+    // On Global default, the global mode decides (and may be unknown).
+    var mode = streamerDelayMode({ bet_delay_mode: field('bet_delay_mode').val() }, dialog.context);
+    var share = mode.mode === 'PERCENTAGE';
+    $('#streamer-settings-delay-label').text(share ? 'Delay (share of the window, 0 to 1)' : 'Delay (seconds)');
+    field('bet_delay').attr('max', share ? 1 : null);
+}
+
+function showStreamerSettingsError(error) {
+    $('#streamer-settings-error').text(error ? error.message : '').prop('hidden', !error);
+}
+
+// While a save is out, nothing in the dialog can change and it can't close,
+// so what the reply reports is what the dialog shows.
+function showStreamerSettingsBusy(saving) {
+    if (streamerSettingsDialog) streamerSettingsDialog.saving = saving;
+    // The card keeps the focus while every control in it is disabled.
+    if (saving) $('#streamer-settings-form').focus();
+    streamerSettingsFields().prop('disabled', saving);
+    $('#streamer-settings-close, #streamer-settings-cancel').prop('disabled', saving);
+    $('#streamer-settings-save').prop('disabled', saving).toggleClass('is-loading', saving);
+    if (!saving) showStreamerSettingsControls();
+}
+
+// Tab and Shift+Tab stay inside the dialog while it is open.
+function keepStreamerSettingsFocus(event) {
+    if (event.key !== 'Tab' || !streamerSettingsDialog) return;
+    var focusable = $('#streamer-settings-modal').find('input, select, button').filter(function () {
+        return !this.disabled && this.offsetParent !== null;
+    }).get();
+    if (!focusable.length) {
+        event.preventDefault();
+        $('#streamer-settings-form').focus();
+        return;
+    }
+    var first = focusable[0];
+    var last = focusable[focusable.length - 1];
+    var card = $('#streamer-settings-form')[0];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === card)) {
+        // From the card itself (focused during a save), back is the last.
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+function saveStreamerSettingsDialog(event) {
+    event.preventDefault();
+    var dialog = streamerSettingsDialog;
+    if (!dialog || dialog.saving) return;
+    // A reload or another save may have redrawn the rows since the dialog
+    // opened: check against what config.py has now.
+    var rows = streamerRows(dialog.username).get();
+    if (!rows.length) {
+        showStreamerSettingsError({ message: `${dialog.username} is no longer in the Streamers list, so the settings can't be saved. Close the dialog.` });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    var duplicate = shownDuplicateStreamer();
+    if (duplicate !== null) {
+        // The server refuses every save while any username is listed twice.
+        showStreamerSettingsError({ message: duplicateStreamerMessage(duplicate) });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    var row = rows[0];
+    var raw = readStreamerSettingsForm();
+    var access = streamerSettingsAccess($(row));
+    // The fields were drawn for what the dashboard could change then. If
+    // that has changed, the user's entries can't be read against it: leave
+    // the form as it is and have the dialog drawn again.
+    if (['filterLocked', 'filterMaybeLocked', 'allLocked'].some(function (name) { return access[name] !== dialog[name]; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and what the dashboard can change for this streamer is now different. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    Object.assign(dialog, access);
+    // Only enables and disables fields: it never changes their values.
+    showStreamerSettingsControls();
+    // Changes are read against what the dialog opened with, and checked
+    // against what config.py has now.
+    var changes = streamerSettingsChanges(dialog.initial, raw,
+        Object.assign({}, dialog.context, { initialUnknown: dialog.initialUnknown }));
+    var changedKeys = Object.keys(changes.settings || {}).filter(function (name) { return name !== 'bet'; })
+        .concat(Object.keys((changes.settings && changes.settings.bet) || {}).map(function (name) { return `bet.${name}`; }));
+    if (streamerSettingsFieldsOf(changedKeys).some(function (name) { return dialog.lockedFields.indexOf(name) !== -1; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and a setting you changed is now one the dashboard can\'t change. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    if (changes.error) {
+        showStreamerSettingsError(changes.error);
+        $('#streamer-settings-form').find(`[name="${changes.error.field}"]`).focus();
+        return;
+    }
+    if (!Object.keys(changes.settings).length) {
+        showStreamerSettingsError({ message: 'Nothing has changed. Change a setting, or close the dialog.' });
+        return;
+    }
+    showStreamerSettingsError(null);
+    showStreamerSettingsBusy(true);
+    var username = dialog.username;
+    // The dialog shows a failure itself, so no toast repeats it.
+    updateWebConfig(
+        { action: 'update_streamer', username: username, settings: changes.settings },
+        `${username} settings were saved. Restart the miner to apply them.`,
+        null, null, { quietErrors: true }
+    ).then(function (result) {
+        if (streamerSettingsDialog !== dialog) return;
+        showStreamerSettingsBusy(false);
+        if (result && result.ok) {
+            closeStreamerSettings();
+            return;
+        }
+        var xhr = result && result.error;
+        var message = 'The settings were not saved. Check them and try again.';
+        if (configOutcomeUnknown(xhr)) {
+            message = 'The miner did not answer, so the settings may or may not have been saved. Close the dialog and check them before trying again.';
+        } else if (xhr && xhr.responseJSON && xhr.responseJSON.error) {
+            message = xhr.responseJSON.error;
+        }
+        showStreamerSettingsError({ message: message });
+        $('#streamer-settings-save').focus();
+    });
 }
 
 function saveCategorySettings(event) {

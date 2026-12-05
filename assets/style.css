@@ -766,6 +766,130 @@ input[type="date"].input::-webkit-calendar-picker-indicator {
     background: rgba(217, 130, 0, 0.12);
 }
 
+/* The Configure dialog of a configured streamer. */
+.streamer-settings-card {
+    width: min(100%, 760px);
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+    border-color: rgba(50, 115, 220, 0.3);
+}
+
+.streamer-settings-card * {
+    box-sizing: border-box;
+}
+
+.streamer-settings-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.streamer-settings-header .analytics-modal-title {
+    overflow-wrap: anywhere;
+}
+
+.streamer-settings-section {
+    margin-top: 18px;
+    padding: 14px 16px 16px;
+    border: 1px solid rgba(104, 112, 128, 0.28);
+    border-radius: 8px;
+}
+
+.streamer-settings-section legend {
+    padding: 0 6px;
+    font-weight: 700;
+}
+
+.streamer-settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 18px;
+    align-items: start;
+}
+
+.streamer-settings-grid .label {
+    margin-bottom: 0;
+}
+
+.streamer-settings-grid .label .input,
+.streamer-settings-grid .label .select {
+    margin-top: 4px;
+}
+
+.streamer-settings-grid .help {
+    display: block;
+    margin-top: 2px;
+    font-weight: 400;
+    color: #687080;
+}
+
+.streamer-settings-grid .select,
+.streamer-settings-grid select {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+}
+
+/* .help sets display: block, which would show a hidden note. */
+.streamer-settings-card [hidden] {
+    display: none !important;
+}
+
+.streamer-settings-wide {
+    grid-column: 1 / -1;
+}
+
+.streamer-settings-filter {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+}
+
+/* The toasts stay visible over the open dialog, but only its own controls
+   take the focus. */
+body.streamer-settings-open #toast-container .toast-close {
+    visibility: hidden;
+}
+
+.streamer-settings-card:focus {
+    outline: none;
+}
+
+.streamer-settings-note {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    color: #946c00;
+    background: #fffaeb;
+}
+
+.streamer-settings-error {
+    margin-top: 16px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    color: #cc0f35;
+    background: #feecf0;
+}
+
+.config-streamer {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.config-streamer .config-item-name {
+    flex: 1;
+    min-width: 0;
+}
+
+@media (max-width: 600px) {
+    .streamer-settings-grid,
+    .streamer-settings-filter {
+        grid-template-columns: 1fr;
+    }
+}
+
 @keyframes analytics-modal-in {
     from {
         opacity: 0;

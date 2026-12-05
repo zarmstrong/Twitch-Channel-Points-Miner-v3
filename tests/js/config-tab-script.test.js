@@ -17,9 +17,13 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const assets = path.join(__dirname, '..', '..', 'assets');
+// The form fields streamer_settings.js reads, for the fake dialog.
+const STREAMER_SETTING_FORM_FIELDS = require(path.join(assets, 'streamer_settings.js'))
+  .STREAMER_SETTING_FORM.flatMap((setting) => setting.fields);
 const configEditsSource = fs.readFileSync(path.join(assets, 'config_edits.js'), 'utf8');
 const historySettingsSource = fs.readFileSync(path.join(assets, 'history_settings.js'), 'utf8');
 const sourceSettingsSource = fs.readFileSync(path.join(assets, 'source_settings.js'), 'utf8');
+const streamerSettingsSource = fs.readFileSync(path.join(assets, 'streamer_settings.js'), 'utf8');
 const script = fs.readFileSync(path.join(assets, 'script.js'), 'utf8');
 
 // The source of script.js's top-level function name, up to the next one.
@@ -75,9 +79,19 @@ class Node {
     return this.display;
   }
 
+  // A number box with text that isn't a number reads as '' but reports it.
+  get validity() {
+    const number = this.getAttribute('type') === 'number';
+    return { badInput: number && this.display !== '' && !VALID_NUMBER.test(this.display) };
+  }
+
   set value(text) {
-    this.display = String(text);
+    // A text box drops line breaks, as a browser's does.
+    const textBox = this.tag === 'input' && [null, 'text'].includes(this.getAttribute('type'));
+    this.display = textBox ? String(text).replace(/[\r\n]/g, '') : String(text);
     this.valueWrites += 1;
+    // As in a browser, an option's value is its value attribute.
+    if (this.tag === 'option') this.attrs.set('value', this.display);
   }
 
   get parentNode() {
@@ -301,8 +315,29 @@ function fakeJQuery(root) {
       });
     }
 
+    removeClass(names) {
+      return this.each(function () {
+        const removed = names.split(' ');
+        const classes = (this.getAttribute('class') || '').split(' ').filter((name) => name && !removed.includes(name));
+        this.attrs.set('class', classes.join(' '));
+      });
+    }
+
     toggleClass(name, on) {
-      return on ? this.addClass(name) : this;
+      return on ? this.addClass(name) : this.removeClass(name);
+    }
+
+    first() {
+      return new Wrapped(this.nodes.slice(0, 1));
+    }
+
+    is(selector) {
+      return this.nodes.some((node) => node.matches(selector));
+    }
+
+    focus() {
+      if (this.nodes.length) this.nodes[0].focus();
+      return this;
     }
 
     attr(name, ...set) {
@@ -438,6 +473,48 @@ function configPage() {
       element('div', { id: 'notification-settings' }),
       element('button', { id: 'restart-miner', type: 'button' }),
     ]),
+    streamerSettingsDialogPage(),
+    element('div', { id: 'toast-container' }),
+  ]);
+}
+
+// The Configure dialog of assets/charts.html: a field for each name
+// streamer_settings.js reads.
+function streamerSettingsDialogPage() {
+  const checkboxes = new Set([
+    'favorite', 'watch_streak', 'streak_only', 'claim_drops', 'claim_moments', 'follow_raid',
+    'community_goals', 'gift_sub_thanks', 'make_predictions', 'filter_enabled', 'no_points_limit',
+  ]);
+  const selects = new Set(['chat', 'bet_strategy', 'bet_stealth_mode', 'bet_delay_mode', 'filter_by', 'filter_where']);
+  const numbers = new Set([
+    'streak_only_minutes', 'points_limit', 'bet_percentage', 'bet_percentage_gap', 'bet_max_points',
+    'bet_minimum_points', 'bet_delay', 'filter_value',
+  ]);
+  const names = [...new Set(STREAMER_SETTING_FORM_FIELDS)];
+  const fields = names.map((name) => {
+    if (selects.has(name)) return element('select', { name });
+    if (checkboxes.has(name)) return element('input', { name, type: 'checkbox' });
+    const placeholders = { streak_only_minutes: 'Default (about 10)' };
+    return element('input', {
+      name,
+      type: numbers.has(name) ? 'number' : 'text',
+      ...(placeholders[name] ? { placeholder: placeholders[name] } : {}),
+    });
+  });
+  return element('div', { id: 'streamer-settings-modal', class: 'analytics-modal', 'aria-hidden': 'true' }, [
+    element('form', { id: 'streamer-settings-form', tabindex: '-1' }, [
+      element('span', { id: 'streamer-settings-username' }),
+      element('button', { id: 'streamer-settings-close', type: 'button' }),
+      element('p', { id: 'streamer-settings-locked' }),
+      element('span', { id: 'streamer-settings-points-limit-note' }),
+      ...fields,
+      element('span', { id: 'streamer-settings-delay-label' }),
+      element('span', { id: 'streamer-settings-filter-locked' }),
+      element('span', { id: 'streamer-settings-filter-unknown' }),
+      element('p', { id: 'streamer-settings-error' }),
+      element('button', { id: 'streamer-settings-cancel', type: 'button' }),
+      element('button', { id: 'streamer-settings-save', type: 'submit' }),
+    ]),
   ]);
 }
 
@@ -487,6 +564,10 @@ const TAB_FUNCTIONS = [
   'buildConfiguredCategories',
   'renderSourceSettings',
   'buildConfiguredStreamers',
+  'streamerKey',
+  'duplicateStreamerKey',
+  'duplicateStreamerMessage',
+  'shownDuplicateStreamer',
   'renderHistorySettings',
   'renderNotificationSettings',
   'drawNotificationCard',
@@ -500,7 +581,21 @@ const TAB_FUNCTIONS = [
   'updateWebConfig',
   'saveCategorySettings',
   'saveLoggingSettings',
-  'saveStreamerSettings',
+  'setupStreamerSettingsDialog',
+  'streamerRows',
+  'streamerSettingsAccess',
+  'openStreamerSettings',
+  'cancelStreamerSettings',
+  'closeStreamerSettings',
+  'streamerSettingsFields',
+  'streamerInheritedLabel',
+  'writeStreamerSettingsForm',
+  'readStreamerSettingsForm',
+  'showStreamerSettingsControls',
+  'showStreamerSettingsError',
+  'showStreamerSettingsBusy',
+  'keepStreamerSettingsFocus',
+  'saveStreamerSettingsDialog',
   'saveNotificationSettings',
   'saveSourceSettings',
   'saveUpdateSettings',
@@ -517,6 +612,9 @@ function configTab() {
   const timers = [];
   const messages = [];
   const errors = [];
+  // What window.confirm() asked, and what it answers next.
+  const confirms = [];
+  const confirmAnswer = { value: true };
   // The lists' drag callbacks, by container id.
   const sortables = {};
   const page = {
@@ -553,7 +651,13 @@ function configTab() {
     setTimeout: (callback, ms) => timers.push({ callback, ms }),
     clearTimeout: () => {},
     document: page,
-    window: { dispatchEvent: () => {} },
+    window: {
+      dispatchEvent: () => {},
+      confirm: (message) => {
+        confirms.push(message);
+        return confirmAnswer.value;
+      },
+    },
     CustomEvent: class CustomEvent {},
     console: { error: (...items) => errors.push(items) },
     showConfigMessage: (message, isError) => messages.push({ message, isError }),
@@ -572,6 +676,7 @@ function configTab() {
   vm.runInContext(configEditsSource, context);
   vm.runInContext(historySettingsSource, context);
   vm.runInContext(sourceSettingsSource, context);
+  vm.runInContext(streamerSettingsSource, context);
   vm.runInContext([
     scriptStatement('var configLoaded = false;', '\n'),
     scriptStatement('var webConfigState = null;', '\n'),
@@ -580,6 +685,8 @@ function configTab() {
     scriptStatement('var configuredStreamersSortable = null;', '\n'),
     scriptStatement('var configuredCategoriesSortable = null;', '\n'),
     scriptStatement('var sourceSettingsSortable = null;', '\n'),
+    scriptStatement('var streamerSettingsDialog = null;', '\n'),
+    scriptStatement('var STREAMER_SETTING_UNKNOWN', '\n'),
     scriptStatement('var SOURCE_LABELS = {', '\n};\n'),
     scriptStatement('var CONFIG_REQUEST_TIMEOUT_MS', '\n'),
     scriptStatement('var CONFIG_RELOAD_DELAY_MS', '\n'),
@@ -591,6 +698,7 @@ function configTab() {
   vm.runInContext(scriptStatement("$('#config-panel').on('input change'", '\n    });\n'), context);
   vm.runInContext(scriptStatement("$('#config-panel').on('change', '[data-notification-enabled]'", '\n    });\n'), context);
   vm.runInContext(scriptStatement("$('#update-check-startup-only').change(toggleUpdateInterval);", '\n'), context);
+  vm.runInContext(scriptStatement('setupStreamerSettingsDialog();', '\n'), context);
 
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   const tab = {
@@ -600,6 +708,8 @@ function configTab() {
     timers,
     messages,
     errors,
+    confirms,
+    confirmAnswer,
     settle,
     $: context.$,
     field: (selector) => {
@@ -610,7 +720,8 @@ function configTab() {
     // The user changes a field: its value, then the input event.
     change(selector, value) {
       const node = tab.field(selector);
-      if (typeof value === 'boolean') node.props.checked = value;
+      // As in a browser, a click on a checkbox ends its indeterminate state.
+      if (typeof value === 'boolean') Object.assign(node.props, { checked: value, indeterminate: false });
       else node.value = value;
       const panel = tab.field('#config-panel');
       panel.handlers
@@ -666,6 +777,9 @@ async function loadedTab() {
   return tab;
 }
 
+const ALICE_ROW = '.config-streamer[data-username="alice"]';
+const CHAT_ID = '.notification-config[data-provider="telegram"] [data-field="chat_id"]';
+
 // After a request with no answer, the tab waits before reloading: the miner
 // may still write it. Fires that wait, checking the reload is sent only then.
 async function fireReloadDelay(tab) {
@@ -682,14 +796,13 @@ async function fireReloadDelay(tab) {
   assert.equal(tab.sent[sentBefore].payload, null);
 }
 
-const STREAMER_POINTS = '.config-streamer[data-username="alice"] [data-setting="points_limit"]';
 const TOKEN = '.notification-config[data-provider="telegram"] [data-field="token"]';
 
 test('the tab is drawn from config.py', async () => {
   const tab = await loadedTab();
   assert.equal(tab.field('#console-log-level').value, 'INFO');
   assert.equal(tab.field('#category-limit').value, '10');
-  assert.equal(tab.field(STREAMER_POINTS).value, '100');
+  assert.equal(select([tab.root], `${ALICE_ROW} .configure-streamer`).length, 1);
   assert.equal(tab.field('#history-retention-days').value, '30');
   assert.equal(tab.field(TOKEN).value, '');
 });
@@ -697,13 +810,13 @@ test('the tab is drawn from config.py', async () => {
 test('saving one section keeps the unsaved edits of the others', async () => {
   const tab = await loadedTab();
   tab.change('#console-log-level', 'ERROR');
-  tab.change(STREAMER_POINTS, '1e');
+  tab.change(CHAT_ID, '1e');
   tab.change(TOKEN, 'typed-secret');
   tab.change('#history-retention-days', '77');
   tab.change('#category-limit', '42');
   const typedToken = tab.field(TOKEN);
-  const typedPoints = tab.field(STREAMER_POINTS);
-  const typedPointsWrites = typedPoints.valueWrites;
+  const typedChatId = tab.field(CHAT_ID);
+  const typedChatIdWrites = typedChatId.valueWrites;
 
   tab.submit('category-settings-form', 'saveCategorySettings');
   await tab.settle();
@@ -723,18 +836,17 @@ test('saving one section keeps the unsaved edits of the others', async () => {
   assert.deepEqual(tab.messages, [{ message: 'Category settings were saved. Restart the miner to apply them.', isError: false }]);
   // The user's edits stay, the user's own elements in the rebuilt rows.
   assert.equal(tab.field('#console-log-level').value, 'ERROR');
-  assert.equal(tab.field(STREAMER_POINTS), typedPoints);
+  assert.equal(tab.field(CHAT_ID), typedChatId);
   // The unfinished number shows as typed: nothing wrote the box's value.
-  assert.equal(typedPoints.display, '1e');
-  assert.equal(typedPoints.value, '');
-  assert.equal(typedPoints.valueWrites, typedPointsWrites);
+  assert.equal(typedChatId.display, '1e');
+  assert.equal(typedChatId.value, '');
+  assert.equal(typedChatId.valueWrites, typedChatIdWrites);
   assert.equal(tab.field(TOKEN), typedToken);
   assert.equal(typedToken.value, 'typed-secret');
   assert.equal(typedToken.getAttribute('placeholder'), 'Configured — leave blank to keep');
   assert.equal(tab.field('#history-retention-days').value, '77');
   // Fields nobody edited show config.py's new values.
   assert.equal(tab.field('#file-log-level').value, 'INFO');
-  assert.equal(tab.field('[data-field="chat_id"]').value, '456');
   assert.equal(tab.field('#history-import-analytics').props.checked, false);
   // The History save compares with what config.py holds now.
   assert.equal(tab.context.loadedHistorySettings.retention_days, 90);
@@ -844,40 +956,1003 @@ test('the add forms are not tracked as edits', async () => {
   assert.equal(tab.context.configEdits.keys().length, 0);
 });
 
-test('a username listed twice gets rows with keys of their own', async () => {
+const DIALOG = '#streamer-settings-modal';
+
+// Alice's settings as GET /config gives them: her entry's and the inherited.
+function aliceSettings(changes = {}, betChanges = {}) {
+  return {
+    favorite: false,
+    make_predictions: true,
+    follow_raid: true,
+    claim_drops: true,
+    claim_moments: true,
+    watch_streak: true,
+    community_goals: false,
+    chat: 'ONLINE',
+    gift_sub_thanks: false,
+    gift_sub_message: 'Thanks for the sub!',
+    points_limit: 100,
+    streak_only: 15,
+    bet: {
+      strategy: 'HIGH_ODDS',
+      percentage: 5,
+      percentage_gap: 20,
+      max_points: 50000,
+      minimum_points: 0,
+      stealth_mode: false,
+      delay_mode: 'FROM_END',
+      delay: 6,
+      filter_condition: null,
+      ...betChanges,
+    },
+    ...changes,
+  };
+}
+
+function aliceReply(changes = {}, betChanges = {}, extra = {}) {
+  return configReply({ streamers: [{ username: 'alice', settings: aliceSettings(changes, betChanges) }], ...extra });
+}
+
+async function dialogTab(reply = aliceReply()) {
   const tab = configTab();
   tab.context.loadWebConfig();
-  await tab.answer(configReply({
-    streamers: [
-      { username: 'alice', settings: {} },
-      { username: 'Alice', settings: {} },
-    ],
-  }));
-  const keys = select([tab.root], '#configured-streamers [data-edit-key]').map((node) => node.getAttribute('data-edit-key'));
-  assert.equal(new Set(keys).size, keys.length);
-  assert.ok(keys.includes('streamer:alice:chat'));
-  assert.ok(keys.includes('streamer:alice#2:chat'));
+  await tab.answer(reply);
+  return tab;
+}
+
+const dialogField = (tab, name) => tab.field(`#streamer-settings-form [name="${name}"]`);
+const dialogOpen = (tab) => tab.$(DIALOG).hasClass('is-active');
+
+// The user changes a dialog field; the form's change handler runs.
+function setDialogField(tab, name, value) {
+  const node = dialogField(tab, name);
+  if (typeof value === 'boolean') Object.assign(node.props, { checked: value, indeterminate: false });
+  else node.value = value;
+  const form = tab.field('#streamer-settings-form');
+  form.handlers
+    .filter((item) => item.events.includes('change') && node.matches(item.selector))
+    .forEach((item) => item.handler.call(node, {}));
+}
+
+function submitDialog(tab) {
+  const form = tab.field('#streamer-settings-form');
+  const handlers = form.handlers.filter((item) => item.events.includes('submit'));
+  assert.equal(handlers.length, 1);
+  let prevented = false;
+  handlers[0].handler.call(form, { preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+}
+
+test('Configure opens the streamer\'s settings in a dialog that only its buttons close', async () => {
+  const tab = await dialogTab();
+  assert.equal(dialogOpen(tab), false);
+  const opener = tab.field(`${ALICE_ROW} .configure-streamer`);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(tab.field(DIALOG).getAttribute('aria-hidden'), 'false');
+  assert.equal(tab.field('#streamer-settings-username').textContent, 'alice');
+  assert.equal(dialogField(tab, 'points_limit').value, '100');
+  assert.equal(dialogField(tab, 'streak_only').props.checked, true);
+  assert.equal(dialogField(tab, 'streak_only_minutes').value, '15');
+  assert.equal(dialogField(tab, 'streak_only_minutes').props.disabled, false);
+  assert.equal(dialogField(tab, 'bet_strategy').value, 'HIGH_ODDS');
+  assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks for the sub!');
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, false);
+  assert.equal(dialogField(tab, 'filter_value').props.disabled, true);
+  assert.equal(tab.field('#streamer-settings-delay-label').textContent, 'Delay (seconds)');
+  assert.ok(tab.field('#streamer-settings-form').contains(tab.context.document.activeElement));
+
+  // A click on the backdrop does nothing, and Escape doesn't close it.
+  const modal = tab.field(DIALOG);
+  assert.ok(modal.handlers.every((item) => !item.events.includes('click')));
+  modal.handlers.filter((item) => item.events.includes('keydown'))
+    .forEach((item) => item.handler.call(modal, { key: 'Escape', preventDefault() {} }));
+  assert.equal(dialogOpen(tab), true);
+
+  setDialogField(tab, 'points_limit', '999');
+  tab.click('#streamer-settings-cancel');
+  // The user agreed to discard the change.
+  assert.equal(tab.confirms.length, 1);
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(modal.getAttribute('aria-hidden'), 'true');
+  assert.equal(tab.context.document.activeElement, opener);
+  assert.equal(tab.sent.length, 1);
+
+  // Closed without saving: it opens with config.py's settings again.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'points_limit').value, '100');
+  tab.click('#streamer-settings-close');
+  assert.equal(dialogOpen(tab), false);
 });
 
-test('an edited Streak only box saves the window its label shows', async () => {
-  const tab = configTab();
-  tab.context.loadWebConfig();
-  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: 15 } }] }));
-  const box = '.config-streamer[data-username="alice"] [data-setting="streak_only"]';
-  assert.equal(tab.field(box).getAttribute('data-configured-value'), '15');
-  tab.change(box, false);
-  tab.change(box, true);
-  const kept = tab.field(box);
-
-  // Redrawn from a config.py whose window is 30 now.
-  tab.context.loadWebConfig();
-  await tab.answer(configReply({ streamers: [{ username: 'alice', settings: { streak_only: 30 } }] }));
-  assert.equal(tab.field(box), kept);
-  assert.equal(kept.props.checked, true);
-  assert.match(kept.parent.textContent, /\(30 min\)/);
-  tab.context.saveStreamerSettings.call(tab.field('.config-streamer[data-username="alice"] .save-streamer-settings'));
+test('a dialog save sends only the changed settings and closes once config.py has them', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'points_limit', '250');
+  setDialogField(tab, 'favorite', true);
+  setDialogField(tab, 'bet_percentage', '10');
+  setDialogField(tab, 'filter_enabled', true);
+  assert.equal(dialogField(tab, 'filter_value').props.disabled, false);
+  setDialogField(tab, 'filter_by', 'ODDS');
+  setDialogField(tab, 'filter_where', 'GTE');
+  setDialogField(tab, 'filter_value', '1.5');
+  // Changed and changed back: not sent.
+  setDialogField(tab, 'chat', 'NEVER');
+  setDialogField(tab, 'chat', 'ONLINE');
+  submitDialog(tab);
   await tab.settle();
-  assert.equal(tab.sent[2].payload.settings.streak_only, 30);
+
+  assert.deepEqual(tab.sent[1].payload, {
+    action: 'update_streamer',
+    username: 'alice',
+    settings: {
+      favorite: true,
+      points_limit: 250,
+      bet: { percentage: 10, filter_condition: { by: 'ODDS', where: 'GTE', value: 1.5 } },
+    },
+  });
+  // While it is out, the dialog can't change or close.
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, true);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  tab.click('#streamer-settings-cancel');
+  assert.equal(dialogOpen(tab), true);
+
+  await tab.answer(aliceReply({ favorite: true, points_limit: 250 }, {
+    percentage: 10,
+    filter_condition: { by: 'ODDS', where: 'GTE', value: 1.5 },
+  }));
+  assert.equal(dialogOpen(tab), false);
+  assert.deepEqual(tab.messages, [{ message: 'alice settings were saved. Restart the miner to apply them.', isError: false }]);
+  // The row was redrawn: its new button has the focus.
+  assert.equal(tab.context.document.activeElement, tab.field(`${ALICE_ROW} .configure-streamer`));
+
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'points_limit').value, '250');
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  assert.equal(dialogField(tab, 'filter_value').value, '1.5');
+  assert.equal(dialogField(tab, 'bet_percentage').value, '10');
+});
+
+test('a refused dialog save keeps the dialog open with what the user entered', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'gift_sub_message', 'Thanks {gifter}!');
+  submitDialog(tab);
+  await tab.fail({ status: 400, responseJSON: { error: 'The settings for alice in config.py aren\'t written as StreamerSettings(...)' } });
+
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(tab.field('#streamer-settings-error').props.hidden, false);
+  assert.match(tab.field('#streamer-settings-error').textContent, /aren't written as StreamerSettings/);
+  assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks {gifter}!');
+  assert.equal(dialogField(tab, 'gift_sub_message').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  // The tab reloads behind it; the dialog keeps what the user entered.
+  assert.equal(tab.sent[2].payload, null);
+  await tab.answer(aliceReply());
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(dialogField(tab, 'gift_sub_message').value, 'Thanks {gifter}!');
+  tab.click('#streamer-settings-close');
+  assert.equal(dialogOpen(tab), false);
+});
+
+test('a dialog save with no answer says it may have been saved', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'follow_raid', false);
+  submitDialog(tab);
+  await tab.settle();
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+});
+
+test('a dialog save checks the changed values before sending them', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  submitDialog(tab);
+  // Nothing changed: nothing is sent and the dialog stays.
+  assert.equal(tab.sent.length, 1);
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /Nothing has changed/);
+
+  setDialogField(tab, 'bet_percentage', '150');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /from 0 to 100/);
+  assert.equal(tab.context.document.activeElement, dialogField(tab, 'bet_percentage'));
+
+  setDialogField(tab, 'bet_percentage', '7');
+  setDialogField(tab, 'bet_delay_mode', 'PERCENTAGE');
+  assert.equal(tab.field('#streamer-settings-delay-label').textContent, 'Delay (share of the window, 0 to 1)');
+  assert.equal(dialogField(tab, 'bet_delay').getAttribute('max'), '1');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /share of the window from 0 to 1/);
+  setDialogField(tab, 'bet_delay', '0.2');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { percentage: 7, delay_mode: 'PERCENTAGE', delay: 0.2 } });
+});
+
+test('a custom streak window is kept unless the user changes it', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+  await tab.answer(aliceReply({ favorite: true }));
+
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'streak_only', false);
+  assert.equal(dialogField(tab, 'streak_only_minutes').props.disabled, true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[2].payload.settings, { streak_only: false });
+  await tab.answer(aliceReply({ favorite: true, streak_only: false }));
+
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'streak_only', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[3].payload.settings, { streak_only: true });
+});
+
+test('a filter the global streamer settings set can\'t be turned off in the dialog', async () => {
+  const filter = { by: 'TOTAL_USERS', where: 'LTE', value: 800 };
+  const tab = await dialogTab(aliceReply({}, { filter_condition: filter }, {
+    streamer_defaults: { bet: { filter_condition: filter } },
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  assert.equal(dialogField(tab, 'filter_enabled').props.disabled, true);
+  assert.equal(tab.field('#streamer-settings-filter-locked').props.hidden, false);
+  assert.equal(dialogField(tab, 'filter_value').props.disabled, false);
+  setDialogField(tab, 'filter_value', '500');
+  submitDialog(tab);
+  await tab.settle();
+  // Only the part changed: the server keeps the rest as config.py has it.
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { value: 500 } } });
+});
+
+// The note of a list where name (as the server names it) is listed twice.
+function listedTwice(name) {
+  return new RegExp(`^${name} is listed more than once in STREAMERS in config\\.py\\. Remove the extra entry in config\\.py before configuring any streamer's settings\\.$`);
+}
+
+const LISTED_TWICE = listedTwice('alice');
+
+// A username listed twice, in two cases, as the server compares them.
+function aliceTwice() {
+  return configReply({
+    streamers: [
+      { username: 'alice', settings: aliceSettings({ points_limit: 1 }) },
+      { username: 'bob', settings: aliceSettings() },
+      { username: 'Alice', settings: aliceSettings({ points_limit: 2 }) },
+    ],
+  });
+}
+
+function clickEach(nodes) {
+  nodes.forEach((node) => node.handlers.filter((item) => item.events.includes('click'))
+    .forEach((item) => item.handler.call(node, {})));
+}
+
+// Every Configure button is disabled, each saying which username is
+// listed twice, and none opens the dialog.
+function assertAllListedTwice(tab, buttons, pattern) {
+  assert.ok(buttons.length);
+  buttons.forEach((button) => {
+    assert.equal(button.props.disabled, true);
+    assert.match(button.getAttribute('title'), pattern);
+    // Its description is the same text, for screen readers.
+    const note = tab.field(`#${button.getAttribute('aria-describedby')}`);
+    assert.match(note.textContent, pattern);
+    assert.equal(note.getAttribute('hidden'), 'hidden');
+  });
+  assert.equal(new Set(buttons.map((button) => button.getAttribute('aria-describedby'))).size, buttons.length);
+  clickEach(buttons);
+  assert.equal(dialogOpen(tab), false);
+}
+
+test('while a username is listed twice no streamer can be configured, and the buttons say why', async () => {
+  const tab = await dialogTab(aliceTwice());
+  const buttons = () => select([tab.root], '.configure-streamer');
+  // bob too: the server refuses every save while alice is listed twice.
+  assertAllListedTwice(tab, buttons(), LISTED_TWICE);
+
+  // Once config.py lists it once, it can be configured again.
+  tab.context.loadWebConfig();
+  await tab.answer(aliceReply());
+  const [button] = buttons();
+  assert.notEqual(button.props.disabled, true);
+  assert.equal(button.getAttribute('title'), null);
+  assert.equal(button.getAttribute('aria-describedby'), null);
+  clickEach([button]);
+  assert.equal(dialogOpen(tab), true);
+  tab.click('#streamer-settings-cancel');
+
+  // And a redraw that lists it twice again disables it again.
+  tab.context.loadWebConfig();
+  await tab.answer(aliceTwice());
+  assertAllListedTwice(tab, buttons(), LISTED_TWICE);
+});
+
+// one listed twice, two once, as the review found them.
+function oneTwiceReply() {
+  return configReply({
+    streamers: ['one', 'one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  });
+}
+
+test('a username listed twice disables the Configure buttons of the others too', async () => {
+  const tab = await dialogTab(oneTwiceReply());
+  const buttons = () => select([tab.root], '.configure-streamer');
+  assert.equal(buttons().length, 3);
+  assertAllListedTwice(tab, buttons(), listedTwice('one'));
+
+  // Once config.py lists one once, every streamer can be configured again.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  buttons().forEach((button) => {
+    assert.notEqual(button.props.disabled, true);
+    assert.equal(button.getAttribute('title'), null);
+    assert.equal(button.getAttribute('aria-describedby'), null);
+  });
+  tab.click('.config-streamer[data-username="two"] .configure-streamer');
+  assert.equal(dialogOpen(tab), true);
+});
+
+test('an open dialog\'s save is refused once another username is listed twice', async () => {
+  const tab = await dialogTab(configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  tab.click('.config-streamer[data-username="two"] .configure-streamer');
+  setDialogField(tab, 'favorite', true);
+  await reloadBehindDialog(tab, oneTwiceReply());
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, listedTwice('one'));
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  assert.equal(dialogField(tab, 'favorite').props.checked, true);
+
+  // Listed once again, two's save goes through.
+  await reloadBehindDialog(tab, configReply({
+    streamers: ['one', 'two'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload, { action: 'update_streamer', username: 'two', settings: { favorite: true } });
+});
+
+test('usernames named like Object properties are counted like any other', async () => {
+  for (const name of ['constructor', '__proto__']) {
+    const tab = await dialogTab(configReply({
+      streamers: [name, 'bob', name].map((username) => ({ username, settings: aliceSettings() })),
+    }));
+    assertAllListedTwice(tab, select([tab.root], '.configure-streamer'), listedTwice(name));
+  }
+  // And listed once, not as a duplicate.
+  const tab = await dialogTab(configReply({
+    streamers: ['constructor', '__proto__', 'hasOwnProperty'].map((username) => ({ username, settings: aliceSettings() })),
+  }));
+  select([tab.root], '.configure-streamer').forEach((button) => {
+    assert.notEqual(button.props.disabled, true);
+  });
+  tab.click('.config-streamer[data-username="__proto__"] .configure-streamer');
+  assert.equal(dialogOpen(tab), true);
+});
+
+// Every setting a streamer has, as a streamer's "unknown" or "locked" lists
+// name them.
+const EVERY_SETTING = [
+  'favorite', 'watch_streak', 'streak_only', 'points_limit', 'claim_drops', 'claim_moments', 'follow_raid',
+  'community_goals', 'chat', 'gift_sub_thanks', 'gift_sub_message', 'make_predictions',
+  'bet.strategy', 'bet.percentage', 'bet.percentage_gap', 'bet.max_points', 'bet.minimum_points',
+  'bet.stealth_mode', 'bet.delay_mode', 'bet.delay', 'bet.filter_condition',
+];
+
+function aliceWith(access, extra = {}) {
+  return configReply({
+    streamers: [{ username: 'alice', settings: aliceSettings(), unknown: [], locked: [], ...access }],
+    ...extra,
+  });
+}
+
+test('settings the dashboard can\'t read open as unknown and are sent once filled in', async () => {
+  const tab = await dialogTab(aliceWith({
+    unknown: ['favorite', 'points_limit', 'bet.strategy', 'bet.delay_mode', 'bet.filter_condition'],
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+
+  assert.equal(dialogField(tab, 'favorite').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'favorite').props.checked, false);
+  assert.equal(dialogField(tab, 'points_limit').value, '');
+  assert.equal(dialogField(tab, 'points_limit').getAttribute('placeholder'), 'Unknown: set in config.py');
+  assert.equal(dialogField(tab, 'bet_strategy').value, '');
+  assert.equal(dialogField(tab, 'bet_strategy').children[0].textContent, 'Unknown: set in config.py');
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'filter_value').props.disabled, true);
+  // A known field keeps its value and hint.
+  assert.equal(dialogField(tab, 'bet_percentage').value, '5');
+  assert.equal(dialogField(tab, 'streak_only_minutes').getAttribute('placeholder'), 'Default (about 10)');
+
+  // Untouched, they aren't sent.
+  setDialogField(tab, 'chat', 'NEVER');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { chat: 'NEVER' });
+  await tab.answer(aliceWith({
+    unknown: ['favorite', 'points_limit', 'bet.strategy', 'bet.delay_mode', 'bet.filter_condition'],
+  }));
+
+  // Filled in, they are, even with the value the dashboard stood in with.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', false);
+  setDialogField(tab, 'bet_strategy', 'HIGH_ODDS');
+  setDialogField(tab, 'bet_delay', '3');
+  submitDialog(tab);
+  // A delay needs a mode to go with it when config.py's can't be read.
+  assert.equal(tab.sent.length, 2);
+  assert.match(tab.field('#streamer-settings-error').textContent, /choose one to go with the delay/);
+  assert.equal(tab.context.document.activeElement, dialogField(tab, 'bet_delay_mode'));
+  setDialogField(tab, 'bet_delay_mode', 'FROM_START');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[2].payload.settings, {
+    favorite: false,
+    bet: { strategy: 'HIGH_ODDS', delay_mode: 'FROM_START', delay: 3 },
+  });
+});
+
+test('settings the dashboard can\'t change are disabled, and all of them make the dialog read-only', async () => {
+  let tab = await dialogTab(aliceWith({ unknown: ['points_limit'], locked: ['points_limit'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  assert.equal(dialogField(tab, 'favorite').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-locked').props.hidden, false);
+  assert.match(tab.field('#streamer-settings-locked').textContent, /shown disabled/);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  // A save and its failure leave it disabled.
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+
+  tab = await dialogTab(aliceWith({ unknown: EVERY_SETTING, locked: EVERY_SETTING }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.ok(select([tab.root], '#streamer-settings-form [name]').every((node) => node.props.disabled === true));
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, true);
+  assert.match(tab.field('#streamer-settings-locked').textContent, /Edit them in config\.py/);
+  // Read-only, it opens on its Close button, and the keys stay inside.
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  const modal = tab.field(DIALOG);
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  const press = (shiftKey) => {
+    let prevented = false;
+    keydown.handler.call(modal, { key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  // Close (×) and Close are its only controls.
+  assert.equal(press(false), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-close'));
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  // From the card itself, Shift+Tab goes to the last control, not out.
+  tab.context.document.focused = tab.field('#streamer-settings-form');
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  tab.click('#streamer-settings-close');
+  assert.equal(dialogOpen(tab), false);
+});
+
+test('no limit can\'t be chosen while the global streamer settings set a limit', async () => {
+  const defaults = (limit) => ({ streamer_defaults: { points_limit: limit, bet: { filter_condition: null } } });
+  let tab = await dialogTab(aliceWith({}, defaults(1000)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'no_points_limit').props.checked, false);
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, true);
+  assert.equal(tab.field('#streamer-settings-points-limit-note').props.hidden, false);
+  assert.match(tab.field('#streamer-settings-points-limit-note').textContent, /limit of 1000, so this streamer can have its own limit but not none/);
+  // An emptied box is a mistake, not no limit.
+  setDialogField(tab, 'points_limit', '');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /points limit must be a whole number/);
+
+  tab = await dialogTab(aliceWith({}, { ...defaults(null), streamer_defaults_unknown: ['points_limit'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, true);
+  assert.match(tab.field('#streamer-settings-points-limit-note').textContent, /may set a limit/);
+
+  // With none set globally, No limit is a choice, and it turns the box off.
+  tab = await dialogTab(aliceWith({}, defaults(null)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(tab.field('#streamer-settings-points-limit-note').props.hidden, true);
+  assert.equal(dialogField(tab, 'no_points_limit').props.disabled, false);
+  setDialogField(tab, 'no_points_limit', true);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { points_limit: null });
+});
+
+test('an unknown points limit can be removed with No limit', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['points_limit'] }, {
+    streamer_defaults: { points_limit: null, bet: { filter_condition: null } },
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'no_points_limit').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  setDialogField(tab, 'no_points_limit', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { points_limit: null });
+});
+
+// The tab reloads while the dialog is open, and redraws the rows from reply.
+async function reloadBehindDialog(tab, reply) {
+  tab.context.loadWebConfig();
+  await tab.answer(reply);
+  assert.equal(dialogOpen(tab), true);
+}
+
+test('a dialog save checks the streamer\'s access as the tab has it at save time', async () => {
+  const tab = await dialogTab(aliceWith({}));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'points_limit', '250');
+  setDialogField(tab, 'favorite', true);
+  // config.py now writes alice's points limit in a way the dashboard can't change.
+  await reloadBehindDialog(tab, aliceWith({ unknown: ['points_limit'], locked: ['points_limit'] }));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /now one the dashboard can't change/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, true);
+  assert.equal(tab.field('#streamer-settings-locked').props.hidden, false);
+});
+
+test('a dialog save checks the global defaults as the tab has them at save time', async () => {
+  const defaults = (limit) => ({ streamer_defaults: { points_limit: limit, bet: { filter_condition: null } } });
+  const tab = await dialogTab(aliceWith({}, defaults(null)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'no_points_limit', true);
+  // The global streamer_settings now set a limit, which a None would take.
+  await reloadBehindDialog(tab, aliceWith({}, defaults(1000)));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /set a points limit of 1000/);
+});
+
+test('a global filter set since the dialog opened refuses the save and leaves the filter fields alone', async () => {
+  const filter = { by: 'TOTAL_USERS', where: 'LTE', value: 800 };
+  const defaults = (condition) => ({ streamer_defaults: { points_limit: null, bet: { filter_condition: condition } } });
+  const tab = await dialogTab(aliceWith({}, defaults(null)));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  const filterFields = ['filter_enabled', 'filter_by', 'filter_where', 'filter_value'];
+  const shown = () => filterFields.map((name) => {
+    const node = dialogField(tab, name);
+    return { name, value: node.value, checked: node.props.checked, indeterminate: node.props.indeterminate, disabled: node.props.disabled };
+  });
+  const before = shown();
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, false);
+  // The global streamer_settings now set a filter, which is on for alice too.
+  await reloadBehindDialog(tab, aliceWith({}, defaults(filter)));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /Close the dialog and open it again/);
+  assert.deepEqual(shown(), before);
+  // Trying again in the same dialog is refused the same way.
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.deepEqual(shown(), before);
+
+  // Opened again, the dialog shows the global filter, and a save leaves it out.
+  tab.click('#streamer-settings-close');
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  assert.equal(dialogField(tab, 'filter_enabled').props.disabled, true);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { favorite: true });
+});
+
+test('a dialog save reads its changes against the unknown settings it opened with', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['favorite'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'favorite').props.indeterminate, true);
+  setDialogField(tab, 'favorite', false);
+  // config.py now writes alice's favorite in a way the dashboard can read.
+  await reloadBehindDialog(tab, aliceWith({ settings: aliceSettings({ favorite: true }) }));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { favorite: false });
+});
+
+test('a dialog save is refused once the streamer is gone from the list', async () => {
+  const tab = await dialogTab(aliceWith({}));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  await reloadBehindDialog(tab, configReply({ streamers: [] }));
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, /alice is no longer in the Streamers list/);
+});
+
+test('a dialog save is refused once its username is listed twice, as the server would', async () => {
+  const tab = await dialogTab(aliceWith({}));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  // config.py now lists alice twice.
+  await reloadBehindDialog(tab, aliceTwice());
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  assert.match(tab.field('#streamer-settings-error').textContent, LISTED_TWICE);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-cancel'));
+  assert.equal(dialogField(tab, 'favorite').props.checked, true);
+
+  // Closed, the focus doesn't go to a disabled button.
+  tab.click('#streamer-settings-cancel');
+  assert.equal(dialogOpen(tab), false);
+  assert.notEqual(tab.context.document.activeElement.disabled, true);
+
+  // Listed once again (in another case), it saves.
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ streamers: [{ username: 'ALICE', settings: aliceSettings() }] }));
+  tab.click('.config-streamer[data-username="ALICE"] .configure-streamer');
+  setDialogField(tab, 'favorite', true);
+  await reloadBehindDialog(tab, configReply({ streamers: [{ username: 'alice', settings: aliceSettings() }] }));
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload, { action: 'update_streamer', username: 'ALICE', settings: { favorite: true } });
+});
+
+test('Close and Cancel ask before discarding changes, and only then', async () => {
+  const tab = await dialogTab();
+  // Nothing changed: it closes without asking.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  tab.click('#streamer-settings-cancel');
+  assert.equal(dialogOpen(tab), false);
+  assert.deepEqual(tab.confirms, []);
+  // Changed and changed back is unchanged.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'chat', 'NEVER');
+  setDialogField(tab, 'chat', 'ONLINE');
+  tab.click('#streamer-settings-close');
+  assert.equal(dialogOpen(tab), false);
+  assert.deepEqual(tab.confirms, []);
+
+  // Declined, the dialog stays with what the user entered.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'points_limit', '999');
+  setDialogField(tab, 'favorite', true);
+  tab.confirmAnswer.value = false;
+  tab.click('#streamer-settings-close');
+  assert.deepEqual(tab.confirms, ['Discard your unsaved changes to alice\'s settings?']);
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(dialogField(tab, 'points_limit').value, '999');
+  assert.equal(dialogField(tab, 'favorite').props.checked, true);
+  tab.click('#streamer-settings-cancel');
+  assert.equal(tab.confirms.length, 2);
+  assert.equal(dialogOpen(tab), true);
+
+  // Accepted, it closes, and opens again with config.py's settings.
+  tab.confirmAnswer.value = true;
+  tab.click('#streamer-settings-cancel');
+  assert.equal(tab.confirms.length, 3);
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(tab.sent.length, 1);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'points_limit').value, '100');
+});
+
+test('a dialog closed by its save doesn\'t ask', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  tab.confirmAnswer.value = false;
+  submitDialog(tab);
+  await tab.answer(aliceReply({ favorite: true }));
+  assert.equal(dialogOpen(tab), false);
+  assert.deepEqual(tab.confirms, []);
+});
+
+test('a refused dialog save shows its reason in the dialog only', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.fail({ status: 400, responseJSON: { error: 'alice is listed more than once in STREAMERS in config.py.' } });
+  assert.match(tab.field('#streamer-settings-error').textContent, /listed more than once/);
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+
+  // No answer: the dialog says so, and no toast repeats it.
+  await tab.answer(aliceReply());
+  submitDialog(tab);
+  await tab.settle();
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+
+  // The other sections still report their failures.
+  tab.confirmAnswer.value = true;
+  tab.click('#streamer-settings-cancel');
+  await fireReloadDelay(tab);
+  await tab.answer(aliceReply());
+  tab.submit('category-settings-form', 'saveCategorySettings');
+  await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
+  assert.deepEqual(tab.messages.filter((item) => item.isError), [{ message: 'Refused.', isError: true }]);
+});
+
+// Alice's reply with the bet fields inherited names taken from the global
+// streamer_settings, which set bet.
+function aliceInheriting(inherited, bet = {}, extra = {}) {
+  return aliceWith({ inherited, ...extra.access }, {
+    streamer_defaults: {
+      points_limit: null,
+      bet: {
+        strategy: 'SMART', percentage: 5, percentage_gap: 20, max_points: 50000, minimum_points: 0,
+        stealth_mode: false, delay_mode: 'FROM_END', delay: 6, filter_condition: null, ...bet,
+      },
+    },
+    ...extra.reply,
+  });
+}
+
+test('inherited bet fields open on Global default, and a field set for the streamer can be handed back', async () => {
+  const tab = await dialogTab(aliceInheriting(['bet.percentage', 'bet.stealth_mode', 'bet.delay']));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  // Set for alice: her own value, with the global one as the hint and choice.
+  assert.equal(dialogField(tab, 'bet_strategy').value, 'HIGH_ODDS');
+  assert.equal(dialogField(tab, 'bet_strategy').children[0].textContent, 'Global default (SMART)');
+  assert.equal(dialogField(tab, 'bet_strategy').children[0].getAttribute('value'), 'inherit');
+  assert.equal(dialogField(tab, 'bet_max_points').value, '50000');
+  assert.equal(dialogField(tab, 'bet_max_points').getAttribute('placeholder'), 'Global default: 50000');
+  // Inherited: an empty box with the global value, or Global default.
+  assert.equal(dialogField(tab, 'bet_percentage').value, '');
+  assert.equal(dialogField(tab, 'bet_percentage').getAttribute('placeholder'), 'Global default: 5');
+  assert.equal(dialogField(tab, 'bet_stealth_mode').value, 'inherit');
+  assert.equal(dialogField(tab, 'bet_stealth_mode').children[0].textContent, 'Global default (Off)');
+  assert.equal(dialogField(tab, 'bet_delay').value, '');
+  assert.equal(dialogField(tab, 'bet_delay').getAttribute('placeholder'), 'Global default: 6');
+
+  setDialogField(tab, 'bet_strategy', 'inherit');
+  setDialogField(tab, 'bet_max_points', '');
+  setDialogField(tab, 'bet_percentage', '9');
+  setDialogField(tab, 'bet_stealth_mode', 'true');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, {
+    bet: { strategy: null, percentage: 9, max_points: null, stealth_mode: true },
+  });
+
+  // Opened again, the dialog draws its choices afresh.
+  await tab.answer(aliceInheriting(['bet.strategy', 'bet.max_points', 'bet.delay'], {}, {
+    reply: {},
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'bet_strategy').value, 'inherit');
+  assert.equal(dialogField(tab, 'bet_strategy').children.filter((node) => node.getAttribute('value') === 'inherit').length, 1);
+  assert.equal(dialogField(tab, 'bet_max_points').value, '');
+});
+
+test('an inherited bet field whose global value is unknown still shows as inherited', async () => {
+  const tab = await dialogTab(aliceInheriting(['bet.strategy', 'bet.percentage', 'bet.delay_mode'], {}, {
+    access: { unknown: ['bet.strategy', 'bet.percentage', 'bet.delay_mode'] },
+    reply: { streamer_defaults_unknown: ['bet.strategy', 'bet.percentage', 'bet.delay_mode'] },
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  const strategy = dialogField(tab, 'bet_strategy');
+  assert.equal(strategy.value, 'inherit');
+  // No Unknown choice: what alice has is the global default.
+  assert.equal(strategy.children[0].textContent, 'Global default (unknown: set in config.py)');
+  assert.ok(strategy.children.every((node) => node.getAttribute('value') !== ''));
+  assert.equal(dialogField(tab, 'bet_percentage').getAttribute('placeholder'), 'Global default: unknown, set in config.py');
+  // The delay box can't say whether the mode makes it a share.
+  assert.equal(tab.field('#streamer-settings-delay-label').textContent, 'Delay (seconds)');
+
+  // Untouched, nothing is sent for them.
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+});
+
+test('the delay box follows the global delay mode while the mode is on Global default', async () => {
+  const tab = await dialogTab(aliceInheriting(['bet.delay_mode', 'bet.delay'], { delay_mode: 'PERCENTAGE', delay: 0.5 }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(tab.field('#streamer-settings-delay-label').textContent, 'Delay (share of the window, 0 to 1)');
+  setDialogField(tab, 'bet_delay', '4');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /global delay mode in config\.py is PERCENTAGE/);
+  setDialogField(tab, 'bet_delay_mode', 'FROM_START');
+  assert.equal(tab.field('#streamer-settings-delay-label').textContent, 'Delay (seconds)');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { delay_mode: 'FROM_START', delay: 4 } });
+});
+
+test('an unknown value set for the streamer keeps its Unknown choice beside Global default', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['bet.strategy'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  const strategy = dialogField(tab, 'bet_strategy');
+  assert.equal(strategy.value, '');
+  assert.equal(strategy.children[0].textContent, 'Unknown: set in config.py');
+  assert.equal(strategy.children[1].getAttribute('value'), 'inherit');
+  setDialogField(tab, 'bet_strategy', 'inherit');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { strategy: null } });
+});
+
+test('unfinished number text is refused rather than read as an empty box', async () => {
+  const tab = await dialogTab(aliceWith({}, { streamer_defaults: { points_limit: null, bet: { filter_condition: null } } }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'points_limit', '-');
+  // What the browser reads from the box.
+  assert.equal(dialogField(tab, 'points_limit').value, '');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /points limit must be a whole number/);
+
+  setDialogField(tab, 'points_limit', '100');
+  setDialogField(tab, 'streak_only_minutes', '1e');
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /streak window must be a whole number/);
+  setDialogField(tab, 'streak_only_minutes', '');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { streak_only: true });
+});
+
+test('the page behind the open dialog is inert, and the dialog keeps the focus while it saves', async () => {
+  const tab = await dialogTab(configReply({
+    streamers: [
+      { username: 'alice', settings: aliceSettings() },
+      { username: 'bob', settings: aliceSettings({ points_limit: 7 }) },
+    ],
+  }));
+  const panel = tab.field('#config-panel');
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(panel.inert, true);
+  assert.notEqual(tab.field(DIALOG).inert, true);
+  // The toasts stay readable; style.css hides their buttons meanwhile.
+  assert.notEqual(tab.field('#toast-container').inert, true);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), true);
+  // Another streamer's dialog doesn't replace an open one.
+  tab.click('.config-streamer[data-username="bob"] .configure-streamer');
+  assert.equal(tab.field('#streamer-settings-username').textContent, 'alice');
+  assert.equal(dialogField(tab, 'points_limit').value, '100');
+
+  setDialogField(tab, 'favorite', true);
+  tab.context.document.focused = tab.field('#streamer-settings-save');
+  submitDialog(tab);
+  // Every control is disabled while the save is out; the card has the focus.
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-form'));
+  const keydown = tab.field(DIALOG).handlers.find((item) => item.events.includes('keydown'));
+  let prevented = false;
+  keydown.handler.call(tab.field(DIALOG), { key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-form'));
+
+  await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-save'));
+  assert.equal(panel.inert, true);
+  tab.click('#streamer-settings-close');
+  assert.equal(panel.inert, false);
+  assert.equal(tab.$(tab.root).hasClass('streamer-settings-open'), false);
+});
+
+test('a global filter the dashboard can\'t read leaves the filter unknown, and it can\'t be turned off', async () => {
+  const tab = await dialogTab(aliceWith({ unknown: ['bet.filter_condition'] }, {
+    streamer_defaults: { points_limit: null, bet: { filter_condition: null } },
+    streamer_defaults_unknown: ['bet.filter_condition'],
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, true);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, false);
+  assert.equal(dialogField(tab, 'filter_enabled').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-filter-unknown').props.hidden, false);
+  assert.equal(tab.field('#streamer-settings-filter-locked').props.hidden, true);
+
+  setDialogField(tab, 'filter_enabled', true);
+  setDialogField(tab, 'filter_enabled', false);
+  submitDialog(tab);
+  assert.equal(tab.sent.length, 1);
+  assert.match(tab.field('#streamer-settings-error').textContent, /can't be turned off/);
+
+  setDialogField(tab, 'filter_enabled', true);
+  setDialogField(tab, 'filter_by', 'ODDS');
+  setDialogField(tab, 'filter_where', 'LT');
+  setDialogField(tab, 'filter_value', '3');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { bet: { filter_condition: { by: 'ODDS', where: 'LT', value: 3 } } });
+});
+
+test('a value a box can\'t show is left alone unless the user edits it', async () => {
+  // The server reports a message with a line break as unknown.
+  let tab = await dialogTab(aliceWith({ settings: aliceSettings({ gift_sub_message: 'Thanks\n{gifter}!' }), unknown: ['gift_sub_message'] }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'gift_sub_message').value, '');
+  assert.equal(dialogField(tab, 'gift_sub_message').getAttribute('placeholder'), 'Unknown: set in config.py');
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+
+  // Without that, the box's own value is where the dialog starts from.
+  tab = await dialogTab(aliceReply({ gift_sub_message: 'Thanks\n{gifter}!' }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'favorite', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[1].payload.settings, { favorite: true });
+});
+
+test('Configure waits while a restart is pending', async () => {
+  const tab = await dialogTab();
+  tab.context.showConfirmDialog = (options) => options.onConfirm();
+  tab.context.restartMiner();
+  assert.equal(tab.field('#restart-miner').props.disabled, true);
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogOpen(tab), false);
+  assert.match(tab.messages[tab.messages.length - 1].message, /restarting/);
+});
+
+test('Tab and Shift+Tab move through the dialog\'s enabled controls and wrap around', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  const modal = tab.field(DIALOG);
+  const keydown = modal.handlers.find((item) => item.events.includes('keydown'));
+  const press = (shiftKey) => {
+    let prevented = false;
+    keydown.handler.call(modal, { key: 'Tab', shiftKey, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  const focusable = select([modal], 'input, select, button').filter((node) => !node.disabled);
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  assert.equal(last, tab.field('#streamer-settings-save'));
+  // Disabled controls are skipped: the filter's value is off.
+  assert.ok(!focusable.includes(dialogField(tab, 'filter_value')));
+
+  // Inside the dialog, Tab is the browser's.
+  tab.context.document.focused = focusable[1];
+  assert.equal(press(false), false);
+  assert.equal(press(true), false);
+  assert.equal(tab.context.document.activeElement, focusable[1]);
+  // From the last control Tab wraps to the first, and back with Shift+Tab.
+  tab.context.document.focused = last;
+  assert.equal(press(false), true);
+  assert.equal(tab.context.document.activeElement, first);
+  assert.equal(press(true), true);
+  assert.equal(tab.context.document.activeElement, last);
+  // Another key does nothing.
+  let prevented = false;
+  keydown.handler.call(modal, { key: 'a', preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
 });
 
 const SOURCE_ROW = (row) => row.getAttribute('data-source-row');
@@ -1103,34 +2178,6 @@ test('a field a save leaves out because it is disabled keeps its edit', async ()
   assert.equal(tab.context.configEdits.isEdited('update-check-enabled'), false);
 });
 
-test('repeated entries of the username __proto__ keep their own edits', async () => {
-  const tab = configTab();
-  tab.context.loadWebConfig();
-  await tab.answer(configReply({
-    streamers: [
-      { username: '__proto__', settings: { points_limit: 100 } },
-      { username: '__proto__', settings: { points_limit: 200 } },
-    ],
-  }));
-  const boxes = () => select([tab.root], '.config-streamer[data-username="__proto__"] [data-setting="points_limit"]');
-  const [first, second] = boxes();
-  assert.notEqual(first.getAttribute('data-edit-key'), second.getAttribute('data-edit-key'));
-  first.value = '111';
-  tab.context.configEdits.mark(first.getAttribute('data-edit-key'));
-  second.value = '222';
-  tab.context.configEdits.mark(second.getAttribute('data-edit-key'));
-
-  tab.submit('logging-settings-form', 'saveLoggingSettings');
-  await tab.settle();
-  await tab.answer(configReply({
-    streamers: [
-      { username: '__proto__', settings: { points_limit: 100 } },
-      { username: '__proto__', settings: { points_limit: 200 } },
-    ],
-  }));
-  assert.deepEqual(boxes().map((box) => box.value), ['111', '222']);
-});
-
 test('a notification\'s tag follows its Enabled box, also through another section\'s save', async () => {
   const tab = await loadedTab();
   const card = '.notification-config[data-provider="telegram"]';
@@ -1149,12 +2196,12 @@ test('a notification\'s tag follows its Enabled box, also through another sectio
 
 test('the field being typed in keeps the focus through another section\'s save', async () => {
   const tab = await loadedTab();
-  const typed = tab.field(STREAMER_POINTS);
+  const typed = tab.field(CHAT_ID);
   typed.focus();
-  tab.change(STREAMER_POINTS, '250');
+  tab.change(CHAT_ID, '250');
   tab.submit('logging-settings-form', 'saveLoggingSettings');
   await tab.answer(configReply());
-  assert.equal(tab.field(STREAMER_POINTS), typed);
+  assert.equal(tab.field(CHAT_ID), typed);
   assert.equal(tab.context.document.activeElement, typed);
 });
 
@@ -1294,12 +2341,11 @@ test('a restart that throws re-enables the button and lets the saves after it go
 
 test('a section that cannot be drawn leaves the others drawn from the reply', async () => {
   const tab = await loadedTab();
-  tab.change(STREAMER_POINTS, '250');
   tab.change(TOKEN, 'typed-secret');
   tab.change('#console-log-level', 'ERROR');
   // An edit of a field no longer on the tab, which keep() drops.
   tab.context.configEdits.mark('gone-field');
-  const typedPoints = tab.field(STREAMER_POINTS);
+  const aliceRow = tab.field(ALICE_ROW);
   const drawStreamers = tab.context.renderConfiguredStreamers;
   const broken = new Error('streamer rows broke');
   let throws = 1;
@@ -1322,10 +2368,9 @@ test('a section that cannot be drawn leaves the others drawn from the reply', as
     },
   }));
 
-  // The streamer rows keep what they showed, with the user's edit.
+  // The streamer rows keep what they showed.
   assert.deepEqual(tab.rowNames('configured-streamers', STREAMER_ROW), ['alice']);
-  assert.equal(tab.field(STREAMER_POINTS), typedPoints);
-  assert.equal(typedPoints.value, '250');
+  assert.equal(tab.field(ALICE_ROW), aliceRow);
   // The other sections are drawn from the reply.
   assert.deepEqual(tab.rowNames('configured-categories', CATEGORY_ROW), ['Art']);
   assert.equal(tab.field('#category-limit').value, '42');
@@ -1335,7 +2380,6 @@ test('a section that cannot be drawn leaves the others drawn from the reply', as
   assert.equal(tab.field(TOKEN).value, 'typed-secret');
   assert.equal(tab.field(TOKEN).getAttribute('placeholder'), 'Configured — leave blank to keep');
   // keep() ran: edits of fields on the tab stay, the gone one is dropped.
-  assert.equal(tab.context.configEdits.isEdited(typedPoints.getAttribute('data-edit-key')), true);
   assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
   assert.equal(tab.context.configEdits.isEdited('gone-field'), false);
   // The save is reported, and so is the error.
