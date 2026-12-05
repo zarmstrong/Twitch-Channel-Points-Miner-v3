@@ -58,6 +58,10 @@ from TwitchChannelPointsMiner.data_migration import (
     DataMigrationError,
     migrate_analytics_directory,
 )
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    read_finished_drops,
+    save_finished_drops,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
     ANDROID_LOGIN_COLOR,
@@ -494,6 +498,15 @@ class TwitchChannelPointsMiner:
         "history_streamers_loaded",
         "daily_report_in_progress",
         "daily_report_state_path",
+        "finished_drops_state_path",
+        "finished_drops_save_failing",
+        "finished_drops_save_blocked",
+        "finished_drops_migration_unsaved",
+        "finished_drops_save_lock",
+        "finished_drops_saver",
+        "finished_drops_saver_lock",
+        "finished_drops_wake",
+        "finished_drops_saver_stopped",
         "update_check_enabled",
         "update_check_interval_seconds",
         "next_update_check_at",
@@ -732,12 +745,59 @@ class TwitchChannelPointsMiner:
         # Drop progress lives in memory, so put back what was recorded since
         # the last report before run() scrapes the inventory and captures the
         # session baseline; otherwise a restart loses it from the next report.
-        # The captured rows also say which drops are finished, which matters
-        # when Twitch's inventory no longer lists their campaign.
-        if self.daily_report_drop_progress_latest:
+        if self._daily_report_enabled():
             self.twitch.restore_drop_report_state(
                 self.daily_report_drop_progress_latest
             )
+        # Its captured rows say which drops are finished, with the daily
+        # report off too: all of them, past the report's 7 days, as each is
+        # kept until its own drop ends (and saved to the file below).
+        if daily_report_state is not None:
+            for snapshot in (
+                daily_report_state["drop_progress"],
+                daily_report_state["drop_progress_latest"],
+            ):
+                self.twitch.restore_captured_drops(snapshot)
+        # The drops finished in earlier sessions, whatever the logger
+        # settings: Twitch can stop listing a campaign once its last reward
+        # is claimed while channels still advertise it, which would make it
+        # look unwatched (#470).
+        self.finished_drops_state_path = os.path.join(
+            Path().absolute(),
+            "logs",
+            ".state",
+            f"finished_drops.{self.username.lower()}.json",
+        )
+        self.finished_drops_save_lock = threading.RLock()
+        loaded = read_finished_drops(self.finished_drops_state_path)
+        # A file that exists but can't be read now (locked by another
+        # program, say) isn't replaced until a read succeeds: every save
+        # retries it first (see save_finished_drops). Already warned.
+        self.finished_drops_save_blocked = not loaded.writable
+        self.finished_drops_save_failing = not loaded.writable
+        # Expired or malformed entries left out: rewritten without them.
+        self.twitch.restore_finished_drops(loaded.drops, changed=loaded.stale)
+        # A drop recorded finished is saved at once, by a thread started on
+        # the first one, rather than at the main loop's next pass: a crash or
+        # a restart in between would lose it, and Twitch may no longer list
+        # its campaign. The main loop's pass retries a failed save.
+        self.finished_drops_saver = None
+        # Reentrant, like the save lock: end() can run as a signal handler on
+        # a thread interrupted while holding either.
+        self.finished_drops_saver_lock = threading.RLock()
+        self.finished_drops_wake = threading.Event()
+        # A plain flag, not an Event: shutdown sets it, possibly as a signal
+        # handler on a thread interrupted inside an Event's own lock.
+        self.finished_drops_saver_stopped = False
+        self.twitch.finished_drops_listener = self._finished_drops_changed
+        # Now, before run() rewrites the daily-report state without the rows
+        # past its 7 days: the captured ones above may be the only copy, so
+        # that state isn't written until they are saved (see
+        # __save_daily_report_state).
+        self.finished_drops_migration_unsaved = (
+            self.twitch.finished_drops_to_save() is not None
+        )
+        self.save_finished_drops()
 
         logger.info(f"Twitch Channel Points Miner - {__version__}")
         logger.info(GITHUB_REPOSITORY_URL)
@@ -1420,10 +1480,13 @@ class TwitchChannelPointsMiner:
             )
 
             # If we have at least one streamer with settings = claim_drops True
-            # Spawn a thread for sync inventory and dashboard
-            if (
-                at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
-                is True
+            # Spawn a thread for sync inventory and dashboard. Also when
+            # finished drops were restored and category discovery tracks no
+            # channel (see __restored_drops_need_claim_worker).
+            if at_least_one_value_in_settings_is(
+                self.streamers, "claim_drops", True
+            ) is True or self.__restored_drops_need_claim_worker(
+                category_drops_enabled, categories, self.wildcard_categories
             ):
                 self.sync_campaigns_thread = threading.Thread(
                     target=self.twitch.sync_campaigns,
@@ -1553,6 +1616,10 @@ class TwitchChannelPointsMiner:
                         exc_info=True,
                     )
                 self.__save_daily_report_state_safely()
+                self.save_finished_drops()
+                self.__start_claim_worker_for_late_restored_drops(
+                    category_drops_enabled, categories
+                )
                 try:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
@@ -1625,6 +1692,7 @@ class TwitchChannelPointsMiner:
             # A requested restart leaves through here without stopping the
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
+            self.save_finished_drops()
 
     def __wait_for_next_pass(self) -> bool:
         """Wait for the main loop's next pass, 20 to 60 seconds away.
@@ -1884,6 +1952,15 @@ class TwitchChannelPointsMiner:
 
     def __save_daily_report_state(self):
         with self.daily_report_lock:
+            # Its captured rows may be the only copy of drops finished in
+            # earlier sessions until the finished Drops state is first saved
+            # (see __init__), and this write leaves out those past 7 days.
+            # Held, and retried with it, until that save succeeds.
+            if getattr(self, "finished_drops_migration_unsaved", False):
+                self.save_finished_drops()
+                if self.finished_drops_migration_unsaved:
+                    self.daily_report_state_dirty = True
+                    return
             # A failed write stays pending, so the main loop's next pass (or
             # the exit save) retries it; only the first failure in a row warns.
             saved = _save_daily_report_state(
@@ -2831,6 +2908,88 @@ class TwitchChannelPointsMiner:
                 )
         return added
 
+    def __restored_drops_need_claim_worker(
+        self, drops_enabled, categories, wildcard_categories
+    ):
+        """Whether finished drops restored from an earlier session start the
+        inventory claim worker while category discovery tracks no channel.
+
+        True when category Drops are on, categories or wildcard categories
+        are configured, the default streamer settings claim drops, at least
+        one finished drop was restored, and no channel found by category or
+        wildcard-category discovery is among the streamers (badge Drop
+        channels don't count: they claim drops and start the worker when
+        added). Restored finished drops can keep every category out of
+        discovery, leaving no channel to start that worker, and one of them
+        may be fully watched but unclaimed, its campaign missing from an
+        inventory read, which only that worker's claim pass claims. This
+        doesn't check that a restored drop is why discovery found no
+        channel, or that its campaign is still running. Claiming has to be
+        on by default, as category channels take that setting and the pass
+        claims for the whole account."""
+        return bool(
+            drops_enabled
+            and (categories or wildcard_categories)
+            and getattr(
+                getattr(Settings, "streamer_settings", None), "claim_drops", None
+            )
+            is True
+            and getattr(self.twitch, "restored_finished_drop_ids", None)
+            and not self.__discovery_channels_tracked()
+        )
+
+    def __discovery_channels_tracked(self):
+        """Whether a channel found by category or wildcard-category discovery
+        is among the streamers, whichever pass added it. Badge Drop channels
+        also carry from_category but aren't counted (see discovery_sources).
+        Iterating takes one snapshot of the list, so no lock is needed."""
+        return any(
+            StreamerSource.CATEGORIES in sources
+            or StreamerSource.WILDCARD_CATEGORIES in sources
+            for sources in map(discovery_sources, self.streamers)
+        )
+
+    def __claim_worker_may_start(self):
+        """False once the workers are stopping or the miner has stopped, so a
+        path that starts the inventory claim worker doesn't start it after
+        shutdown has looked for it. Checked under config_reload_lock."""
+        stopping = getattr(self, "workers_stopping", None)
+        if stopping is not None and stopping.is_set():
+            return False
+        return getattr(self, "running", True) is not False
+
+    def __start_claim_worker_for_late_restored_drops(self, drops_enabled, categories):
+        """Start the inventory claim worker for finished drops restored late.
+
+        A finished-drops file unreadable at startup restores its drops on a
+        later save, after startup and possibly every category refresh have
+        decided not to start that worker. Called from the main loop; the
+        config watcher's category refresh adds channels and starts it under
+        config_reload_lock, so everything is checked again under that lock
+        before starting, and nothing starts once the workers are stopping."""
+        if not (
+            self.sync_campaigns_thread is None
+            and self.__restored_drops_need_claim_worker(
+                drops_enabled, categories, self.wildcard_categories
+            )
+        ):
+            return
+        with self.config_reload_lock:
+            if not (
+                self.sync_campaigns_thread is None
+                and self.__claim_worker_may_start()
+                and self.__restored_drops_need_claim_worker(
+                    drops_enabled, categories, self.wildcard_categories
+                )
+            ):
+                return
+            self.sync_campaigns_thread = threading.Thread(
+                target=self.twitch.sync_campaigns,
+                args=(self.streamers,),
+            )
+            self.sync_campaigns_thread.name = "Sync campaigns/inventory"
+            self.sync_campaigns_thread.start()
+
     def __refresh_category_streamers(
         self,
         categories,
@@ -3064,7 +3223,19 @@ class TwitchChannelPointsMiner:
                 wildcard_discovered_usernames, wildcard=True
             )
 
-        if added > 0 and self.sync_campaigns_thread is None:
+        # Checked after the reconcile above: a channel an earlier pass added
+        # and this one kept is still tracked, and one it retired is not. Both
+        # callers hold config_reload_lock.
+        if (
+            (
+                added > 0
+                or self.__restored_drops_need_claim_worker(
+                    drops_enabled, categories, wildcard_categories
+                )
+            )
+            and self.sync_campaigns_thread is None
+            and self.__claim_worker_may_start()
+        ):
             self.sync_campaigns_thread = threading.Thread(
                 target=self.twitch.sync_campaigns,
                 args=(self.streamers,),
@@ -3319,7 +3490,9 @@ class TwitchChannelPointsMiner:
                 stopped.set()
 
     def __stop_workers_now(self):
+        self.__stop_finished_drops_saver()
         self.__save_daily_report_state_safely(retire_all=True)
+        self.save_finished_drops()
         # Snapshot: the badge Drop thread may still be retiring streamers.
         streamers = list(self.streamers)
         for streamer in streamers:
@@ -3416,6 +3589,7 @@ class TwitchChannelPointsMiner:
         self.__stop_history_journal()
 
         self.__save_daily_report_state_safely(retire_all=True)
+        self.save_finished_drops()
 
     @staticmethod
     def __start_history_journal():
@@ -3458,6 +3632,124 @@ class TwitchChannelPointsMiner:
             stop_history()
         except Exception:
             logger.warning("Unable to stop History", exc_info=True)
+
+    def _finished_drops_changed(self):
+        """Wake the saver (starting it the first time). Called by Twitch with
+        its inventory or claim lock possibly held, so it never waits for a
+        save or for disk I/O: the saver saves on its own thread, and
+        finished_drops_saver_lock is held only here, to check the saver and
+        start it, so this waits at most for another caller doing the same
+        (and Thread.start for the new thread to begin). The wake is set
+        first, so a saver still running picks the change up either way.
+        Shutdown, which can run as a signal handler, never takes that lock:
+        it sets finished_drops_saver_stopped, which is checked first."""
+        wake = getattr(self, "finished_drops_wake", None)
+        if wake is None or getattr(self, "finished_drops_saver_stopped", True):
+            return
+        wake.set()
+        with self.finished_drops_saver_lock:
+            saver = getattr(self, "finished_drops_saver", None)
+            if saver is not None and saver.is_alive():
+                return
+            self.finished_drops_saver = threading.Thread(
+                target=self.__run_finished_drops_saver,
+                name="Finished Drops saver",
+                daemon=True,
+            )
+            self.finished_drops_saver.start()
+
+    def __run_finished_drops_saver(self):
+        while not self.finished_drops_saver_stopped:
+            self.finished_drops_wake.wait()
+            self.finished_drops_wake.clear()
+            if not self.finished_drops_saver_stopped:
+                self.save_finished_drops()
+
+    def __stop_finished_drops_saver(self):
+        # Shutdown saves itself once the workers have stopped. The saver is
+        # neither woken nor joined: it is a daemon, this can run as a signal
+        # handler on a thread interrupted inside the wake Event's lock, and
+        # a save the saver is in the middle of may be one that thread holds.
+        self.finished_drops_saver_stopped = True
+
+    def save_finished_drops(self):
+        """Write the finished drops recorded since the last save, outside
+        every Twitch lock. A failed write stays pending for the next pass,
+        and only the first failure in a row warns.
+
+        One save at a time: of two, the one with the older snapshot could
+        replace the file last. Reentrant, as end() saves as a signal handler
+        on the main thread, which may be in the middle of a save; the
+        interrupted save then puts an older version back, so a save repeats
+        while the record is newer than what it wrote.
+
+        While the file couldn't be read, it isn't written: replacing it would
+        lose the drops it holds. Each save reads it again first, and once it
+        reads, merges its drops into the record and saves both."""
+        try:
+            twitch = getattr(self, "twitch", None)
+            path = getattr(self, "finished_drops_state_path", None)
+            if twitch is None or path is None:
+                return
+            # Reading and marking the record's version take no Twitch lock,
+            # and merging a file read late waits for the record lock no longer
+            # than a change does, so a save holding this one never waits on
+            # another thread.
+            lock = getattr(self, "finished_drops_save_lock", None)
+            # Logged once the lock is released: a handler's lock may be held
+            # by a thread end() interrupted, and end() then waits for this one.
+            errors = []
+            notices = []
+            warn = not getattr(self, "finished_drops_save_failing", False)
+            if lock is not None:
+                lock.acquire()
+            try:
+                if getattr(self, "finished_drops_save_blocked", False):
+                    loaded = read_finished_drops(path, warn=False)
+                    if not loaded.writable:
+                        # Pending until it reads; warned once in a row.
+                        if warn and loaded.warning:
+                            notices.append(loaded.warning)
+                        self.finished_drops_save_failing = True
+                    else:
+                        if loaded.warning:
+                            # Moved aside: worth a warning each time.
+                            notices.append(loaded.warning)
+                        if twitch.restore_finished_drops(
+                            loaded.drops, changed=loaded.stale, wait=False
+                        ):
+                            self.finished_drops_save_blocked = False
+                            self.finished_drops_save_failing = False
+                            warn = True
+                for _attempt in range(3):
+                    if getattr(self, "finished_drops_save_blocked", False):
+                        break
+                    pending = twitch.finished_drops_to_save()
+                    if pending is None:
+                        break
+                    entries, version = pending
+                    saved = save_finished_drops(
+                        path, entries, warn=False, errors=errors
+                    )
+                    self.finished_drops_save_failing = not saved
+                    if not saved:
+                        break
+                    twitch.finished_drops_saved(version)
+                    # Every save holds the whole record, so the rows migrated
+                    # from the daily-report state too.
+                    self.finished_drops_migration_unsaved = False
+            finally:
+                if lock is not None:
+                    lock.release()
+            for notice in notices:
+                logger.warning(notice)
+            if errors and warn:
+                logger.warning(
+                    f"Unable to save the finished Drops state to {path}: "
+                    f"{errors[-1]}"
+                )
+        except Exception:
+            logger.warning("Unable to save the finished Drops state", exc_info=True)
 
     def __save_daily_report_state_safely(self, retire_all=False):
         # Neither shutdown (including a crash before the state was loaded) nor

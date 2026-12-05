@@ -365,6 +365,9 @@ class FakeTwitch:
         self.unevaluated_category_slugs = set()
         self.reward_category_retries = []
 
+    def sync_campaigns(self, streamers):
+        pass
+
     def retry_failed_watch_reward_category(self, category_slugs):
         self.reward_category_retries.append(set(category_slugs))
 
@@ -2351,3 +2354,234 @@ def test_startup_failed_campaign_lookup_keeps_wildcard_discovery_off():
     assert len(twitch.filter_calls) == 1
     assert twitch.wildcard_calls == []
     assert streamers == []
+
+
+@pytest.mark.parametrize("claim_drops", [True, False])
+@pytest.mark.parametrize("restored", [frozenset(), frozenset({"finished-drop"})])
+def test_restored_finished_drops_start_the_claim_worker_with_no_channel_added(
+    monkeypatch, restored, claim_drops
+):
+    # A previous session's finished drops kept the category out of discovery,
+    # so no channel starts the worker whose claim pass claims an unclaimed
+    # reward among them (#473).
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
+    twitch.restored_finished_drop_ids = restored
+    miner = _bare_miner(twitch)
+    # Its claim pass claims for the whole account: not with claiming off.
+    Settings.streamer_settings.claim_drops = claim_drops
+    miner.sync_campaigns_thread = None
+    started = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), **kwargs):
+            self.target = target
+            self.name = kwargs.get("name")
+
+        def start(self):
+            started.append(self.target)
+
+    import sys
+
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    monkeypatch.setattr(miner_module.threading, "Thread", RecordingThread)
+    miner._TwitchChannelPointsMiner__refresh_category_streamers(
+        ["finished-game"],
+        [],
+        True,
+        2,
+        "VIEWERS_DESC",
+        "ORDER",
+        ChatPresence.NEVER,
+        logging.INFO,
+    )
+
+    assert miner.streamers == []
+    assert (started == [twitch.sync_campaigns]) is (bool(restored) and claim_drops)
+
+
+def _tracked_category_streamer(username, wildcard=False, slug="game"):
+    # Added by an earlier pass, and not claiming drops itself, so nothing
+    # but the restored drops could start the worker.
+    streamer = Streamer(
+        username,
+        settings=StreamerSettings(chat=ChatPresence.NEVER, watch_streak=False),
+        from_category=True,
+        from_wildcard_category=wildcard,
+        discovery_category_slugs={slug},
+    )
+    streamer.settings.default()
+    streamer.settings.claim_drops = False
+    streamer.is_online = True
+    return streamer
+
+
+def _refresh_recording_threads(monkeypatch, miner, categories, wildcard):
+    import sys
+
+    started = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), **kwargs):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    monkeypatch.setattr(miner_module.threading, "Thread", RecordingThread)
+    miner._TwitchChannelPointsMiner__refresh_category_streamers(
+        categories,
+        [],
+        True,
+        2,
+        "VIEWERS_DESC",
+        "ORDER",
+        ChatPresence.NEVER,
+        logging.INFO,
+        wildcard_categories=wildcard,
+    )
+    return started
+
+
+@pytest.mark.parametrize("wildcard_only", [False, True])
+def test_restored_finished_drops_leave_the_claim_worker_to_a_tracked_channel(
+    monkeypatch, wildcard_only
+):
+    # Discovery found its channel again, so added is 0, but the channel an
+    # earlier pass added is still tracked: the restored drops didn't keep
+    # every category out of discovery, and don't start the worker (#473).
+    if wildcard_only:
+        twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["wild"])
+        tracked = _tracked_category_streamer(
+            "wild-streamer", wildcard=True, slug="wild"
+        )
+        categories = []
+    else:
+        twitch = FakeTwitch(eligible_categories=["game"], wildcard_categories=[])
+        tracked = _tracked_category_streamer("game-streamer")
+        categories = ["game"]
+    twitch.restored_finished_drop_ids = frozenset({"finished-drop"})
+    miner = _bare_miner(twitch)
+    Settings.streamer_settings.claim_drops = True
+    miner.sync_campaigns_thread = None
+    miner.streamers = [tracked]
+    miner.original_streamers = [tracked.channel_points]
+
+    started = _refresh_recording_threads(
+        monkeypatch, miner, categories, wildcard=wildcard_only
+    )
+
+    assert miner.streamers == [tracked]
+    assert started == []
+    assert miner.sync_campaigns_thread is None
+
+
+@pytest.mark.parametrize("wildcard_only", [False, True])
+def test_restored_finished_drops_start_the_claim_worker_once_discovery_tracks_none(
+    monkeypatch, wildcard_only
+):
+    # A channel an earlier pass added and this one retired no longer counts.
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=[])
+    twitch.restored_finished_drop_ids = frozenset({"finished-drop"})
+    miner = _bare_miner(twitch)
+    Settings.streamer_settings.claim_drops = True
+    miner.sync_campaigns_thread = None
+    stale = _tracked_category_streamer("stale-streamer", wildcard=wildcard_only)
+    miner.streamers = [stale]
+    miner.original_streamers = [stale.channel_points]
+
+    started = _refresh_recording_threads(
+        monkeypatch,
+        miner,
+        [] if wildcard_only else ["game"],
+        wildcard=wildcard_only,
+    )
+
+    assert miner.streamers == []
+    assert started == [twitch.sync_campaigns]
+
+
+@pytest.mark.parametrize("found", ["nothing", "category channel", "wildcard channel"])
+def test_startup_starts_the_claim_worker_for_restored_drops_only_without_a_channel(
+    monkeypatch, found
+):
+    # The decision run() makes once startup has built its streamers. A
+    # discovered channel that doesn't claim drops starts no worker of its
+    # own, and with it tracked the restored drops don't either.
+    import sys
+
+    twitch = FakeTwitch(
+        eligible_categories=["game"] if found == "category channel" else [],
+        wildcard_categories=["wild"] if found == "wildcard channel" else [],
+    )
+    twitch.restored_finished_drop_ids = frozenset({"finished-drop"})
+    twitch.login = lambda: None
+    twitch.send_minute_watched_events = lambda *args, **kwargs: None
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    started = []
+
+    class RecordingThread:
+        def __init__(self, target=None, args=(), **kwargs):
+            if target == twitch.send_minute_watched_events:
+                # Started right after that decision.
+                raise _StartupDone()
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    def initialize_streamers_context(streamers):
+        for streamer in streamers:
+            streamer.settings.claim_drops = False
+        # Only now: the streamers are built on a thread pool.
+        monkeypatch.setattr(miner_module.threading, "Thread", RecordingThread)
+        monkeypatch.setattr(miner_module.time, "sleep", lambda seconds: None)
+        return []
+
+    twitch.initialize_streamers_context = initialize_streamers_context
+    miner = _bare_miner(twitch)
+    Settings.streamer_settings.claim_drops = True
+    monkeypatch.setattr(Settings.logger, "daily_report", False, raising=False)
+    miner.running = False
+    miner.session_id = "test-session"
+    miner.claim_drops_startup = False
+    miner.watch_streak_cache = None
+    miner.sync_campaigns_thread = None
+    # Read for the minute watcher's arguments, before its thread is made.
+    miner.priority = []
+    miner.streams_watched = None
+    miner.streamer_source_priority = None
+
+    with pytest.raises(_StartupDone):
+        miner.run(
+            categories=["game"],
+            category_limit=2,
+            drop_badge_catalog=False,
+            wildcard_categories=True,
+        )
+
+    assert len(miner.streamers) == (0 if found == "nothing" else 1)
+    assert (started == [twitch.sync_campaigns]) is (found == "nothing")
+    if found != "nothing":
+        assert started == []
+
+
+@pytest.mark.parametrize("added", [False, True])
+def test_category_refresh_starts_no_claim_worker_once_workers_are_stopping(
+    monkeypatch, added
+):
+    twitch = FakeTwitch(
+        eligible_categories=["game"] if added else [], wildcard_categories=[]
+    )
+    twitch.restored_finished_drop_ids = frozenset({"finished-drop"})
+    miner = _bare_miner(twitch)
+    Settings.streamer_settings.claim_drops = True
+    miner.sync_campaigns_thread = None
+    miner.workers_stopping = threading.Event()
+    miner.workers_stopping.set()
+
+    started = _refresh_recording_threads(monkeypatch, miner, ["game"], wildcard=False)
+
+    assert len(miner.streamers) == int(added)
+    assert started == []
+    assert miner.sync_campaigns_thread is None

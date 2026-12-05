@@ -14,6 +14,7 @@ from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
+    FINISHED_DROP_EXPIRY_GRACE,
     Twitch,
 )
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -1993,6 +1994,201 @@ def test_restored_uncaptured_drop_does_not_count_as_finished(monkeypatch):
     )
 
     assert twitch._Twitch__finished_drop_ids() == frozenset()
+
+
+def _claimed_daily_drop_inventory(campaign):
+    inventory = _daily_drop_inventory(campaign, 180)
+    inventory["dropCampaignsInProgress"][0]["timeBasedDrops"][0]["self"][
+        "isClaimed"
+    ] = True
+    return inventory
+
+
+def test_claimed_drop_rules_out_campaign_after_restart_without_daily_report(
+    monkeypatch, tmp_path
+):
+    # #470 with the default logger settings (#473): the previous session saw
+    # the drop claimed, then Twitch dropped the still-running campaign from
+    # the inventory. The new session must still treat it as finished.
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        load_finished_drops,
+        save_finished_drops,
+    )
+
+    path = tmp_path / "finished_drops.someone.json"
+    first, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    first._Twitch__cache_drop_inventory_progress(
+        _claimed_daily_drop_inventory(campaign)
+    )
+    entries, _version = first.finished_drops_to_save()
+    assert save_finished_drops(path, entries)
+
+    restarted, _campaign = _finished_daily_campaign_twitch(monkeypatch)
+    restarted.restore_finished_drops(load_finished_drops(path))
+    restarted._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
+
+    restarted._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert restarted.category_campaign_eligibility[
+        ("example-game", "drops-channel")
+    ] == (0, 1)
+    assert not getattr(restarted, "accepted_drop_ids", None)
+
+
+def test_claimed_drop_is_kept_until_its_own_end_not_for_a_fixed_week(
+    monkeypatch, tmp_path
+):
+    # A long campaign: the drop was claimed more than 7 days before the
+    # restart and still runs, so it must still load.
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        load_finished_drops,
+        save_finished_drops,
+    )
+
+    path = tmp_path / "finished_drops.someone.json"
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    ends_at = utc_now() + timedelta(days=20)
+    campaign["endAt"] = campaign["timeBasedDrops"][0]["endAt"] = ends_at.strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    twitch._Twitch__cache_drop_inventory_progress(
+        _claimed_daily_drop_inventory(campaign)
+    )
+    entries, _version = twitch.finished_drops_to_save()
+    assert save_finished_drops(path, entries)
+
+    eight_days_later = time.time() + 8 * 24 * 60 * 60
+    assert set(load_finished_drops(path, now=eight_days_later)) == {"daily-drop"}
+    past_the_grace = (
+        ends_at + FINISHED_DROP_EXPIRY_GRACE + timedelta(minutes=1)
+    ).timestamp()
+    assert load_finished_drops(path, now=past_the_grace) == {}
+
+
+def test_channel_advertising_an_extended_campaign_extends_its_finished_drop(
+    monkeypatch,
+):
+    # Twitch extended the campaign past the end the drop was recorded with,
+    # while no longer listing it in the inventory.
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    recorded_until = time.time() + 60
+    twitch.restore_finished_drops({"daily-drop": recorded_until})
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    from datetime import timezone
+
+    entries, _version = twitch.finished_drops_to_save()
+    campaign_end = datetime.strptime(campaign["endAt"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    assert (
+        entries["daily-drop"] == (campaign_end + FINISHED_DROP_EXPIRY_GRACE).timestamp()
+    )
+
+
+def test_discovery_extends_a_finished_drop_of_an_extended_campaign(monkeypatch):
+    # Discovery leaves a campaign with every drop finished out, so no channel
+    # check may ever see it: discovery itself extends the record.
+    from datetime import timezone
+
+    twitch = bare_twitch(monkeypatch)
+    recorded_until = time.time() + 60
+    twitch.restore_finished_drops({"drop-1": recorded_until})
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_drops_dashboard",
+        lambda self, status="OPEN": [campaign_data()],
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_reward_campaigns_raw_query", lambda self: ([], [])
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_campaigns_details",
+        lambda self, campaigns, **kwargs: campaigns,
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__awarded_benefits", lambda self, inventory: (set(), set())
+    )
+
+    deadlines, _games = twitch._Twitch__active_drop_category_slugs_from_campaigns(
+        {"dropCampaignsInProgress": []}, {"example-game"}
+    )
+
+    assert "example-game" not in deadlines
+    entries, _version = twitch.finished_drops_to_save()
+    assert (
+        entries["drop-1"]
+        == (
+            datetime(2099, 1, 1, tzinfo=timezone.utc) + FINISHED_DROP_EXPIRY_GRACE
+        ).timestamp()
+    )
+
+
+def test_channel_never_records_a_drop_that_was_not_finished(monkeypatch):
+    twitch, _campaign = _finished_daily_campaign_twitch(monkeypatch)
+
+    twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_fully_watched_unclaimed_drop_is_kept_across_a_restart(monkeypatch):
+    # The reward can be claimed on Twitch while the miner is stopped, and
+    # Twitch then stops listing the campaign: the next session would never
+    # see it finished.
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 180))
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"daily-drop"}
+    # Not an accepted claim: the next session still claims it.
+    assert not getattr(twitch, "accepted_drop_ids", None)
+
+
+def test_fully_watched_drop_without_an_instance_is_kept_like_the_report_does(
+    monkeypatch,
+):
+    # The daily report calls it captured, which #471 restores as finished;
+    # the saved record agrees with the daily report off too.
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(
+        _daily_drop_inventory(campaign, 180, instance=None)
+    )
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"daily-drop"}
+
+
+def test_fully_watched_drop_waiting_on_preconditions_is_not_kept(monkeypatch):
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    inventory = _daily_drop_inventory(campaign, 180, instance=None)
+    inventory["dropCampaignsInProgress"][0]["timeBasedDrops"][0]["self"][
+        "hasPreconditionsMet"
+    ] = False
+    twitch._Twitch__cache_drop_inventory_progress(inventory)
+
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_drop_still_being_watched_is_not_kept_across_a_restart(monkeypatch):
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 120))
+
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_drop_with_accepted_claim_is_kept_across_a_restart(monkeypatch):
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    twitch.accepted_drop_claims = {"instance-daily": 1_000.0}
+    twitch._Twitch__cache_drop_inventory_progress(_daily_drop_inventory(campaign, 180))
+
+    entries, _version = twitch.finished_drops_to_save()
+
+    assert set(entries) == {"daily-drop"}
 
 
 def test_channel_check_rules_out_fully_watched_unconfirmed_drop(monkeypatch):
