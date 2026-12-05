@@ -14117,7 +14117,12 @@ class Twitch(object):
         # the drop unclaimed. Not a claim: no Claim log, no DROP_CLAIM, no
         # analytics, and the caller keeps is_claimed False. Warn once per
         # campaign (again after a restart, as a reminder) and back off until
-        # the inventory reports the account linked.
+        # the inventory reports the account linked. The campaign is recorded
+        # in reward_group_link_warned too, so neither path warns again once
+        # this entry ages out or the inventory stops listing the drop; it
+        # leaves the set the way a listing's warning does (a newer listing
+        # no longer asking for the link, or the campaign's end), or once the
+        # reward is delivered (see __forget_unlinked_claim).
         instance_id = drop.drop_instance_id
         self.accepted_drop_claims.pop(instance_id, None)
         campaign_id = self.__link_campaign_id(campaign, campaign_link)
@@ -14142,6 +14147,12 @@ class Twitch(object):
                 or campaign_id
                 in (getattr(self, "reward_group_link_warned", None) or ())
             )
+            if campaign_id is not None:
+                warned = frozenset(
+                    getattr(self, "reward_group_link_warned", None) or ()
+                )
+                if campaign_id not in warned:
+                    self.reward_group_link_warned = warned | {campaign_id}
             self.unlinked_drop_claims = {
                 **alive,
                 instance_id: {
@@ -14186,6 +14197,26 @@ class Twitch(object):
             for other in self.unlinked_drop_claims.values()
         ):
             return
+        if campaign_id is not None:
+            # The reward went out, so the account got linked: the campaign is
+            # warned about again if a later claim or listing needs a link,
+            # unless the newest listing of one of its drops still asks for
+            # one (that listing's warning stands until a newer one stops
+            # asking, see __remember_finished_reward_groups).
+            with self.__drop_state_lock("reward_group_finished_lock"):
+                warned = frozenset(
+                    getattr(self, "reward_group_link_warned", None) or ()
+                )
+                listed_waiting = any(
+                    status[4] == campaign_id
+                    and status[1] == CLAIMABLE_GROUP_STATUS
+                    and status[2]
+                    for status in (
+                        getattr(self, "reward_group_latest_status", None) or {}
+                    ).values()
+                )
+                if campaign_id in warned and not listed_waiting:
+                    self.reward_group_link_warned = warned - {campaign_id}
         # Says what was observed: the inventory does not tell who claimed it.
         logger.info(
             f'Drops from "{entry["campaign"] or "Unknown campaign"}" have been '

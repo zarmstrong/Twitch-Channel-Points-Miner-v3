@@ -2324,6 +2324,160 @@ def test_listing_then_refused_claim_warn_once(monkeypatch, caplog):
     assert set(twitch.unlinked_drop_claims) == {"instance-1"}
 
 
+def _sibling_listing(twitch, order, connected=False):
+    # Another drop of the refused claim's campaign: the refused drop itself
+    # counts as accepted, so a listing of it never asks for a link anyway.
+    raw = _channel_progress_campaign("CLAIMABLE", connected=connected)
+    raw["rewardGroups"][0]["id"] = "campaign-link-group-2"
+    twitch._Twitch__remember_finished_reward_groups(
+        [campaign_from_channel_progress(raw)], (float(order), order)
+    )
+
+
+def _sibling_unlinked_claim(twitch, instance_id="instance-2"):
+    return twitch.claim_drop(
+        SimpleNamespace(
+            id="campaign-link-group-3", drop_instance_id=instance_id, name="Crate"
+        ),
+        campaign_link={
+            "campaign_id": "campaign-link",
+            "connected": False,
+            "url": "https://example.test/link",
+        },
+        campaign_name_override="Linked Rewards",
+        category_name_override="Example Game",
+    )
+
+
+def _inventory_listing_instance_1(claimed):
+    return [
+        {
+            "id": "campaign-link",
+            "timeBasedDrops": [
+                {
+                    "id": "campaign-link-group",
+                    "self": {"isClaimed": claimed, "dropInstanceID": "instance-1"},
+                }
+            ],
+        }
+    ]
+
+
+def test_refused_claim_warning_outlives_its_aged_out_entry(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 1)
+
+    assert len(link_required_events(caplog)) == 1
+    assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+
+
+def test_refused_claim_warning_outlives_a_drop_that_left_the_inventory(
+    monkeypatch, caplog
+):
+    from TwitchChannelPointsMiner.classes.Twitch import (
+        UNLINKED_CLAIM_MISSING_GRACE_SECONDS,
+    )
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.INFO):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        twitch._Twitch__reconcile_unlinked_claims([])
+        now[0] += UNLINKED_CLAIM_MISSING_GRACE_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        # Forgotten, but not delivered: no "have been claimed" line.
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 1)
+        assert _sibling_unlinked_claim(twitch) is False
+
+    events = link_required_events(caplog)
+    assert [record.levelno for record in events] == [logging.WARNING]
+    assert set(twitch.unlinked_drop_claims) == {"instance-2"}
+
+
+def test_delivered_refused_claim_lets_a_later_one_warn_again(monkeypatch, caplog):
+    # The account got linked (the reward went out) and was unlinked again.
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.INFO):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        twitch._Twitch__reconcile_unlinked_claims(_inventory_listing_instance_1(True))
+        assert twitch.unlinked_drop_claims == {}
+        assert twitch.reward_group_link_warned == frozenset()
+        assert _sibling_unlinked_claim(twitch) is False
+
+    events = link_required_events(caplog)
+    assert [record.levelno for record in events] == [
+        logging.WARNING,
+        logging.INFO,
+        logging.WARNING,
+    ]
+
+
+def test_delivered_refused_claim_keeps_a_listing_s_standing_warning(
+    monkeypatch, caplog
+):
+    # The newest listing of another drop still asks for the link: that
+    # listing's warning stands until a newer one stops asking.
+    twitch, _drop, _requests, _saved, _now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        _sibling_listing(twitch, 1)
+        twitch._Twitch__reconcile_unlinked_claims(_inventory_listing_instance_1(True))
+        assert twitch.reward_group_link_warned == frozenset({"campaign-link"})
+        _sibling_listing(twitch, 2)
+        assert len(link_required_events(caplog)) == 1
+
+        _sibling_listing(twitch, 3, connected=True)
+        assert twitch.reward_group_link_warned == frozenset()
+        _sibling_listing(twitch, 4)
+
+    assert len(link_required_events(caplog)) == 2
+
+
+def test_refused_claim_warns_again_after_a_listing_stopped_asking(monkeypatch, caplog):
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, _drop, _requests, _saved, now = claim_recording_twitch(
+        monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
+    )
+    twitch.drop_inventory_progress_updated_at = time.time()
+
+    with caplog.at_level(logging.WARNING):
+        assert _unlinked_claim_of_listed_campaign(twitch) is False
+        _sibling_listing(twitch, 1, connected=True)
+        assert twitch.reward_group_link_warned == frozenset()
+        now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
+        twitch._Twitch__reconcile_unlinked_claims([])
+        assert twitch.unlinked_drop_claims == {}
+        _sibling_listing(twitch, 2)
+        _sibling_listing(twitch, 3)
+
+    assert len(link_required_events(caplog)) == 2
+
+
 def _entity_campaign(campaign_id, drop_ids):
     data = campaign_data()
     data["id"] = campaign_id
