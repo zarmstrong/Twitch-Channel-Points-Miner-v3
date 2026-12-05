@@ -2841,15 +2841,24 @@ class Twitch(object):
         return response.id
 
     def get_followers(
-        self, limit: int = 100, order: FollowersOrder = FollowersOrder.ASC
+        self,
+        limit: int = 100,
+        order: FollowersOrder = FollowersOrder.ASC,
+        none_on_error: bool = False,
     ):
+        """The logins of the channels the user follows.
+
+        A failed request is logged and returns [] (startup then loads no
+        followed channel), or None with `none_on_error`, so a caller can tell
+        it from an empty follow list.
+        """
         try:
             return [login.lower() for login in self.gql.channel_follows(limit, order)]
         except RetryError as error:
             logger.error(
                 f"Error getting followed channels. Limit: {limit}, order: {order}: {error}"
             )
-            return []
+            return None if none_on_error else []
 
     def __normalize_category(self, category: str) -> str:
         if category is None:
@@ -9070,7 +9079,11 @@ class Twitch(object):
 
     # === CHANNEL POINTS / PREDICTION === #
     # Load the amount of current points for a channel, check if a bonus is available
-    def load_channel_points_context(self, streamer):
+    def load_channel_points_context(self, streamer, claim=True):
+        """Load the channel's points (and its community goals). With
+        `claim`, also claim a bonus waiting there and contribute to its
+        goals; without, the channel may not be mined (a config reload that
+        builds it before it is tracked)."""
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
@@ -9118,6 +9131,9 @@ class Twitch(object):
             streamer.community_goals = {
                 goal.id: CommunityGoal.from_gql(goal) for goal in goals
             }
+
+        if not claim:
+            return
 
         available_claim = community_points.available_claim
         if available_claim is not None:
