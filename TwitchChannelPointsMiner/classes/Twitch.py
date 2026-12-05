@@ -13213,13 +13213,12 @@ class Twitch(object):
             # A row confirmed captured in this session is never put back to
             # in progress or failed. It is confirmed once Twitch accepted the
             # claim (the claim path, the one caller whose own status is
-            # captured), a record showed the reward earned, or the inventory
-            # listed it as awarded (__reconcile_awarded_game_event_drops),
-            # and a write of the drop as anything else after that is from an
-            # older copy: a game drop is not a quest, so
-            # __reward_snapshot_is_stale lets the minute watcher's copy of it
-            # through after its claim. The file write below takes the row
-            # from here, so the file keeps captured too. A progress snapshot
+            # captured) or a record showed the reward earned, and a write of
+            # the drop as anything else after that is from an older copy: a
+            # game drop is not a quest, so __reward_snapshot_is_stale lets the
+            # minute watcher's copy of it through after its claim. The file
+            # write below takes the row from here, so the file keeps captured
+            # too. A progress snapshot
             # reads as captured once its minutes are in (status_override),
             # before any claim: that row is not confirmed, and a claim that
             # never goes through leaves the drop to be reported failed.
@@ -13418,16 +13417,17 @@ class Twitch(object):
         with _drops_report_file_lock(self):
             # The in-memory report too: the next write of one of these drops
             # takes its row from there, and would put the file's row back to
-            # what it was. Kept captured over a later write of the drop as
-            # anything else, like a claimed row (see
-            # __save_drop_claim_analytics).
-            with self.analytics_mutex:
-                captured_keys = getattr(self, "drop_report_captured_keys", None)
-                if captured_keys is None:
-                    captured_keys = self.drop_report_captured_keys = set()
-                for key, row in self.drop_report_state.items():
-                    if reconcile(row):
-                        captured_keys.add(key)
+            # what it was. Not kept captured over a later write of the drop,
+            # as a claimed row is (see __save_drop_claim_analytics): a reward
+            # matched by its name can have been awarded for another drop or
+            # an earlier window, and the drop's own progress then corrects
+            # the row.
+            mutex = getattr(self, "analytics_mutex", None)
+            state = getattr(self, "drop_report_state", None)
+            if mutex is not None and isinstance(state, dict):
+                with mutex:
+                    for row in state.values():
+                        reconcile(row)
 
             if os.path.isfile(analytics_file) is False:
                 return 0
