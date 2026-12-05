@@ -2200,6 +2200,61 @@ def test_channel_check_keeps_in_progress_channel_progress_drop(monkeypatch):
     assert twitch._Twitch__finished_drop_ids() == frozenset()
 
 
+def test_fallback_listing_records_no_finished_drops(monkeypatch):
+    # DropsHighlightService_AvailableDrops carries no per-account status:
+    # nothing is recorded from it, and what a progress listing recorded
+    # stays as it was (a claimed drop finished, a link-waiting one until it
+    # lapses).
+    from TwitchChannelPointsMiner.classes.Twitch import REWARD_GROUP_LINK_WAIT_SECONDS
+
+    claimed = _channel_progress_campaign("CLAIMED", campaign_id="campaign-done")
+    waiting = _channel_progress_campaign("CLAIMABLE")
+    twitch = _channel_progress_twitch(monkeypatch, claimed, waiting)
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    now = [1_000.0]
+    monkeypatch.setattr(twitch_module.time, "monotonic", lambda: now[0])
+    twitch._Twitch__get_campaigns_from_channel_id("drops-channel")
+    finished = {"campaign-done-group", "campaign-link-group"}
+    assert twitch._Twitch__finished_drop_ids() >= finished
+    recorded = dict(twitch.reward_group_latest_status)
+
+    def progress_fails(channel_id):
+        raise RetryError("DropChannelCampaignsProgress", [])
+
+    fallback = [
+        {
+            "id": campaign_id,
+            "name": "Linked Rewards",
+            "game": {"id": "game-1", "name": "Example Game"},
+            "timeBasedDrops": [{"id": f"{campaign_id}-group", "name": "Watch Drops"}],
+        }
+        for campaign_id in ("campaign-done", "campaign-link")
+    ]
+    twitch.gql = SimpleNamespace(
+        get_channel_drop_campaigns_progress=progress_fails,
+        get_available_drops=lambda channel_id: SimpleNamespace(
+            campaigns=copy.deepcopy(fallback), campaigns_available=True
+        ),
+    )
+
+    campaigns, available, answered = twitch._Twitch__get_campaigns_from_channel_id(
+        "drops-channel"
+    )
+
+    assert [campaign["id"] for campaign in campaigns] == [
+        "campaign-done",
+        "campaign-link",
+    ]
+    assert (available, answered) == (True, True)
+    assert twitch.reward_group_latest_status == recorded
+    assert twitch._Twitch__finished_drop_ids() >= finished
+    now[0] += REWARD_GROUP_LINK_WAIT_SECONDS
+    twitch._Twitch__get_campaigns_from_channel_id("drops-channel")
+    finished_now = twitch._Twitch__finished_drop_ids()
+    assert "campaign-done-group" in finished_now
+    assert "campaign-link-group" not in finished_now
+
+
 def test_link_warning_is_given_once_per_campaign(monkeypatch, caplog):
     first = _channel_progress_campaign("CLAIMABLE")
     second_group = copy.deepcopy(first["rewardGroups"][0])

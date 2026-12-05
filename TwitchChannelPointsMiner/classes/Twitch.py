@@ -10071,6 +10071,17 @@ class Twitch(object):
         query_answered is True whenever Twitch answered the channel query,
         including a null campaign list, and False only when the request or
         its parsing failed.
+
+        Only DropChannelCampaignsProgress says which drops the account has
+        finished (FINISHED_GROUP_KEY, see __remember_finished_reward_groups).
+        The fallback listing carries no per-account status (its campaigns
+        list timeBasedDrops without "self" or rewardGroups), so nothing is
+        recorded from it, and what the progress query recorded stays as it
+        was: a claimed drop stays finished, and one waiting for a game
+        account link lapses once no progress listing confirmed it for
+        __reward_group_link_wait_seconds. Until the progress query answers
+        again, such a drop then reads as watchable, as it did before
+        progress listings were read.
         """
         # getattr keeps gql stubs that only implement get_available_drops working.
         progress_query = getattr(self.gql, "get_channel_drop_campaigns_progress", None)
@@ -15424,6 +15435,26 @@ class Twitch(object):
             kept_campaigns.append(campaign)
         return kept_campaigns
 
+    def __stopped_watching_reason(self, listed_campaigns):
+        """Why a channel watched for Drops has none left to watch, for the
+        status line. `listed_campaigns` are its campaigns before
+        __without_unclaimable_finished_drops: a drop that filter took out
+        while a channel listing says it waits for a game account link was
+        not captured, and the DROP_LINK_REQUIRED warning says so."""
+        latest = getattr(self, "reward_group_latest_status", None) or {}
+        waiting = {
+            drop_id
+            for drop_id, entry in list(latest.items())
+            if entry[1] == CLAIMABLE_GROUP_STATUS and entry[2]
+        }
+        if waiting and any(
+            str(drop.id) in waiting
+            for campaign in listed_campaigns or []
+            for drop in campaign.drops
+        ):
+            return "no drops are left to watch (some wait for a game account link)"
+        return "all drops were captured"
+
     @staticmethod
     def __running_campaign_entity(details):
         """The entity the campaign sync keeps for a campaign's details: None
@@ -15765,6 +15796,7 @@ class Twitch(object):
                             )
                             if campaign is not None and campaign.drops != []
                         ]
+                        listed_campaigns = current_campaigns
                         current_campaigns = self.__without_unclaimable_finished_drops(
                             current_campaigns
                         )
@@ -15779,8 +15811,11 @@ class Twitch(object):
                             and is_drop_discovered(streamer)
                         ):
                             if previous_signature != "" and current_signature == "":
+                                reason = self.__stopped_watching_reason(
+                                    listed_campaigns
+                                )
                                 logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because all drops were captured for {self.__describe_campaigns(previous_campaigns)}{Fore.RESET}",
+                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {reason} for {self.__describe_campaigns(previous_campaigns)}{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,
