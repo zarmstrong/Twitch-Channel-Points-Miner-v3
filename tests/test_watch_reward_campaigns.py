@@ -8079,6 +8079,60 @@ def test_row_written_as_failed_for_a_repeat_seen_earned_is_finished(
     assert row["current_minutes_watched"] == 60
 
 
+def test_stalled_write_of_finished_rows_does_not_hold_up_the_report_readers(
+    monkeypatch, tmp_path
+):
+    # A listing marks the report's row of a counted repeat as earned and
+    # saves the file, to a disk that does not answer. The main loop reads
+    # the in-memory report every pass (#392): it does not wait for the disk,
+    # and already sees the row finished.
+    twitch = own_locks(report_twitch(monkeypatch, tmp_path))
+    twitch.drops_report_file_lock = threading.RLock()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=59, window=open_window())))
+    )
+    save_synced_rows(twitch)
+    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "in_progress"
+    real_replace = twitch_module.os.replace
+    writing = threading.Event()
+    finish = threading.Event()
+
+    def stalled_replace(source, target):
+        if not writing.is_set():
+            writing.set()
+            finish.wait(timeout=30)
+        return real_replace(source, target)
+
+    monkeypatch.setattr(twitch_module.os, "replace", stalled_replace)
+    listing = threading.Thread(
+        target=twitch._Twitch__remember_watch_reward_campaign,
+        args=(
+            convert(watch_group(progress(minutes=60, grants=1, window=open_window()))),
+        ),
+        daemon=True,
+    )
+    snapshots = []
+    listing.start()
+    try:
+        assert writing.wait(timeout=5)
+        reader = threading.Thread(
+            target=lambda: snapshots.append(twitch.drop_report_snapshot()),
+            daemon=True,
+        )
+        reader.start()
+        reader.join(timeout=5)
+        read_meanwhile = not reader.is_alive()
+        still_writing = listing.is_alive()
+    finally:
+        finish.set()
+    listing.join(timeout=5)
+
+    assert not listing.is_alive()
+    assert read_meanwhile and still_writing
+    assert [row["status"] for row in snapshots[0].values()] == ["captured"]
+    assert report_rows(twitch, tmp_path)["group-watch#0"]["status"] == "captured"
+
+
 def test_row_an_earlier_session_left_as_failed_is_not_finished_by_the_count(
     monkeypatch, tmp_path
 ):

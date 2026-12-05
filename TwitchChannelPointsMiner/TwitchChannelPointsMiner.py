@@ -732,7 +732,9 @@ class TwitchChannelPointsMiner:
         # Drop progress lives in memory, so put back what was recorded since
         # the last report before run() scrapes the inventory and captures the
         # session baseline; otherwise a restart loses it from the next report.
-        if self._daily_report_enabled():
+        # The captured rows also say which drops are finished, which matters
+        # when Twitch's inventory no longer lists their campaign.
+        if self.daily_report_drop_progress_latest:
             self.twitch.restore_drop_report_state(
                 self.daily_report_drop_progress_latest
             )
