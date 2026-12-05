@@ -212,6 +212,46 @@ def test_steady_loop_uses_channel_session_and_refreshes_progress(monkeypatch):
     assert loop.twitch.drop_inventory_minutes_by_drop_id == {"drop-1": 4}
 
 
+@pytest.mark.parametrize(
+    "status, link, reason",
+    [
+        (
+            "CLAIMABLE",
+            "https://example.test/link",
+            "no drops are left to watch (some wait for a game account link)",
+        ),
+        ("CLAIMED", None, "all drops were captured"),
+    ],
+)
+def test_stop_watching_line_does_not_call_a_link_waiting_drop_captured(
+    monkeypatch, caplog, status, link, reason
+):
+    # A channel listing reports the only drop finished once the first pass
+    # has watched it; the inventory issued no instance for it.
+    loop = SyncLoop(monkeypatch)
+    loop.streamer.from_category = True
+
+    def listing_reports_finished(loop):
+        loop.twitch.reward_group_latest_status = {
+            "drop-1": ((1.0, 1), status, link, loop.now, "campaign-1", None)
+        }
+        loop.twitch.reward_group_finished_ids = frozenset({"drop-1"})
+
+    loop.before_tick = listing_reports_finished
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching category channel watched" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    assert f"because {reason} for " in lines[0]
+    assert loop.streamer.stream.campaigns == []
+
+
 def test_a_channel_session_tells_history_which_channel_earns_the_drop(
     monkeypatch, tmp_path
 ):
