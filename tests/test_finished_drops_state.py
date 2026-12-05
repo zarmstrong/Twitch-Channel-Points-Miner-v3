@@ -1262,14 +1262,17 @@ def test_shutdown_sets_stopping_only_after_a_late_start_under_the_lock(
 def test_discovery_channels_tracked_reads_a_snapshot_of_the_streamers(
     tmp_path, monkeypatch
 ):
-    # A plain list changed while it is read: a reload retiring the channels
-    # after the first was looked at. The check reads the list it started
-    # with, so the category channel still counts.
+    # The streamer list (a CopyOnWriteList, as in production) changes while
+    # it is read: a reload retires the channels after the first was looked
+    # at. The check reads the version it started with, so the category
+    # channel still counts.
     import sys
+
+    from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
 
     miner = _construct_miner(tmp_path, monkeypatch)
     category_channel = _tracked_channel("category")
-    miner.streamers = [_tracked_channel("badge"), category_channel]
+    miner.streamers = CopyOnWriteList([_tracked_channel("badge"), category_channel])
     miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
     real_discovery_sources = miner_module.discovery_sources
 

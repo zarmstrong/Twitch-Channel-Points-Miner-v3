@@ -3332,7 +3332,8 @@ class TwitchChannelPointsMiner:
         """Whether a channel found by category or wildcard-category discovery
         is among the streamers, whichever pass added it. Badge Drop channels
         also carry from_category but aren't counted (see discovery_sources).
-        Reads one snapshot of the list (list(...)), so no lock is needed."""
+        self.streamers is a CopyOnWriteList, so iterating it already reads
+        one snapshot and no lock is needed."""
         return any(
             StreamerSource.CATEGORIES in sources
             or StreamerSource.WILDCARD_CATEGORIES in sources
