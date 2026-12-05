@@ -70,14 +70,18 @@ aren't in `STREAMERS` get watch streaks. Before this setting existed, a
 non-empty `streamer_source_priority` that left out `StreamerSource.FOLLOWERS`
 turned those streaks off. The miner keeps that rule while
 `followers_watch_streak` is missing or `None`, and the configuration upgrade
-writes the setting with the value the list gave: `False` for such a list,
-`True` otherwise. The upgrade leaves the setting out, so the older rule keeps
-applying, when it can't tell which list the miner gets, for example when
-`config.py` changes `MINER_CONFIG` after building it. When a `web-config.json`
+writes the setting with the value the list gave: `False` for such a list
+while `followers` is `True`, `True` otherwise. With `followers` off, the
+older rule never showed (the dashboard turned Followers on by adding it to the
+list), so the upgrade writes `True` and turning Followers on later brings
+followed channels with their watch streaks. The upgrade leaves the setting
+out, so the older rule keeps applying, when it can't tell which list the miner
+gets or whether `followers` is on, for example when `config.py` changes
+`MINER_CONFIG` or `MINE_CONFIG` after building it. When a `web-config.json`
 from an older dashboard still has stream sources to move into `config.py`,
-that move writes the setting from the list it leaves, unless `config.py`
-already sets it. Followed channels are mined either way while `followers` is
-`True`.
+that move writes the setting the same way from the list and the `followers`
+value it leaves, unless `config.py` already sets it. Followed channels are
+mined either way while `followers` is `True`.
 
 The `priority` rules are applied globally; source priority breaks ties within
 each rule. For example, `Priority.DROPS` can reserve a slot for an active
@@ -100,9 +104,13 @@ and dragging the rows writes their order to `streamer_source_priority`. A save
 writes only what changed: it leaves `streamer_source_priority` exactly as
 written, `[]` included, when the order wasn't changed, and adds a source's
 setting only when its switch was flipped. When a new order is saved for a
-list that left out `StreamerSource.FOLLOWERS` and `followers_watch_streak` is
-missing, the save also writes `"followers_watch_streak": False`, so followed
-channels keep their watch streaks off. When `streamer_source_priority` isn't a
+list that left out `StreamerSource.FOLLOWERS` while Followers is on and
+`followers_watch_streak` is missing, the save also writes
+`"followers_watch_streak": False`, so followed channels keep their watch
+streaks off. When a save turns Followers on and `followers_watch_streak` is
+missing, followed channels get their watch streaks, as they did when the
+switch added Followers to the list: a save that keeps such a list writes
+`"followers_watch_streak": True`. When `streamer_source_priority` isn't a
 plain list of `StreamerSource` values, or a source's `MINE_CONFIG` setting
 isn't a plain `True` or `False`, or `config.py` uses or replaces
 `MINER_CONFIG` or `MINE_CONFIG` after building it (even only to read it, such

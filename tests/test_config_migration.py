@@ -623,6 +623,51 @@ def test_version_thirteen_migration_leaves_a_list_of_a_rebound_enum():
     assert _followers_streaks(namespace) is True
 
 
+@pytest.mark.parametrize(
+    "followers, setting",
+    [
+        # The list's rule only showed while Followers ran (klept0's #482
+        # review): with Followers off, turning it on later brings streaks.
+        ("False", True),
+        (None, True),
+        ("1", True),
+        ("True", False),
+        # Can't tell: the setting is left out and the list still decides.
+        ("FOLLOW", None),
+    ],
+)
+def test_version_thirteen_migration_reads_the_list_only_while_followers_runs(
+    followers, setting
+):
+    mine = (
+        '{"categories": ["rust"]}'
+        if followers is None
+        else f'{{"followers": {followers}, "categories": ["rust"]}}'
+    )
+    source = (
+        _VERSION_THIRTEEN.format(
+            priority=', "streamer_source_priority": [StreamerSource.BADGES]'
+        )
+        .replace('MINE_CONFIG = {"followers": True, "categories": ["rust"]}', "")
+        .replace(
+            "ANALYTICS_CONFIG = ",
+            f"FOLLOW = True\nMINE_CONFIG = {mine}\nFOLLOW = False\n"
+            "ANALYTICS_CONFIG = ",
+        )
+    )
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert namespace["MINE_CONFIG"].get("followers_watch_streak") is setting
+    if setting is None:
+        assert '"streamer_source_priority": [StreamerSource.BADGES]' in migrated
+    # Followers turned on afterwards gets the streaks the setting says.
+    namespace["MINE_CONFIG"]["followers"] = True
+    assert _followers_streaks(namespace) is (setting is True)
+
+
 def test_version_thirteen_migration_leaves_a_list_changed_through_its_name():
     source = (
         _VERSION_THIRTEEN.format(priority=', "streamer_source_priority": PRIORITY')

@@ -330,15 +330,59 @@ def _value_may_change(tree, name, reads=0):
     return True
 
 
-def _followers_watch_streak_default(tree, config):
+def _followers_watch_streak_default(tree, config, mine_config=None):
     """The followers_watch_streak value that keeps followed channels' streaks.
 
     Before the setting, a non-empty streamer_source_priority that left
     StreamerSource.FOLLOWERS out turned off watch streaks for followed
-    channels not in STREAMERS. Returns "False" for such a list, "True" for
-    any other, and None when the list can't be read; the setting is then
-    left out, and the miner still reads the list.
+    channels not in STREAMERS. Returns "False" for such a list while
+    Followers is on, "True" for any other list, and None when the list (or,
+    for such a list, whether Followers is on) can't be read; the setting is
+    then left out, and the miner still reads the list.
+
+    The rule only ever showed while Followers was on: the dashboard turned
+    Followers on by adding it to the list, which brought the streaks back.
+    So with Followers off the setting is "True", and turning Followers on
+    later brings followed channels with their streaks, as it did.
     """
+    streaks = _followers_listed_streaks(tree, config)
+    if streaks != "False":
+        return streaks
+    followers = _followers_flag(tree, mine_config)
+    if followers is None:
+        return None
+    return "False" if followers else "True"
+
+
+def _followers_flag(tree, mine_config):
+    """Whether MINE_CONFIG["followers"] is True as the miner gets it, or None
+    when that can't be read from the file."""
+    if not _dict_has_literal_string_keys(mine_config) or _value_may_change(
+        tree, "MINE_CONFIG"
+    ):
+        return None
+    entries = [
+        value
+        for key, value in zip(mine_config.keys, mine_config.values)
+        if key.value == "followers"
+    ]
+    if not entries:
+        # The miner's default.
+        return False
+    if isinstance(entries[-1], ast.Name) and _value_may_change(
+        tree, entries[-1].id, reads=1
+    ):
+        return None
+    value = _resolve_value(tree, entries[-1])
+    if not isinstance(value, ast.Constant):
+        return None
+    # The miner mines followed channels only when it is True itself.
+    return value.value is True
+
+
+def _followers_listed_streaks(tree, config):
+    """followers_watch_streak as the list alone gives it (see
+    _followers_watch_streak_default)."""
     if not _dict_has_literal_string_keys(config):
         return None
     # A later MINER_CONFIG["streamer_source_priority"] = ... (or an update(),
@@ -1202,10 +1246,12 @@ def migrate_config_source(source, source_name="config.py", legacy_sources=False)
             )
 
     # Read before the additions below name every source in the list.
-    followers_watch_streak = (
-        None if legacy_sources else _followers_watch_streak_default(tree, config)
-    )
     mine_config = _resolve_value(tree, _assignment_value(tree, "MINE_CONFIG"))
+    followers_watch_streak = (
+        None
+        if legacy_sources
+        else _followers_watch_streak_default(tree, config, mine_config)
+    )
     source_priority = _resolve_value(
         tree, _dict_value(config, "streamer_source_priority")
     )

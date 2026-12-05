@@ -357,7 +357,11 @@ def _followers_watch_streaks_off(priority_node, mine_node):
     """
     if not _followers_watch_streak_unset(mine_node):
         return not _source_flag_true(mine_node, FOLLOWERS_WATCH_STREAK_KEY)
-    return _followers_unlisted(priority_node)
+    # The list's rule only applies while Followers is on: a save that turns
+    # it on writes followers_watch_streak True (see _update_sources).
+    return _followers_unlisted(priority_node) and _source_flag_true(
+        mine_node, "followers"
+    )
 
 
 def _followers_watch_streak_unset(mine_node):
@@ -2282,19 +2286,38 @@ def _update_sources(config_path, payload):
         _source_flag_true(mine_node, "category_drops_override_streamers")
     ):
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
+    followers_was_on = _source_flag_true(mine_node, "followers")
+    followers_on = values.get("followers", followers_was_on) is True
     new_priority = None
     if order is not None and order != _source_order(priority_node):
         new_priority = [SOURCE_ENUM_BY_NAME[name] for name in order]
-        if _followers_watch_streak_unset(mine_node) and (
-            _followers_unlisted(priority_node)
+        if (
+            followers_was_on
+            and followers_on
+            and _followers_watch_streak_unset(mine_node)
+            and _followers_unlisted(priority_node)
         ):
             # The setting is missing or None, so the list decides, and the
             # list written now names Followers: the setting keeps their watch
-            # streaks off, as the list did.
+            # streaks off, as the list did while Followers ran. (Turning
+            # Followers on used to add it to the list, which brought them
+            # back, so a save that turns it on writes nothing here.)
             _require_dict_edit_allowed(
                 mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY
             )
             mine_values[FOLLOWERS_WATCH_STREAK_KEY] = "False"
+    if (
+        new_priority is None
+        and followers_on
+        and not followers_was_on
+        and _followers_watch_streak_unset(mine_node)
+        and _followers_unlisted(priority_node)
+    ):
+        # Turning Followers on used to add it to the list, which gave its
+        # channels watch streaks; the list now stays as written, so the
+        # setting does that.
+        _require_dict_edit_allowed(mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY)
+        mine_values[FOLLOWERS_WATCH_STREAK_KEY] = "True"
     if new_priority is not None:
         _write_source_priority(config_path, new_priority)
     if mine_values:
@@ -2365,20 +2388,28 @@ def _migrate_legacy_sources(config_path, payload):
     }
     if override_streamer_drops is not None:
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
-    streaks = _legacy_followers_watch_streak(tree, priority)
+    mine_node = _assignment(tree, "MINE_CONFIG")
+    followers_on = (
+        values["followers"]
+        if "followers" in values
+        else _source_flag_true(mine_node, "followers")
+    )
+    streaks = _legacy_followers_watch_streak(tree, priority, followers_on)
     if streaks is not None:
         mine_values[FOLLOWERS_WATCH_STREAK_KEY] = streaks
     if mine_values:
         _set_dict_items(config_path, "MINE_CONFIG", mine_values)
 
 
-def _legacy_followers_watch_streak(tree, priority):
+def _legacy_followers_watch_streak(tree, priority, followers_on=True):
     """The followers_watch_streak to write after a legacy sources save, or None.
 
     The schema migration leaves the setting out while such a save is pending
     (it changes the list the value is read from), so it is read here from
     the list the save leaves, as the miner read it before the setting: on
-    unless a non-empty list leaves StreamerSource.FOLLOWERS out. None when
+    unless a non-empty list leaves StreamerSource.FOLLOWERS out. That rule
+    only showed while Followers was on (turning it on in the dashboard added
+    it to the list), so with Followers off after the save it is on. None when
     config.py already has the setting, which is kept, or when the miner might
     get other dicts than the literal ones; the miner then still reads the
     list itself.
@@ -2394,7 +2425,7 @@ def _legacy_followers_watch_streak(tree, priority):
         _require_dict_edit_allowed(mine_node, "MINE_CONFIG", FOLLOWERS_WATCH_STREAK_KEY)
     except ConfigEditError:
         return None
-    return repr(not priority or "FOLLOWERS" in priority)
+    return repr(followers_on is not True or not priority or "FOLLOWERS" in priority)
 
 
 def _write_logger_settings(config_path, values):
