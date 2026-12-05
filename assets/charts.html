@@ -528,8 +528,9 @@
     </div>
 
     <!-- A configured streamer's settings. It closes only through its Close
-         buttons or a successful save: a click outside it or Escape leaves it
-         open, so unsaved changes aren't lost by accident. -->
+         buttons, which ask before discarding unsaved changes, or a
+         successful save: a click outside it or Escape leaves it open, so
+         unsaved changes aren't lost by accident. -->
     <div id="streamer-settings-modal" class="analytics-modal streamer-settings-modal" role="dialog" aria-modal="true"
         aria-labelledby="streamer-settings-title" aria-describedby="streamer-settings-intro" aria-hidden="true">
         <form id="streamer-settings-form" class="analytics-modal-card streamer-settings-card" tabindex="-1" novalidate>
@@ -587,29 +588,32 @@
                 <legend>Predictions</legend>
                 <div class="streamer-settings-grid">
                     <label class="checkbox streamer-settings-wide"><input type="checkbox" name="make_predictions"> Make predictions</label>
+                    <p class="help streamer-settings-wide">An empty box or a <strong>Global default</strong> choice takes the value from <code>streamer_settings</code> in <code>MINER_CONFIG</code>; empty a box or choose it to stop setting that value for this streamer.</p>
                     <label class="label streamer-settings-wide">Strategy
                         <span class="select is-fullwidth"><select name="bet_strategy"></select></span>
                     </label>
                     <label class="label">Percentage of balance
-                        <input class="input" type="number" name="bet_percentage" min="0" max="100" step="1" required>
+                        <input class="input" type="number" name="bet_percentage" min="0" max="100" step="1">
                     </label>
                     <label class="label">Percentage gap (SMART)
-                        <input class="input" type="number" name="bet_percentage_gap" min="0" max="100" step="1" required>
+                        <input class="input" type="number" name="bet_percentage_gap" min="0" max="100" step="1">
                     </label>
                     <label class="label">Maximum points
-                        <input class="input" type="number" name="bet_max_points" min="0" step="1" required>
+                        <input class="input" type="number" name="bet_max_points" min="0" step="1">
                     </label>
                     <label class="label">Minimum balance
-                        <input class="input" type="number" name="bet_minimum_points" min="0" step="1" required>
+                        <input class="input" type="number" name="bet_minimum_points" min="0" step="1">
                         <span class="help">Predict only above this balance.</span>
                     </label>
-                    <label class="checkbox streamer-settings-wide"><input type="checkbox" name="bet_stealth_mode"> Stealth mode
-                        <span class="help">Keep a large prediction just below the current highest one.</span></label>
+                    <label class="label streamer-settings-wide">Stealth mode
+                        <span class="select is-fullwidth"><select name="bet_stealth_mode"></select></span>
+                        <span class="help">Keep a large prediction just below the current highest one.</span>
+                    </label>
                     <label class="label">Delay mode
                         <span class="select is-fullwidth"><select name="bet_delay_mode"></select></span>
                     </label>
                     <label class="label"><span id="streamer-settings-delay-label">Delay (seconds)</span>
-                        <input class="input" type="number" name="bet_delay" min="0" step="any" required>
+                        <input class="input" type="number" name="bet_delay" min="0" step="any">
                     </label>
                     <label class="checkbox streamer-settings-wide"><input type="checkbox" name="filter_enabled"> Predict only when
                         <span id="streamer-settings-filter-locked" class="help" hidden>The global <code>streamer_settings</code> in config.py sets a filter, so it can be changed here but not turned off.</span>

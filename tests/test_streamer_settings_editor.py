@@ -30,6 +30,7 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from TwitchChannelPointsMiner.runner import _load_config
+from TwitchChannelPointsMiner.utils import set_default_settings
 
 HEADER = """\
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
@@ -1365,3 +1366,381 @@ def test_invalid_filter_parts_are_refused(tmp_path, condition):
 
     with pytest.raises(ConfigEditError):
         update(config, "one", {"bet": {"filter_condition": condition}})
+
+
+def runtime_bet(path, username):
+    """The streamer's bet as the miner runs it: its own fields, the rest from
+    streamer_settings (TwitchChannelPointsMiner.run)."""
+    loaded = _load_config(path)
+    defaults = loaded.MINER_CONFIG["streamer_settings"]
+    defaults.default()
+    defaults.bet.default()
+    settings = loaded_settings(path, username) or StreamerSettings()
+    return set_default_settings(settings.bet, defaults.bet)
+
+
+@pytest.mark.parametrize(
+    "newline, bom",
+    [("\n", b""), ("\r\n", b""), ("\r\n", codecs.BOM_UTF8)],
+    ids=["lf", "crlf", "bom-crlf"],
+)
+def test_a_bet_field_set_to_none_is_removed_and_inherits_again(tmp_path, newline, bom):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                # the usual
+                strategy=Strategy.HIGH_ODDS,  # for now
+                percentage=7,
+                stealth_mode=True,
+            ),
+        ),
+    ),
+]""",
+        defaults="StreamerSettings(bet=BetSettings(strategy=Strategy.PERCENTAGE))",
+        header=HEADER + BET_IMPORT,
+    )
+    text = config.read_bytes().replace(b"\r\n", b"\n")
+    config.write_bytes(bom + text.replace(b"\n", newline.encode()))
+    assert streamer_of(config, "one")["inherited"] == [
+        "bet.delay",
+        "bet.delay_mode",
+        "bet.max_points",
+        "bet.minimum_points",
+        "bet.percentage_gap",
+    ]
+
+    update(config, "one", {"bet": {"strategy": None, "stealth_mode": None}})
+
+    # The comments of the removed keyword stay, on their own lines.
+    assert streamers_source(config).replace("\r\n", "\n") == """STREAMERS = [
+    Streamer(
+        "one",
+        settings=StreamerSettings(
+            bet=BetSettings(
+                # the usual
+                # for now
+                percentage=7,
+            ),
+        ),
+    ),
+]
+"""
+    raw = config.read_bytes()
+    assert raw.startswith(bom)
+    assert not raw[len(bom) :].startswith(codecs.BOM_UTF8)
+    if newline == "\r\n":
+        assert raw.count(b"\n") == raw.count(b"\r\n")
+    else:
+        assert b"\r" not in raw
+    streamer = streamer_of(config, "one")
+    assert "bet.strategy" in streamer["inherited"]
+    assert "bet.stealth_mode" in streamer["inherited"]
+    assert "bet.percentage" not in streamer["inherited"]
+    # The dialog shows the inherited values.
+    assert streamer["settings"]["bet"]["strategy"] == "PERCENTAGE"
+    assert streamer["settings"]["bet"]["stealth_mode"] is False
+    bet = runtime_bet(config, "one")
+    assert bet.strategy is Strategy.PERCENTAGE
+    assert bet.percentage == 7
+    assert bet.stealth_mode is False
+
+
+def test_removing_every_bet_field_keeps_an_empty_bet_settings(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(favorite=True, '
+        "bet=BetSettings(percentage=7)))]",
+        defaults="StreamerSettings(bet=BetSettings(percentage=3))",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"percentage": None}})
+
+    assert (
+        'Streamer("one", settings=StreamerSettings(favorite=True, '
+        "bet=BetSettings()))"
+    ) in streamers_source(config)
+    assert streamer_of(config, "one")["inherited"] == sorted(
+        f"bet.{field}" for field in config_editor.BET_INHERITABLE_FIELDS
+    )
+    assert runtime_bet(config, "one").percentage == 3
+
+
+@pytest.mark.parametrize(
+    "streamer",
+    [
+        '"one"',
+        'Streamer("one")',
+        'Streamer("one", settings=StreamerSettings(favorite=True))',
+        'Streamer("one", settings=StreamerSettings(bet=None))',
+        'Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=7)))',
+        'Streamer("one", settings=StreamerSettings(bet=BetSettings(strategy=None)))',
+    ],
+)
+def test_handing_back_a_bet_field_the_entry_doesnt_set_changes_nothing(
+    tmp_path, streamer
+):
+    config = tmp_path / "config.py"
+    write(config, f"[{streamer}]", header=HEADER + BET_IMPORT)
+    before = config.read_bytes()
+
+    update(config, "one", {"bet": {"strategy": None, "delay": None}})
+
+    assert config.read_bytes() == before
+
+
+def test_a_positional_bet_field_handed_back_becomes_none(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings('
+        "bet=BetSettings(Strategy.HIGH_ODDS, 10, max_points=5)))]",
+        defaults="StreamerSettings(bet=BetSettings(strategy=Strategy.MOST_VOTED))",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"strategy": None, "max_points": None}})
+
+    # The percentage after it stays where it is.
+    assert "bet=BetSettings(None, 10)))" in streamers_source(config)
+    streamer = streamer_of(config, "one")
+    assert "bet.strategy" in streamer["inherited"]
+    assert "bet.percentage" not in streamer["inherited"]
+    bet = runtime_bet(config, "one")
+    assert bet.strategy is Strategy.MOST_VOTED
+    assert bet.percentage == 10
+    assert bet.max_points == 50000
+
+
+def test_a_bet_field_sharing_its_line_keeps_the_comment_after_it(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=7,
+        strategy=Strategy.SMART, delay=3  # the bet
+    ))),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"delay": None}})
+
+    assert "strategy=Strategy.SMART  # the bet\n" in streamers_source(config)
+
+
+def test_a_bet_field_whose_comments_would_be_lost_is_refused(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        """[
+    Streamer("one", settings=StreamerSettings(bet=BetSettings(percentage=7, delay=(  # the delay
+        3
+    ), strategy=Strategy.SMART))),
+]""",
+        header=HEADER + BET_IMPORT,
+    )
+    before = config.read_bytes()
+
+    with pytest.raises(ConfigEditError, match="comments"):
+        update(config, "one", {"bet": {"delay": None}})
+    assert config.read_bytes() == before
+
+
+def test_a_bet_field_handed_back_and_another_changed_in_one_save(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings('
+        "bet=BetSettings(strategy=Strategy.SMART, percentage=4)))]",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": {"percentage": None, "strategy": "HIGH_ODDS"}})
+
+    assert "bet=BetSettings(strategy=Strategy.HIGH_ODDS)" in streamers_source(config)
+
+
+@pytest.mark.parametrize(
+    "bet",
+    [
+        {"strategy": None, "percentage": None, "percentage_gap": None},
+        {"max_points": None, "minimum_points": None, "stealth_mode": None},
+        {"delay": None, "delay_mode": None},
+    ],
+)
+def test_none_is_taken_for_the_bet_fields_streamer_settings_can_give(tmp_path, bet):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "strategy=Strategy.SMART, percentage=1, percentage_gap=2, max_points=3, "
+        "minimum_points=4, stealth_mode=True, delay=5, "
+        "delay_mode=DelayMode.FROM_START)))]",
+        header=HEADER + BET_IMPORT,
+    )
+
+    update(config, "one", {"bet": bet})
+
+    inherited = streamer_of(config, "one")["inherited"]
+    assert {f"bet.{field}" for field in bet} <= set(inherited)
+    assert len(inherited) == len(bet)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"favorite": None},
+        {"chat": None},
+        {"gift_sub_message": None},
+        {"streak_only": None},
+        {"bet": None},
+        {"bet": {"strategy": "None"}},
+        {"bet": {"percentage": ""}},
+        {"bet": {"stealth_mode": "inherit"}},
+        {"bet": {"unknown_field": None}},
+    ],
+)
+def test_none_is_refused_for_other_settings(tmp_path, settings):
+    config = tmp_path / "config.py"
+    write(config, '["one"]', header=HEADER + BET_IMPORT)
+    before = config.read_bytes()
+
+    with pytest.raises(ConfigEditError):
+        update(config, "one", settings)
+    assert config.read_bytes() == before
+
+
+def test_a_web_config_migration_still_refuses_a_bet_field_of_none(tmp_path):
+    config = tmp_path / "config.py"
+    write(config, '["one"]', header=HEADER + BET_IMPORT)
+    (tmp_path / "web-config.json").write_text(
+        json.dumps(
+            {"streamers": [{"username": "one", "settings": {"bet": {"delay": None}}}]}
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigEditError, match="delay"):
+        config_editor.migrate_web_config(config)
+
+
+@pytest.mark.parametrize(
+    "streamer_bet, defaults_bet, submitted, message",
+    [
+        # The global delay doesn't fit this streamer's PERCENTAGE mode.
+        (
+            "delay_mode=DelayMode.PERCENTAGE, delay=0.5",
+            "delay=4",
+            {"delay": None},
+            "share of the prediction window",
+        ),
+        # The global PERCENTAGE mode doesn't fit this streamer's delay.
+        (
+            "delay_mode=DelayMode.FROM_END, delay=5",
+            "delay_mode=DelayMode.PERCENTAGE",
+            {"delay_mode": None},
+            "share of the prediction window",
+        ),
+        # The global delay can't be read to check it against PERCENTAGE.
+        (
+            "delay_mode=DelayMode.PERCENTAGE, delay=0.5",
+            "delay=DELAY",
+            {"delay": None},
+            "global bet delay in streamer_settings",
+        ),
+        # The global mode can't be read to check this streamer's delay.
+        (
+            "delay_mode=DelayMode.FROM_END, delay=5",
+            "delay_mode=MODE",
+            {"delay_mode": None},
+            "global bet delay mode in streamer_settings",
+        ),
+        # The global delay fits the mode chosen with it.
+        (
+            "delay_mode=DelayMode.FROM_START, delay=5",
+            "delay=0.7",
+            {"delay": None, "delay_mode": "PERCENTAGE"},
+            None,
+        ),
+    ],
+    ids=["delay", "mode", "unknown-delay", "unknown-mode", "fits"],
+)
+def test_a_handed_back_delay_or_mode_is_checked_against_the_global_one(
+    tmp_path, streamer_bet, defaults_bet, submitted, message
+):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        + streamer_bet
+        + ")))]",
+        defaults="StreamerSettings(bet=BetSettings(" + defaults_bet + "))",
+        header=HEADER + BET_IMPORT + "DELAY = 4\nMODE = DelayMode.PERCENTAGE\n",
+    )
+    before = config.read_bytes()
+
+    if message is None:
+        update(config, "one", {"bet": submitted})
+        bet = runtime_bet(config, "one")
+        assert bet.delay_mode is DelayMode.PERCENTAGE
+        assert bet.delay == 0.7
+        return
+    with pytest.raises(ConfigEditError, match=message):
+        update(config, "one", {"bet": submitted})
+    assert config.read_bytes() == before
+
+
+def test_a_mode_handed_back_to_an_unreadable_global_one_takes_a_share(tmp_path):
+    # Whatever the global mode is, a delay from 0 to 1 fits it.
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "delay_mode=DelayMode.FROM_END, delay=0.5)))]",
+        defaults="StreamerSettings(bet=BetSettings(delay_mode=MODE))",
+        header=HEADER + BET_IMPORT + "MODE = DelayMode.PERCENTAGE\n",
+    )
+
+    update(config, "one", {"bet": {"delay_mode": None}})
+
+    assert "bet=BetSettings(delay=0.5)" in streamers_source(config)
+    assert runtime_bet(config, "one").delay_mode is DelayMode.PERCENTAGE
+
+
+def test_a_bet_field_the_dashboard_cant_change_cant_be_handed_back(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        "percentage=PERCENT)))]",
+        header=HEADER + BET_IMPORT + "PERCENT = 9\n",
+    )
+    before = config.read_bytes()
+    assert "bet.percentage" in streamer_of(config, "one")["locked"]
+    assert "bet.percentage" not in streamer_of(config, "one")["inherited"]
+
+    with pytest.raises(ConfigEditError, match="isn't a plain value"):
+        update(config, "one", {"bet": {"percentage": None}})
+    assert config.read_bytes() == before
+
+
+def test_an_unreadable_literal_bet_field_can_be_handed_back(tmp_path):
+    config = tmp_path / "config.py"
+    write(
+        config,
+        '[Streamer("one", settings=StreamerSettings(bet=BetSettings('
+        'percentage="9", max_points=5)))]',
+        header=HEADER + BET_IMPORT,
+    )
+    assert "bet.percentage" in streamer_of(config, "one")["unknown"]
+
+    update(config, "one", {"bet": {"percentage": None}})
+
+    assert "bet=BetSettings(max_points=5)" in streamers_source(config)

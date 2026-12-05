@@ -25,13 +25,26 @@ the streamer with: what its entry in `config.py` sets, and the rest inherited
 from `streamer_settings` in `MINER_CONFIG`. **Save** writes only the settings
 you changed into that entry, so the others stay inherited. The dialog stays
 open until you save or click **Close**: a click outside it or Escape doesn't
-close it, and **Close** discards unsaved changes. A save that is refused
-keeps the dialog open with the reason. Restart the miner to apply saved
-streamer settings. **No limit** removes a streamer's points limit (an empty
+close it, and **Close** asks before discarding unsaved changes. A save that
+is refused keeps the dialog open with the reason. Restart the miner to apply
+saved streamer settings. **No limit** removes a streamer's points limit (an empty
 limit box isn't saved). A streamer can't turn off a bet filter or remove a points
 limit that `streamer_settings` sets for every streamer, because a streamer's
 `filter_condition=None` or `points_limit=None` inherits it; change or remove
 that global setting in `config.py` instead.
+
+The prediction settings show which values the streamer takes from
+`streamer_settings`: an empty box whose hint gives the global value, or a
+list on its **Global default** choice. Emptying a box or choosing **Global
+default** removes the streamer's own value from its `BetSettings(...)` in
+`config.py` (one passed positionally becomes `None`), so it follows the global
+setting again. The bet filter works as described above. A delay or delay mode
+handed back this way is checked against the other one; when the global value
+can't be read, choose a value for the streamer instead.
+
+A username listed more than once in `STREAMERS` can't be configured from the
+dashboard: its **Configure** buttons are disabled and say so, because the
+miner uses only one of those entries. Remove the extra entry in `config.py`.
 
 A setting `config.py` gives through a variable or another expression the
 dashboard can't read, or as a value of another type (say

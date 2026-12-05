@@ -14,6 +14,12 @@
 // "streamer_defaults_unknown" lists those of the global defaults. A setting
 // is named as in config.py, a bet field as "bet.<field>".
 //
+// Each streamer's "inherited" lists the bet fields its entry leaves to the
+// global defaults. The dialog shows those as inherited: an empty box, or a
+// list on its Global default choice (STREAMER_SETTING_INHERIT). Emptying a
+// box or choosing that sends null, which hands the field back to the global
+// defaults.
+//
 // The dialog works on the form's raw values: { name: value }, a checkbox's
 // value being whether it is ticked (null when it shows an unknown value)
 // and any other field's its text ('' for an unknown value). A save sends
@@ -67,6 +73,15 @@ var BET_FILTER_CONDITIONS = [
     ['LTE', 'is at most']
 ];
 
+var BET_STEALTH_MODES = [
+    ['true', 'On'],
+    ['false', 'Off']
+];
+
+// A list's choice for a bet field the streamer takes from the global
+// defaults. Lower case, so no enum member can be it.
+var STREAMER_SETTING_INHERIT = 'inherit';
+
 var GIFT_SUB_MESSAGE_MAX_LENGTH = 500;
 
 // What a browser's number box reads as a number.
@@ -92,6 +107,30 @@ function parseChoice(options, label) {
 
 function parseBoolean(raw, field) {
     return { value: raw[field] === true };
+}
+
+function parseStealthMode(raw, field) {
+    if (optionValues(BET_STEALTH_MODES).indexOf(raw[field]) === -1) {
+        return settingError(field, 'Choose whether stealth mode is on.');
+    }
+    return { value: raw[field] === 'true' };
+}
+
+// Whether a bet field's form value hands it back to the global defaults:
+// its list's Global default choice, or, for a box, no text. (A list's
+// empty value is its Unknown choice.)
+function inheritChosen(raw, field, box) {
+    var value = raw[field];
+    if (box) return String(value == null ? '' : value).trim() === '';
+    return value === STREAMER_SETTING_INHERIT;
+}
+
+// parse for a bet field the global defaults can give: null when the form
+// hands it back to them. box: the field is a box rather than a list.
+function orInherited(parse, box) {
+    return function (raw, field, context) {
+        return inheritChosen(raw, field, box) ? { value: null } : parse(raw, field, context);
+    };
 }
 
 // A whole number from min to max (no max: unbounded) typed in field, in any
@@ -165,13 +204,49 @@ function fillableTemplate(message) {
     });
 }
 
-function parseDelay(raw, field) {
+function defaultBet(defaults) {
+    var bet = defaults && typeof defaults === 'object' ? defaults.bet : null;
+    return bet && typeof bet === 'object' ? bet : {};
+}
+
+// The delay mode the form's values give: { mode }, the global one (with
+// inherited) when the form hands it back to the global defaults, or
+// { unknown: true } when the dashboard can't read that one. context as for
+// streamerSettingsChanges().
+function streamerDelayMode(raw, context) {
+    if (raw.bet_delay_mode !== STREAMER_SETTING_INHERIT) return { mode: raw.bet_delay_mode };
+    context = context || {};
+    if (listed(context.defaultsUnknown, 'bet.delay_mode')) return { unknown: true };
+    var mode = defaultBet(context.defaults).delay_mode;
+    return { mode: typeof mode === 'string' ? mode : 'FROM_END', inherited: true };
+}
+
+// A delay from 0 to 1 fits any delay mode; a larger one, any but
+// PERCENTAGE. An empty box hands the delay back to the global defaults,
+// whose delay is checked the same way.
+function parseDelay(raw, field, context) {
+    context = context || {};
+    var mode = streamerDelayMode(raw, context);
+    var share = mode.unknown || mode.mode === 'PERCENTAGE';
+    var unknownMode = 'The global delay mode in config.py can\'t be read here, so enter a delay from 0 to 1, which fits any mode, or choose a delay mode.';
+    if (inheritChosen(raw, field, true)) {
+        if (!share) return { value: null };
+        if (listed(context.defaultsUnknown, 'bet.delay')) {
+            return settingError(field, 'The global delay in config.py can\'t be read here, so enter a delay to go with this delay mode.');
+        }
+        var inherited = defaultBet(context.defaults).delay;
+        if (typeof inherited === 'number' && inherited >= 0 && inherited <= 1) return { value: null };
+        return settingError(field, mode.unknown
+            ? unknownMode
+            : `With the PERCENTAGE delay mode, the delay is a share of the window from 0 to 1, but the global delay in config.py is ${inherited}. Enter a delay.`);
+    }
     var value = parseNumberText(raw[field]);
-    var share = raw.bet_delay_mode === 'PERCENTAGE';
     if (value === null || value < 0 || (share && value > 1)) {
-        return settingError(field, share
-            ? 'With the PERCENTAGE delay mode, the delay is a share of the window from 0 to 1.'
-            : 'The delay must be a number of seconds of at least 0.');
+        if (value !== null && value >= 0 && mode.unknown) return settingError(field, unknownMode);
+        if (!share) return settingError(field, 'The delay must be a number of seconds of at least 0.');
+        return settingError(field, mode.inherited
+            ? 'The global delay mode in config.py is PERCENTAGE, so the delay is a share of the window from 0 to 1.'
+            : 'With the PERCENTAGE delay mode, the delay is a share of the window from 0 to 1.');
     }
     return { value: value };
 }
@@ -194,7 +269,9 @@ function parseFilter(raw) {
 // at), and how to read it. Only the fields' own form values are read, plus
 // bet_delay_mode for the delay, so a change to another field doesn't make a
 // setting count as changed. own, when given, are the fields that show the
-// setting itself; the others only change how it is read.
+// setting itself; the others only change how it is read. inherit: the
+// global defaults can give the bet field, and the form can hand it back
+// to them.
 var STREAMER_SETTING_FORM = [
     { name: 'favorite', fields: ['favorite'], parse: parseBoolean },
     { name: 'watch_streak', fields: ['watch_streak'], parse: parseBoolean },
@@ -208,14 +285,14 @@ var STREAMER_SETTING_FORM = [
     { name: 'gift_sub_thanks', fields: ['gift_sub_thanks'], parse: parseBoolean },
     { name: 'gift_sub_message', fields: ['gift_sub_message'], parse: parseGiftSubMessage },
     { name: 'make_predictions', fields: ['make_predictions'], parse: parseBoolean },
-    { bet: 'strategy', fields: ['bet_strategy'], parse: parseChoice(BET_STRATEGIES, 'strategy') },
-    { bet: 'percentage', fields: ['bet_percentage'], parse: parseWhole('The percentage', 0, 100) },
-    { bet: 'percentage_gap', fields: ['bet_percentage_gap'], parse: parseWhole('The percentage gap', 0, 100) },
-    { bet: 'max_points', fields: ['bet_max_points'], parse: parseWhole('The maximum points', 0) },
-    { bet: 'minimum_points', fields: ['bet_minimum_points'], parse: parseWhole('The minimum balance', 0) },
-    { bet: 'stealth_mode', fields: ['bet_stealth_mode'], parse: parseBoolean },
-    { bet: 'delay_mode', fields: ['bet_delay_mode'], parse: parseChoice(BET_DELAY_MODES, 'delay mode') },
-    { bet: 'delay', fields: ['bet_delay', 'bet_delay_mode'], own: ['bet_delay'], parse: parseDelay },
+    { bet: 'strategy', fields: ['bet_strategy'], inherit: true, parse: orInherited(parseChoice(BET_STRATEGIES, 'strategy')) },
+    { bet: 'percentage', fields: ['bet_percentage'], inherit: true, box: true, parse: orInherited(parseWhole('The percentage', 0, 100), true) },
+    { bet: 'percentage_gap', fields: ['bet_percentage_gap'], inherit: true, box: true, parse: orInherited(parseWhole('The percentage gap', 0, 100), true) },
+    { bet: 'max_points', fields: ['bet_max_points'], inherit: true, box: true, parse: orInherited(parseWhole('The maximum points', 0), true) },
+    { bet: 'minimum_points', fields: ['bet_minimum_points'], inherit: true, box: true, parse: orInherited(parseWhole('The minimum balance', 0), true) },
+    { bet: 'stealth_mode', fields: ['bet_stealth_mode'], inherit: true, parse: orInherited(parseStealthMode) },
+    { bet: 'delay_mode', fields: ['bet_delay_mode'], inherit: true, parse: orInherited(parseChoice(BET_DELAY_MODES, 'delay mode')) },
+    { bet: 'delay', fields: ['bet_delay', 'bet_delay_mode'], own: ['bet_delay'], inherit: true, box: true, parse: parseDelay },
     {
         bet: 'filter_condition',
         fields: ['filter_enabled', 'filter_by', 'filter_where', 'filter_value'],
@@ -250,13 +327,35 @@ function numberText(value) {
 }
 
 // The form's raw values for a streamer's settings, as GET /config gives
-// them, with those of the settings unknown names left unknown.
-function streamerSettingsFormValues(settings, unknown) {
+// them, with those of the settings unknown names left unknown and those
+// inherited names (bet fields) shown as inherited. An inherited field
+// whose global value is unknown is still shown as inherited: that is what
+// the streamer has.
+function streamerSettingsFormValues(settings, unknown, inherited) {
     var values = knownFormValues(settings);
+    var inheritedFields = [];
+    STREAMER_SETTING_FORM.forEach(function (setting) {
+        if (!setting.inherit || !listed(inherited, settingKey(setting))) return;
+        var field = ownFields(setting)[0];
+        values[field] = setting.box ? '' : STREAMER_SETTING_INHERIT;
+        inheritedFields.push(field);
+    });
     streamerSettingsFieldsOf(unknown).forEach(function (field) {
+        if (inheritedFields.indexOf(field) !== -1) return;
         values[field] = typeof values[field] === 'boolean' ? null : '';
     });
     return values;
+}
+
+// The global defaults' value of a setting the form can hand back to them
+// (a STREAMER_SETTING_FORM item with inherit), as the dialog shows it, or
+// null when the dashboard can't read it.
+function streamerInheritedText(setting, defaults, defaultsUnknown) {
+    if (listed(defaultsUnknown, settingKey(setting))) return null;
+    var value = defaultBet(defaults)[setting.bet];
+    if (setting.bet === 'stealth_mode') return value === true ? 'On' : 'Off';
+    if (typeof value === 'number') return numberText(value) || null;
+    return typeof value === 'string' ? value : null;
 }
 
 function knownFormValues(settings) {
@@ -285,7 +384,7 @@ function knownFormValues(settings) {
         bet_percentage_gap: numberText(bet.percentage_gap),
         bet_max_points: numberText(bet.max_points),
         bet_minimum_points: numberText(bet.minimum_points),
-        bet_stealth_mode: bet.stealth_mode === true,
+        bet_stealth_mode: bet.stealth_mode === true ? 'true' : 'false',
         bet_delay_mode: typeof bet.delay_mode === 'string' ? bet.delay_mode : 'FROM_END',
         bet_delay: numberText(bet.delay),
         filter_enabled: filter !== null,
@@ -345,9 +444,9 @@ function streamerSettingsChanges(initial, raw, context) {
             return !sameSetting(initial[field], raw[field]);
         });
         if (!touched) continue;
-        var parsed = setting.parse(raw, setting.fields[0]);
+        var parsed = setting.parse(raw, setting.fields[0], context);
         if (parsed.error) return parsed;
-        var before = unknown ? { error: true } : setting.parse(initial, setting.fields[0]);
+        var before = unknown ? { error: true } : setting.parse(initial, setting.fields[0], context);
         // A value config.py holds that the dialog can't read the same way
         // (say a percentage over 100) counts as changed once it is touched.
         if (!before.error && sameSetting(before.value, parsed.value)) continue;
@@ -391,6 +490,13 @@ function combinationError(settings, context) {
     if (bet.delay_mode === 'PERCENTAGE' && !has('delay') && listed(context.unknown, 'bet.delay')) {
         return ['bet_delay', 'The delay in config.py can\'t be read here, so enter a share of the window from 0 to 1 to go with the PERCENTAGE delay mode.'];
     }
+    if (has('delay_mode') && bet.delay_mode === null && !has('delay') && listed(context.unknown, 'bet.delay')) {
+        // Handed back to the global defaults, whose mode may be PERCENTAGE.
+        var mode = streamerDelayMode({ bet_delay_mode: STREAMER_SETTING_INHERIT }, context);
+        if (mode.unknown || mode.mode === 'PERCENTAGE') {
+            return ['bet_delay', 'The delay in config.py can\'t be read here, so enter a delay to go with the global delay mode.'];
+        }
+    }
     return null;
 }
 
@@ -399,10 +505,14 @@ if (typeof module === 'object' && module.exports) {
         BET_DELAY_MODES: BET_DELAY_MODES,
         BET_FILTER_CONDITIONS: BET_FILTER_CONDITIONS,
         BET_FILTER_KEYS: BET_FILTER_KEYS,
+        BET_STEALTH_MODES: BET_STEALTH_MODES,
         BET_STRATEGIES: BET_STRATEGIES,
         STREAMER_CHAT_PRESENCES: STREAMER_CHAT_PRESENCES,
         STREAMER_SETTING_FORM: STREAMER_SETTING_FORM,
+        STREAMER_SETTING_INHERIT: STREAMER_SETTING_INHERIT,
+        streamerDelayMode: streamerDelayMode,
         streamerFilterLocked: streamerFilterLocked,
+        streamerInheritedText: streamerInheritedText,
         streamerInheritedPointsLimit: streamerInheritedPointsLimit,
         streamerSettingsChanges: streamerSettingsChanges,
         streamerSettingsFieldsOf: streamerSettingsFieldsOf,

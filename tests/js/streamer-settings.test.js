@@ -19,6 +19,8 @@ const {
   streamerSettingsChanges,
   streamerSettingsFieldsOf,
   streamerSettingsFormValues,
+  STREAMER_SETTING_INHERIT,
+  streamerInheritedText,
 } = require(path.join(__dirname, '..', '..', 'assets', 'streamer_settings.js'));
 
 function settings(changes = {}, betChanges = {}) {
@@ -52,9 +54,10 @@ function settings(changes = {}, betChanges = {}) {
 }
 
 // The changes a save sends after edit(values) changes the opened form.
-// context: the streamer's unknown settings and the global defaults.
+// context: the streamer's unknown and inherited settings and the global
+// defaults.
 function changesAfter(opened, edit, context = {}) {
-  const initial = streamerSettingsFormValues(opened, context.unknown);
+  const initial = streamerSettingsFormValues(opened, context.unknown, context.inherited);
   const values = { ...initial };
   edit(values);
   return streamerSettingsChanges(initial, values, context);
@@ -114,7 +117,7 @@ test('each changed setting is sent with its type, and only those', () => {
     values.gift_sub_message = 'Thanks, {gifter}!';
     values.bet_strategy = 'NUMBER_2';
     values.bet_max_points = '1000';
-    values.bet_stealth_mode = true;
+    values.bet_stealth_mode = 'true';
     values.bet_delay = '2.5';
   });
   assert.deepEqual(result, {
@@ -335,8 +338,9 @@ test('out-of-range and unfinished numbers are refused with the field to fix', ()
   }).error;
   assert.equal(errorFor('bet_percentage', '101').field, 'bet_percentage');
   assert.equal(errorFor('bet_percentage', '2.5').field, 'bet_percentage');
-  // What a browser's number box reads for unfinished text.
-  assert.equal(errorFor('bet_percentage', '').field, 'bet_percentage');
+  // What the dialog reads for a number box's unfinished text (an empty box
+  // hands the field back to the global defaults).
+  assert.equal(errorFor('bet_percentage', 'not a number').field, 'bet_percentage');
   assert.equal(errorFor('bet_percentage_gap', '-1').field, 'bet_percentage_gap');
   assert.equal(errorFor('bet_max_points', '1e3.5').field, 'bet_max_points');
   assert.equal(errorFor('bet_max_points', '1.5e2'), undefined);
@@ -405,4 +409,122 @@ test('a value config.py holds that the form can\'t check is left alone unless to
   assert.deepEqual(changesAfter(opened, (values) => {
     values.bet_percentage = '50';
   }), { settings: { bet: { percentage: 50 } } });
+});
+
+// Every bet field the global defaults can give, as "inherited" names them.
+const INHERITABLE = [
+  'bet.strategy', 'bet.percentage', 'bet.percentage_gap', 'bet.max_points', 'bet.minimum_points',
+  'bet.stealth_mode', 'bet.delay_mode', 'bet.delay',
+];
+
+test('bet fields the streamer inherits open as inherited', () => {
+  assert.deepEqual(
+    STREAMER_SETTING_FORM.filter((item) => item.inherit).map((item) => `bet.${item.bet}`).sort(),
+    [...INHERITABLE].sort(),
+  );
+  const values = streamerSettingsFormValues(settings(), [], INHERITABLE);
+  // Lists on their Global default choice, boxes empty.
+  assert.equal(values.bet_strategy, STREAMER_SETTING_INHERIT);
+  assert.equal(values.bet_stealth_mode, STREAMER_SETTING_INHERIT);
+  assert.equal(values.bet_delay_mode, STREAMER_SETTING_INHERIT);
+  ['bet_percentage', 'bet_percentage_gap', 'bet_max_points', 'bet_minimum_points', 'bet_delay']
+    .forEach((field) => assert.equal(values[field], '', field));
+  // The others show the streamer's own values.
+  const own = streamerSettingsFormValues(settings({}, { stealth_mode: true }), [], ['bet.strategy']);
+  assert.equal(own.bet_strategy, STREAMER_SETTING_INHERIT);
+  assert.equal(own.bet_percentage, '5');
+  assert.equal(own.bet_stealth_mode, 'true');
+  // Inherited from a global value the dashboard can't read, a field is
+  // still shown as inherited.
+  const unknown = streamerSettingsFormValues(settings(), ['bet.strategy', 'bet.delay'], ['bet.strategy', 'bet.delay']);
+  assert.equal(unknown.bet_strategy, STREAMER_SETTING_INHERIT);
+  assert.equal(unknown.bet_delay, '');
+});
+
+test('the global value an inherited field takes is shown, or unknown', () => {
+  const field = (bet) => STREAMER_SETTING_FORM.find((item) => item.bet === bet);
+  const defaults = { bet: { strategy: 'SMART', percentage: 5, stealth_mode: false, delay: 0.25 } };
+  assert.equal(streamerInheritedText(field('strategy'), defaults, []), 'SMART');
+  assert.equal(streamerInheritedText(field('percentage'), defaults, []), '5');
+  assert.equal(streamerInheritedText(field('stealth_mode'), defaults, []), 'Off');
+  assert.equal(streamerInheritedText(field('delay'), defaults, []), '0.25');
+  assert.equal(streamerInheritedText(field('strategy'), defaults, ['bet.strategy']), null);
+});
+
+test('a bet field set for the streamer is handed back to the global defaults with null', () => {
+  const result = changesAfter(settings({}, { strategy: 'HIGH_ODDS', stealth_mode: true }), (values) => {
+    values.bet_strategy = STREAMER_SETTING_INHERIT;
+    values.bet_percentage = '';
+    values.bet_max_points = '  ';
+    values.bet_stealth_mode = STREAMER_SETTING_INHERIT;
+    values.bet_delay = '';
+    values.bet_delay_mode = STREAMER_SETTING_INHERIT;
+  }, { defaults: { bet: { delay_mode: 'FROM_END', delay: 6 } } });
+  assert.deepEqual(result, {
+    settings: {
+      bet: { strategy: null, percentage: null, max_points: null, stealth_mode: null, delay_mode: null, delay: null },
+    },
+  });
+});
+
+test('an inherited bet field left alone sends nothing, and one set sends its value', () => {
+  const context = { inherited: INHERITABLE, defaults: { bet: { delay_mode: 'FROM_END', delay: 6 } } };
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.favorite = true;
+  }, context), { settings: { favorite: true } });
+  // Changed and changed back: still nothing.
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_strategy = 'SMART';
+    values.bet_strategy = STREAMER_SETTING_INHERIT;
+    values.bet_percentage = '';
+  }, context), { settings: {} });
+  // A value equal to the global one is the streamer's own from then on.
+  assert.deepEqual(changesAfter(settings(), (values) => {
+    values.bet_strategy = 'SMART';
+    values.bet_percentage = '5';
+    values.bet_stealth_mode = 'false';
+    values.bet_delay = '6';
+  }, context), { settings: { bet: { strategy: 'SMART', percentage: 5, stealth_mode: false, delay: 6 } } });
+});
+
+test('a delay or delay mode handed back is checked against the global one', () => {
+  const opened = settings({}, { delay_mode: 'PERCENTAGE', delay: 0.5 });
+  const context = (bet, defaultsUnknown = []) => ({ defaults: { bet }, defaultsUnknown });
+  // The global delay of 6 seconds isn't a share of the window.
+  let result = changesAfter(opened, (values) => {
+    values.bet_delay = '';
+  }, context({ delay_mode: 'FROM_END', delay: 6 }));
+  assert.equal(result.error.field, 'bet_delay');
+  assert.match(result.error.message, /global delay in config\.py is 6/);
+  assert.deepEqual(changesAfter(opened, (values) => {
+    values.bet_delay = '';
+  }, context({ delay_mode: 'FROM_END', delay: 0.2 })), { settings: { bet: { delay: null } } });
+  result = changesAfter(opened, (values) => {
+    values.bet_delay = '';
+  }, context({ delay_mode: 'FROM_END', delay: 0.2 }, ['bet.delay']));
+  assert.match(result.error.message, /global delay in config\.py can't be read/);
+
+  // The global PERCENTAGE mode doesn't take this streamer's 6 seconds.
+  const seconds = settings({}, { delay_mode: 'FROM_END', delay: 6 });
+  result = changesAfter(seconds, (values) => {
+    values.bet_delay_mode = STREAMER_SETTING_INHERIT;
+  }, context({ delay_mode: 'PERCENTAGE', delay: 0.5 }));
+  assert.equal(result.error.field, 'bet_delay');
+  assert.match(result.error.message, /global delay mode in config\.py is PERCENTAGE/);
+  // An unreadable global mode takes a delay from 0 to 1 only.
+  result = changesAfter(seconds, (values) => {
+    values.bet_delay_mode = STREAMER_SETTING_INHERIT;
+  }, context({ delay_mode: 'FROM_END', delay: 0.5 }, ['bet.delay_mode']));
+  assert.match(result.error.message, /from 0 to 1, which fits any mode/);
+  assert.deepEqual(changesAfter(seconds, (values) => {
+    values.bet_delay_mode = STREAMER_SETTING_INHERIT;
+    values.bet_delay = '0.5';
+  }, context({ delay_mode: 'FROM_END', delay: 0.5 }, ['bet.delay_mode'])), {
+    settings: { bet: { delay_mode: null, delay: 0.5 } },
+  });
+  // A delay the dashboard can't read can't go with a global PERCENTAGE mode.
+  result = changesAfter(seconds, (values) => {
+    values.bet_delay_mode = STREAMER_SETTING_INHERIT;
+  }, { ...context({ delay_mode: 'PERCENTAGE', delay: 0.5 }), unknown: ['bet.delay'] });
+  assert.equal(result.error.field, 'bet_delay');
 });
