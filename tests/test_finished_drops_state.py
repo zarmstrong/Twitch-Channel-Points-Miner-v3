@@ -1149,6 +1149,138 @@ def test_state_read_late_checks_channels_again_under_the_reload_lock(
     assert miner.sync_campaigns_thread is None
 
 
+def test_state_read_late_starts_no_claim_worker_with_categories_off(
+    tmp_path, monkeypatch
+):
+    # The main loop passes the configured categories; the Categories switch
+    # decides whether they count.
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    miner.categories_enabled = False
+
+    restore_late()
+    assert started == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_state_read_late_reads_the_categories_switch_under_the_reload_lock(
+    tmp_path, monkeypatch
+):
+    # A reload that turned Categories off while the main loop waited for the
+    # lock: the check under the lock sees the switch it left.
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    real_lock = miner.config_reload_lock
+
+    class TurnsCategoriesOffWhileWaited:
+        def __enter__(self):
+            real_lock.acquire()
+            miner.categories_enabled = False
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    miner.config_reload_lock = TurnsCategoriesOffWhileWaited()
+    restore_late()
+    assert started == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_main_loop_passes_the_configured_categories_to_the_late_start():
+    # Not the categories read before the pass: the late start reads the
+    # Categories switch itself, under the reload lock.
+    import inspect
+    import re
+
+    source = inspect.getsource(TwitchChannelPointsMiner.run)
+    assert re.search(
+        r"self\.__start_claim_worker_for_late_restored_drops\(\s*"
+        r"category_drops_enabled,\s*configured_categories\s*\)",
+        source,
+    )
+
+
+def test_shutdown_sets_stopping_only_after_a_late_start_under_the_lock(
+    tmp_path, monkeypatch
+):
+    # Shutdown begins while the late start has passed its check under the
+    # reload lock and is starting the worker. Shutdown sets workers_stopping
+    # under that lock, so it waits for the start and then sees the worker,
+    # rather than setting the flag in between and missing it.
+    import sys
+
+    # _late_restore_miner replaces threading.Thread with a recorder.
+    real_thread = threading.Thread
+    miner, restore_late, started = _late_restore_miner(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "_TwitchChannelPointsMiner__stop_workers_now",
+        lambda self: None,
+    )
+    real_lock = miner.config_reload_lock
+    shutdown_progressed = threading.Event()
+    seen_when_stopping = []
+
+    class RecordingEvent(threading.Event):
+        def set(self):
+            seen_when_stopping.append(list(started))
+            super().set()
+            shutdown_progressed.set()
+
+    class SignalsShutdownWaiting:
+        def __enter__(self):
+            if threading.current_thread() is shutdown:
+                shutdown_progressed.set()
+            real_lock.acquire()
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    miner.workers_stopping = RecordingEvent()
+    miner.config_reload_lock = SignalsShutdownWaiting()
+    shutdown = real_thread(
+        target=miner._TwitchChannelPointsMiner__stop_workers, daemon=True
+    )
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    recording_thread = miner_module.threading.Thread
+
+    class StartsShutdownMidStart(recording_thread):
+        def start(self):
+            # Between the check and Thread.start(): shutdown either waits
+            # for the lock or sets the flag now.
+            shutdown.start()
+            assert shutdown_progressed.wait(timeout=5)
+            super().start()
+
+    monkeypatch.setattr(miner_module.threading, "Thread", StartsShutdownMidStart)
+    restore_late()
+    shutdown.join(timeout=5)
+
+    assert not shutdown.is_alive()
+    assert started == [miner.twitch.sync_campaigns]
+    assert seen_when_stopping == [[miner.twitch.sync_campaigns]]
+
+
+def test_discovery_channels_tracked_reads_a_snapshot_of_the_streamers(
+    tmp_path, monkeypatch
+):
+    # A plain list changed while it is read: a reload retiring the channels
+    # after the first was looked at. The check reads the list it started
+    # with, so the category channel still counts.
+    import sys
+
+    miner = _construct_miner(tmp_path, monkeypatch)
+    category_channel = _tracked_channel("category")
+    miner.streamers = [_tracked_channel("badge"), category_channel]
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    real_discovery_sources = miner_module.discovery_sources
+
+    def retires_while_read(streamer):
+        miner.streamers[:] = []
+        return real_discovery_sources(streamer)
+
+    monkeypatch.setattr(miner_module, "discovery_sources", retires_while_read)
+    assert miner._TwitchChannelPointsMiner__discovery_channels_tracked() is True
+
+
 def test_blocked_save_warns_once_and_keeps_migrated_rows_unsaved(
     tmp_path, monkeypatch, caplog
 ):

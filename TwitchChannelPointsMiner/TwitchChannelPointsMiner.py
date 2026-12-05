@@ -1877,7 +1877,7 @@ class TwitchChannelPointsMiner:
                 self.__save_daily_report_state_safely()
                 self.save_finished_drops()
                 self.__start_claim_worker_for_late_restored_drops(
-                    category_drops_enabled, categories
+                    category_drops_enabled, configured_categories
                 )
                 try:
                     self.__send_daily_report_if_due()
@@ -3311,44 +3311,43 @@ class TwitchChannelPointsMiner:
         """Whether a channel found by category or wildcard-category discovery
         is among the streamers, whichever pass added it. Badge Drop channels
         also carry from_category but aren't counted (see discovery_sources).
-        Iterating takes one snapshot of the list, so no lock is needed."""
+        Reads one snapshot of the list (list(...)), so no lock is needed."""
         return any(
             StreamerSource.CATEGORIES in sources
             or StreamerSource.WILDCARD_CATEGORIES in sources
-            for sources in map(discovery_sources, self.streamers)
+            for sources in map(discovery_sources, list(self.streamers))
         )
 
-    def __claim_worker_may_start(self):
-        """False once the workers are stopping or the miner has stopped, so a
-        path that starts the inventory claim worker doesn't start it after
-        shutdown has looked for it. Checked under config_reload_lock."""
-        stopping = getattr(self, "workers_stopping", None)
-        if stopping is not None and stopping.is_set():
-            return False
-        return getattr(self, "running", True) is not False
-
-    def __start_claim_worker_for_late_restored_drops(self, drops_enabled, categories):
+    def __start_claim_worker_for_late_restored_drops(
+        self, drops_enabled, configured_categories
+    ):
         """Start the inventory claim worker for finished drops restored late.
 
         A finished-drops file unreadable at startup restores its drops on a
         later save, after startup and possibly every category refresh have
         decided not to start that worker. Called from the main loop; the
         config watcher's category refresh adds channels and starts it under
-        config_reload_lock, so everything is checked again under that lock
-        before starting, and nothing starts once the workers are stopping."""
+        config_reload_lock, and a reload can turn the Categories source off,
+        so everything, the Categories switch included, is read again under
+        that lock before starting. Shutdown sets workers_stopping under the
+        same lock, so this doesn't start the worker once shutdown began."""
         if not (
             self.sync_campaigns_thread is None
             and self.__restored_drops_need_claim_worker(
-                drops_enabled, categories, self.wildcard_categories
+                drops_enabled,
+                self._enabled_categories(configured_categories),
+                self.wildcard_categories,
             )
         ):
             return
         with self.config_reload_lock:
             if not (
                 self.sync_campaigns_thread is None
-                and self.__claim_worker_may_start()
+                and not self._stopping()
                 and self.__restored_drops_need_claim_worker(
-                    drops_enabled, categories, self.wildcard_categories
+                    drops_enabled,
+                    self._enabled_categories(configured_categories),
+                    self.wildcard_categories,
                 )
             ):
                 return
@@ -3629,7 +3628,8 @@ class TwitchChannelPointsMiner:
 
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both
-        # callers hold config_reload_lock.
+        # callers hold config_reload_lock, under which shutdown sets
+        # workers_stopping, so no worker starts once shutdown began.
         if (
             (
                 added > 0
@@ -3638,7 +3638,7 @@ class TwitchChannelPointsMiner:
                 )
             )
             and self.sync_campaigns_thread is None
-            and self.__claim_worker_may_start()
+            and not self._stopping()
         ):
             self.sync_campaigns_thread = threading.Thread(
                 target=self.twitch.sync_campaigns,
@@ -4278,7 +4278,17 @@ class TwitchChannelPointsMiner:
     def __stop_workers(self):
         stopping = getattr(self, "workers_stopping", None)
         if stopping is not None:
-            stopping.set()
+            # Set under config_reload_lock: a path that checks _stopping()
+            # under that lock and then starts a worker or adds channels
+            # (e.g. the inventory claim worker) either finished before this,
+            # and shutdown below sees what it started, or sees the flag and
+            # starts nothing. __stop_workers_now waits for this lock anyway,
+            # and it is an RLock, so end() running as a signal handler on a
+            # thread that holds it doesn't deadlock. Held only for the set(),
+            # so no other lock is taken while it is held.
+            reload_lock = getattr(self, "config_reload_lock", None)
+            with reload_lock if reload_lock is not None else contextlib.nullcontext():
+                stopping.set()
         try:
             self.__stop_workers_now()
         finally:
