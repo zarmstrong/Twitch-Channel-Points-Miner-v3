@@ -1066,7 +1066,11 @@ class Twitch(object):
           the watcher learns ahead of the next listing are progress, not an
           older copy;
         - "failed", on a drop the record has still to be earned by a
-          deadline to come: its own deadline was that of a window before;
+          deadline to come: its own deadline was that of a window before.
+          Not on a quest a listing named as not open, whose drops not
+          earned are failed (see __fail_rows_of_closed_quest);
+        - in progress, on a drop of a quest a listing named as not open
+          (closed early or ended): the copy is from before the listing;
         - fewer, or the same as anything but captured, on a drop since
           earned: saved now, it would put the reported reward back to in
           progress (the minute watcher reports a drop as in progress until
@@ -1111,10 +1115,17 @@ class Twitch(object):
                 watched = drop_self.get("currentMinutesWatched") or 0
                 if group.get("claimable") is True or drop_self.get("isClaimed") is True:
                     return status != "captured" or minutes_watched < watched
+                # Twitch closed it, maybe ahead of the end date the record
+                # still has: its row is not in progress any more (see
+                # __fail_rows_of_closed_quest), whatever a copy from before
+                # says, and failed is not a deadline of a window before.
+                closed = self.__quest_named_closed(campaign.get("id"))
+                if closed and status == "in_progress":
+                    return True
                 if group.get("finished") is True:
                     # Over without being earned: nothing newer is held back.
                     return False
-                if status == "failed":
+                if status == "failed" and not closed:
                     # The copy's deadline has passed, and the record has the
                     # drop still to be earned: the copy is of a window
                     # before this one, whatever its minutes.
@@ -10912,6 +10923,9 @@ class Twitch(object):
                 self.completed_drop_campaigns = set(completed) - {campaign_id}
         self.__publish_watch_reward_progress(campaign_id)
         self.__finish_earned_reward_rows(stored, counted)
+        # A listing may have named it as not open before this record was
+        # stored: its rows are ended as when a listing names it so.
+        self.__fail_rows_of_closed_quest(campaign_id)
         # Said outside the lock: a log line can go out to a notifier.
         for earned, line in news:
             if earned:
@@ -12258,8 +12272,11 @@ class Twitch(object):
         Each word in watch_reward_listing_word is a tuple of, in order:
         the order of the newest listing to name the campaign; not_open,
         whether that listing named it as not open; the name a listing gave
-        it; whether a listing tagged it as a quest; its end date; and when a
-        listing last named it.
+        it; whether a listing tagged it as a quest; its end date; when a
+        listing last named it; and, while it is named as not open, when the
+        first listing to name it so (since it was last named open) did,
+        else None. The Drops report dates a closed quest's rows by it (see
+        __fail_rows_of_closed_quest).
 
         "Not open" covers a quest Twitch closed ahead of its end date and
         one whose end date has passed. The listings can't tell the two
@@ -12319,6 +12336,7 @@ class Twitch(object):
                         previous[3] or tagged,
                         ends_at if previous[4] is None else previous[4],
                         now,
+                        previous[6],
                     )
                     if tagged and not previous[3] and previous[1]:
                         changed.append(campaign_id)
@@ -12334,6 +12352,19 @@ class Twitch(object):
                         else previous[4]
                     ),
                     now,
+                    # Named not open since the first listing of this run
+                    # that did; open, it has no such time.
+                    (
+                        (
+                            previous[6]
+                            if previous is not None
+                            and previous[1]
+                            and previous[6] is not None
+                            else now
+                        )
+                        if not_open
+                        else None
+                    ),
                 )
                 if (previous is not None and previous[1]) is not not_open:
                     changed.append(campaign_id)
@@ -12345,6 +12376,8 @@ class Twitch(object):
                 # reads, follow at once: the next inventory read can be
                 # minutes off.
                 self.__publish_watch_reward_progress(campaign_id)
+                # And so do its rows in the Drops report.
+                self.__report_quest_listing_word(campaign_id)
 
     def __stale_listing_words(self, words, now) -> list:
         """The IDs in `words` (a listing-word dict, read under the
@@ -12437,8 +12470,117 @@ class Twitch(object):
         campaign_id = str(campaign_id)
         word = (getattr(self, "watch_reward_listing_word", None) or {}).get(campaign_id)
         return self.__word_is_on_a_quest(
-            campaign_id, word or (0, False, None, False, None, None)
+            campaign_id, word or (0, False, None, False, None, None, None)
         )
+
+    def __report_quest_listing_word(self, campaign_id):
+        """Bring the Drops report rows of a stored quest in line with a
+        listing that changed what is said of it. Named as not open, its
+        drops not earned are reported failed (see
+        __fail_rows_of_closed_quest). Named as open again, what was saved
+        for them is forgotten: the sync writes them again, in progress and
+        with their own end date, although their minutes have not moved.
+
+        Called with no lock held, once the listing's word is stored, like
+        __publish_watch_reward_progress."""
+        campaign_id = str(campaign_id)
+        if self.__quest_named_closed(campaign_id):
+            self.__fail_rows_of_closed_quest(campaign_id)
+            return
+        # Under both locks, like a listing that finds a window started over
+        # (see __forget_snapshots_of_restarted_drops): a row decided before
+        # this is written before it.
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
+            stored = self.__watch_reward_campaigns().get(campaign_id)
+            if stored is None or self.__quest_named_closed(campaign_id):
+                return
+            self.__forget_saved_drop_snapshots(
+                {str(drop["id"]) for drop in stored.get("timeBasedDrops") or []}
+            )
+
+    def __quest_closed_at(self, campaign_id) -> datetime:
+        """When the quest named as not open closed, as far as the listings
+        tell: its end date, if that has passed, else when the first listing
+        to name it as not open did. Never later than now."""
+        word = (getattr(self, "watch_reward_listing_word", None) or {}).get(
+            str(campaign_id)
+        )
+        times = [utc_now()]
+        if word is not None:
+            times.extend(when for when in (word[4], word[6]) if when is not None)
+        return min(times)
+
+    def __fail_rows_of_closed_quest(self, campaign_id):
+        """Report as failed the drops of a stored quest named as not open
+        (closed early or ended) that were not earned, dated by when it
+        closed (see __quest_closed_at).
+
+        The sync leaves such a quest out (see
+        __watch_reward_progress_entries), and a row of it in progress is
+        stale (see __reward_snapshot_is_stale), so nothing else would end
+        the row it already has: one closed early keeps an end date to come,
+        and the dashboard would show it as active, in progress, for good.
+
+        A drop captured, waiting to be claimed, with its claim accepted, or
+        known as earned is left as it is. Each row is written once per
+        closure: a snapshot already saved as failed with the same minutes is
+        not saved again (see __should_save_drop_snapshot). Called with no
+        lock held: the write takes the report's locks in order (see
+        __save_drop_snapshot_if_new)."""
+        if any(
+            getattr(self, name, None) is None
+            for name in (
+                "analytics_mutex",
+                "drop_progress_last_saved",
+                "drop_status_last_saved",
+            )
+        ):
+            # No report to write (a Twitch built without __init__).
+            return
+        campaign_id = str(campaign_id)
+        stored = self.__watch_reward_campaigns().get(campaign_id)
+        if stored is None or not self.__quest_named_closed(campaign_id):
+            return
+        closed_at = self.__quest_closed_at(campaign_id)
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        for entry in self.__watch_reward_category_entries(stored):
+            game = entry.get("game") or {}
+            category_name = game.get("displayName") or game.get("name") or "Unknown"
+            for drop_dict in entry["timeBasedDrops"]:
+                drop_id = str(drop_dict["id"])
+                drop_self = drop_dict.get("self") or {}
+                if (
+                    drop_self.get("isClaimed") is True
+                    or drop_dict["_reward_group"].get("claimable") is True
+                    or drop_id in accepted_ids
+                    or self.__is_reward_row_known_earned(drop_id)
+                ):
+                    continue
+                if (drop_self.get("currentMinutesWatched") or 0) >= (
+                    drop_dict.get("requiredMinutesWatched") or 0
+                ) and not drop_sub_requirement_unmet(drop_dict):
+                    # Captured by its minutes: the sync reported it so.
+                    continue
+                ends_at = self.__parse_twitch_datetime(drop_dict.get("endAt"))
+                if ends_at is None or closed_at < ends_at:
+                    drop_dict["endAt"] = closed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    self.__save_drop_snapshot_from_dict(
+                        drop_dict,
+                        campaign_name_override=entry.get("name"),
+                        category_name_override=category_name,
+                        status_override="failed",
+                    )
+                except (OSError, ValueError) as error:
+                    # Recorded as saved before the write was tried: left so,
+                    # the next try would pass for one already made.
+                    with _drop_report_order_lock(self), _watch_reward_lock(self):
+                        self.__forget_saved_drop_snapshots({drop_id})
+                    self.__log_drop_check(
+                        f"unable to report the drop {drop_id} of closed quest "
+                        f"{campaign_id} as failed: {error}",
+                        level=logging.DEBUG,
+                    )
 
     def __claim_watch_reward_drops_soon(self, campaign):
         """Claim the stored campaigns' waiting rewards on a thread of their
