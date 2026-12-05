@@ -13211,11 +13211,13 @@ class Twitch(object):
             if captured_keys is None:
                 captured_keys = self.drop_report_captured_keys = set()
             # A row captured in this session is never put back to in progress
-            # or failed. It is only written once Twitch accepted the claim or
-            # a record showed the reward earned, and a write of the drop as
-            # anything else after that is from an older copy: a game drop is
-            # not a quest, so __reward_snapshot_is_stale lets the minute
-            # watcher's copy of it through after its claim. The file write
+            # or failed. It is only written once Twitch accepted the claim, a
+            # record showed the reward earned or the inventory listed it as
+            # awarded (__reconcile_awarded_game_event_drops), and a write of
+            # the drop as anything else after that is from an older copy: a
+            # game drop is not a quest, so __reward_snapshot_is_stale lets
+            # the minute watcher's copy of it through after its claim. The
+            # file write
             # below takes the row from here, so the file keeps captured too.
             # Within a session no new instance of the drop comes under the
             # same key: a claimed drop is done for the session
@@ -13370,16 +13372,61 @@ class Twitch(object):
             return 0
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
-        if os.path.isfile(analytics_file) is False:
-            return 0
-
         temp_file = analytics_file + ".temp"
         now_ms = round(time.time() * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         updated = 0
 
-        # Only the file is changed, so analytics_mutex isn't needed.
+        def reconcile(item):
+            """Mark `item` captured if it is a row of an awarded reward."""
+            if not isinstance(item, dict):
+                return False
+            if item.get("status") == "captured":
+                return False
+
+            item_name = item.get("item_name")
+            if item_name not in awarded_by_name:
+                return False
+
+            known_images = awarded_by_name.get(item_name, set())
+            item_art_url = item.get("item_art_url")
+            if (
+                known_images
+                and item_art_url not in [None, ""]
+                and item_art_url not in known_images
+            ):
+                return False
+
+            item["status"] = "captured"
+            item["failed_to_achieve"] = False
+            item["x"] = now_ms
+            item["datetime"] = now_dt
+
+            minutes_required = item.get("minutes_required") or 0
+            current_minutes = item.get("current_minutes_watched") or 0
+            item["current_minutes_watched"] = max(current_minutes, minutes_required)
+
+            percentage_progress = item.get("percentage_progress") or 0
+            item["percentage_progress"] = max(percentage_progress, 100)
+            return True
+
         with _drops_report_file_lock(self):
+            # The in-memory report too: the next write of one of these drops
+            # takes its row from there, and would put the file's row back to
+            # what it was. Kept captured over a later write of the drop as
+            # anything else, like a claimed row (see
+            # __save_drop_claim_analytics).
+            with self.analytics_mutex:
+                captured_keys = getattr(self, "drop_report_captured_keys", None)
+                if captured_keys is None:
+                    captured_keys = self.drop_report_captured_keys = set()
+                for key, row in self.drop_report_state.items():
+                    if reconcile(row):
+                        captured_keys.add(key)
+
+            if os.path.isfile(analytics_file) is False:
+                return 0
+
             with open(analytics_file, "r", encoding="utf-8") as current:
                 try:
                     data = json.load(current)
@@ -13391,36 +13438,8 @@ class Twitch(object):
                 drops = []
 
             for item in drops:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("status") == "captured":
-                    continue
-
-                item_name = item.get("item_name")
-                if item_name not in awarded_by_name:
-                    continue
-
-                known_images = awarded_by_name.get(item_name, set())
-                item_art_url = item.get("item_art_url")
-                if (
-                    known_images
-                    and item_art_url not in [None, ""]
-                    and item_art_url not in known_images
-                ):
-                    continue
-
-                item["status"] = "captured"
-                item["failed_to_achieve"] = False
-                item["x"] = now_ms
-                item["datetime"] = now_dt
-
-                minutes_required = item.get("minutes_required") or 0
-                current_minutes = item.get("current_minutes_watched") or 0
-                item["current_minutes_watched"] = max(current_minutes, minutes_required)
-
-                percentage_progress = item.get("percentage_progress") or 0
-                item["percentage_progress"] = max(percentage_progress, 100)
-                updated += 1
+                if reconcile(item):
+                    updated += 1
 
             data["drops"] = drops
             data["version"] = ANALYTICS_DATA_VERSION

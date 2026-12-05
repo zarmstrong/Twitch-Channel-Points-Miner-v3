@@ -390,6 +390,54 @@ def test_row_finished_as_earned_is_not_put_back_in_progress_by_a_later_write(
     assert read_rows(tmp_path)["d"] == row
 
 
+def awarded(*names):
+    return {
+        "gameEventDrops": [
+            {"name": name, "lastAwardedAt": "2026-12-01T00:00:00Z"} for name in names
+        ]
+    }
+
+
+def test_row_reconciled_as_awarded_is_captured_in_memory_too(tmp_path, twitch):
+    save_progress(twitch, drop("d", minutes=10), streamer="watcher")
+
+    assert twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 1
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "watcher")
+    assert row["percentage_progress"] == 100
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_row_reconciled_as_awarded_is_not_put_back_in_progress_by_a_later_write(
+    tmp_path, twitch
+):
+    # The later write takes the drop's row from memory: had the reconcile
+    # changed only the file, it would put the file's row back in progress.
+    save_progress(twitch, drop("d", minutes=10), streamer="watcher")
+    twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d"))
+    save_progress(twitch, drop("d", minutes=11), streamer="older")
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "watcher")
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_row_stored_but_not_yet_written_is_reconciled_in_memory(tmp_path, twitch):
+    # Its file write waits for the reconcile's: the row it then writes is
+    # the reconciled one.
+    save_progress(twitch, drop("e", minutes=10))
+    finish = write_late(twitch, drop("d", minutes=10), streamer="watcher")
+    reconciled = twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d"))
+    finish()
+
+    assert reconciled == 0
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "watcher")
+    assert read_rows(tmp_path)["d"] == row
+    assert read_rows(tmp_path)["e"]["status"] == "in_progress"
+
+
 def newer_write_during(monkeypatch, tmp_path, twitch, repair):
     """Run `repair` with its file write stalled, and meanwhile write a newer
     row of drop "d" from another source. Returns the row in memory and in
