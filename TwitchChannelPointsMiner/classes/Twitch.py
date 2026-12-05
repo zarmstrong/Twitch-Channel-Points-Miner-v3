@@ -13210,15 +13210,19 @@ class Twitch(object):
             captured_keys = getattr(self, "drop_report_captured_keys", None)
             if captured_keys is None:
                 captured_keys = self.drop_report_captured_keys = set()
-            # A row captured in this session is never put back to in progress
-            # or failed. It is only written once Twitch accepted the claim, a
-            # record showed the reward earned or the inventory listed it as
-            # awarded (__reconcile_awarded_game_event_drops), and a write of
-            # the drop as anything else after that is from an older copy: a
-            # game drop is not a quest, so __reward_snapshot_is_stale lets
-            # the minute watcher's copy of it through after its claim. The
-            # file write
-            # below takes the row from here, so the file keeps captured too.
+            # A row confirmed captured in this session is never put back to
+            # in progress or failed. It is confirmed once Twitch accepted the
+            # claim (the claim path, the one caller whose own status is
+            # captured), a record showed the reward earned, or the inventory
+            # listed it as awarded (__reconcile_awarded_game_event_drops),
+            # and a write of the drop as anything else after that is from an
+            # older copy: a game drop is not a quest, so
+            # __reward_snapshot_is_stale lets the minute watcher's copy of it
+            # through after its claim. The file write below takes the row
+            # from here, so the file keeps captured too. A progress snapshot
+            # reads as captured once its minutes are in (status_override),
+            # before any claim: that row is not confirmed, and a claim that
+            # never goes through leaves the drop to be reported failed.
             # Within a session no new instance of the drop comes under the
             # same key: a claimed drop is done for the session
             # (accepted_drop_ids only grows), a repeat earned is followed by
@@ -13230,7 +13234,8 @@ class Twitch(object):
             # repeat can come under the key of one captured before it.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
-                captured_keys.add(report_key)
+                if status == "captured" and status_override is None:
+                    captured_keys.add(report_key)
             elif not (
                 isinstance(stored, dict)
                 and stored.get("status") == "captured"

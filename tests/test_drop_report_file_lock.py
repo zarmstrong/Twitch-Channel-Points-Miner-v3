@@ -309,6 +309,41 @@ def test_claimed_row_is_not_put_back_failed_by_a_later_write(tmp_path, twitch):
     assert read_rows(tmp_path)["d"] == row
 
 
+def save_snapshot(twitch, the_drop, status):
+    # How the inventory sync and quest listings save a drop: by its minutes,
+    # so one waiting to be claimed reads as captured before any claim.
+    twitch._Twitch__save_drop_progress_analytics(
+        the_drop,
+        streamer_username="sync",
+        campaign_name_override="Campaign",
+        category_name_override="Example Game",
+        status_override=status,
+    )
+
+
+def test_row_captured_by_its_minutes_alone_is_still_replaced_by_a_failed_one(
+    tmp_path, twitch
+):
+    # Its claim never went through and the drop expired: nothing but its
+    # minutes said captured.
+    save_snapshot(twitch, drop("d", minutes=60), "captured")
+    save_snapshot(twitch, drop("d", minutes=60), "failed")
+
+    row = memory_row(twitch, "d")
+    assert row["status"] == "failed"
+    assert read_rows(tmp_path)["d"] == row
+
+
+def test_row_captured_by_its_minutes_and_then_claimed_is_kept(tmp_path, twitch):
+    save_snapshot(twitch, drop("d", minutes=60), "captured")
+    save_claim(twitch, drop("d", minutes=60))
+    save_snapshot(twitch, drop("d", minutes=59), "in_progress")
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "claim")
+    assert read_rows(tmp_path)["d"] == row
+
+
 def test_claimed_row_is_still_replaced_by_a_later_captured_write(tmp_path, twitch):
     save_claim(twitch, drop("d", minutes=60))
     save_claim(twitch, drop("d", minutes=60), streamer="second claim")
