@@ -3076,6 +3076,16 @@ class Twitch(object):
             self.completed_drop_campaigns = (
                 previous_ids - reopened_ids
             ) | completed_ids
+            # The inventory now backs these completions, so a later listing
+            # must not take them back (see __remember_claimed_listed_campaigns).
+            claims = getattr(self, "listing_campaign_claims", None) or {}
+            backed = {
+                campaign_id: (record[0], record[1], False)
+                for campaign_id, record in claims.items()
+                if record[2] and campaign_id in completed_ids
+            }
+            if backed:
+                self.listing_campaign_claims = {**claims, **backed}
         if reopened_ids:
             self.__forget_completed_badge_signatures(
                 reopened_ids,
