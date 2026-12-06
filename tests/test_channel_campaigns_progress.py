@@ -1107,6 +1107,23 @@ def test_listing_of_a_campaign_ended_past_the_grace_is_not_recorded():
     assert "campaign-ended" not in (twitch.listing_campaign_claims or {})
 
 
+def test_listing_owns_a_re_add_after_the_inventory_backed_then_reopened_it():
+    # Sequence (b): the listing completes the campaign first, the inventory
+    # backs that completion, then reopens the campaign. The listing that puts
+    # the id back owns it, so a newer unfinished listing can take it out.
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _inventory_completes(twitch, "campaign-reopen")
+    _inventory_reopens(twitch, "campaign-reopen")
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 2)
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED", "IN_PROGRESS"], 3)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
 def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
     # No listing completed the campaign before. The newer unfinished listing
     # lands first, and the older all-claimed one must not override it.
