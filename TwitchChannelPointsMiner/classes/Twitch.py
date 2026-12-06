@@ -3113,9 +3113,8 @@ class Twitch(object):
         inventory. The newest listing of a campaign decides (`requested`, the
         order its request was sent in; None for now), as in
         __remember_finished_reward_groups: requests to several channels
-        finish out of order. listing_campaign_claims keeps, per campaign a
-        listing ever reported claimed, (request order, claimed, added by a
-        listing)."""
+        finish out of order. listing_campaign_claims keeps, per listed
+        campaign, (request order, claimed, added by a listing)."""
         listed = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
@@ -3132,8 +3131,9 @@ class Twitch(object):
             completed_ids = set(previous_ids)
             for campaign_id, claimed in listed.items():
                 previous = claims.get(campaign_id)
-                if previous is None and not claimed:
-                    continue
+                # An unfinished listing is recorded too, even for a campaign
+                # no listing has completed: an older all-claimed listing that
+                # lands after it must not complete the campaign.
                 # The request counter, not the clock (see
                 # __remember_finished_reward_groups).
                 if previous is not None and previous[0] > order:
@@ -3146,7 +3146,7 @@ class Twitch(object):
                     claims[campaign_id] = (order, True, added)
                     completed_ids.add(campaign_id)
                 else:
-                    if previous[1] and previous[2]:
+                    if previous is not None and previous[1] and previous[2]:
                         completed_ids.discard(campaign_id)
                     claims[campaign_id] = (order, False, False)
             self.listing_campaign_claims = claims

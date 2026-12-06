@@ -905,13 +905,23 @@ def test_listing_does_not_withdraw_a_completion_the_inventory_made():
     assert "campaign-reopen" in twitch.completed_drop_campaigns
 
 
-def test_unfinished_listing_of_an_unknown_campaign_records_nothing():
+def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
+    # No listing completed the campaign before. The newer unfinished listing
+    # lands first, and the older all-claimed one must not override it.
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    _remember_listing(twitch, ["CLAIMED"], 1)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def test_unfinished_listing_of_an_unknown_campaign_completes_nothing():
     twitch = _listing_twitch([])
 
     _remember_listing(twitch, ["IN_PROGRESS"], 1)
 
     assert twitch.completed_drop_campaigns == set()
-    assert not getattr(twitch, "listing_campaign_claims", None)
 
 
 def _drops_campaign_data(campaign_id, game_name):
