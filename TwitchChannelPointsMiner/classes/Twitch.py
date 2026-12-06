@@ -494,6 +494,7 @@ class Twitch(object):
         "evaluated_category_campaigns",
         "completed_drop_campaigns",
         "completed_drop_campaigns_lock",
+        "listing_campaign_claims",
         "inventory_completions_lock",
         "prompt_claim_lock",
         "prompt_claim_pass_lock",
@@ -708,6 +709,8 @@ class Twitch(object):
         self.evaluated_category_campaigns = set()
         self.completed_drop_campaigns = set()
         self.completed_drop_campaigns_lock = Lock()
+        # See __remember_claimed_listed_campaigns.
+        self.listing_campaign_claims = {}
         self.inventory_completions_lock = Lock()
         self.prompt_claim_lock = Lock()
         self.prompt_claim_pass_lock = Lock()
@@ -3092,7 +3095,7 @@ class Twitch(object):
             )
         return completed_ids
 
-    def __remember_claimed_listed_campaigns(self, campaigns) -> None:
+    def __remember_claimed_listed_campaigns(self, campaigns, requested=None) -> None:
         """Count a campaign as completed once a channel's progress listing
         reports every one of its reward groups claimed (CAMPAIGN_CLAIMED_KEY).
         Twitch takes a finished campaign out of the inventory, so the
@@ -3102,21 +3105,54 @@ class Twitch(object):
         raw reward groups, not from timeBasedDrops: those leave out the track,
         repeatable and other groups the miner does not model, which may still
         be unfinished. A group that is only claimable (waiting for a game
-        account link) does not count: that state can lapse."""
-        claimed_ids = set()
+        account link) does not count: that state can lapse.
+
+        A later listing of the same campaign that is no longer all claimed
+        (Twitch added a drop to it) takes the completion back, but only one
+        a listing added: the inventory's own completions are left to the
+        inventory. The newest listing of a campaign decides (`requested`, the
+        order its request was sent in; None for now), as in
+        __remember_finished_reward_groups: requests to several channels
+        finish out of order. listing_campaign_claims keeps, per campaign a
+        listing ever reported claimed, (request order, claimed, added by a
+        listing)."""
+        listed = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
                 continue
-            if campaign.get(CAMPAIGN_CLAIMED_KEY) is True:
-                claimed_ids.add(str(campaign["id"]))
-        if not claimed_ids:
+            listed[str(campaign["id"])] = campaign.get(CAMPAIGN_CLAIMED_KEY) is True
+        if not listed:
             return
-        # Replace the set, as __merge_completed_drop_campaigns does.
+        if requested is None:
+            requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+        order = requested[1]
         with self.__completed_drop_campaigns_lock():
+            claims = dict(getattr(self, "listing_campaign_claims", None) or {})
             previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
-            if claimed_ids <= previous_ids:
-                return
-            self.completed_drop_campaigns = previous_ids | claimed_ids
+            completed_ids = set(previous_ids)
+            for campaign_id, claimed in listed.items():
+                previous = claims.get(campaign_id)
+                if previous is None and not claimed:
+                    continue
+                # The request counter, not the clock (see
+                # __remember_finished_reward_groups).
+                if previous is not None and previous[0] > order:
+                    continue
+                if claimed:
+                    if previous is not None and previous[1]:
+                        added = previous[2]
+                    else:
+                        added = campaign_id not in completed_ids
+                    claims[campaign_id] = (order, True, added)
+                    completed_ids.add(campaign_id)
+                else:
+                    if previous[1] and previous[2]:
+                        completed_ids.discard(campaign_id)
+                    claims[campaign_id] = (order, False, False)
+            self.listing_campaign_claims = claims
+            # Replace the set, as __merge_completed_drop_campaigns does.
+            if completed_ids != previous_ids:
+                self.completed_drop_campaigns = completed_ids
 
     def __forget_completed_badge_signatures(self, campaign_ids, signatures=()):
         # The badge and gist matching keeps its own record of completed
@@ -10148,7 +10184,9 @@ class Twitch(object):
                     self.__remember_finished_reward_groups(
                         response.campaigns, requested
                     )
-                    self.__remember_claimed_listed_campaigns(response.campaigns)
+                    self.__remember_claimed_listed_campaigns(
+                        response.campaigns, requested
+                    )
                     return (
                         self.__store_listed_watch_rewards(
                             response.campaigns, requested
