@@ -3080,7 +3080,7 @@ class Twitch(object):
             # must not take them back (see __remember_claimed_listed_campaigns).
             claims = getattr(self, "listing_campaign_claims", None) or {}
             backed = {
-                campaign_id: (record[0], record[1], False)
+                campaign_id: (record[0], record[1], False, record[3])
                 for campaign_id, record in claims.items()
                 if record[2] and campaign_id in completed_ids
             }
@@ -3124,22 +3124,43 @@ class Twitch(object):
         order its request was sent in; None for now), as in
         __remember_finished_reward_groups: requests to several channels
         finish out of order. listing_campaign_claims keeps, per listed
-        campaign, (request order, claimed, added by a listing)."""
+        campaign, (request order, claimed, added by a listing, end time or
+        None). A record of a campaign that ended more than the prune grace
+        ago (__reward_group_prune_grace_seconds) is dropped, and a listing
+        of one is not recorded, as __prune_ended_reward_groups does for
+        drops: nothing watches it any more. Its completion stays."""
         listed = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
                 continue
-            listed[str(campaign["id"])] = campaign.get(CAMPAIGN_CLAIMED_KEY) is True
+            listed[str(campaign["id"])] = (
+                campaign.get(CAMPAIGN_CLAIMED_KEY) is True,
+                self.__parse_twitch_datetime(campaign.get("endAt")),
+            )
         if not listed:
             return
         if requested is None:
             requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
         order = requested[1]
+        now = utc_now()
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
+
+        def ended(ends_at):
+            return ends_at is not None and now > ends_at + grace
+
         with self.__completed_drop_campaigns_lock():
-            claims = dict(getattr(self, "listing_campaign_claims", None) or {})
+            claims = {
+                campaign_id: record
+                for campaign_id, record in (
+                    getattr(self, "listing_campaign_claims", None) or {}
+                ).items()
+                if not ended(record[3])
+            }
             previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
             completed_ids = set(previous_ids)
-            for campaign_id, claimed in listed.items():
+            for campaign_id, (claimed, ends_at) in listed.items():
+                if ended(ends_at):
+                    continue
                 previous = claims.get(campaign_id)
                 # An unfinished listing is recorded too, even for a campaign
                 # no listing has completed: an older all-claimed listing that
@@ -3156,12 +3177,12 @@ class Twitch(object):
                     added = campaign_id not in completed_ids or (
                         previous is not None and previous[1] and previous[2]
                     )
-                    claims[campaign_id] = (order, True, added)
+                    claims[campaign_id] = (order, True, added, ends_at)
                     completed_ids.add(campaign_id)
                 else:
                     if previous is not None and previous[1] and previous[2]:
                         completed_ids.discard(campaign_id)
-                    claims[campaign_id] = (order, False, False)
+                    claims[campaign_id] = (order, False, False, ends_at)
             self.listing_campaign_claims = claims
             # Replace the set, as __merge_completed_drop_campaigns does.
             if completed_ids != previous_ids:

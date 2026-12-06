@@ -1,5 +1,6 @@
 import logging
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
@@ -703,9 +704,14 @@ def test_channel_progress_query_keeps_running_after_other_errors():
     assert getattr(twitch, "channel_progress_query_retired_until", None) is None
 
 
+LISTING_END_AT = "2099-01-01T00:00:00Z"
+
+
 def _claimed_listing_campaign(campaign_id, statuses):
     campaign = _game_wide_campaign()
     campaign["id"] = campaign_id
+    # A running campaign: a listing of one that ended is not recorded.
+    campaign["endAt"] = LISTING_END_AT
     campaign["rewardGroups"] = []
     for index, status in enumerate(statuses):
         group = _finished_group(status, connected=False)
@@ -769,6 +775,7 @@ def test_listing_with_an_in_progress_group_does_not_count_the_campaign_completed
 def _listing_with_extra_group(extra_group):
     campaign = _game_wide_campaign()
     campaign["id"] = "campaign-mixed"
+    campaign["endAt"] = LISTING_END_AT
     campaign["rewardGroups"] = [_finished_group("CLAIMED", connected=False)]
     campaign["rewardGroups"].append(extra_group)
     return campaign_from_channel_progress(campaign)
@@ -989,6 +996,39 @@ def test_listing_owns_a_completion_it_re_adds_after_an_inventory_reopen():
     _remember_listing(twitch, ["CLAIMED", "CLAIMED", "IN_PROGRESS"], 3)
 
     assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def _ended_listing_campaign(campaign_id):
+    listing = _claimed_listing_campaign(campaign_id, ["CLAIMED"])
+    listing["endAt"] = END_AT
+    return listing
+
+
+def test_listing_records_of_ended_campaigns_are_pruned(monkeypatch):
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    assert "campaign-reopen" in twitch.listing_campaign_claims
+    # Long after the campaign ended, the next listing prunes its record. The
+    # completion stays: nothing watches the campaign any more.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 2, 1, 0, 0, 0))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def test_listing_of_a_campaign_ended_past_the_grace_is_not_recorded():
+    twitch = _listing_twitch([])
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_ended_listing_campaign("campaign-ended")], (0.0, 1)
+    )
+
+    assert "campaign-ended" not in twitch.completed_drop_campaigns
+    assert "campaign-ended" not in (twitch.listing_campaign_claims or {})
 
 
 def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
