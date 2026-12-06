@@ -50,6 +50,45 @@ At startup, the miner:
 If no configured category has an active incomplete campaign, category discovery
 is skipped. Explicit `streamers` and downloaded followers are unaffected.
 
+Twitch can stop listing a campaign in the account's inventory as soon as its
+last reward is claimed, while channels keep advertising it until it ends. So
+that a restart doesn't make such a campaign look unwatched, the miner saves the
+Drops it has seen finished (claimed, or fully watched and ready to claim) per
+account in `logs/.state/finished_drops.<username>.json`. Each one is kept until
+a year after its campaign ends (Twitch can extend a campaign), or for a year
+when the miner doesn't know that date. Expired entries are dropped when the
+miner starts and whenever the file is next written.
+
+If the file exists but can't be read (for example, another program has it
+locked), the miner starts without it and doesn't write it until a later read
+succeeds, so the Drops it holds aren't lost. A file that can't be parsed is
+renamed to `finished_drops.<username>.json.corrupt` and a new one is started.
+
+Known gaps:
+
+- A drop fully watched but not yet claimed is saved as finished, as the daily
+  report counts it captured, so its channel isn't watched for it again. Its
+  claim is still sent from the inventory: a saved drop is not taken as an
+  accepted claim. The inventory is checked by the thread that syncs campaigns,
+  which starts when the miner starts with a channel that claims Drops or adds a
+  category or badge Drop channel later. Saved Drops can keep
+  every category out of discovery, so that thread also starts when the miner
+  restored saved Drops, category Drops are on, `claim_drops` is on in the
+  default streamer settings, and no channel found by category or wildcard
+  category discovery is being tracked.
+- A reward campaign's Drop is saved only once it is claimed or its claim is
+  accepted. One that is only claimable counts as finished until the miner
+  stops, but is not saved: Twitch can hold the reward until a game account is
+  linked, and a saved Drop would keep its channel from being watched for the
+  claim once it is. After a restart, the next listing of the group decides
+  again. The same goes for its daily-report row: it says captured once the
+  minutes are in, but a restart doesn't save it until the Drop is claimed or
+  its claim accepted. A row written by an older version is saved as before.
+- Repeats of a repeating reward group (IDs ending in `#N`) are not saved: their
+  numbering is per session and can name a different repeat after a restart.
+  After a restart, a finished repeat is known again only once Twitch lists the
+  group's progress.
+
 Discovered category channels use the miner's default `StreamerSettings`, except
 that `category_chat` can override their chat presence. The blacklist also applies
 to discovered channels. If a username is both explicitly configured and found by

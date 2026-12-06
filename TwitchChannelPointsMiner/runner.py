@@ -571,6 +571,7 @@ def run_config(config, path, on_miner_ready=None):
         # notifies, and problems stopping are logged.
         _stop_drop_claims_before_restart(miner)
         _stop_history_before_restart()
+        _save_finished_drops_before_restart(miner)
     # Flush queued notifications, such as the forced alert explaining why the
     # miner stopped or is restarting, before the process exits or is replaced.
     miner.queue_listener.stop()
@@ -602,6 +603,20 @@ def _stop_drop_claims_before_restart(miner):
             "Drop claim threads did not stop before the restart: "
             f"{', '.join(still_running)}"
         )
+
+
+def _save_finished_drops_before_restart(miner):
+    """Save the drops finished since ``run()`` returned, right before exec.
+
+    ``os.execv`` skips the shutdown that saves again once the workers stop,
+    and Twitch may no longer list the campaign of a drop finished in between.
+    A restart leaves the campaign sync and quest claim threads running, so
+    this comes last; a drop they finish later is still saved by the saver,
+    unless the exec cuts it off.
+    """
+    save = getattr(miner, "save_finished_drops", None)
+    if save is not None:
+        save()
 
 
 def _stop_history_before_restart():
