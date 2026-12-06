@@ -495,6 +495,7 @@ class Twitch(object):
         "completed_drop_campaigns",
         "completed_drop_campaigns_lock",
         "listing_campaign_claims",
+        "listing_claims_pruned_order",
         "inventory_completions_lock",
         "prompt_claim_lock",
         "prompt_claim_pass_lock",
@@ -711,6 +712,7 @@ class Twitch(object):
         self.completed_drop_campaigns_lock = Lock()
         # See __remember_claimed_listed_campaigns.
         self.listing_campaign_claims = {}
+        self.listing_claims_pruned_order = 0
         self.inventory_completions_lock = Lock()
         self.prompt_claim_lock = Lock()
         self.prompt_claim_pass_lock = Lock()
@@ -3154,6 +3156,7 @@ class Twitch(object):
 
         with self.__completed_drop_campaigns_lock():
             claims = dict(getattr(self, "listing_campaign_claims", None) or {})
+            pruned_order = getattr(self, "listing_claims_pruned_order", None) or 0
             previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
             completed_ids = set(previous_ids)
             for campaign_id, (claimed, ends_at) in listed.items():
@@ -3166,6 +3169,12 @@ class Twitch(object):
                 # The request counter, not the clock (see
                 # __remember_finished_reward_groups).
                 if previous is not None and previous[0] > order:
+                    continue
+                # A pruned record took its request order with it. A listing
+                # sent no later than the newest pruned record may be one that
+                # was in flight across the prune, older than the verdict the
+                # record held, so it is not recorded. The next listing is.
+                if previous is None and order <= pruned_order:
                     continue
                 if claimed:
                     # A listing owns the completion when it is the one that
@@ -3185,8 +3194,10 @@ class Twitch(object):
                 if ended(record[3]):
                     if record[1] and record[2]:
                         completed_ids.discard(campaign_id)
+                    pruned_order = max(pruned_order, record[0])
                     del claims[campaign_id]
             self.listing_campaign_claims = claims
+            self.listing_claims_pruned_order = pruned_order
             # Replace the set, as __merge_completed_drop_campaigns does.
             if completed_ids != previous_ids:
                 self.completed_drop_campaigns = completed_ids

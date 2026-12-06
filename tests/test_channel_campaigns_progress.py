@@ -1124,6 +1124,51 @@ def test_listing_owns_a_re_add_after_the_inventory_backed_then_reopened_it():
     assert "campaign-reopen" not in twitch.completed_drop_campaigns
 
 
+def _prune_after_an_unfinished_listing(twitch, monkeypatch):
+    # Request 3 lands first: unfinished, old end. Past that end plus the
+    # grace, request 4 (another campaign's listing) prunes the record.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-01-01T00:00:00Z")],
+        (0.0, 3),
+    )
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 4)
+    )
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+
+
+def test_older_claimed_listing_landing_after_a_prune_does_not_complete(monkeypatch):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    _prune_after_an_unfinished_listing(twitch, monkeypatch)
+
+    # Request 2, sent before request 3, lands late: all claimed, extended end.
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-02-01T00:00:00Z")], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_listing_newer_than_a_prune_still_completes_an_unrecorded_campaign(
+    monkeypatch,
+):
+    twitch = _listing_twitch([])
+    _prune_after_an_unfinished_listing(twitch, monkeypatch)
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-02-01T00:00:00Z")], (0.0, 5)
+    )
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
 def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
     # No listing completed the campaign before. The newer unfinished listing
     # lands first, and the older all-claimed one must not override it.
