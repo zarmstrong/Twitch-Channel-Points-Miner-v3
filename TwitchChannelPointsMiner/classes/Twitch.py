@@ -3134,7 +3134,12 @@ class Twitch(object):
         drops: nothing watches it any more. A completion the record's listing
         owned goes with it, so an extension of the campaign starts clean and
         no stale completion outlives the record that could take it back.
-        Nothing depends on it: an ended campaign has no watchable drops."""
+        Nothing should depend on it, since an ended campaign has no
+        watchable drops. A cached positive category verdict can still admit
+        an ended campaign while category refreshes keep failing, as it does
+        without listings. listing_claims_pruned_order keeps the newest request
+        order among pruned records, so a listing in flight across a prune
+        cannot complete a campaign over the verdict its record held."""
         listed = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
