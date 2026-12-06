@@ -766,6 +766,77 @@ def test_listing_with_an_in_progress_group_does_not_count_the_campaign_completed
     assert "campaign-d" not in twitch.completed_drop_campaigns
 
 
+def _listing_with_extra_group(extra_group):
+    campaign = _game_wide_campaign()
+    campaign["id"] = "campaign-mixed"
+    campaign["rewardGroups"] = [_finished_group("CLAIMED", connected=False)]
+    campaign["rewardGroups"].append(extra_group)
+    return campaign_from_channel_progress(campaign)
+
+
+def _claimed_self(group, status):
+    group["self"] = {
+        "status": status,
+        "currentMinutesWatched": 0,
+        "currentSubs": 0,
+        "grantCount": 0,
+    }
+    return group
+
+
+def test_listing_with_an_unfinished_track_group_does_not_count_the_campaign_completed():
+    # The track group is left out of timeBasedDrops, so every drop that is
+    # left reads as claimed. The campaign is still not finished.
+    track_group = _claimed_self(
+        _watch_group("group-track", 120, "reward-track"), "IN_PROGRESS"
+    )
+    track_group["track"] = {"id": "track-1"}
+    listing = _listing_with_extra_group(track_group)
+    assert [drop["id"] for drop in listing["timeBasedDrops"]] == ["group-60"]
+    twitch = _listing_twitch([listing])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_an_unfinished_other_requirement_group_does_not_count_the_campaign_completed():
+    other_group = _claimed_self(
+        _watch_group("group-other", 0, "reward-other"), "IN_PROGRESS"
+    )
+    other_group["progressCriteria"]["requirementType"] = "CHEER"
+    twitch = _listing_twitch([_listing_with_extra_group(other_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_a_claimed_repeatable_group_does_not_count_the_campaign_completed():
+    # A repeatable group can be earned again after it is claimed.
+    repeatable_group = _claimed_self(
+        _watch_group("group-repeat", 30, "reward-repeat"), "CLAIMED"
+    )
+    repeatable_group["progressCriteria"]["isRepeatable"] = True
+    twitch = _listing_twitch([_listing_with_extra_group(repeatable_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_a_claimed_track_group_counts_the_campaign_completed():
+    track_group = _claimed_self(
+        _watch_group("group-track", 120, "reward-track"), "CLAIMED"
+    )
+    track_group["track"] = {"id": "track-1"}
+    twitch = _listing_twitch([_listing_with_extra_group(track_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" in twitch.completed_drop_campaigns
+
+
 def test_claimed_listing_keeps_previously_completed_campaigns():
     twitch = _listing_twitch(
         [_claimed_listing_campaign("campaign-e", ["CLAIMED"])],

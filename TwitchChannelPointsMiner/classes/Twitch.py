@@ -42,6 +42,7 @@ from TwitchChannelPointsMiner.classes.DropBadgeCatalog import (
     completed_signature_matches,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    CAMPAIGN_CLAIMED_KEY,
     CLAIMABLE_GROUP_STATUS,
     CLAIMED_GROUP_STATUSES,
     FINISHED_GROUP_KEY,
@@ -3093,24 +3094,20 @@ class Twitch(object):
 
     def __remember_claimed_listed_campaigns(self, campaigns) -> None:
         """Count a campaign as completed once a channel's progress listing
-        reports every one of its drops claimed (FINISHED_GROUP_KEY with a
-        CLAIMED_GROUP_STATUSES status). Twitch takes a finished campaign out
-        of the inventory, so the inventory never says so, and a category
-        verdict made before any listing arrived would otherwise keep the
-        channel in the Drops slot until the next category refresh. A drop
-        that is only claimable (waiting for a game account link) does not
-        count: that state can lapse."""
+        reports every one of its reward groups claimed (CAMPAIGN_CLAIMED_KEY).
+        Twitch takes a finished campaign out of the inventory, so the
+        inventory never says so, and a category verdict made before any
+        listing arrived would otherwise keep the channel in the Drops slot
+        until the next category refresh. The flag is read from the listing's
+        raw reward groups, not from timeBasedDrops: those leave out the track,
+        repeatable and other groups the miner does not model, which may still
+        be unfinished. A group that is only claimable (waiting for a game
+        account link) does not count: that state can lapse."""
         claimed_ids = set()
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
                 continue
-            drops = campaign.get("timeBasedDrops") or []
-            if drops and all(
-                isinstance(drop, dict)
-                and isinstance(drop.get(FINISHED_GROUP_KEY), dict)
-                and drop[FINISHED_GROUP_KEY].get("status") in CLAIMED_GROUP_STATUSES
-                for drop in drops
-            ):
+            if campaign.get(CAMPAIGN_CLAIMED_KEY) is True:
                 claimed_ids.add(str(campaign["id"]))
         if not claimed_ids:
             return
