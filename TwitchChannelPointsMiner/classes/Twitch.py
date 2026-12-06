@@ -3149,10 +3149,13 @@ class Twitch(object):
                 if previous is not None and previous[0] > order:
                     continue
                 if claimed:
-                    if previous is not None and previous[1]:
-                        added = previous[2]
-                    else:
-                        added = campaign_id not in completed_ids
+                    # A listing owns the completion when it is the one that
+                    # puts the id in the set, whatever an earlier record says:
+                    # an inventory reopen may have taken the id out since.
+                    # Otherwise it keeps what an earlier claimed listing owned.
+                    added = campaign_id not in completed_ids or (
+                        previous is not None and previous[1] and previous[2]
+                    )
                     claims[campaign_id] = (order, True, added)
                     completed_ids.add(campaign_id)
                 else:

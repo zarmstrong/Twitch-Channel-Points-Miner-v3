@@ -941,6 +941,46 @@ def test_listing_does_not_withdraw_a_listing_completion_the_inventory_later_back
     assert "campaign-reopen" in twitch.completed_drop_campaigns
 
 
+def _inventory_reopens(twitch, campaign_id):
+    twitch._Twitch__merge_completed_drop_campaigns(
+        {
+            "completedRewardCampaigns": [],
+            "dropCampaignsInProgress": [
+                {
+                    "id": campaign_id,
+                    "timeBasedDrops": [
+                        {
+                            "id": f"{campaign_id}-new-drop",
+                            "requiredMinutesWatched": 10,
+                            "self": {
+                                "dropInstanceID": None,
+                                "isClaimed": False,
+                                "currentMinutesWatched": 3,
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+
+def test_listing_owns_a_completion_it_re_adds_after_an_inventory_reopen():
+    # The inventory completed the campaign, then reopened it. A claimed
+    # listing puts the id back, so a newer unfinished listing can take it out.
+    twitch = _listing_twitch([])
+    _inventory_completes(twitch, "campaign-reopen")
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _inventory_reopens(twitch, "campaign-reopen")
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 2)
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED", "IN_PROGRESS"], 3)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
 def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
     # No listing completed the campaign before. The newer unfinished listing
     # lands first, and the older all-claimed one must not override it.
