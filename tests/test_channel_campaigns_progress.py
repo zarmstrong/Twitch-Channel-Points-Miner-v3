@@ -857,13 +857,23 @@ def _remember_listing(twitch, statuses, order):
 def test_newer_listing_with_an_unfinished_drop_withdraws_the_completion():
     # Twitch extended the campaign with a new drop. No inventory evidence:
     # only the newer listing says the campaign is open again.
+    # The channel's campaign sync still holds a watchable drop of it.
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
     twitch = _listing_twitch([])
     _remember_listing(twitch, ["CLAIMED"], 1)
     assert "campaign-reopen" in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is False
+    )
 
     _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
 
     assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
 
 
 def test_listing_completion_comes_back_after_the_new_drop_is_claimed():
