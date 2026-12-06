@@ -1008,8 +1008,22 @@ def test_listing_records_of_ended_campaigns_are_pruned(monkeypatch):
     twitch = _listing_twitch([])
     _remember_listing(twitch, ["CLAIMED"], 1)
     assert "campaign-reopen" in twitch.listing_campaign_claims
-    # Long after the campaign ended, the next listing prunes its record. The
-    # completion stays: nothing watches the campaign any more.
+    # Long after the campaign ended, the next listing prunes its record, and
+    # the completion the listing owned goes with it: nothing watches the
+    # campaign any more, and no record is left to take it back.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 2, 1, 0, 0, 0))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def test_pruning_keeps_a_completion_the_inventory_backs(monkeypatch):
+    twitch = _listing_twitch([], completed=["campaign-reopen"])
+    _remember_listing(twitch, ["CLAIMED"], 1)
     monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 2, 1, 0, 0, 0))
 
     twitch._Twitch__remember_claimed_listed_campaigns(
@@ -1018,6 +1032,68 @@ def test_listing_records_of_ended_campaigns_are_pruned(monkeypatch):
 
     assert "campaign-reopen" not in twitch.listing_campaign_claims
     assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def _listing_ending(statuses, end_at):
+    listing = _claimed_listing_campaign("campaign-reopen", statuses)
+    listing["endAt"] = end_at
+    return listing
+
+
+def test_campaign_extended_after_its_end_and_grace_gets_the_drops_slot_back(
+    monkeypatch,
+):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-01-01T00:00:00Z")], (0.0, 1)
+    )
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is False
+    )
+    # Past its old end plus the grace, Twitch extends the campaign with a new
+    # unfinished drop.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-02-01T00:00:00Z")],
+        (0.0, 2),
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_campaign_extended_after_another_listing_pruned_it_gets_the_slot_back(
+    monkeypatch,
+):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-01-01T00:00:00Z")], (0.0, 1)
+    )
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+    # A listing of another campaign prunes the record first.
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-02-01T00:00:00Z")],
+        (0.0, 3),
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
 
 
 def test_listing_of_a_campaign_ended_past_the_grace_is_not_recorded():

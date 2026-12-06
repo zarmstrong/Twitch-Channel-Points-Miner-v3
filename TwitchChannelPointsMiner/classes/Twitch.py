@@ -3125,10 +3125,14 @@ class Twitch(object):
         __remember_finished_reward_groups: requests to several channels
         finish out of order. listing_campaign_claims keeps, per listed
         campaign, (request order, claimed, added by a listing, end time or
-        None). A record of a campaign that ended more than the prune grace
-        ago (__reward_group_prune_grace_seconds) is dropped, and a listing
-        of one is not recorded, as __prune_ended_reward_groups does for
-        drops: nothing watches it any more. Its completion stays."""
+        None). A listing of a campaign that ended more than the prune grace
+        ago (__reward_group_prune_grace_seconds) is not recorded, and once
+        this listing is applied, so a newer end time counts, the record of
+        such a campaign is dropped, as __prune_ended_reward_groups does for
+        drops: nothing watches it any more. A completion the record's listing
+        owned goes with it, so an extension of the campaign starts clean and
+        no stale completion outlives the record that could take it back.
+        Nothing depends on it: an ended campaign has no watchable drops."""
         listed = {}
         for campaign in campaigns or []:
             if not isinstance(campaign, dict) or not campaign.get("id"):
@@ -3149,13 +3153,7 @@ class Twitch(object):
             return ends_at is not None and now > ends_at + grace
 
         with self.__completed_drop_campaigns_lock():
-            claims = {
-                campaign_id: record
-                for campaign_id, record in (
-                    getattr(self, "listing_campaign_claims", None) or {}
-                ).items()
-                if not ended(record[3])
-            }
+            claims = dict(getattr(self, "listing_campaign_claims", None) or {})
             previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
             completed_ids = set(previous_ids)
             for campaign_id, (claimed, ends_at) in listed.items():
@@ -3183,6 +3181,11 @@ class Twitch(object):
                     if previous is not None and previous[1] and previous[2]:
                         completed_ids.discard(campaign_id)
                     claims[campaign_id] = (order, False, False, ends_at)
+            for campaign_id, record in list(claims.items()):
+                if ended(record[3]):
+                    if record[1] and record[2]:
+                        completed_ids.discard(campaign_id)
+                    del claims[campaign_id]
             self.listing_campaign_claims = claims
             # Replace the set, as __merge_completed_drop_campaigns does.
             if completed_ids != previous_ids:
