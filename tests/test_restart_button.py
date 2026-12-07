@@ -18,6 +18,14 @@ const record = { messages: [], probes: [], reloads: 0, disabled: [] };
 global.minerInstance = "page-instance";
 global.location = { reload: () => { record.reloads += 1; } };
 global.showConfirmDialog = (options) => options.onConfirm();
+// No Config tab saves are waiting, so the restart is sent at once
+// (tests/js/config-tab-script.test.js covers it waiting for them).
+global.configRequests = {
+  after(job) {
+    job();
+    return Promise.resolve();
+  },
+};
 global.showConfigMessage = (message, isError) =>
   record.messages.push({ message, isError });
 global.waitForMinerRestart = (previousInstance, onBack, onGiveUp) => {
