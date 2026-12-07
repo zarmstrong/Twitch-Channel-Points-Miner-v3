@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.26.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.2...3.26.0) (2026-12-07)
+
+
+### Features
+
+* **dashboard:** configure every streamer setting from a Configure dialog ([#480](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/480)) ([883ba04](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/883ba04bdeb7abeea3bfc0f937fddce96b8f04f1))
+
+
+### Bug Fixes
+
+* **config:** turn each stream source on and off with its own setting, in config.py and the Config tab ([#482](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/482)) ([a4dda48](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a4dda48f6dd2cde4833a638fc467e0eb88a0cba9))
+* **dashboard:** keep unsaved Config tab edits when another section is saved ([#468](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/468)) ([2b155b6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2b155b6e47eef13cef39065e4c2b0e2c9fbdef0b))
+* **drops:** free the Drops slot once a channel lists every drop of its campaign claimed ([#493](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/493)) ([30a4178](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/30a4178e572f04b7498ede9172d1c193260a4d85))
+* **drops:** keep finished drops finished across a restart without the daily report ([#476](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/476)) ([11ee747](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/11ee747a0cb7a9ccbf3b10551c5667a750287cbe))
+* **drops:** keep one ordered record of what the listings said about a quest Twitch closed ([#469](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/469)) ([5b05330](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5b05330fe36f94f41f0402f5838d189a0bc4b9c2))
+* **drops:** stop watching for a drop Twitch reports finished but holds for a game account link ([#474](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/474)) ([2fae752](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2fae75287f21364ab85051797fb3d66bbe036555))
+* **drops:** write the Drops report files outside the in-memory report's lock ([#467](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/467)) ([9ec571b](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9ec571b5698108418d54105f56deee41b70d78e5))
+* **history:** let streamers outside the 365-day range or with only events be deleted from the History tab ([#481](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/481)) ([837d776](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/837d776655a7a6cc050b015bd624781b3ba31f03))
+
+
+### Documentation
+
+* **agents:** call the captured-row case the other lock-order exception ([#485](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/485)) ([4ca0e4c](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4ca0e4cda17ec1181b88722939cc0bc8ca7919d9))
+
 ## [3.25.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.1...3.25.2) (2026-12-03)
 
 
