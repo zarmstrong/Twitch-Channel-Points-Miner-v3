@@ -2111,6 +2111,36 @@ def test_configured_channel_holding_a_quest_named_closed_stops_being_watched():
     assert twitch._Twitch__drops_condition(streamer) is False
 
 
+def test_configured_channel_with_a_quest_named_closed_and_a_completed_campaign():
+    # A campaign the account completed is no reason to watch either, even
+    # while its drops still read as watchable: with the quest named closed,
+    # nothing is left to watch the channel for.
+    import copy
+
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=12, window=open_window())))
+    )
+    quest = twitch._Twitch__running_campaign_entity(
+        twitch.watch_reward_campaigns["quest-1"]
+    )
+    completed = copy.copy(quest)
+    completed.id = "drop-campaign"
+    assert completed.has_watchable_drops()
+    streamer = quest_channel(("quest-1", "drop-campaign"))
+    streamer.from_category = False
+    streamer.stream.campaigns = [quest, completed]
+    streamer.drops_condition = functools.partial(Streamer.drops_condition, streamer)
+    name_closed(twitch)
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    twitch.completed_drop_campaigns.add("drop-campaign")
+
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+
 def test_channel_with_another_campaign_than_a_quest_named_closed_stays_watched():
     # Until its next check, which is asked for at once: the count may have
     # been for the quest alone (the other campaign's drops can all be in).
