@@ -23,6 +23,30 @@ LINK_GATED_DISTRIBUTION_TYPES = frozenset(["CODE"])
 # {"status": the group's status, "account_link_url": where to link the game
 # account when a claimable reward needs one that isn't linked, else None}.
 FINISHED_GROUP_KEY = "_reward_group_finished"
+# Marks a campaign converted from a channel's progress listing whose every
+# reward group, including the ones the conversion skips, reports a
+# CLAIMED_GROUP_STATUSES status. Its timeBasedDrops cannot say so: they leave
+# out the groups the miner does not model.
+CAMPAIGN_CLAIMED_KEY = "_every_reward_group_claimed"
+
+
+def _every_reward_group_claimed(groups) -> bool:
+    """Whether a progress listing's reward groups are all claimed for good.
+    A repeatable group can be earned again, so it never counts as claimed."""
+    if not isinstance(groups, list) or not groups:
+        return False
+    for group in groups:
+        if not isinstance(group, dict):
+            return False
+        criteria = group.get("progressCriteria")
+        if isinstance(criteria, dict) and criteria.get("isRepeatable") is True:
+            return False
+        group_self = group.get("self")
+        if not isinstance(group_self, dict):
+            return False
+        if group_self.get("status") not in CLAIMED_GROUP_STATUSES:
+            return False
+    return True
 
 
 def parse_datetime(datetime_str):
@@ -257,6 +281,8 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
         },
         "timeBasedDrops": drops,
     }
+    if _every_reward_group_claimed(groups):
+        converted[CAMPAIGN_CLAIMED_KEY] = True
     # Twitch sends channels: null for channel-restricted campaigns too, so a
     # missing or empty list says nothing about who can earn the campaign.
     # Leave the allow block out, as a channel's listing does, so the campaign

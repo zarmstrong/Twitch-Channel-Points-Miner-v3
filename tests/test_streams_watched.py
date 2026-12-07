@@ -161,7 +161,7 @@ def _watch_streamer(
             watch_streak=watch_streak,
             streak_only=streak_only,
         ),
-        drops_condition=lambda: drops_eligible,
+        drops_condition=lambda *_args, **_kwargs: drops_eligible,
     )
 
 
@@ -1648,7 +1648,7 @@ def test_drop_pick_survives_transient_eligibility_failure(monkeypatch):
         from_wildcard_category=True,
         drops_eligible=True,
     )
-    current.drops_condition = lambda: False
+    current.drops_condition = lambda *_args, **_kwargs: False
     current.stream.game_name = lambda: "Current Game"
     challenger = _watch_streamer(
         "challenger",
@@ -1685,7 +1685,7 @@ def test_watched_streamer_log_reports_held_drop_pick_as_drops(monkeypatch):
         lambda message, **kwargs: messages.append(message),
     )
     current = _watch_streamer("current-pick", from_category=True, drops_eligible=True)
-    current.drops_condition = lambda: False
+    current.drops_condition = lambda *_args, **_kwargs: False
     current.stream.game_name = lambda: "Current Game"
 
     posted = _run_one_watch_iteration(
@@ -1718,7 +1718,7 @@ def test_drop_pick_transient_hold_excludes_channel_ineligible_campaign(monkeypat
         from_wildcard_category=True,
         drops_eligible=True,
     )
-    current.drops_condition = lambda: False
+    current.drops_condition = lambda *_args, **_kwargs: False
     current.stream.game_name = lambda: "Current Game"
     challenger = _watch_streamer(
         "challenger",
@@ -2018,7 +2018,7 @@ def test_drop_pick_transient_hold_releases_when_drop_cannot_finish(monkeypatch):
     current = _watch_streamer(
         "current-pick", from_wildcard_category=True, drops_eligible=True
     )
-    current.drops_condition = lambda: False
+    current.drops_condition = lambda *_args, **_kwargs: False
     current.stream.game_name = lambda: "Current Game"
     challenger = _watch_streamer(
         "challenger", from_wildcard_category=True, drops_eligible=True
@@ -2048,7 +2048,7 @@ def test_drop_pick_not_held_when_campaign_left_inventory(monkeypatch):
     current = _watch_streamer(
         "current-pick", from_wildcard_category=True, drops_eligible=True
     )
-    current.drops_condition = lambda: False
+    current.drops_condition = lambda *_args, **_kwargs: False
     current.stream.game_name = lambda: "Current Game"
     challenger = _watch_streamer(
         "challenger", from_wildcard_category=True, drops_eligible=True
@@ -2742,7 +2742,7 @@ def test_watch_iteration_marks_category_pick_as_drop_stream(monkeypatch):
     # that, model Twitch's private campaign query leaving Stream.campaigns
     # empty so the entity-level check is False.
     seed_eligibility = iter([True])
-    category.drops_condition = lambda: next(seed_eligibility, False)
+    category.drops_condition = lambda *_args, **_kwargs: next(seed_eligibility, False)
     streamers = [category, _watch_streamer("points-streamer")]
     polled = {}
     monkeypatch.setattr(

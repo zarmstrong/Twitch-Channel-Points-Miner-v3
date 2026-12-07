@@ -3957,7 +3957,9 @@ def test_drop_eligibility_rechecks_badges_learned_after_campaign_sync(monkeypatc
         settings=SimpleNamespace(claim_drops=True),
         is_online=True,
         stream=stream,
-        drops_condition=lambda: any(item.drops for item in stream.campaigns),
+        drops_condition=lambda *_args, **_kwargs: any(
+            item.drops for item in stream.campaigns
+        ),
     )
 
     assert twitch._Twitch__drops_condition(streamer) is True
@@ -4097,7 +4099,7 @@ def test_discovered_eligibility_applies_to_existing_configured_streamer(monkeypa
         settings=SimpleNamespace(claim_drops=True),
         is_online=True,
         stream=stream,
-        drops_condition=lambda: False,
+        drops_condition=lambda *_args, **_kwargs: False,
     )
 
     assert twitch._Twitch__drops_condition(streamer) is True

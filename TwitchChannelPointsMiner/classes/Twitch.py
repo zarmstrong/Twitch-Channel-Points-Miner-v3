@@ -42,6 +42,7 @@ from TwitchChannelPointsMiner.classes.DropBadgeCatalog import (
     completed_signature_matches,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    CAMPAIGN_CLAIMED_KEY,
     CLAIMABLE_GROUP_STATUS,
     CLAIMED_GROUP_STATUSES,
     FINISHED_GROUP_KEY,
@@ -519,6 +520,8 @@ class Twitch(object):
         "evaluated_category_campaigns",
         "completed_drop_campaigns",
         "completed_drop_campaigns_lock",
+        "listing_campaign_claims",
+        "listing_claims_pruned_order",
         "inventory_completions_lock",
         "prompt_claim_lock",
         "prompt_claim_pass_lock",
@@ -746,6 +749,9 @@ class Twitch(object):
         self.evaluated_category_campaigns = set()
         self.completed_drop_campaigns = set()
         self.completed_drop_campaigns_lock = Lock()
+        # See __remember_claimed_listed_campaigns.
+        self.listing_campaign_claims = {}
+        self.listing_claims_pruned_order = 0
         self.inventory_completions_lock = Lock()
         self.prompt_claim_lock = Lock()
         self.prompt_claim_pass_lock = Lock()
@@ -3228,6 +3234,16 @@ class Twitch(object):
             self.completed_drop_campaigns = (
                 previous_ids - reopened_ids
             ) | completed_ids
+            # The inventory now backs these completions, so a later listing
+            # must not take them back (see __remember_claimed_listed_campaigns).
+            claims = getattr(self, "listing_campaign_claims", None) or {}
+            backed = {
+                campaign_id: (record[0], record[1], False, record[3])
+                for campaign_id, record in claims.items()
+                if record[2] and campaign_id in completed_ids
+            }
+            if backed:
+                self.listing_campaign_claims = {**claims, **backed}
         if reopened_ids:
             self.__forget_completed_badge_signatures(
                 reopened_ids,
@@ -3246,6 +3262,106 @@ class Twitch(object):
                 logging.DEBUG,
             )
         return completed_ids
+
+    def __remember_claimed_listed_campaigns(self, campaigns, requested=None) -> None:
+        """Count a campaign as completed once a channel's progress listing
+        reports every one of its reward groups claimed (CAMPAIGN_CLAIMED_KEY).
+        Twitch takes a finished campaign out of the inventory, so the
+        inventory never says so, and a category verdict made before any
+        listing arrived would otherwise keep the channel in the Drops slot
+        until the next category refresh. The flag is read from the listing's
+        raw reward groups, not from timeBasedDrops: those leave out the track,
+        repeatable and other groups the miner does not model, which may still
+        be unfinished. A group that is only claimable (waiting for a game
+        account link) does not count: that state can lapse.
+
+        A later listing of the same campaign that is no longer all claimed
+        (Twitch added a drop to it) takes the completion back, but only one
+        a listing added: the inventory's own completions are left to the
+        inventory. The newest listing of a campaign decides (`requested`, the
+        order its request was sent in; None for now), as in
+        __remember_finished_reward_groups: requests to several channels
+        finish out of order. listing_campaign_claims keeps, per listed
+        campaign, (request order, claimed, added by a listing, end time or
+        None). A listing of a campaign that ended more than the prune grace
+        ago (__reward_group_prune_grace_seconds) is not recorded, and once
+        this listing is applied, so a newer end time counts, the record of
+        such a campaign is dropped, as __prune_ended_reward_groups does for
+        drops: nothing watches it any more. A completion the record's listing
+        owned goes with it, so an extension of the campaign starts clean and
+        no stale completion outlives the record that could take it back.
+        Nothing should depend on it, since an ended campaign has no
+        watchable drops. A cached positive category verdict can still admit
+        an ended campaign while category refreshes keep failing, as it does
+        without listings. listing_claims_pruned_order keeps the newest request
+        order among pruned records, so a listing in flight across a prune
+        cannot complete a campaign over the verdict its record held."""
+        listed = {}
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict) or not campaign.get("id"):
+                continue
+            listed[str(campaign["id"])] = (
+                campaign.get(CAMPAIGN_CLAIMED_KEY) is True,
+                self.__parse_twitch_datetime(campaign.get("endAt")),
+            )
+        if not listed:
+            return
+        if requested is None:
+            requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+        order = requested[1]
+        now = utc_now()
+        grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
+
+        def ended(ends_at):
+            return ends_at is not None and now > ends_at + grace
+
+        with self.__completed_drop_campaigns_lock():
+            claims = dict(getattr(self, "listing_campaign_claims", None) or {})
+            pruned_order = getattr(self, "listing_claims_pruned_order", None) or 0
+            previous_ids = set(getattr(self, "completed_drop_campaigns", None) or ())
+            completed_ids = set(previous_ids)
+            for campaign_id, (claimed, ends_at) in listed.items():
+                if ended(ends_at):
+                    continue
+                previous = claims.get(campaign_id)
+                # An unfinished listing is recorded too, even for a campaign
+                # no listing has completed: an older all-claimed listing that
+                # lands after it must not complete the campaign.
+                # The request counter, not the clock (see
+                # __remember_finished_reward_groups).
+                if previous is not None and previous[0] > order:
+                    continue
+                # A pruned record took its request order with it. A listing
+                # sent no later than the newest pruned record may be one that
+                # was in flight across the prune, older than the verdict the
+                # record held, so it is not recorded. The next listing is.
+                if previous is None and order <= pruned_order:
+                    continue
+                if claimed:
+                    # A listing owns the completion when it is the one that
+                    # puts the id in the set, whatever an earlier record says:
+                    # an inventory reopen may have taken the id out since.
+                    # Otherwise it keeps what an earlier claimed listing owned.
+                    added = campaign_id not in completed_ids or (
+                        previous is not None and previous[1] and previous[2]
+                    )
+                    claims[campaign_id] = (order, True, added, ends_at)
+                    completed_ids.add(campaign_id)
+                else:
+                    if previous is not None and previous[1] and previous[2]:
+                        completed_ids.discard(campaign_id)
+                    claims[campaign_id] = (order, False, False, ends_at)
+            for campaign_id, record in list(claims.items()):
+                if ended(record[3]):
+                    if record[1] and record[2]:
+                        completed_ids.discard(campaign_id)
+                    pruned_order = max(pruned_order, record[0])
+                    del claims[campaign_id]
+            self.listing_campaign_claims = claims
+            self.listing_claims_pruned_order = pruned_order
+            # Replace the set, as __merge_completed_drop_campaigns does.
+            if completed_ids != previous_ids:
+                self.completed_drop_campaigns = completed_ids
 
     def __forget_completed_badge_signatures(self, campaign_ids, signatures=()):
         # The badge and gist matching keeps its own record of completed
@@ -5924,7 +6040,13 @@ class Twitch(object):
         # sync. Re-apply ownership here so a newly cataloged badge campaign does
         # not remain Drop-eligible until that much slower cycle runs again.
         self.__remove_ineligible_badge_drops(streamer.stream.campaigns)
-        if streamer.drops_condition() is True:
+        if (
+            streamer.drops_condition(
+                completed_campaign_ids=getattr(self, "completed_drop_campaigns", None)
+                or set()
+            )
+            is True
+        ):
             return True
 
         return False
@@ -10275,6 +10397,9 @@ class Twitch(object):
                 response = progress_query(str(channel_id))
                 if response.campaigns_available:
                     self.__remember_finished_reward_groups(
+                        response.campaigns, requested
+                    )
+                    self.__remember_claimed_listed_campaigns(
                         response.campaigns, requested
                     )
                     return (
