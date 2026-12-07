@@ -16,6 +16,53 @@ restart-required take effect on the next start, or immediately through the
 **Restart now** button at the bottom of the Config tab (the in-process
 restart the dashboard already uses for reauthentication).
 
+Each streamer in the **Configured streamers** list has a **Configure** button.
+It opens a dialog with every `StreamerSettings` option, the prediction
+(`BetSettings`) options and the bet filter included; see
+[Streamer settings](settings.md#streamersettings) and
+[Predictions](predictions.md). The dialog shows the settings the miner runs
+the streamer with: what its entry in `config.py` sets, and the rest inherited
+from `streamer_settings` in `MINER_CONFIG`. **Save** writes only the settings
+you changed into that entry, so the others stay inherited. The dialog stays
+open until you save or click **Close**: a click outside it or Escape doesn't
+close it, and **Close** asks before discarding unsaved changes. A save that
+is refused keeps the dialog open with the reason. Restart the miner to apply
+saved streamer settings. **No limit** removes a streamer's points limit (an empty
+limit box isn't saved). A streamer can't turn off a bet filter or remove a points
+limit that `streamer_settings` sets for every streamer, because a streamer's
+`filter_condition=None` or `points_limit=None` inherits it; change or remove
+that global setting in `config.py` instead.
+
+The prediction settings show which values the streamer takes from
+`streamer_settings`: an empty box whose hint gives the global value, or a
+list on its **Global default** choice. Emptying a box or choosing **Global
+default** removes the streamer's own value from its `BetSettings(...)` in
+`config.py` (one passed positionally becomes `None`), so it follows the global
+setting again. A value you type or choose for an inherited field is saved as
+the streamer's own, even when it equals the global one, so a later change of
+the global setting no longer changes it. The bet filter works as described
+above. A delay or delay mode
+handed back this way is checked against the other one; when the global value
+can't be read, choose a value for the streamer instead.
+
+While a username is listed more than once in `STREAMERS`, no streamer can be
+configured from the dashboard: every **Configure** button is disabled and
+names that username, because the miner uses only one of those entries and the
+dashboard refuses every streamer's save until the list is fixed. Remove the
+extra entry in `config.py`.
+
+A setting `config.py` gives through a variable or another expression the
+dashboard can't read, or as a value of another type (say
+`points_limit="1000"`), shows as unknown: an indeterminate checkbox, an empty
+box, or an **Unknown** choice. It is saved only once you fill it in. A value
+in the streamer's own entry that isn't a plain literal (a variable or
+another expression) is also shown disabled, because the dashboard can't
+change it without losing what `config.py` says; edit it in `config.py`. A
+literal of another type can be replaced. When `config.py` uses `STREAMERS` again after setting
+it (for example `STREAMERS[0].settings.favorite = True`, or a loop over it),
+the dialog can't tell what the miner ends up with, so it shows every setting
+as unknown and read-only.
+
 Dashboard changes are written directly to their canonical `STREAMERS`,
 `MINER_CONFIG`, `MINE_CONFIG`, and `ANALYTICS_CONFIG` values in `config.py`; unrelated source and
 comments are preserved. An existing `web-config.json` is imported automatically

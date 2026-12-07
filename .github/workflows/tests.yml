@@ -91,6 +91,7 @@ jobs:
           node tests/js/history-streamers.test.js
           node tests/js/history-refresh.test.js
           node tests/js/source-settings.test.js
+          node tests/js/streamer-settings.test.js
           node tests/js/config-edits.test.js
           node tests/js/config-tab-script.test.js
 
