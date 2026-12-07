@@ -88,7 +88,11 @@ jobs:
           node tests/js/history-drops.test.js
           node tests/js/history-import-button.test.js
           node tests/js/history-settings.test.js
+          node tests/js/history-streamers.test.js
+          node tests/js/history-refresh.test.js
           node tests/js/source-settings.test.js
+          node tests/js/config-edits.test.js
+          node tests/js/config-tab-script.test.js
 
   black:
     name: Black

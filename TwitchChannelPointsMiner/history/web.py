@@ -113,6 +113,15 @@ def streamers():
     return jsonify({"days": days, "streamers": _store().streamers(days=days)})
 
 
+@bp.route("/streamers/all", methods=["GET"])
+def all_streamers():
+    """Every streamer with History, whatever the window: the tab lists them
+    so a streamer outside the longest window, or with only events, can be
+    opened and deleted."""
+
+    return jsonify({"streamers": _store().all_streamers()})
+
+
 @bp.route("/streamer/<string:streamer>", methods=["GET"])
 def streamer_detail(streamer):
     days = _int_arg("days", 90, 1, MAX_DAYS)
