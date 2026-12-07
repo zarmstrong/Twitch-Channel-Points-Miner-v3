@@ -679,9 +679,13 @@ class Streamer(object):
     def stream_up_elapsed(self):
         return self.stream_up == 0 or ((time.time() - self.stream_up) > 120)
 
-    def drops_condition(self):
+    def drops_condition(self, completed_campaign_ids=()):
+        # A campaign the account has finished is skipped even while its drops
+        # still read as watchable, until the next campaign sync strips them.
         has_watchable_campaign_drops = any(
-            campaign.has_watchable_drops() for campaign in self.stream.campaigns
+            campaign.has_watchable_drops()
+            for campaign in self.stream.campaigns
+            if str(campaign.id) not in completed_campaign_ids
         )
         return (
             self.settings.claim_drops is True

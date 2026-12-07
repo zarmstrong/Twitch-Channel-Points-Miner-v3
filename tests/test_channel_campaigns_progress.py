@@ -1,5 +1,6 @@
 import logging
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
@@ -17,6 +18,11 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
 from TwitchChannelPointsMiner.classes.gql.data.response.Error import Error
 from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.Streamer import (
+    Streamer,
+    StreamerSettings,
+)
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.utils.AttemptStrategy import ExceptionContext
 
@@ -696,3 +702,553 @@ def test_channel_progress_query_keeps_running_after_other_errors():
 
     assert progress_calls == ["1", "2"]
     assert getattr(twitch, "channel_progress_query_retired_until", None) is None
+
+
+LISTING_END_AT = "2099-01-01T00:00:00Z"
+
+
+def _claimed_listing_campaign(campaign_id, statuses):
+    campaign = _game_wide_campaign()
+    campaign["id"] = campaign_id
+    # A running campaign: a listing of one that ended is not recorded.
+    campaign["endAt"] = LISTING_END_AT
+    campaign["rewardGroups"] = []
+    for index, status in enumerate(statuses):
+        group = _finished_group(status, connected=False)
+        group["id"] = f"group-claimed-{index}"
+        group["rewards"][0]["id"] = f"reward-claimed-{index}"
+        campaign["rewardGroups"].append(group)
+    return campaign_from_channel_progress(campaign)
+
+
+def _listing_twitch(campaigns, completed=()):
+    twitch = _twitch_with_gql(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+                campaigns=campaigns, campaigns_available=True
+            ),
+        )
+    )
+    twitch.completed_drop_campaigns = set(completed)
+    return twitch
+
+
+def test_listing_with_every_group_claimed_counts_the_campaign_completed():
+    twitch = _listing_twitch([_claimed_listing_campaign("campaign-a", ["CLAIMED"])])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-a" in twitch.completed_drop_campaigns
+
+
+def test_listing_with_claimed_and_fulfilled_groups_counts_the_campaign_completed():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-b", ["CLAIMED", "FULFILLED"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-b" in twitch.completed_drop_campaigns
+
+
+def test_listing_with_one_claimable_group_does_not_count_the_campaign_completed():
+    # A CLAIMABLE drop waits for a game account link, which can lapse.
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-c", ["CLAIMED", "CLAIMABLE"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-c" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_an_in_progress_group_does_not_count_the_campaign_completed():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-d", ["CLAIMED", "IN_PROGRESS"])]
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-d" not in twitch.completed_drop_campaigns
+
+
+def _listing_with_extra_group(extra_group):
+    campaign = _game_wide_campaign()
+    campaign["id"] = "campaign-mixed"
+    campaign["endAt"] = LISTING_END_AT
+    campaign["rewardGroups"] = [_finished_group("CLAIMED", connected=False)]
+    campaign["rewardGroups"].append(extra_group)
+    return campaign_from_channel_progress(campaign)
+
+
+def _claimed_self(group, status):
+    group["self"] = {
+        "status": status,
+        "currentMinutesWatched": 0,
+        "currentSubs": 0,
+        "grantCount": 0,
+    }
+    return group
+
+
+def test_listing_with_an_unfinished_track_group_does_not_count_the_campaign_completed():
+    # The track group is left out of timeBasedDrops, so every drop that is
+    # left reads as claimed. The campaign is still not finished.
+    track_group = _claimed_self(
+        _watch_group("group-track", 120, "reward-track"), "IN_PROGRESS"
+    )
+    track_group["track"] = {"id": "track-1"}
+    listing = _listing_with_extra_group(track_group)
+    assert [drop["id"] for drop in listing["timeBasedDrops"]] == ["group-60"]
+    twitch = _listing_twitch([listing])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_an_unfinished_other_requirement_group_does_not_count_the_campaign_completed():
+    other_group = _claimed_self(
+        _watch_group("group-other", 0, "reward-other"), "IN_PROGRESS"
+    )
+    other_group["progressCriteria"]["requirementType"] = "CHEER"
+    twitch = _listing_twitch([_listing_with_extra_group(other_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_a_claimed_repeatable_group_does_not_count_the_campaign_completed():
+    # A repeatable group can be earned again after it is claimed.
+    repeatable_group = _claimed_self(
+        _watch_group("group-repeat", 30, "reward-repeat"), "CLAIMED"
+    )
+    repeatable_group["progressCriteria"]["isRepeatable"] = True
+    twitch = _listing_twitch([_listing_with_extra_group(repeatable_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" not in twitch.completed_drop_campaigns
+
+
+def test_listing_with_a_claimed_track_group_counts_the_campaign_completed():
+    track_group = _claimed_self(
+        _watch_group("group-track", 120, "reward-track"), "CLAIMED"
+    )
+    track_group["track"] = {"id": "track-1"}
+    twitch = _listing_twitch([_listing_with_extra_group(track_group)])
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert "campaign-mixed" in twitch.completed_drop_campaigns
+
+
+def test_claimed_listing_keeps_previously_completed_campaigns():
+    twitch = _listing_twitch(
+        [_claimed_listing_campaign("campaign-e", ["CLAIMED"])],
+        completed=["campaign-old"],
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert twitch.completed_drop_campaigns == {"campaign-old", "campaign-e"}
+
+
+def _remember_listing(twitch, statuses, order):
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-reopen", statuses)], (0.0, order)
+    )
+
+
+def test_newer_listing_with_an_unfinished_drop_withdraws_the_completion():
+    # Twitch extended the campaign with a new drop. No inventory evidence:
+    # only the newer listing says the campaign is open again.
+    # The channel's campaign sync still holds a watchable drop of it.
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is False
+    )
+
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_listing_completion_comes_back_after_the_new_drop_is_claimed():
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 3)
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def test_older_unfinished_listing_does_not_withdraw_a_newer_completion():
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 2)
+
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 1)
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def test_older_claimed_listing_does_not_undo_a_newer_withdrawal():
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 3)
+
+    _remember_listing(twitch, ["CLAIMED"], 2)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def test_listing_does_not_withdraw_a_completion_the_inventory_made():
+    # The inventory said so first: only the inventory takes it back.
+    twitch = _listing_twitch([], completed=["campaign-reopen"])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def _inventory_completes(twitch, campaign_id):
+    twitch.log_drop_checks = False
+    twitch._Twitch__merge_completed_drop_campaigns(
+        {
+            "dropCampaignsInProgress": [
+                {
+                    "id": campaign_id,
+                    "timeBasedDrops": [
+                        {
+                            "id": f"{campaign_id}-drop",
+                            "requiredMinutesWatched": 10,
+                            "self": {
+                                "dropInstanceID": "instance-1",
+                                "isClaimed": True,
+                                "currentMinutesWatched": 10,
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def test_listing_does_not_withdraw_a_listing_completion_the_inventory_later_backs():
+    # A listing completed the campaign first, then the inventory reported it
+    # completed too: a newer unfinished listing must leave it completed.
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _inventory_completes(twitch, "campaign-reopen")
+
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def _inventory_reopens(twitch, campaign_id):
+    twitch._Twitch__merge_completed_drop_campaigns(
+        {
+            "completedRewardCampaigns": [],
+            "dropCampaignsInProgress": [
+                {
+                    "id": campaign_id,
+                    "timeBasedDrops": [
+                        {
+                            "id": f"{campaign_id}-new-drop",
+                            "requiredMinutesWatched": 10,
+                            "self": {
+                                "dropInstanceID": None,
+                                "isClaimed": False,
+                                "currentMinutesWatched": 3,
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+
+def test_listing_owns_a_completion_it_re_adds_after_an_inventory_reopen():
+    # The inventory completed the campaign, then reopened it. A claimed
+    # listing puts the id back, so a newer unfinished listing can take it out.
+    twitch = _listing_twitch([])
+    _inventory_completes(twitch, "campaign-reopen")
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _inventory_reopens(twitch, "campaign-reopen")
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 2)
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED", "IN_PROGRESS"], 3)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def _ended_listing_campaign(campaign_id):
+    listing = _claimed_listing_campaign(campaign_id, ["CLAIMED"])
+    listing["endAt"] = END_AT
+    return listing
+
+
+def test_listing_records_of_ended_campaigns_are_pruned(monkeypatch):
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    assert "campaign-reopen" in twitch.listing_campaign_claims
+    # Long after the campaign ended, the next listing prunes its record, and
+    # the completion the listing owned goes with it: nothing watches the
+    # campaign any more, and no record is left to take it back.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 2, 1, 0, 0, 0))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def test_pruning_keeps_a_completion_the_inventory_backs(monkeypatch):
+    twitch = _listing_twitch([], completed=["campaign-reopen"])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 2, 1, 0, 0, 0))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def _listing_ending(statuses, end_at):
+    listing = _claimed_listing_campaign("campaign-reopen", statuses)
+    listing["endAt"] = end_at
+    return listing
+
+
+def test_campaign_extended_after_its_end_and_grace_gets_the_drops_slot_back(
+    monkeypatch,
+):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-01-01T00:00:00Z")], (0.0, 1)
+    )
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is False
+    )
+    # Past its old end plus the grace, Twitch extends the campaign with a new
+    # unfinished drop.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-02-01T00:00:00Z")],
+        (0.0, 2),
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_campaign_extended_after_another_listing_pruned_it_gets_the_slot_back(
+    monkeypatch,
+):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-01-01T00:00:00Z")], (0.0, 1)
+    )
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+    # A listing of another campaign prunes the record first.
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 2)
+    )
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-02-01T00:00:00Z")],
+        (0.0, 3),
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_listing_of_a_campaign_ended_past_the_grace_is_not_recorded():
+    twitch = _listing_twitch([])
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_ended_listing_campaign("campaign-ended")], (0.0, 1)
+    )
+
+    assert "campaign-ended" not in twitch.completed_drop_campaigns
+    assert "campaign-ended" not in (twitch.listing_campaign_claims or {})
+
+
+def test_listing_owns_a_re_add_after_the_inventory_backed_then_reopened_it():
+    # Sequence (b): the listing completes the campaign first, the inventory
+    # backs that completion, then reopens the campaign. The listing that puts
+    # the id back owns it, so a newer unfinished listing can take it out.
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED"], 1)
+    _inventory_completes(twitch, "campaign-reopen")
+    _inventory_reopens(twitch, "campaign-reopen")
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED"], 2)
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+    _remember_listing(twitch, ["CLAIMED", "CLAIMED", "IN_PROGRESS"], 3)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def _prune_after_an_unfinished_listing(twitch, monkeypatch):
+    # Request 3 lands first: unfinished, old end. Past that end plus the
+    # grace, request 4 (another campaign's listing) prunes the record.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2098, 12, 31))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED", "IN_PROGRESS"], "2099-01-01T00:00:00Z")],
+        (0.0, 3),
+    )
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1, 1, 0, 1))
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_claimed_listing_campaign("campaign-other", ["IN_PROGRESS"])], (0.0, 4)
+    )
+    assert "campaign-reopen" not in twitch.listing_campaign_claims
+
+
+def test_older_claimed_listing_landing_after_a_prune_does_not_complete(monkeypatch):
+    streamer = _drops_streamer("reopen_channel", "Example Game", "campaign-reopen")
+    twitch = _listing_twitch([])
+    _prune_after_an_unfinished_listing(twitch, monkeypatch)
+
+    # Request 2, sent before request 3, lands late: all claimed, extended end.
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-02-01T00:00:00Z")], (0.0, 2)
+    )
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+    assert (
+        streamer.drops_condition(completed_campaign_ids=twitch.completed_drop_campaigns)
+        is True
+    )
+
+
+def test_listing_newer_than_a_prune_still_completes_an_unrecorded_campaign(
+    monkeypatch,
+):
+    twitch = _listing_twitch([])
+    _prune_after_an_unfinished_listing(twitch, monkeypatch)
+
+    twitch._Twitch__remember_claimed_listed_campaigns(
+        [_listing_ending(["CLAIMED"], "2099-02-01T00:00:00Z")], (0.0, 5)
+    )
+
+    assert "campaign-reopen" in twitch.completed_drop_campaigns
+
+
+def test_older_claimed_listing_after_a_first_unfinished_one_does_not_complete():
+    # No listing completed the campaign before. The newer unfinished listing
+    # lands first, and the older all-claimed one must not override it.
+    twitch = _listing_twitch([])
+    _remember_listing(twitch, ["CLAIMED", "IN_PROGRESS"], 2)
+
+    _remember_listing(twitch, ["CLAIMED"], 1)
+
+    assert "campaign-reopen" not in twitch.completed_drop_campaigns
+
+
+def test_unfinished_listing_of_an_unknown_campaign_completes_nothing():
+    twitch = _listing_twitch([])
+
+    _remember_listing(twitch, ["IN_PROGRESS"], 1)
+
+    assert twitch.completed_drop_campaigns == set()
+
+
+def _drops_campaign_data(campaign_id, game_name):
+    return {
+        "id": campaign_id,
+        "game": {"id": f"{campaign_id}-game", "displayName": game_name},
+        "name": f"{game_name} Campaign",
+        "status": "ACTIVE",
+        "allow": {"channels": []},
+        "startAt": "2020-01-01T00:00:00Z",
+        "endAt": "2099-01-01T00:00:00Z",
+        "timeBasedDrops": [
+            {
+                "id": f"{campaign_id}-drop",
+                "name": "Reward",
+                "benefitEdges": [{"benefit": {"name": "Reward"}}],
+                "requiredMinutesWatched": 60,
+                "startAt": "2020-01-01T00:00:00Z",
+                "endAt": "2099-01-01T00:00:00Z",
+            }
+        ],
+    }
+
+
+def _drops_streamer(username, game_name, campaign_id):
+    streamer = Streamer(
+        username,
+        settings=StreamerSettings(claim_drops=True, make_predictions=False),
+    )
+    streamer.is_online = True
+    streamer.stream.game = {"id": f"{campaign_id}-game", "name": game_name}
+    streamer.stream.campaigns_ids = [campaign_id]
+    streamer.stream.campaigns = [Campaign(_drops_campaign_data(campaign_id, game_name))]
+    return streamer
+
+
+def test_live_stale_category_verdict_is_cleared_by_the_channel_listing():
+    # Startup: the category verdict for Battlefield REDSEC (a positive one)
+    # was made before any channel listing arrived. Once redsec_channel lists
+    # every drop of its campaign claimed, that campaign no longer holds the
+    # Drops slot, while the Call of Duty channel with drops left keeps it.
+    redsec = _drops_streamer("redsec_channel", "Battlefield REDSEC", "campaign-redsec")
+    cod = _drops_streamer(
+        "cod_channel", "Call of Duty: Modern Warfare 4", "campaign-cod"
+    )
+    twitch = _twitch_with_gql(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+                campaigns=[_claimed_listing_campaign("campaign-redsec", ["CLAIMED"])],
+                campaigns_available=True,
+            ),
+        )
+    )
+    twitch.completed_drop_campaigns = set()
+    twitch.category_campaign_eligibility = {
+        (twitch._Twitch__slugify("Battlefield REDSEC"), "redsec_channel"): (1, 1)
+    }
+    twitch.twitchdrops_app_campaigns = {}
+    twitch.active_drop_campaigns = {}
+
+    assert twitch._Twitch__drops_condition(redsec) is True
+
+    twitch._Twitch__get_campaigns_from_channel_id("redsec-id")
+
+    assert twitch._Twitch__drops_condition(redsec) is False
+    assert twitch._Twitch__drops_condition(cod) is True

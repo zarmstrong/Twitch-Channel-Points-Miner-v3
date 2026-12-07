@@ -154,6 +154,17 @@ def test_drops_condition_requires_online_stream_with_unclaimed_drops():
     assert streamer.drops_condition() is False
 
 
+def test_drops_condition_skips_campaigns_the_account_completed():
+    streamer = Streamer("channel", settings=streamer_settings())
+    streamer.is_online = True
+    streamer.stream.campaigns_ids = ["campaign-1"]
+    streamer.stream.campaigns = [Campaign(campaign_data())]
+
+    assert streamer.drops_condition() is True
+    assert streamer.drops_condition(completed_campaign_ids={"campaign-1"}) is False
+    assert streamer.drops_condition(completed_campaign_ids={"other"}) is True
+
+
 def test_drops_condition_is_false_when_all_drops_are_captured_but_unclaimed():
     streamer = Streamer("channel", settings=streamer_settings())
     streamer.is_online = True

@@ -133,6 +133,43 @@ var dropsLoaded = false;
 var configLoaded = false;
 var logsLoaded = false;
 var webConfigState = null;
+// The Config tab fields the user changed since they were last drawn
+// (createConfigEdits() in config_edits.js).
+var configEdits = createConfigEdits();
+// Streamer and category orders dragged but not saved yet.
+var pendingOrders = createPendingOrders();
+// Sends /config requests one at a time (createConfigRequests() in
+// config_edits.js), so an older reply never draws over a newer one.
+var CONFIG_REQUEST_TIMEOUT_MS = 60 * 1000;
+// How long to wait before reloading the tab after an action that got no
+// answer: the miner may still be about to write it. This narrows the race
+// with that write, it doesn't close it.
+var CONFIG_RELOAD_DELAY_MS = 2000;
+var configRequests = createConfigRequests({
+    edits: configEdits,
+    timeoutMs: CONFIG_REQUEST_TIMEOUT_MS,
+    reloadDelayMs: function (error) {
+        return configOutcomeUnknown(error) ? CONFIG_RELOAD_DELAY_MS : 0;
+    },
+    send: function (payload) {
+        if (payload === null) {
+            return $.ajax({ url: '/config', dataType: 'json' });
+        }
+        return $.ajax({
+            url: '/config',
+            method: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify(payload)
+        });
+    },
+    render: function (config) {
+        renderWebConfig(config);
+    },
+    // The reload the queue makes after a failed action.
+    reloaded: function (result) {
+        reportConfigLoad(result);
+    }
+});
 
 // Variable to keep track of whether auto-update log is active
 var autoUpdateLog = true;
@@ -363,18 +400,7 @@ $(document).ready(function () {
     $('#analytics-delete-modal').click(function (event) {
         if (event.target === this) closeAnalyticsDeleteModal();
     });
-    $('#confirm-modal-cancel').click(closeConfirmDialog);
-    $('#confirm-modal-confirm').click(function () {
-        var callback = confirmDialogCallback;
-        closeConfirmDialog();
-        if (callback) callback();
-    });
-    $('#confirm-modal').click(function (event) {
-        if (event.target === this) closeConfirmDialog();
-    });
-    $(document).on('keydown', function (event) {
-        if (event.key === 'Escape' && $('#confirm-modal').hasClass('is-active')) closeConfirmDialog();
-    });
+    setupConfirmDialog();
     $('#add-streamer-form').submit(function (event) {
         event.preventDefault();
         addWebConfigValue('streamers', $('#new-streamer'));
@@ -383,6 +409,17 @@ $(document).ready(function () {
         event.preventDefault();
         addWebConfigValue('categories', $('#new-category'));
     });
+    // Typing in a Config tab field, or changing a switch or a list, marks it
+    // edited, so redrawing the tab after another section's save keeps it.
+    $('#config-panel').on('input change', 'input, select', function () {
+        if (!$(this).closest('.config-add-form').length) {
+            configEdits.mark(editKeyOf(this));
+        }
+    });
+    $('#config-panel').on('change', '[data-notification-enabled]', function () {
+        showNotificationEnabled($(this).closest('.notification-config'));
+    });
+    setupStreamerSettingsDialog();
     $('#category-settings-form').submit(saveCategorySettings);
     $('#source-settings-form').submit(saveSourceSettings);
     $('#logging-settings-form').submit(saveLoggingSettings);
@@ -676,19 +713,98 @@ function updateStreamerDeleteControls() {
 // or auto-dismiss repeated native confirm() popups, which silently breaks
 // these actions, so this renders an actual dialog in the page instead.
 var confirmDialogCallback = null;
+// options.onCancel: run after Cancel, Escape or a click on the backdrop.
+var confirmDialogCancel = null;
+// While it is shown over another dialog (options.over): that dialog and the
+// inert state it and #confirm-modal had before, put back on close.
+var confirmDialogLayer = null;
 
+function setupConfirmDialog() {
+    $('#confirm-modal-cancel').on('click', cancelConfirmDialog);
+    $('#confirm-modal-confirm').on('click', function () {
+        var callback = confirmDialogCallback;
+        closeConfirmDialog();
+        if (callback) callback();
+    });
+    $('#confirm-modal').on('click', function (event) {
+        if (event.target === this) cancelConfirmDialog();
+    });
+    $(document).on('keydown', function (event) {
+        if (event.key === 'Escape' && $('#confirm-modal').hasClass('is-active')) cancelConfirmDialog();
+    });
+    $('#confirm-modal').on('keydown', keepConfirmDialogFocus);
+}
+
+// Tab and Shift+Tab stay on the question's buttons while it is shown, alone
+// or over the Configure dialog (whose own Tab handling leaves the keys to
+// it then, keepStreamerSettingsFocus()): the focus can't leave an
+// aria-modal dialog for the page or the browser's controls.
+function keepConfirmDialogFocus(event) {
+    var modal = $('#confirm-modal');
+    if (event.key !== 'Tab' || !modal.hasClass('is-active')) return;
+    var focusable = modal.find('button, input, select, textarea, a[href]').filter(function () {
+        return !this.disabled && this.offsetParent !== null;
+    }).get();
+    if (!focusable.length) {
+        event.preventDefault();
+        return;
+    }
+    var first = focusable[0];
+    var last = focusable[focusable.length - 1];
+    var at = focusable.indexOf(document.activeElement);
+    if (event.shiftKey && at <= 0) {
+        // From the first button, or from the dialog itself: the last.
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && (at === -1 || at === focusable.length - 1)) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+// options: title, message, confirmLabel, onConfirm, and optionally onCancel
+// and over, an open dialog (selector or node) to show this one on top of.
 function showConfirmDialog(options) {
+    // One at a time: a new question replaces one still shown.
+    closeConfirmDialog();
     confirmDialogCallback = options.onConfirm;
+    confirmDialogCancel = options.onCancel || null;
     $('#confirm-modal-title').text(options.title);
     $('#confirm-modal-message').text(options.message);
     $('#confirm-modal-confirm').text(options.confirmLabel || 'Remove');
-    $('#confirm-modal').addClass('is-active').attr('aria-hidden', 'false');
+    var modal = $('#confirm-modal');
+    if (options.over) {
+        // The dialog below made the rest of the page, this one included,
+        // inert: this one takes the clicks and keys until it closes.
+        var below = $(options.over)[0];
+        confirmDialogLayer = { below: below, belowInert: below.inert === true, modalInert: modal[0].inert === true };
+        below.inert = true;
+        modal[0].inert = false;
+        // It comes before the dialog below in the page (style.css).
+        modal.addClass('is-stacked');
+    }
+    modal.addClass('is-active').attr('aria-hidden', 'false');
     $('#confirm-modal-cancel').focus();
 }
 
 function closeConfirmDialog() {
     confirmDialogCallback = null;
-    $('#confirm-modal').removeClass('is-active').attr('aria-hidden', 'true');
+    confirmDialogCancel = null;
+    var modal = $('#confirm-modal');
+    if (confirmDialogLayer) {
+        confirmDialogLayer.below.inert = confirmDialogLayer.belowInert;
+        modal[0].inert = confirmDialogLayer.modalInert;
+        modal.removeClass('is-stacked');
+        confirmDialogLayer = null;
+    }
+    modal.removeClass('is-active').attr('aria-hidden', 'true');
+}
+
+// Cancel, Escape or a click on the backdrop.
+function cancelConfirmDialog() {
+    var onCancel = confirmDialogCancel;
+    closeConfirmDialog();
+    if (onCancel) onCancel();
 }
 
 function closeAnalyticsDeleteModal() {
@@ -1334,27 +1450,250 @@ function escapeHtml(text) {
         .replace(/'/g, '&#039;');
 }
 
+// Draws config.py's value in the field with show(field), unless the user
+// changed the field since it was last drawn.
+function showConfigValue(selector, show) {
+    var field = $(selector);
+    configEdits.show(editKeyOf(field[0]), function () { show(field); });
+}
+
+// The [data-edit-key] fields inside container (elementFields() in
+// config_edits.js).
+function configFields(container) {
+    return elementFields($(container).find('[data-edit-key]').get());
+}
+
+// Takes container's rows out and draws them again with build(edited), where
+// edited holds the user's own elements for the fields they changed, by key
+// (rebuildRows() in config_edits.js). Those elements go back into the rebuilt
+// rows, keeping what the user entered; a field that can't be changed any more
+// shows what config.py holds instead. The old rows are detached rather than
+// emptied, so the user's elements keep their data and handlers, and if
+// build() throws they are put back as they were (and whatever build() drew
+// is dropped). Every Config tab list is redrawn this way, so a list whose
+// redraw throws keeps showing its old rows; renderWebConfig() then marks it
+// stale (drawConfigList()).
+function rebuildConfigRows(container, build) {
+    rebuildRows(configEdits, {
+        fields: function () {
+            return configFields(container);
+        },
+        detach: function () {
+            return container.children().detach();
+        },
+        putBack: function (old) {
+            container.empty().append(old);
+        },
+        discard: function (old) {
+            old.remove();
+        }
+    }, build);
+}
+
+// Draws a Config tab list with render(). If render() throws, the list keeps
+// the rows it showed, which may no longer match config.py, so it is marked
+// stale until a redraw works. sortable() returns the list's Sortable, or
+// null if it has none (or creating it was what threw).
+function drawConfigList(container, sortable, render) {
+    try {
+        render();
+    } catch (error) {
+        markConfigListStale(container, true, sortable());
+        throw error;
+    }
+    markConfigListStale(container, false, sortable());
+}
+
+// Marks container's rows as stale (or current again): a note before the list
+// says so, and its rows can't be removed or dragged. Their fields stay
+// editable, so the user's unsaved edits aren't lost, and so do the buttons
+// that edit or save a row (a streamer's Configure, a notification's Save):
+// config.py refuses a save for a row it no longer has. The note is a sibling, not a
+// row, so it isn't redrawn, dragged or read as one. A list drawn again has
+// new rows, whose Remove buttons are enabled.
+function markConfigListStale(container, stale, sortable) {
+    container.toggleClass('config-list-stale', stale);
+    var note = container.prev('.config-stale-note');
+    if (stale) {
+        if (!note.length) {
+            container.before($('<p>')
+                .addClass('config-help config-stale-note')
+                .attr('role', 'status')
+                .text('This list could not be redrawn and may be out of date. Reload the page to see the current settings.'));
+        }
+        container.find('.remove-streamer, .remove-category').prop('disabled', true);
+    } else {
+        note.remove();
+    }
+    if (sortable) sortable.option('disabled', stale);
+}
+
+// True when button is disabled or in a list marked stale, so its click must
+// not act on its row (a click can still reach a disabled button's handler
+// if the page is changed by hand).
+function configRowLocked(button) {
+    return button.disabled === true || $(button).closest('.config-list-stale').length > 0;
+}
+
+// Runs rebuild(), which redraws container, and then gives the focus back to
+// the field that had it (or the field with its key in the rebuilt rows).
+function keepConfigFocus(container, rebuild) {
+    var focused = document.activeElement;
+    var inside = Boolean(focused && container[0] && $.contains(container[0], focused));
+    var key = inside ? editKeyOf(focused) : '';
+    var selection = null;
+    if (inside) {
+        try {
+            selection = [focused.selectionStart, focused.selectionEnd];
+        } catch (error) {
+            selection = null;
+        }
+    }
+    // Also when rebuild() throws: the old rows are back then.
+    try {
+        rebuild();
+    } finally {
+        if (inside && document.activeElement !== focused) {
+            refocusConfigField(container, focused, key, selection);
+        }
+    }
+}
+
+function refocusConfigField(container, focused, key, selection) {
+    var target = document.body.contains(focused)
+        ? focused
+        : (key ? container.find('[data-edit-key]').filter(function () {
+            return editKeyOf(this) === key;
+        })[0] : null);
+    if (!target) return;
+    target.focus();
+    if (target === focused && selection && selection[0] !== null) {
+        try {
+            target.setSelectionRange(selection[0], selection[1]);
+        } catch (error) {
+            // Not a text box (a number box, say): the caret stays where focus() put it.
+        }
+    }
+}
+
+// The rows of container that are open (<details open>), by their attribute
+// name, to open again once it is rebuilt.
+function openConfigRows(container, name) {
+    return container.children('[open]').map(function () {
+        return String($(this).attr(name)).toLowerCase();
+    }).get();
+}
+
+function reopenConfigRows(container, name, open) {
+    container.children().each(function () {
+        if (open.indexOf(String($(this).attr(name)).toLowerCase()) !== -1) {
+            $(this).prop('open', true);
+        }
+    });
+}
+
+// Redraws the Config tab from config, the settings as config.py holds them.
+// Fields the user changed since they were last drawn keep what they entered.
+// Each section is drawn on its own: one that throws keeps what it showed
+// (the lists' rows are rebuilt with rebuildConfigRows(), which puts the old
+// rows back, and such a list is marked stale until it is drawn again), the
+// others are still drawn from config, and the first error is thrown once they
+// all are.
 function renderWebConfig(config) {
     webConfigState = config;
-    renderConfiguredStreamers(config.streamers || []);
-    renderConfiguredCategories(config.categories || []);
-    $('#category-limit').val(config.category.limit);
-    $('#category-sort').val(config.category.sort);
-    $('#category-refresh').val(config.category.refresh_interval_hours);
-    $('#category-drops-enabled').prop('checked', config.category.drops_enabled);
-    renderSourceSettings(config, config.source_order || []);
-    $('#category-drops-override-streamers').prop('checked', config.category_drops_override_streamers === true);
-    $('#console-log-level').val(config.logging.console_level);
-    $('#file-log-level').val(config.logging.file_level);
-    $('#daily-report-enabled').prop('checked', config.logging.daily_report);
-    $('#daily-report-time').val(config.logging.daily_report_time);
-    $('#update-check-enabled').prop('checked', config.updates.enabled);
-    $('#update-check-interval').val(config.updates.interval_hours);
-    $('#update-check-startup-only').prop('checked', config.updates.startup_only);
-    $('#android-login-enabled').prop('checked', Boolean(config.login && config.login.android));
-    renderHistorySettings(config.history);
-    toggleUpdateInterval();
-    renderNotificationSettings(config);
+    var failed = false;
+    var firstError;
+    function draw(section) {
+        try {
+            section();
+        } catch (error) {
+            if (!failed) {
+                failed = true;
+                firstError = error;
+            }
+        }
+    }
+    draw(function () {
+        var container = $('#configured-streamers');
+        drawConfigList(container, function () { return configuredStreamersSortable; }, function () {
+            keepConfigFocus(container, function () {
+                renderConfiguredStreamers(config.streamers || []);
+            });
+        });
+    });
+    draw(function () {
+        drawConfigList($('#configured-categories'), function () { return configuredCategoriesSortable; }, function () {
+            renderConfiguredCategories(config.categories || []);
+        });
+    });
+    draw(function () {
+        showConfigValue('#category-limit', function (field) { field.val(config.category.limit); });
+        showConfigValue('#category-sort', function (field) { field.val(config.category.sort); });
+        showConfigValue('#category-refresh', function (field) { field.val(config.category.refresh_interval_hours); });
+        showConfigValue('#category-drops-enabled', function (field) { field.prop('checked', config.category.drops_enabled); });
+    });
+    draw(function () {
+        var container = $('#source-settings-list');
+        drawConfigList(container, function () { return sourceSettingsSortable; }, function () {
+            keepConfigFocus(container, function () {
+                renderSourceSettings(config, config.source_order || []);
+            });
+        });
+    });
+    draw(function () {
+        if (config.sources_editable === false) {
+            // Read-only: it shows what config.py holds.
+            configEdits.forget('category-drops-override-streamers');
+        }
+        showConfigValue('#category-drops-override-streamers', function (field) {
+            field.prop('checked', config.category_drops_override_streamers === true);
+        });
+    });
+    draw(function () {
+        showConfigValue('#console-log-level', function (field) { field.val(config.logging.console_level); });
+        showConfigValue('#file-log-level', function (field) { field.val(config.logging.file_level); });
+        showConfigValue('#daily-report-enabled', function (field) { field.prop('checked', config.logging.daily_report); });
+        showConfigValue('#daily-report-time', function (field) { field.val(config.logging.daily_report_time); });
+    });
+    draw(function () {
+        showConfigValue('#update-check-enabled', function (field) { field.prop('checked', config.updates.enabled); });
+        showConfigValue('#update-check-interval', function (field) { field.val(config.updates.interval_hours); });
+        showConfigValue('#update-check-startup-only', function (field) { field.prop('checked', config.updates.startup_only); });
+    });
+    draw(function () {
+        showConfigValue('#android-login-enabled', function (field) {
+            field.prop('checked', Boolean(config.login && config.login.android));
+        });
+    });
+    draw(function () {
+        renderHistorySettings(config.history);
+    });
+    draw(toggleUpdateInterval);
+    draw(function () {
+        var container = $('#notification-settings');
+        drawConfigList(container, function () { return null; }, function () {
+            keepConfigFocus(container, function () {
+                renderNotificationSettings(config);
+            });
+        });
+    });
+    // Edits of fields no longer on the tab (a removed streamer's) are dropped.
+    // A section that failed shows its old fields, so their edits stay.
+    draw(function () {
+        configEdits.keep($('#config-panel').find('[data-edit-key], input[id], select[id]').map(function () {
+            return editKeyOf(this);
+        }).get());
+    });
+    if (failed) throw firstError;
+}
+
+// The names of config.py's streamers or categories, as the latest reply
+// holds them.
+function configuredNames(list) {
+    var items = (webConfigState && webConfigState[list]) || [];
+    return items.map(function (item) {
+        return list === 'streamers' ? item.username : item;
+    });
 }
 
 var configuredStreamersSortable = null;
@@ -1370,6 +1709,9 @@ function makeSortable(containerEl, onEnd) {
         handle: '.drag-handle',
         ghostClass: 'sortable-ghost',
         onEnd: function (evt) {
+            // A stale list's drag is disabled (markConfigListStale()); one
+            // that ends anyway doesn't save its rows' order.
+            if ($(containerEl).hasClass('config-list-stale')) return;
             // Dropping a row back where it started still fires onEnd; skip
             // the save so a no-op drag doesn't rewrite config.py or pop a
             // "order was updated" toast.
@@ -1381,69 +1723,19 @@ function makeSortable(containerEl, onEnd) {
 }
 
 function renderConfiguredStreamers(streamers) {
-    var container = $('#configured-streamers').empty();
-    if (!configuredStreamersSortable) {
-        configuredStreamersSortable = makeSortable(container[0], function () {
-            var reordered = $('#configured-streamers .config-streamer').map(function () {
-                return $(this).attr('data-username');
-            }).get();
-            updateWebConfig({ action: 'reorder_streamers', usernames: reordered }, 'Streamer order was updated.');
-        });
-    }
-    if (!streamers.length) {
-        container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
-        return;
-    }
-    streamers.forEach(function (streamer) {
-        var settings = streamer.settings || {};
-        var item = $('<details>').addClass('config-item config-streamer').attr('data-username', streamer.username);
-        var summary = $('<summary>');
-        summary.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
-        summary.append($('<strong>').text(streamer.username));
-        summary.append($('<span>').addClass('icon is-small').html('<i class="fas fa-cog" aria-hidden="true"></i>'));
-        item.append(summary);
-        var controls = $('<div>').addClass('streamer-settings config-settings-grid');
-        [
-            ['favorite', 'Favorite'],
-            ['make_predictions', 'Predictions'],
-            ['follow_raid', 'Follow raids'],
-            ['claim_drops', 'Claim Drops'],
-            ['claim_moments', 'Claim moments'],
-            ['streak_only', 'Streak only']
-        ].forEach(function (setting) {
-            var value = settings[setting[0]];
-            var labelText = setting[1];
-            // streak_only may be an integer custom window in config.py. Show
-            // it as checked and keep the configured value for saveStreamerSettings.
-            if (setting[0] === 'streak_only' && Number.isInteger(value) && value > 0) {
-                labelText += ` (${value} min)`;
-            }
-            var label = $('<label>').addClass('checkbox config-checkbox').text(` ${labelText}`);
-            label.prepend($('<input>')
-                .attr('type', 'checkbox')
-                .attr('data-setting', setting[0])
-                .data('configured-value', value)
-                .prop('checked', setting[0] === 'streak_only' ? Boolean(value) : value === true));
-            controls.append(label);
-        });
-        var chat = $('<select>').attr('data-setting', 'chat');
-        ['ALWAYS', 'NEVER', 'ONLINE', 'OFFLINE'].forEach(function (value) {
-            chat.append($('<option>').val(value).text(value));
-        });
-        chat.val(settings.chat || 'ONLINE');
-        controls.append($('<label>').addClass('label').text('Chat presence').append($('<span>').addClass('select is-fullwidth').append(chat)));
-        controls.append($('<label>').addClass('label').text('Points limit').append(
-            $('<input>').addClass('input').attr({ type: 'number', min: 0, placeholder: 'No limit', 'data-setting': 'points_limit' }).val(settings.points_limit)
-        ));
-        var actions = $('<div>').addClass('config-item-actions');
-        actions.append($('<button>').addClass('button is-small is-link save-streamer-settings').attr('type', 'button').text('Save settings'));
-        actions.append($('<button>').addClass('button is-small is-danger remove-streamer').attr('type', 'button').text('Remove'));
-        controls.append(actions);
-        item.append(controls);
-        container.append(item);
+    var container = $('#configured-streamers');
+    streamers = pendingOrders.arrange('streamers', streamers, function (streamer) {
+        return streamer.username;
     });
-    $('.save-streamer-settings').off('click').on('click', saveStreamerSettings);
+    rebuildConfigRows(container, function () {
+        buildConfiguredStreamers(container, streamers);
+    });
+    $('.configure-streamer').off('click').on('click', function () {
+        if (this.disabled) return;
+        openStreamerSettings($(this).closest('.config-streamer'), this);
+    });
     $('.remove-streamer').off('click').on('click', function () {
+        if (configRowLocked(this)) return;
         var username = $(this).closest('.config-streamer').attr('data-username');
         showConfirmDialog({
             title: 'Remove streamer?',
@@ -1454,21 +1746,127 @@ function renderConfiguredStreamers(streamers) {
             }
         });
     });
-    // Prevent a plain click (no drag) on the handle from toggling the
-    // enclosing <details> row open/closed via its <summary> ancestor.
-    $('#configured-streamers .drag-handle').off('click').on('click', function (event) {
-        event.preventDefault();
+}
+
+// Draws the streamers' rows into the emptied container. Each row's settings
+// are edited in the Configure dialog (openStreamerSettings()).
+function buildConfiguredStreamers(container, streamers) {
+    if (!configuredStreamersSortable) {
+        configuredStreamersSortable = makeSortable(container[0], function () {
+            var reordered = $('#configured-streamers .config-streamer').map(function () {
+                return $(this).attr('data-username');
+            }).get();
+            var token = pendingOrders.start('streamers', reordered);
+            // Built when it is sent: the streamers config.py holds then (an
+            // add or remove before it may have changed them), in this order.
+            updateWebConfig(function () {
+                return {
+                    action: 'reorder_streamers',
+                    usernames: pendingOrders.arrange('streamers', configuredNames('streamers'))
+                };
+            }, 'Streamer order was updated.').then(function () {
+                pendingOrders.finish('streamers', token);
+            });
+        });
+    }
+    if (!streamers.length) {
+        container.append($('<span>').addClass('config-empty').text('No streamers configured.'));
+        return;
+    }
+    var duplicate = duplicateStreamerKey(streamers.map(function (streamer) {
+        return streamer.username;
+    }));
+    streamers.forEach(function (streamer, index) {
+        var item = $('<div>').addClass('config-item config-streamer')
+            .attr('data-username', streamer.username)
+            // The settings this row's dialog opens with: this reply's.
+            .data('streamer-settings', streamer.settings || {})
+            .data('streamer-access', {
+                unknown: streamer.unknown || [],
+                locked: streamer.locked || [],
+                inherited: streamer.inherited || []
+            });
+        item.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
+        item.append($('<strong>').addClass('config-item-name').text(streamer.username));
+        var actions = $('<div>').addClass('config-item-actions');
+        var configure = $('<button>')
+            .addClass('button is-small is-link configure-streamer')
+            .attr({ type: 'button', 'aria-haspopup': 'dialog', 'aria-label': `Configure ${streamer.username}` })
+            .append($('<span>').addClass('icon is-small').html('<i class="fas fa-cog" aria-hidden="true"></i>'))
+            .append($('<span>').text('Configure'));
+        actions.append(configure);
+        if (duplicate !== null) {
+            // While any username is listed more than once, the server
+            // refuses every streamer's settings, so a dialog would only lose
+            // what is typed.
+            var note = duplicateStreamerMessage(duplicate);
+            var noteId = `configure-streamer-note-${index}`;
+            configure.prop('disabled', true).attr({ title: note, 'aria-describedby': noteId });
+            actions.append($('<span>').attr({ id: noteId, hidden: 'hidden' }).text(note));
+        }
+        actions.append($('<button>').addClass('button is-small is-danger remove-streamer').attr('type', 'button').text('Remove'));
+        item.append(actions);
+        container.append(item);
     });
 }
 
+// How the server and the miner compare usernames (_username_key).
+function streamerKey(username) {
+    return String(username).trim().toLowerCase();
+}
+
+// The first username listed more than once in usernames, as streamerKey()
+// gives it (the server names it the same way), or null. A Map, so a name
+// like __proto__ or constructor is counted like any other.
+function duplicateStreamerKey(usernames) {
+    var seen = new Map();
+    var keys = usernames.map(streamerKey);
+    for (var index = 0; index < keys.length; index += 1) {
+        seen.set(keys[index], (seen.get(keys[index]) || 0) + 1);
+    }
+    for (var at = 0; at < keys.length; at += 1) {
+        if (seen.get(keys[at]) > 1) return keys[at];
+    }
+    return null;
+}
+
+// Why no streamer can be configured while username is listed more than
+// once, as the server says when it refuses the save.
+function duplicateStreamerMessage(username) {
+    return `${username} is listed more than once in STREAMERS in config.py. Remove the extra entry in config.py before configuring any streamer's settings.`;
+}
+
+// The rows are rebuilt with rebuildConfigRows(): if drawing them throws, the
+// rows shown before are put back, and renderWebConfig() marks them stale, with
+// their Remove buttons disabled, until they are drawn again.
 function renderConfiguredCategories(categories) {
-    var container = $('#configured-categories').empty();
+    categories = pendingOrders.arrange('categories', categories);
+    var container = $('#configured-categories');
+    rebuildConfigRows(container, function () {
+        buildConfiguredCategories(container, categories);
+    });
+}
+
+// Draws the categories' rows into the emptied container and wires their
+// Remove buttons. Only the new rows' buttons are wired: if drawing them
+// throws, the old rows are put back with theirs, which are disabled while
+// the list is stale (markConfigListStale()).
+function buildConfiguredCategories(container, categories) {
     if (!configuredCategoriesSortable) {
         configuredCategoriesSortable = makeSortable(container[0], function () {
             var reordered = $('#configured-categories .config-item-name').map(function () {
                 return $(this).text();
             }).get();
-            updateWebConfig({ action: 'reorder_categories', categories: reordered }, 'Category order was updated.');
+            var token = pendingOrders.start('categories', reordered);
+            // Built when it is sent, like the streamers' reorder.
+            updateWebConfig(function () {
+                return {
+                    action: 'reorder_categories',
+                    categories: pendingOrders.arrange('categories', configuredNames('categories'))
+                };
+            }, 'Category order was updated.').then(function () {
+                pendingOrders.finish('categories', token);
+            });
         });
     }
     if (!categories.length) {
@@ -1484,7 +1882,8 @@ function renderConfiguredCategories(categories) {
         row.append(actions);
         container.append(row);
     });
-    $('.remove-category').off('click').on('click', function () {
+    container.find('.remove-category').on('click', function () {
+        if (configRowLocked(this)) return;
         var category = $(this).closest('.config-category').find('.config-item-name').text();
         showConfirmDialog({
             title: 'Remove category?',
@@ -1507,26 +1906,39 @@ var SOURCE_LABELS = {
 
 function renderSourceSettings(config, sourceOrder) {
     var editable = config.sources_editable !== false;
-    var container = $('#source-settings-list').empty();
+    var container = $('#source-settings-list').attr('data-edit-key', 'source-order');
+    var shownOrder = container.children('.config-source').map(function () {
+        return $(this).attr('data-source-row');
+    }).get();
     $('#source-settings-note').prop('hidden', editable);
     // A save would write the switches' values over settings they can't show.
     $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
     $('#category-drops-override-streamers').prop('disabled', !editable);
     if (!sourceSettingsSortable) {
-        sourceSettingsSortable = makeSortable(container[0]);
+        sourceSettingsSortable = makeSortable(container[0], function () {
+            configEdits.mark('source-order');
+        });
     }
     var order = sourceOrder.length ? sourceOrder : Object.keys(SOURCE_LABELS);
-    order.forEach(function (source) {
-        var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
-        row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
-        var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
-        var state = sourceSwitchState(source, config);
-        var input = $('<input>').attr({ type: 'checkbox', 'data-source': source })
-            .prop('checked', state.checked).prop('disabled', state.disabled);
-        if (state.title) label.attr('title', state.title);
-        label.prepend(input);
-        row.append(label);
-        container.append(row);
+    if (!editable) {
+        // Read-only: it shows what config.py holds.
+        configEdits.forget('source-order');
+    } else if (configEdits.isEdited('source-order')) {
+        order = mergeEditedOrder(shownOrder, order);
+    }
+    rebuildConfigRows(container, function () {
+        order.forEach(function (source) {
+            var row = $('<div>').addClass('config-item config-source').attr('data-source-row', source);
+            row.append($('<span>').addClass('drag-handle icon is-small').attr('aria-hidden', 'true').html('<i class="fas fa-grip-vertical"></i>'));
+            var label = $('<label>').addClass('checkbox').text(` ${SOURCE_LABELS[source] || source}`);
+            var state = sourceSwitchState(source, config);
+            var input = $('<input>').attr({ type: 'checkbox', 'data-source': source, 'data-edit-key': `source:${source}` })
+                .prop('checked', state.checked).prop('disabled', state.disabled);
+            if (state.title) label.attr('title', state.title);
+            label.prepend(input);
+            row.append(label);
+            container.append(row);
+        });
     });
 }
 
@@ -1568,87 +1980,527 @@ function showConfigMessage(message, isError) {
     }
 }
 
+// A /config request worked, but its reply couldn't be drawn (a bug in a row's
+// drawing, say): the section that failed keeps what it showed before (a list
+// is marked stale, with a note of its own), and the other sections are still
+// drawn from the reply.
+function reportConfigRenderError(result) {
+    if (!result.renderError) return;
+    console.error('The Config tab could not be redrawn:', result.renderError);
+    showConfigMessage('The Config tab could not be fully redrawn. Reload the page to see the current settings.', true);
+}
+
+// A /config request that got no answer (configOutcomeUnknown()): the server
+// may still have applied it, so the tab is reloaded from config.py instead of
+// inviting a retry that would apply it twice.
+// (configRequests reloads the tab after any failed action.)
+function reportConfigOutcomeUnknown() {
+    showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration: check it before trying again.', true);
+}
+
 function loadWebConfig() {
-    $.getJSON('/config').done(function (config) {
+    return configRequests.load().then(reportConfigLoad);
+}
+
+// Reports how a reload of the tab from config.py went.
+function reportConfigLoad(result) {
+    if (result.ok) {
         configLoaded = true;
-        renderWebConfig(config);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-            ? xhr.responseJSON.error : 'Unable to load configuration.', true);
-    });
+        reportConfigRenderError(result);
+        return;
+    }
+    var xhr = result.error;
+    showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
+        ? xhr.responseJSON.error : 'Unable to load configuration.', true);
 }
 
 function addWebConfigValue(kind, input) {
     var value = input.val().trim();
     if (!value) return;
     var button = input.closest('form').find('button').prop('disabled', true);
-    $.ajax({
-        url: '/config',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify({ action: 'add', kind: kind, value: value })
-    }).done(function (config) {
-        renderWebConfig(config);
+    configRequests.save({ action: 'add', kind: kind, value: value }, []).then(function (result) {
+        button.prop('disabled', false);
+        if (!result.ok) {
+            var xhr = result.error;
+            if (configOutcomeUnknown(xhr)) {
+                reportConfigOutcomeUnknown();
+                return;
+            }
+            showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
+                ? xhr.responseJSON.error : 'Unable to update configuration.', true);
+            return;
+        }
         window.dispatchEvent(new CustomEvent('web-config-updated'));
         input.val('');
         showConfigMessage(`${value} was added. The miner will reload it shortly.`, false);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-            ? xhr.responseJSON.error : 'Unable to update configuration.', true);
-    }).always(function () {
-        button.prop('disabled', false);
+        reportConfigRenderError(result);
     });
 }
 
-function updateWebConfig(payload, successMessage, button) {
+// Saves one Config tab action. payload is the action, or a function that
+// builds it when it is sent (createConfigRequests()). section is the form or
+// row whose enabled fields the save sends: once it succeeds, they show what config.py now holds, while the
+// other sections keep the user's unsaved edits. Resolves with the request's
+// result (createConfigRequests()) once it has been reported. With
+// options.quietErrors, a failure (refused or unanswered) isn't reported:
+// the caller shows it itself.
+function updateWebConfig(payload, successMessage, button, section, options) {
+    var quiet = Boolean(options && options.quietErrors);
     if (button) button.prop('disabled', true);
-    return $.ajax({
-        url: '/config',
-        method: 'POST',
-        contentType: 'application/json',
-        data: JSON.stringify(payload)
-    }).done(function (config) {
-        renderWebConfig(config);
-        window.dispatchEvent(new CustomEvent('web-config-updated'));
-        showConfigMessage(successMessage, false);
-    }).fail(function (xhr) {
-        showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-            ? xhr.responseJSON.error : 'Unable to update configuration.', true);
-        // The write didn't take effect server-side (e.g. a failed drag
-        // reorder), but the DOM may already reflect the attempted change
-        // (SortableJS moves the row before onEnd fires). Resync from the
-        // server so the displayed order doesn't silently diverge from
-        // config.py's actual contents.
-        loadWebConfig();
-    }).always(function () {
+    // A disabled field isn't sent (the update interval while startup-only is
+    // on), so its edit stays.
+    var keys = section ? $(section).find('[data-edit-key], input[id], select[id]').filter(function () {
+        return !this.disabled;
+    }).map(function () {
+        return editKeyOf(this);
+    }).get() : [];
+    return configRequests.save(payload, keys).then(function (result) {
         if (button) button.prop('disabled', false);
+        if (result.ok) {
+            window.dispatchEvent(new CustomEvent('web-config-updated'));
+            showConfigMessage(successMessage, false);
+            reportConfigRenderError(result);
+            return result;
+        }
+        var xhr = result.error;
+        if (quiet) return result;
+        if (configOutcomeUnknown(xhr)) {
+            reportConfigOutcomeUnknown();
+            return result;
+        }
+        // configRequests reloads the tab before the next request: the DOM
+        // may show a change that wasn't saved (SortableJS moves a row before
+        // onEnd fires). Edited fields, including the ones this save sent,
+        // keep what the user entered.
+        showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
+            ? xhr.responseJSON.error : 'Unable to update configuration.', true);
+        return result;
     });
 }
 
-function saveStreamerSettings() {
-    var button = $(this);
-    var item = button.closest('.config-streamer');
-    var pointsValue = item.find('[data-setting="points_limit"]').val();
-    var settings = { points_limit: pointsValue === '' ? null : Number(pointsValue) };
-    item.find('input[type="checkbox"][data-setting]').each(function () {
-        var input = $(this);
-        var name = input.data('setting');
-        var configuredValue = input.data('configured-value');
-        var checked = input.prop('checked');
-        // An untouched integer streak_only keeps its custom window instead of
-        // being rewritten to true/false just because another setting changed.
-        if (name === 'streak_only'
-            && Number.isInteger(configuredValue)
-            && configuredValue > 0
-            && checked === Boolean(configuredValue)) {
-            settings[name] = configuredValue;
-        } else {
-            settings[name] = checked;
+// The Configure dialog of a configured streamer (#streamer-settings-modal).
+// Its fields' names and how their values become settings are in
+// assets/streamer_settings.js. null while it is closed.
+var streamerSettingsDialog = null;
+
+// Fills the dialog's lists with the choices streamer_settings.js knows.
+function setupStreamerSettingsDialog() {
+    var form = $('#streamer-settings-form');
+    [
+        ['chat', STREAMER_CHAT_PRESENCES],
+        ['bet_strategy', BET_STRATEGIES],
+        ['bet_stealth_mode', BET_STEALTH_MODES],
+        ['bet_delay_mode', BET_DELAY_MODES],
+        ['filter_by', BET_FILTER_KEYS],
+        ['filter_where', BET_FILTER_CONDITIONS]
+    ].forEach(function (list) {
+        var select = form.find(`select[name="${list[0]}"]`).empty();
+        list[1].forEach(function (option) {
+            select.append($('<option>').val(option[0]).text(option[1]));
+        });
+    });
+    // The hints the page gives, for fields that don't show an unknown value.
+    form.find('input[name]').each(function () {
+        $(this).data('placeholder', $(this).attr('placeholder') || '');
+    });
+    $('#streamer-settings-close').on('click', cancelStreamerSettings);
+    $('#streamer-settings-cancel').on('click', cancelStreamerSettings);
+    form.on('submit', saveStreamerSettingsDialog);
+    form.on('change', 'input, select', showStreamerSettingsControls);
+    // No click handler on the backdrop and none for Escape: the dialog
+    // closes only through its Close buttons, which ask before discarding
+    // changes, or a save.
+    $('#streamer-settings-modal').on('keydown', keepStreamerSettingsFocus);
+}
+
+// The Streamers list's rows for username, in order, its case and spaces
+// aside as the server matches it.
+function streamerRows(username) {
+    return $('#configured-streamers .config-streamer').filter(function () {
+        return streamerKey($(this).attr('data-username')) === streamerKey(username);
+    });
+}
+
+// duplicateStreamerKey() of the usernames the Streamers list shows now.
+function shownDuplicateStreamer() {
+    return duplicateStreamerKey($('#configured-streamers .config-streamer').map(function () {
+        return $(this).attr('data-username');
+    }).get());
+}
+
+// What the dialog may change for the streamer of row and what the global
+// defaults allow, as the tab shows them now.
+function streamerSettingsAccess(row) {
+    var defaults = (webConfigState && webConfigState.streamer_defaults) || {};
+    var defaultsUnknown = (webConfigState && webConfigState.streamer_defaults_unknown) || [];
+    var access = row.data('streamer-access') || {};
+    // A global filter is on for every streamer; one config.py sets in a
+    // way the dashboard can't read may be.
+    var filterLocked = streamerFilterLocked(defaults);
+    var lockedFields = streamerSettingsFieldsOf(access.locked);
+    // What each field the dialog can hand back to the global defaults gets
+    // from them: { text } with null text when the dashboard can't read it.
+    var inheritable = {};
+    STREAMER_SETTING_FORM.forEach(function (setting) {
+        if (!setting.inherit) return;
+        inheritable[(setting.own || setting.fields)[0]] = {
+            text: streamerInheritedText(setting, defaults, defaultsUnknown)
+        };
+    });
+    return {
+        context: { unknown: access.unknown || [], defaults: defaults, defaultsUnknown: defaultsUnknown },
+        unknownFields: streamerSettingsFieldsOf(access.unknown),
+        inheritedFields: streamerSettingsFieldsOf(access.inherited),
+        lockedFields: lockedFields,
+        allLocked: streamerSettingsFields().get().every(function (node) {
+            return lockedFields.indexOf($(node).attr('name')) !== -1;
+        }),
+        filterLocked: filterLocked,
+        filterMaybeLocked: !filterLocked && streamerFilterLocked(defaults, defaultsUnknown),
+        pointsLimit: streamerInheritedPointsLimit(defaults, defaultsUnknown),
+        inheritable: inheritable
+    };
+}
+
+// Opens the dialog for the streamer of row, a .config-streamer, with the
+// settings that row was drawn with. opener gets the focus back on close.
+function openStreamerSettings(row, opener) {
+    // One at a time: the page behind an open dialog is inert anyway.
+    if (streamerSettingsDialog) return;
+    // The Restart button is disabled while a restart is pending, and the
+    // page reloads when the miner is back, which would drop the dialog.
+    if ($('#restart-miner').prop('disabled') === true) {
+        showConfigMessage('The miner is restarting. Configure the streamer once this page reloads.', true);
+        return;
+    }
+    var username = row.attr('data-username');
+    // Every Configure button is disabled then (buildConfiguredStreamers()).
+    if (shownDuplicateStreamer() !== null) return;
+    var access = row.data('streamer-access') || {};
+    var values = streamerSettingsFormValues(row.data('streamer-settings'), access.unknown, access.inherited);
+    streamerSettingsDialog = Object.assign(streamerSettingsAccess(row), {
+        username: username,
+        initial: values,
+        // The unknown settings initial was read with: a reload behind the
+        // dialog doesn't change what its fields started from.
+        initialUnknown: access.unknown || [],
+        opener: opener,
+        saving: false,
+        inert: []
+    });
+    $('#streamer-settings-username').text(username);
+    writeStreamerSettingsForm(values);
+    // A global filter is on for every streamer. Set here, not when the
+    // controls are redrawn, so a redraw never changes what a field holds.
+    if (streamerSettingsDialog.filterLocked) {
+        $('#streamer-settings-form').find('[name="filter_enabled"]').prop('checked', true).prop('indeterminate', false);
+    }
+    showStreamerSettingsError(null);
+    showStreamerSettingsBusy(false);
+    showStreamerSettingsControls();
+    // What the fields hold now: a box drops what it can't show (a line
+    // break in a text box, say), and that isn't a change the user made.
+    streamerSettingsDialog.initial = readStreamerSettingsForm();
+    var modal = $('#streamer-settings-modal').addClass('is-active').attr('aria-hidden', 'false');
+    // The page behind takes no clicks, focus or keys until the dialog
+    // closes; the toasts stay readable and announced.
+    streamerSettingsDialog.inert = $(document.body).children().filter(function () {
+        return this !== modal[0] && this.id !== 'toast-container' && !this.inert;
+    }).get();
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = true; });
+    // The toasts stay readable, but their buttons are hidden (style.css).
+    $(document.body).addClass('streamer-settings-open');
+    var first = streamerSettingsFields().filter(function () { return !this.disabled; }).first();
+    // Read-only, it can only be closed.
+    (first.length ? first : $('#streamer-settings-cancel')).focus();
+}
+
+// The Close buttons: closes the dialog, once the user agrees to discard
+// what they changed in it, if anything.
+function cancelStreamerSettings() {
+    var dialog = streamerSettingsDialog;
+    if (!dialog || dialog.saving) return;
+    // Already asking: the dialog is inert behind the question.
+    if ($('#confirm-modal').hasClass('is-active')) return;
+    var values = readStreamerSettingsForm();
+    var changed = Object.keys(values).some(function (name) {
+        return values[name] !== dialog.initial[name];
+    });
+    if (!changed) {
+        closeStreamerSettings();
+        return;
+    }
+    // The Close button used gets the focus back if the user keeps editing.
+    var closer = this;
+    showConfirmDialog({
+        title: 'Discard changes?',
+        message: `Discard your unsaved changes to ${dialog.username}'s settings?`,
+        confirmLabel: 'Discard',
+        over: '#streamer-settings-modal',
+        onConfirm: function () {
+            // Only the dialog the question was about.
+            if (streamerSettingsDialog === dialog) closeStreamerSettings();
+        },
+        onCancel: function () {
+            if (streamerSettingsDialog !== dialog) return;
+            var back = $(closer).is('#streamer-settings-close, #streamer-settings-cancel') && !closer.disabled
+                ? $(closer) : $('#streamer-settings-cancel');
+            back.focus();
         }
     });
-    settings.chat = item.find('[data-setting="chat"]').val();
-    var username = item.attr('data-username');
-    updateWebConfig({ action: 'update_streamer', username: username, settings: settings }, `${username} settings were saved.`, button);
+}
+
+// Closes the dialog without asking: after a save, or once the user agreed.
+function closeStreamerSettings() {
+    if (!streamerSettingsDialog || streamerSettingsDialog.saving) return;
+    // A question still shown over the dialog goes with it, first, so the
+    // inert state it put back is the one the dialog then undoes.
+    if (confirmDialogLayer && confirmDialogLayer.below === $('#streamer-settings-modal')[0]) closeConfirmDialog();
+    var opener = streamerSettingsDialog.opener;
+    var username = streamerSettingsDialog.username;
+    streamerSettingsDialog.inert.forEach(function (node) { node.inert = false; });
+    $(document.body).removeClass('streamer-settings-open');
+    streamerSettingsDialog = null;
+    $('#streamer-settings-modal').removeClass('is-active').attr('aria-hidden', 'true');
+    showStreamerSettingsError(null);
+    if (!opener || !document.body.contains(opener) || opener.disabled) {
+        // A save redraws the rows: focus the streamer's new button, unless
+        // it is disabled (a username listed twice since).
+        opener = streamerRows(username).find('.configure-streamer').filter(function () {
+            return !this.disabled;
+        })[0];
+    }
+    if (opener) opener.focus();
+}
+
+function streamerSettingsFields() {
+    return $('#streamer-settings-form').find('input[name], select[name]');
+}
+
+// A field showing a value config.py sets in a way the dashboard can't
+// read: an indeterminate checkbox, an empty box saying so, or a list on its
+// Unknown choice.
+var STREAMER_SETTING_UNKNOWN = 'Unknown: set in config.py';
+
+// A bet field the streamer takes from the global defaults: an empty box
+// with this hint, or a list on this choice (STREAMER_SETTING_INHERIT).
+function streamerInheritedLabel(text, box) {
+    if (text === null) return box ? 'Global default: unknown, set in config.py' : 'Global default (unknown: set in config.py)';
+    return box ? `Global default: ${text}` : `Global default (${text})`;
+}
+
+function writeStreamerSettingsForm(values) {
+    var dialog = streamerSettingsDialog;
+    streamerSettingsFields().each(function () {
+        var field = $(this);
+        var name = field.attr('name');
+        if (!Object.prototype.hasOwnProperty.call(values, name)) return;
+        var inheritable = dialog.inheritable[name];
+        // Inherited, a field shows that even when the global value is unknown.
+        var unknown = dialog.unknownFields.indexOf(name) !== -1
+            && dialog.inheritedFields.indexOf(name) === -1;
+        if (field.attr('type') === 'checkbox') {
+            field.prop('checked', values[name] === true).prop('indeterminate', values[name] === null);
+            return;
+        }
+        if (field.is('select')) {
+            field.find('option[value=""]').remove();
+            field.find(`option[value="${STREAMER_SETTING_INHERIT}"]`).remove();
+            if (inheritable) {
+                field.prepend($('<option>').val(STREAMER_SETTING_INHERIT).text(streamerInheritedLabel(inheritable.text, false)));
+            }
+            if (unknown) field.prepend($('<option>').val('').text(STREAMER_SETTING_UNKNOWN));
+        } else {
+            var placeholder = field.data('placeholder') || '';
+            if (inheritable) placeholder = streamerInheritedLabel(inheritable.text, true);
+            field.attr('placeholder', unknown ? STREAMER_SETTING_UNKNOWN : placeholder);
+        }
+        field.val(values[name]);
+    });
+}
+
+function readStreamerSettingsForm() {
+    var values = {};
+    streamerSettingsFields().each(function () {
+        var field = $(this);
+        var value;
+        if (field.attr('type') === 'checkbox') {
+            value = field.prop('indeterminate') === true ? null : field.prop('checked') === true;
+        } else if (this.validity && this.validity.badInput) {
+            // A number box reads unfinished text such as "-" as empty:
+            // give the checks text that isn't a number instead.
+            value = 'not a number';
+        } else {
+            value = field.val();
+        }
+        values[field.attr('name')] = value;
+    });
+    return values;
+}
+
+// Enables the fields that apply to what the dialog shows now.
+function showStreamerSettingsControls() {
+    if (!streamerSettingsDialog) return;
+    var form = $('#streamer-settings-form');
+    var dialog = streamerSettingsDialog;
+    var field = function (name) { return form.find(`[name="${name}"]`); };
+    // Fields config.py writes in a way the dashboard can't change stay off.
+    var off = function (name, condition) {
+        field(name).prop('disabled', Boolean(condition) || dialog.saving || dialog.lockedFields.indexOf(name) !== -1);
+    };
+    streamerSettingsFields().each(function () { off($(this).attr('name'), false); });
+    var locked = dialog.filterLocked;
+    off('filter_enabled', locked);
+    $('#streamer-settings-filter-locked').prop('hidden', !locked);
+    $('#streamer-settings-filter-unknown').prop('hidden', !dialog.filterMaybeLocked);
+    var filtering = field('filter_enabled').prop('checked') === true;
+    ['filter_by', 'filter_where', 'filter_value'].forEach(function (name) {
+        off(name, !filtering);
+    });
+    off('streak_only_minutes', field('streak_only').prop('checked') !== true);
+    off('points_limit', field('no_points_limit').prop('checked') === true);
+    // A streamer's limit of None takes the global one, so No limit is only
+    // a choice when none is set there.
+    off('no_points_limit', dialog.pointsLimit !== null && field('no_points_limit').prop('checked') !== true);
+    $('#streamer-settings-points-limit-note')
+        .text(dialog.pointsLimit === undefined
+            ? 'The global streamer_settings in config.py may set a limit, so this streamer can have its own limit but not none.'
+            : `The global streamer_settings in config.py set a limit of ${dialog.pointsLimit}, so this streamer can have its own limit but not none.`)
+        .prop('hidden', dialog.pointsLimit === null);
+    $('#streamer-settings-locked')
+        .text(dialog.allLocked
+            ? 'config.py sets this streamer\'s settings in a way the dashboard can\'t change. Edit them in config.py.'
+            : 'The settings shown disabled are set in config.py in a way the dashboard can\'t change. Edit them in config.py.')
+        .prop('hidden', !dialog.lockedFields.length);
+    $('#streamer-settings-save').prop('disabled', dialog.saving || dialog.allLocked);
+    // On Global default, the global mode decides (and may be unknown).
+    var mode = streamerDelayMode({ bet_delay_mode: field('bet_delay_mode').val() }, dialog.context);
+    var share = mode.mode === 'PERCENTAGE';
+    $('#streamer-settings-delay-label').text(share ? 'Delay (share of the window, 0 to 1)' : 'Delay (seconds)');
+    field('bet_delay').attr('max', share ? 1 : null);
+}
+
+function showStreamerSettingsError(error) {
+    $('#streamer-settings-error').text(error ? error.message : '').prop('hidden', !error);
+}
+
+// While a save is out, nothing in the dialog can change and it can't close,
+// so what the reply reports is what the dialog shows.
+function showStreamerSettingsBusy(saving) {
+    if (streamerSettingsDialog) streamerSettingsDialog.saving = saving;
+    // The card keeps the focus while every control in it is disabled.
+    if (saving) $('#streamer-settings-form').focus();
+    streamerSettingsFields().prop('disabled', saving);
+    $('#streamer-settings-close, #streamer-settings-cancel').prop('disabled', saving);
+    $('#streamer-settings-save').prop('disabled', saving).toggleClass('is-loading', saving);
+    if (!saving) showStreamerSettingsControls();
+}
+
+// Tab and Shift+Tab stay inside the dialog while it is open, unless the
+// discard question is shown over it: keepConfirmDialogFocus() keeps them on
+// the question then.
+function keepStreamerSettingsFocus(event) {
+    if (event.key !== 'Tab' || !streamerSettingsDialog) return;
+    if ($('#confirm-modal').hasClass('is-active')) return;
+    var focusable = $('#streamer-settings-modal').find('input, select, button').filter(function () {
+        return !this.disabled && this.offsetParent !== null;
+    }).get();
+    if (!focusable.length) {
+        event.preventDefault();
+        $('#streamer-settings-form').focus();
+        return;
+    }
+    var first = focusable[0];
+    var last = focusable[focusable.length - 1];
+    var card = $('#streamer-settings-form')[0];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === card)) {
+        // From the card itself (focused during a save), back is the last.
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+function saveStreamerSettingsDialog(event) {
+    event.preventDefault();
+    var dialog = streamerSettingsDialog;
+    if (!dialog || dialog.saving) return;
+    // A reload or another save may have redrawn the rows since the dialog
+    // opened: check against what config.py has now.
+    var rows = streamerRows(dialog.username).get();
+    if (!rows.length) {
+        showStreamerSettingsError({ message: `${dialog.username} is no longer in the Streamers list, so the settings can't be saved. Close the dialog.` });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    var duplicate = shownDuplicateStreamer();
+    if (duplicate !== null) {
+        // The server refuses every save while any username is listed twice.
+        showStreamerSettingsError({ message: duplicateStreamerMessage(duplicate) });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    var row = rows[0];
+    var raw = readStreamerSettingsForm();
+    var access = streamerSettingsAccess($(row));
+    // The fields were drawn for what the dashboard could change then. If
+    // that has changed, the user's entries can't be read against it: leave
+    // the form as it is and have the dialog drawn again.
+    if (['filterLocked', 'filterMaybeLocked', 'allLocked'].some(function (name) { return access[name] !== dialog[name]; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and what the dashboard can change for this streamer is now different. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    Object.assign(dialog, access);
+    // Only enables and disables fields: it never changes their values.
+    showStreamerSettingsControls();
+    // Changes are read against what the dialog opened with, and checked
+    // against what config.py has now.
+    var changes = streamerSettingsChanges(dialog.initial, raw,
+        Object.assign({}, dialog.context, { initialUnknown: dialog.initialUnknown }));
+    var changedKeys = Object.keys(changes.settings || {}).filter(function (name) { return name !== 'bet'; })
+        .concat(Object.keys((changes.settings && changes.settings.bet) || {}).map(function (name) { return `bet.${name}`; }));
+    if (streamerSettingsFieldsOf(changedKeys).some(function (name) { return dialog.lockedFields.indexOf(name) !== -1; })) {
+        showStreamerSettingsError({ message: 'config.py changed since this dialog opened, and a setting you changed is now one the dashboard can\'t change. Close the dialog and open it again.' });
+        $('#streamer-settings-cancel').focus();
+        return;
+    }
+    if (changes.error) {
+        showStreamerSettingsError(changes.error);
+        $('#streamer-settings-form').find(`[name="${changes.error.field}"]`).focus();
+        return;
+    }
+    if (!Object.keys(changes.settings).length) {
+        showStreamerSettingsError({ message: 'Nothing has changed. Change a setting, or close the dialog.' });
+        return;
+    }
+    showStreamerSettingsError(null);
+    showStreamerSettingsBusy(true);
+    var username = dialog.username;
+    // The dialog shows a failure itself, so no toast repeats it.
+    updateWebConfig(
+        { action: 'update_streamer', username: username, settings: changes.settings },
+        `${username} settings were saved. Restart the miner to apply them.`,
+        null, null, { quietErrors: true }
+    ).then(function (result) {
+        if (streamerSettingsDialog !== dialog) return;
+        showStreamerSettingsBusy(false);
+        if (result && result.ok) {
+            closeStreamerSettings();
+            return;
+        }
+        var xhr = result && result.error;
+        var message = 'The settings were not saved. Check them and try again.';
+        if (configOutcomeUnknown(xhr)) {
+            message = 'The miner did not answer, so the settings may or may not have been saved. Close the dialog and check them before trying again.';
+        } else if (xhr && xhr.responseJSON && xhr.responseJSON.error) {
+            message = xhr.responseJSON.error;
+        }
+        showStreamerSettingsError({ message: message });
+        $('#streamer-settings-save').focus();
+    });
 }
 
 function saveCategorySettings(event) {
@@ -1662,7 +2514,7 @@ function saveCategorySettings(event) {
             refresh_interval_hours: Number($('#category-refresh').val()),
             drops_enabled: $('#category-drops-enabled').prop('checked')
         }
-    }, 'Category settings were saved. Restart the miner to apply them.', button);
+    }, 'Category settings were saved. Restart the miner to apply them.', button, this);
 }
 
 var RESTART_POLL_INTERVAL_MS = 2000;
@@ -1808,36 +2660,83 @@ function restartMiner() {
         confirmLabel: 'Restart',
         onConfirm: function () {
             var button = $('#restart-miner').prop('disabled', true);
-            $.ajax({
-                url: '/config/restart',
-                method: 'POST',
-                success: function (data, status, xhr) {
-                    restartRequested(minerInstanceOf(xhr, data));
-                },
-                error: function (xhr) {
-                    if (xhr.status === 0) {
-                        // No answer at all: the request may never have
-                        // reached the miner, or the response was lost after
-                        // it accepted the restart. Re-enabling the button
-                        // now could restart the new process a second time,
-                        // so first watch for a new instance, and only report
-                        // a failure if none shows up.
-                        showConfigMessage('No answer from the miner. Checking whether it is restarting...', false);
-                        waitForMinerRestart(typeof minerInstance === 'undefined' ? null : minerInstance, function () {
-                            location.reload();
-                        }, function () {
-                            button.prop('disabled', false);
-                            showConfigMessage('Could not confirm that the miner restarted: the restart may not have been requested. Check its logs or reload this page before trying again.', true);
-                        });
-                        return;
-                    }
-                    button.prop('disabled', false);
-                    showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
-                        ? xhr.responseJSON.error : 'Unable to request a restart.', true);
-                }
+            // Sent once the Config tab's saves made before it are answered,
+            // so the miner restarts with them written. A save can take up to
+            // its timeout (and the reload after it), so say why nothing
+            // happens yet.
+            if (typeof configRequests.pending === 'function' && configRequests.pending()) {
+                showConfigMessage("Waiting for the Config tab's saves to finish before restarting...", false);
+            }
+            configRequests.after(function () {
+                return sendRestartRequest(button, restartRequested);
+            }).then(null, function (error) {
+                console.error('The restart could not be requested:', error);
+                button.prop('disabled', false);
+                showConfigMessage('Unable to request a restart.', true);
             });
         }
     });
+}
+
+// Asks the miner to restart; restartRequested(acceptedBy) runs once it has
+// accepted (see restartMiner()). Returns a promise that resolves once the
+// request is answered (or fails), or after CONFIG_REQUEST_TIMEOUT_MS if it
+// never is, so the Config tab's saves made after it wait for it without
+// being held up for good. It never rejects: the handlers below report the
+// outcome.
+function sendRestartRequest(button, restartRequested) {
+    var finished = false;
+    var timer = null;
+    var resolveSettled;
+    var settled = new Promise(function (resolve) {
+        resolveSettled = resolve;
+    });
+    function settle() {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clearTimeout(timer);
+        resolveSettled();
+    }
+    $.ajax({
+        url: '/config/restart',
+        method: 'POST',
+        // Each handler settles first, so a handler that throws still lets
+        // the saves after the restart go.
+        success: function (data, status, xhr) {
+            settle();
+            restartRequested(minerInstanceOf(xhr, data));
+        },
+        error: function (xhr) {
+            settle();
+            if (xhr.status === 0) {
+                // No answer at all: the request may never have
+                // reached the miner, or the response was lost after
+                // it accepted the restart. Re-enabling the button
+                // now could restart the new process a second time,
+                // so first watch for a new instance, and only report
+                // a failure if none shows up.
+                showConfigMessage('No answer from the miner. Checking whether it is restarting...', false);
+                waitForMinerRestart(typeof minerInstance === 'undefined' ? null : minerInstance, function () {
+                    location.reload();
+                }, function () {
+                    button.prop('disabled', false);
+                    showConfigMessage('Could not confirm that the miner restarted: the restart may not have been requested. Check its logs or reload this page before trying again.', true);
+                });
+                return;
+            }
+            button.prop('disabled', false);
+            showConfigMessage(xhr.responseJSON && xhr.responseJSON.error
+                ? xhr.responseJSON.error : 'Unable to request a restart.', true);
+        }
+    });
+    // Not started when the request was answered at once.
+    if (!finished) {
+        timer = setTimeout(function () {
+            timer = null;
+            settle();
+        }, CONFIG_REQUEST_TIMEOUT_MS);
+    }
+    return settled;
 }
 
 function saveSourceSettings(event) {
@@ -1856,7 +2755,7 @@ function saveSourceSettings(event) {
         values: values,
         order: order,
         category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
-    }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button);
+    }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button, this);
 }
 
 function saveLoggingSettings(event) {
@@ -1870,7 +2769,7 @@ function saveLoggingSettings(event) {
             daily_report: $('#daily-report-enabled').prop('checked'),
             daily_report_time: $('#daily-report-time').val()
         }
-    }, 'Logging settings were saved. Restart the miner to apply them.', button);
+    }, 'Logging settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function toggleUpdateInterval() {
@@ -1891,7 +2790,7 @@ function saveUpdateSettings(event) {
             interval_hours: startupOnly ? undefined : Number($('#update-check-interval').val()),
             startup_only: startupOnly
         }
-    }, 'Update-check settings were saved. Restart the miner to apply them.', button);
+    }, 'Update-check settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function saveLoginSettings(event) {
@@ -1900,7 +2799,7 @@ function saveLoginSettings(event) {
     updateWebConfig({
         action: 'update_login',
         values: { android: $('#android-login-enabled').prop('checked') }
-    }, 'Login settings were saved. Restart the miner to apply them.', button);
+    }, 'Login settings were saved. Restart the miner to apply them.', button, this);
 }
 
 // The History settings as loaded (normalizeHistorySettings() in
@@ -1908,16 +2807,18 @@ function saveLoginSettings(event) {
 // until a config has rendered, so a save before that writes nothing.
 var loadedHistorySettings = null;
 
+// Saves compare the form with loadedHistorySettings, so it is always what
+// config.py holds now, even while an edited field keeps the user's value.
 function renderHistorySettings(history) {
     loadedHistorySettings = normalizeHistorySettings(history);
     var form = historySettingsForm(loadedHistorySettings);
     $('#history-retention-days')
-        .val(form.retentionValue)
         .attr('placeholder', form.retentionPlaceholder)
         .attr('max', form.retentionMax === '' ? null : form.retentionMax);
-    $('#history-import-analytics')
-        .prop('checked', form.importChecked)
-        .prop('indeterminate', form.importIndeterminate);
+    showConfigValue('#history-retention-days', function (field) { field.val(form.retentionValue); });
+    showConfigValue('#history-import-analytics', function (field) {
+        field.prop('checked', form.importChecked).prop('indeterminate', form.importIndeterminate);
+    });
     $('#history-retention-override').text(form.note).toggle(Boolean(form.note));
 }
 
@@ -1939,43 +2840,29 @@ function saveHistorySettings(event) {
         return;
     }
     if (!Object.keys(values).length) {
+        // The form matches config.py, so later redraws update it again.
+        configEdits.forget('history-retention-days');
+        configEdits.forget('history-import-analytics');
         showConfigMessage('No History settings were changed.', false);
         return;
     }
     updateWebConfig({
         action: 'update_history',
         values: values
-    }, 'History settings were saved. Restart the miner to apply them.', button);
+    }, 'History settings were saved. Restart the miner to apply them.', button, this);
 }
 
 function renderNotificationSettings(config) {
-    var container = $('#notification-settings').empty();
-    Object.keys(config.notification_schemas || {}).forEach(function (provider) {
-        var schema = config.notification_schemas[provider];
-        var state = config.notifications[provider];
-        var card = $('<details>').addClass('notification-config config-item').attr('data-provider', provider);
-        var summary = $('<summary>').append($('<strong>').text(provider.charAt(0).toUpperCase() + provider.slice(1)));
-        summary.append($('<span>').addClass('tag').text(state.enabled ? 'Enabled' : 'Disabled'));
-        card.append(summary);
-        var fields = $('<div>').addClass('config-settings-grid notification-fields');
-        var enabled = $('<input>').attr({ type: 'checkbox', 'data-notification-enabled': true }).prop('checked', state.enabled);
-        fields.append($('<label>').addClass('checkbox config-checkbox').append(enabled).append(' Enabled'));
-        schema.fields.forEach(function (name) {
-            fields.append(buildNotificationField(name, state.fields[name], false, false, config.notification_event_options));
+    var container = $('#notification-settings');
+    var open = openConfigRows(container, 'data-provider');
+    rebuildConfigRows(container, function () {
+        Object.keys(config.notification_schemas || {}).forEach(function (provider) {
+            drawNotificationCard(container, provider, config);
         });
-        schema.secrets.forEach(function (name) {
-            fields.append(buildNotificationField(name, '', true, state.secrets[name] === true, config.notification_event_options));
-        });
-        var actions = $('<div>').addClass('config-item-actions notification-actions');
-        actions.append($('<button>').addClass('button is-small is-link save-notification').attr('type', 'button').text('Save notification'));
-        actions.append($('<button>')
-            .addClass('button is-small test-notification')
-            .attr('type', 'button')
-            .prop('disabled', state.test_available !== true)
-            .text('Send test'));
-        fields.append(actions);
-        card.append(fields);
-        container.append(card);
+    });
+    reopenConfigRows(container, 'data-provider', open);
+    container.children('.notification-config').each(function () {
+        showNotificationEnabled($(this));
     });
     $('.save-notification').off('click').on('click', saveNotificationSettings);
     $('.test-notification').off('click').on('click', sendTestNotification);
@@ -1984,7 +2871,48 @@ function renderNotificationSettings(config) {
         var selected = capsule.attr('aria-pressed') !== 'true';
         capsule.attr('aria-pressed', selected ? 'true' : 'false');
         capsule.toggleClass('is-link', selected);
+        configEdits.mark(editKeyOf(capsule.closest('.event-capsules')[0]));
     });
+}
+
+// Sets a notification card's Enabled/Disabled tag from its Enabled box, so
+// a box the user ticked (and kept through a redraw) isn't shown as Disabled.
+function showNotificationEnabled(card) {
+    var enabled = card.find('[data-notification-enabled]').prop('checked') === true;
+    card.children('summary').find('.tag').text(enabled ? 'Enabled' : 'Disabled');
+}
+
+// Draws provider's card from config, the settings as config.py holds them.
+function drawNotificationCard(container, provider, config) {
+    var schema = config.notification_schemas[provider];
+    var state = config.notifications[provider];
+    var card = $('<details>').addClass('notification-config config-item').attr('data-provider', provider);
+    var summary = $('<summary>').append($('<strong>').text(provider.charAt(0).toUpperCase() + provider.slice(1)));
+    summary.append($('<span>').addClass('tag').text(state.enabled ? 'Enabled' : 'Disabled'));
+    card.append(summary);
+    var fields = $('<div>').addClass('config-settings-grid notification-fields');
+    var enabled = $('<input>').attr({ type: 'checkbox', 'data-notification-enabled': true }).prop('checked', state.enabled);
+    fields.append($('<label>').addClass('checkbox config-checkbox').append(enabled).append(' Enabled'));
+    schema.fields.forEach(function (name) {
+        fields.append(buildNotificationField(name, state.fields[name], false, false, config.notification_event_options));
+    });
+    schema.secrets.forEach(function (name) {
+        fields.append(buildNotificationField(name, '', true, state.secrets[name] === true, config.notification_event_options));
+    });
+    var actions = $('<div>').addClass('config-item-actions notification-actions');
+    actions.append($('<button>').addClass('button is-small is-link save-notification').attr('type', 'button').text('Save notification'));
+    actions.append($('<button>')
+        .addClass('button is-small test-notification')
+        .attr('type', 'button')
+        .prop('disabled', state.test_available !== true)
+        .text('Send test'));
+    fields.append(actions);
+    card.append(fields);
+    enabled.attr('data-edit-key', `notification:${provider}:enabled`);
+    fields.find('[data-field]').each(function () {
+        $(this).attr('data-edit-key', `notification:${provider}:${$(this).attr('data-field')}`);
+    });
+    container.append(card);
 }
 
 function buildNotificationField(name, value, secret, configured, eventOptions) {
@@ -2044,7 +2972,7 @@ function saveNotificationSettings() {
         values[name] = value;
     });
     var provider = card.data('provider');
-    updateWebConfig({ action: 'update_notification', provider: provider, values: values }, `${provider} notification settings were saved. Restart the miner to apply them.`, button);
+    updateWebConfig({ action: 'update_notification', provider: provider, values: values }, `${provider} notification settings were saved. Restart the miner to apply them.`, button, card);
 }
 
 function sendTestNotification() {

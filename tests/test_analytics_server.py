@@ -29,6 +29,8 @@ from TwitchChannelPointsMiner.classes.AnalyticsServer import (
     streamers_available,
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
+from TwitchChannelPointsMiner.classes.entities.Bet import BetSettings
+from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
 
 
 def test_ttl_response_cache_expires_after_ttl(monkeypatch):
@@ -1217,17 +1219,6 @@ def test_config_ui_exposes_requested_management_controls():
         "restart-miner",
     ):
         assert f'id="{selector}"' in template
-    for setting in (
-        "favorite",
-        "make_predictions",
-        "follow_raid",
-        "claim_drops",
-        "claim_moments",
-        "chat",
-        "points_limit",
-        "streak_only",
-    ):
-        assert setting in script
     assert "reorder_categories" in script
     assert "remove-streamer" in script
     assert "web-config.json" not in template
@@ -1291,23 +1282,57 @@ def test_config_restart_requires_authentication():
     assert response.status_code == 403
 
 
-def test_config_ui_preserves_an_integer_streak_only_window():
+def test_streamer_dialog_has_a_field_for_every_streamer_setting():
+    # The Configure dialog edits every StreamerSettings and BetSettings
+    # option; tests/js/streamer-settings.test.js covers what each field saves.
     root = Path(__file__).resolve().parents[1]
-    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    template = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+    dialog = template.split('id="streamer-settings-modal"', 1)[1].split("</form>", 1)[0]
+    names = set(re.findall(r'name="([a-z_]+)"', dialog))
 
-    render_streamers = script.split("function renderConfiguredStreamers", 1)[1].split(
-        "function renderConfiguredCategories", 1
-    )[0]
-    assert "Number.isInteger(value)" in render_streamers
-    assert ".data('configured-value', value)" in render_streamers
-    assert "(${value} min)" in render_streamers
+    for setting in StreamerSettings.__slots__:
+        if setting != "bet":
+            assert setting in names, setting
+    for setting in BetSettings.__slots__:
+        if setting != "filter_condition":
+            assert f"bet_{setting}" in names, setting
+    assert {"filter_enabled", "filter_by", "filter_where", "filter_value"} <= names
+    # It is a page-level dialog, outside the Config tab's edit tracking.
+    assert template.index('id="streamer-settings-modal"') > template.index("</footer>")
+    assert page_script_loaded_before(template, "streamer_settings.js", "script.js")
 
-    save_streamer = script.split("function saveStreamerSettings", 1)[1].split(
-        "function saveCategorySettings", 1
-    )[0]
-    assert "Number.isInteger(configuredValue)" in save_streamer
-    assert "checked === Boolean(configuredValue)" in save_streamer
-    assert "settings[name] = configuredValue;" in save_streamer
+
+def test_streamer_dialog_says_a_bet_value_set_there_is_pinned():
+    # A bet value submitted for a field the streamer inherits is written to
+    # its entry even when it equals the global one (pin_bet in
+    # config_editor._write_streamers), so the dialog says so, for the fields
+    # with a Global default choice only: the filter has none.
+    root = Path(__file__).resolve().parents[1]
+    template = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+    dialog = template.split('id="streamer-settings-modal"', 1)[1].split("</form>", 1)[0]
+    hint = dialog.split('id="streamer-settings-pinned-hint"', 1)[1].split("</p>", 1)[0]
+    text = re.sub(r"<[^>]+>", "", hint)
+
+    assert "even when it equals the global one" in text
+    assert "no longer follows later changes to streamer_settings" in text
+    assert "empty the box or choose Global default, and save" in text
+    # It sits in Predictions, after the paragraph about Global default.
+    predictions = dialog.split("<legend>Predictions</legend>", 1)[1]
+    assert predictions.index("Global default</strong> choice takes") < (
+        predictions.index('id="streamer-settings-pinned-hint"')
+    )
+    assert predictions.index('id="streamer-settings-pinned-hint"') < (
+        predictions.index('name="filter_enabled"')
+    )
+    from TwitchChannelPointsMiner.config_editor import BET_INHERITABLE_FIELDS
+
+    assert "filter_condition" not in BET_INHERITABLE_FIELDS
+
+
+def page_script_loaded_before(template, first, second):
+    return template.index(f"filename='{first}'") < template.index(
+        f"filename='{second}'"
+    )
 
 
 def test_web_config_lists_support_drag_and_drop_reordering():
@@ -1358,16 +1383,152 @@ def test_failed_config_update_resyncs_from_server():
     script = (Path(__file__).resolve().parents[1] / "assets" / "script.js").read_text(
         encoding="utf-8"
     )
-    update_web_config_fn = script.split("function updateWebConfig", 1)[1].split(
-        "\nfunction saveStreamerSettings", 1
-    )[0]
-    fail_branch = update_web_config_fn.split(").fail(function (xhr) {", 1)[1].split(
-        "}).always(", 1
-    )[0]
-
     # A failed write (e.g. a dropped reorder) must not leave the DOM showing
-    # an order/state that was never actually saved.
-    assert "loadWebConfig();" in fail_branch
+    # an order/state that was never actually saved: the request queue
+    # (createConfigRequests() in config_edits.js, tested in
+    # tests/js/config-edits.test.js) reloads the tab after a failed action,
+    # and reports the reload like loadWebConfig() does.
+    requests = script.split("var configRequests = createConfigRequests({", 1)[1].split(
+        "\n});", 1
+    )[0]
+    assert (
+        "reloaded: function (result) {\n        reportConfigLoad(result);" in requests
+    )
+    assert "configRequests.load().then(reportConfigLoad)" in script
+
+
+def _script_function(script, name):
+    body = script.split(f"\nfunction {name}(", 1)[1]
+    return body.split("\nfunction ", 1)[0]
+
+
+def test_config_tab_redraw_keeps_unsaved_edits():
+    # Issue #427: a save redraws the Config tab from its reply. Every field
+    # it sets must go through the edit tracking (assets/config_edits.js,
+    # tested in tests/js/config-edits.test.js), so unsaved edits in other
+    # sections survive.
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    page = (root / "assets" / "charts.html").read_text(encoding="utf-8")
+
+    assert page.index("filename='config_edits.js'") < page.index("filename='script.js'")
+    # Typing or changing any Config tab field marks it edited.
+    assert "$('#config-panel').on('input change', 'input, select'" in script
+    assert "configEdits.mark(editKeyOf(this));" in script
+
+    # Rebuilt rows get the user's own elements back: rebuildRows(),
+    # elementFields() and putBackElement() in config_edits.js. The old rows
+    # are detached, not emptied, and put back if the rebuild throws.
+    assert "elementFields($(container).find('[data-edit-key]').get())" in (
+        _script_function(script, "configFields")
+    )
+    rebuild = _script_function(script, "rebuildConfigRows")
+    assert "rebuildRows(configEdits, {" in rebuild
+    assert "return configFields(container);" in rebuild
+    assert "return container.children().detach();" in rebuild
+    assert "container.empty().append(old);" in rebuild
+    assert "old.remove();" in rebuild
+
+    # A field is drawn only when the tracker says it wasn't edited.
+    assert "configEdits.show(editKeyOf(field[0])" in _script_function(
+        script, "showConfigValue"
+    )
+
+    render = _script_function(script, "renderWebConfig")
+    # Rebuilt rows give the focus back to the field that had it, and a list
+    # whose redraw throws is marked stale (drawConfigList()).
+    for container in (
+        "configured-streamers",
+        "source-settings-list",
+        "notification-settings",
+    ):
+        assert (
+            f"var container = $('#{container}');\n"
+            "        drawConfigList(container, " in render
+        ), container
+    assert render.count("keepConfigFocus(container, function () {") == 3
+    assert "drawConfigList($('#configured-categories'), " in render
+    for field in (
+        "category-limit",
+        "category-sort",
+        "category-refresh",
+        "category-drops-enabled",
+        "category-drops-override-streamers",
+        "console-log-level",
+        "file-log-level",
+        "daily-report-enabled",
+        "daily-report-time",
+        "update-check-enabled",
+        "update-check-interval",
+        "update-check-startup-only",
+        "android-login-enabled",
+    ):
+        assert f"showConfigValue('#{field}'" in render, field
+    # No field is set directly.
+    assert not re.search(r"\$\('#[\w-]+'\)\s*\.(val|prop)\(", render)
+
+    history = _script_function(script, "renderHistorySettings")
+    # The comparison baseline is always config.py's, even for kept fields.
+    assert history.index(
+        "loadedHistorySettings = normalizeHistorySettings(history);"
+    ) < history.index("showConfigValue('#history-retention-days'")
+    assert "showConfigValue('#history-import-analytics'" in history
+
+    # Rows the tab rebuilds get the user's values back.
+    # A list whose redraw throws keeps its old rows: none is emptied first.
+    for name in (
+        "renderConfiguredStreamers",
+        "renderConfiguredCategories",
+        "renderSourceSettings",
+        "renderNotificationSettings",
+    ):
+        assert "rebuildConfigRows(container, function (" in _script_function(
+            script, name
+        ), name
+    for name in (
+        "renderConfiguredStreamers",
+        "buildConfiguredStreamers",
+        "renderConfiguredCategories",
+        "buildConfiguredCategories",
+        "renderSourceSettings",
+        "renderNotificationSettings",
+        "drawNotificationCard",
+    ):
+        assert ".empty()" not in _script_function(script, name), name
+
+    # Each save names the section it sends, so only its edits are cleared.
+    for name in (
+        "saveCategorySettings",
+        "saveSourceSettings",
+        "saveLoggingSettings",
+        "saveUpdateSettings",
+        "saveLoginSettings",
+        "saveHistorySettings",
+    ):
+        assert "button, this);" in _script_function(script, name), name
+    assert "button, card);" in _script_function(script, "saveNotificationSettings")
+    assert "configRequests.save(payload, keys)" in _script_function(
+        script, "updateWebConfig"
+    )
+
+    # Every /config request goes through the one queue, so replies are drawn
+    # in order.
+    assert script.count("url: '/config'") == 2
+    assert "$.getJSON('/config')" not in script
+    # A request that never answers can't hold up the queue.
+    assert "timeoutMs: CONFIG_REQUEST_TIMEOUT_MS," in script
+    assert "configRequests.load()" in _script_function(script, "loadWebConfig")
+    assert "configRequests.save(" in _script_function(script, "addWebConfigValue")
+    # A request with no answer may still have been applied: it reloads rather
+    # than reporting a plain failure. A reply that couldn't be drawn is
+    # reported after the save's own message.
+    for name in ("updateWebConfig", "addWebConfigValue"):
+        body = _script_function(script, name)
+        assert "if (configOutcomeUnknown(xhr)) {" in body, name
+        assert "reportConfigRenderError(result);" in body, name
+    assert "reportConfigRenderError(result);" in _script_function(
+        script, "reportConfigLoad"
+    )
 
 
 def test_notification_forms_do_not_nest_two_column_grids():
@@ -1382,6 +1543,24 @@ def test_notification_forms_do_not_nest_two_column_grids():
     assert ".notification-config" in stylesheet
     assert ".notification-fields .input" in stylesheet
     assert "min-width: 0;" in stylesheet
+
+
+def test_stale_config_list_dims_its_disabled_controls():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "assets" / "script.js").read_text(encoding="utf-8")
+    stylesheet = (root / "assets" / "style.css").read_text(encoding="utf-8")
+
+    assert "toggleClass('config-list-stale', stale)" in script
+    dimmed = stylesheet.split(".config-list-stale .drag-handle {", 1)[1].split("}", 1)[
+        0
+    ]
+    assert "opacity: 0.5;" in dimmed
+    assert ".config-list-stale .remove-streamer," in stylesheet
+    assert ".config-list-stale .remove-category," in stylesheet
+    locked = stylesheet.split(".config-list-stale .drag-handle:active {", 1)[1].split(
+        "}", 1
+    )[0]
+    assert "cursor: not-allowed;" in locked
 
 
 def test_notification_events_use_clickable_capsules():
