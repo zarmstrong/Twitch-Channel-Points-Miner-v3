@@ -1,3 +1,4 @@
+import copy
 import importlib
 import logging
 import time
@@ -34,7 +35,11 @@ from TwitchChannelPointsMiner.classes.gql.data.response.PlaybackAccessToken impo
     PlaybackAccessTokenResponse,
 )
 from TwitchChannelPointsMiner.classes.Twitch import Twitch, _drops_dashboard_state
-from TwitchChannelPointsMiner.constants import ANDROID_CLIENT_ID, CLIENT_ID
+from TwitchChannelPointsMiner.constants import (
+    ANDROID_CLIENT_ID,
+    CLIENT_ID,
+    GQLOperations,
+)
 from TwitchChannelPointsMiner.utils import AttemptStrategy
 
 
@@ -5687,6 +5692,73 @@ def test_unknown_channel_progress_hash_is_not_retried_and_is_detected():
 
     assert posts == ["DropChannelCampaignsProgress"]
     assert is_persisted_query_not_found(raised.value)
+
+
+def test_before_send_is_called_before_every_attempt_of_a_channel_listing():
+    # A caller orders answers by the send that produced them (issue #362),
+    # so a retry is noted as a send of its own.
+    events = []
+
+    def post(url, json, headers):
+        events.append("post")
+        if events.count("post") == 1:
+            raise requests.ConnectionError("temporary")
+        return FakeResponse(
+            {
+                "data": {"channelDropCampaignsProgress": []},
+                "extensions": {"operationName": "DropChannelCampaignsProgress"},
+            }
+        )
+
+    gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=0),
+        post_request=post,
+    )
+
+    response = gql.get_channel_drop_campaigns_progress(
+        "1", before_send=lambda: events.append("before_send")
+    )
+
+    assert response.campaigns_available is True
+    assert events == ["before_send", "post", "before_send", "post"]
+
+
+def test_before_send_is_called_before_the_raw_query_resend():
+    # The rejected hashed request never ran: the answer comes from the resend.
+    events = []
+
+    def post(url, json, headers):
+        events.append("raw" if "query" in json else "hashed")
+        if "query" not in json:
+            return FakeResponse(
+                {
+                    "errors": [{"message": "PersistedQueryNotFound"}],
+                    "extensions": {
+                        "operationName": "DropsHighlightService_AvailableDrops"
+                    },
+                }
+            )
+        return FakeResponse(
+            {
+                "data": {"channel": {"viewerDropCampaigns": []}},
+                "extensions": {"operationName": "DropsHighlightService_AvailableDrops"},
+            }
+        )
+
+    gql = GQL(client_session(), post_request=post)
+    json_data = copy.deepcopy(GQLOperations.DropsHighlightService_AvailableDrops)
+    json_data["variables"] = {"channelID": "1"}
+
+    response = gql.post_gql_request_single(
+        "DropsHighlightService_AvailableDrops",
+        json_data,
+        gql.parser.parse_drops_highlight_service_available_drops,
+        before_send=lambda: events.append("before_send"),
+    )
+
+    assert response.campaigns_available is True
+    assert events == ["before_send", "hashed", "before_send", "raw"]
 
 
 def test_a_failed_drop_claim_is_not_retried_once_claims_stop():

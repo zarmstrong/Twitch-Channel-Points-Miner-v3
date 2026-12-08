@@ -252,7 +252,10 @@ class GQL:
         return content
 
     def __post_gql_request(
-        self, request_json: dict | list, parse: Callable[[Any], T]
+        self,
+        request_json: dict | list,
+        parse: Callable[[Any], T],
+        before_send: Callable[[], object] | None = None,
     ) -> T | list[T]:
         operation_names = self.__operation_names(request_json)
         raw_request = None
@@ -261,6 +264,8 @@ class GQL:
         ):
             # Twitch already rejected these persisted hashes: send the raw query first
             raw_request = self.__to_raw_request(request_json)
+        if before_send is not None:
+            before_send()
         response_json = self.__post_json(
             request_json if raw_request is None else raw_request
         )
@@ -281,6 +286,10 @@ class GQL:
                     extra={"emoji": ":warning:"},
                 )
                 self.raw_query_operations.update(operation_names)
+                if before_send is not None:
+                    # The rejected request never ran: the answer comes from
+                    # this resend.
+                    before_send()
                 response_json = self.__post_json(raw_request)
         return self.__parse_response(request_json, response_json, parse)
 
@@ -411,6 +420,7 @@ class GQL:
         attempt_strategy: AttemptStrategy | None = None,
         should_stop: Callable[[], bool] | None = None,
         wait: Callable[[float], object] | None = None,
+        before_send: Callable[[], object] | None = None,
     ) -> T:
         """
         Posts the given GQL request. Handles automatic retries according to the `retry_strategy`.
@@ -420,6 +430,9 @@ class GQL:
         :param attempt_strategy: Overrides the shared strategy for this call only.
         :param should_stop: Checked before each retry; True makes no further attempt.
         :param wait: Waits between attempts in place of `time.sleep` (one a stop interrupts).
+        :param before_send: Called right before each request is sent, retries and the
+            raw-query resend included, so a caller can note when the answer it gets was
+            asked for.
         :return: The parsed response, either a single object or a list if the request was a list.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -427,7 +440,7 @@ class GQL:
         if wait is not None:
             stop["wait"] = wait
         result = (attempt_strategy or self.attempt_strategy).make_attempts(
-            lambda: self.__post_gql_request(request_json, parse),
+            lambda: self.__post_gql_request(request_json, parse, before_send),
             validate_response,
             is_recoverable_error,
             error_context,
@@ -755,12 +768,13 @@ class GQL:
         )
 
     def get_channel_drop_campaigns_progress(
-        self, channel_id: str
+        self, channel_id: str, before_send: Callable[[], object] | None = None
     ) -> DropsHighlightServiceAvailableDropsResponse:
         """
         Gets the drop campaigns of a channel from DropChannelCampaignsProgress,
         the first source of a channel's campaigns; get_available_drops is the fallback.
         :param channel_id: The id of the channel to check.
+        :param before_send: Called right before each send (see post_gql_request_single).
         :return: The response.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -770,6 +784,7 @@ class GQL:
             GQLOperations.DropChannelCampaignsProgress["operationName"],
             json_data,
             self.parser.parse_drop_channel_campaigns_progress,
+            before_send=before_send,
         )
 
     def get_drop_current_session(self, channel_id: str) -> DropCurrentSessionResponse:
