@@ -299,7 +299,9 @@ drill-down. A drill-down for a streamer with nothing in the window shows empty
 window totals, but still their all-time totals. Names are matched without
 case or surrounding spaces, so rows an older version stored as, say, `Alice`
 are listed, shown in the drill-down and deleted together with `alice`'s. The
-windowed **Streamers** table still lists such a spelling as its own row.
+Streamer filter of the other panels (daily chart, sessions, events, activity,
+games and drops) includes them too, reported under `alice`. The windowed
+**Streamers** table still lists such a spelling as its own row.
 
 There are two ways to delete a streamer's History from the dashboard:
 
@@ -407,7 +409,10 @@ are read-only except `DELETE /history/streamer/<name>` and
 database; the two `/history/import` endpoints also return `503` once History
 has stopped (the Windows app can keep the dashboard open after the miner
 stops). `days=N` covers today and the `N - 1` UTC days
-before it, so `days=1` is today only.
+before it, so `days=1` is today only. `streamer=<name>` is matched without case
+or surrounding spaces, so it includes rows an older version stored under a
+differently spelled name; the matching rows are reported under the cleaned
+name.
 
 | Endpoint | Purpose |
 | --- | --- |
