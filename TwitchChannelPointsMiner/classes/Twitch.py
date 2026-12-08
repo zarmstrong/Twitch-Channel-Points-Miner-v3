@@ -13815,14 +13815,26 @@ class Twitch(object):
         moment, and a campaign refused again during the pass keeps the
         moment noted then, as does one another thread noted since.
         Whatever goes wrong here is logged and does not take the place of
-        the error the thread ends on."""
+        the error the thread ends on.
+
+        A pass a listing asked for while this one ran is put off the same
+        way (#512): that listing saw the thread at work and started none,
+        and the main loop starts a thread for a moment that is due, not for
+        a pass asked for. Each stored campaign with a reward waiting gets a
+        moment as after a refusal, and the pass the thread started for it
+        then runs sends every waiting claim."""
         with _watch_reward_lock(self):
             taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
             self.watch_reward_claim_taken_retries = {}
+            # Read and cleared with the thread: a listing from here on sets
+            # it again for the thread it starts itself, and keeps it.
+            requested = getattr(self, "watch_reward_claim_requested", False) is True
+            self.watch_reward_claim_requested = False
+            stored = list(self.__watch_reward_campaigns()) if requested else []
             # Cleared first, as on the thread's other ways out: a listing
             # from here on starts another thread.
             self.watch_reward_claim_thread = None
-        for campaign_id in taken:
+        for campaign_id in dict.fromkeys([*taken, *stored]):
             try:
                 # Looked for under the lock it is noted under: a moment
                 # noted since, by the pass or by another thread, is kept.
