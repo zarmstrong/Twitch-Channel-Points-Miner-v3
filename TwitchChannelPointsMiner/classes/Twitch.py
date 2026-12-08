@@ -6,6 +6,7 @@
 
 import copy
 import functools
+import inspect
 import itertools
 import json
 import logging
@@ -10664,6 +10665,20 @@ class Twitch(object):
             extra={"emoji": ":warning:"},
         )
 
+    @staticmethod
+    def __accepts_before_send(query) -> bool:
+        # Whether a channel query takes the before_send hook: test stubs and
+        # older callers don't, and are called as before.
+        try:
+            parameters = inspect.signature(query).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "before_send"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
     def __get_campaigns_from_channel_id(
         self, channel_id: str
     ) -> Tuple[List[dict], bool, bool]:
@@ -10700,8 +10715,20 @@ class Twitch(object):
             )
         elif callable(progress_query):
             try:
-                requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
-                response = progress_query(str(channel_id))
+                # Stamped again right before every send, retries included:
+                # the answer comes from the last one, and a retry can answer
+                # after a listing that started later (issue #362). The
+                # stamp taken here stands for queries without the hook.
+                stamp = [(time.time(), next(_WATCH_REWARD_REQUEST_ORDER))]
+
+                def before_send():
+                    stamp[0] = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+
+                if self.__accepts_before_send(progress_query):
+                    response = progress_query(str(channel_id), before_send=before_send)
+                else:
+                    response = progress_query(str(channel_id))
+                requested = stamp[0]
                 if response.campaigns_available:
                     self.__remember_finished_reward_groups(
                         response.campaigns, requested
@@ -11190,8 +11217,9 @@ class Twitch(object):
         group is current. A record without progress (from the reward-group
         lookup) never replaces one that has it, and neither does a listing
         requested before the stored one was: two threads list channels, and
-        the slower answer can be the older one. `requested` is the listing
-        request's (time, order number)."""
+        the slower answer can be the older one. `requested` is the (time,
+        order number) of the listing's send that produced the answer, taken
+        again on each retry."""
         if not is_watch_reward_campaign(campaign):
             return None
         campaign_id = str(campaign.get("id") or "")
