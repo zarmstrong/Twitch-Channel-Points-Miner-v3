@@ -6900,8 +6900,16 @@ class Twitch(object):
                 # leaves the allow-lists as they are, and so, as a precaution,
                 # does an empty one: it would drop every allow-listed channel
                 # on the word of a response that lists no channel at all.
+                # Only a few pages of the directory are read and Twitch
+                # re-ranks it between them, so a Drops-enabled channel can be
+                # missing from it (#494). Left out, a live pick that is earning
+                # was retired once the vetted channels filled the limit, so the
+                # current Drops pick is still looked up, unvetted: the
+                # restricted lookup keeps it only when its own channel lists a
+                # campaign for this game.
                 lookup_logins = campaign_logins
                 lookup_login_sets = campaign_login_sets
+                unvetted_pick = None
                 if (
                     open_campaigns
                     and drops_enabled is True
@@ -6917,12 +6925,28 @@ class Twitch(object):
                             level=logging.DEBUG,
                         )
                     else:
+                        drop_pick = getattr(self, "last_drop_pick_streamer", None)
+                        if drop_pick is not None and drop_pick not in drops_logins:
+                            if any(
+                                logins is not None and drop_pick in logins
+                                for logins in campaign_login_sets
+                            ):
+                                unvetted_pick = drop_pick
+                                self.__log_drop_check(
+                                    f"Looking up Drops pick '{drop_pick}' for "
+                                    f"'{game_name}' although Twitch's "
+                                    "Drops-enabled directory does not list it; "
+                                    "its own campaigns will be checked",
+                                    level=logging.DEBUG,
+                                )
                         lookup_logins = [
                             (
                                 None
                                 if logins is None
                                 else [
-                                    login for login in logins if login in drops_logins
+                                    login
+                                    for login in logins
+                                    if login in drops_logins or login == unvetted_pick
                                 ]
                             )
                             for logins in campaign_logins
@@ -6954,6 +6978,7 @@ class Twitch(object):
                         max_total=restricted_cap,
                         campaign_logins_by_campaign=lookup_logins,
                         campaign_login_sets_by_campaign=lookup_login_sets,
+                        unvetted_pick=unvetted_pick,
                     )
                 if not open_campaigns:
                     selection = with_unverified_pick(
@@ -7245,9 +7270,10 @@ class Twitch(object):
             and drop_pick is not None
             and drop_pick not in discovered
             and discovered_room > 0
-            # An allow-listed pick was either checked (and not selected) by
-            # the restricted lookup or left out of it as not Drops-enabled,
-            # so do not ask Helix about it again.
+            # The restricted lookup already checked an allow-listed pick, even
+            # one the Drops-enabled directory omitted (confirmed there against
+            # its own channel's campaigns), and did not select it, so do not
+            # ask Helix about it again.
             and not any(
                 logins is not None and drop_pick in logins
                 for logins in campaign_login_sets
@@ -7451,6 +7477,7 @@ class Twitch(object):
         max_total=None,
         campaign_logins_by_campaign=None,
         campaign_login_sets_by_campaign=None,
+        unvetted_pick=None,
     ):
         """Live channels from the campaigns' allow-lists, most widely eligible
         first, plus each one's (eligible campaigns, total campaigns), plus
@@ -7461,6 +7488,13 @@ class Twitch(object):
         limit. Recording the eligibility is
         left to the caller, which may merge these with channels discovered
         for campaigns open to every channel.
+
+        unvetted_pick is the Drops pick when it is looked up although the
+        Drops-enabled directory that vetted the other logins did not list it.
+        Found live in this game, it is kept only when its channel lists a
+        campaign for the game (one channel-campaign request); when that
+        request goes unanswered it is returned like a pick whose live check
+        failed.
 
         campaigns must already exclude catalog records without a channel list
         (see __campaign_channels_unknown); campaign_logins_by_campaign is
@@ -7601,7 +7635,9 @@ class Twitch(object):
             if self.__helix_request_failed(response):
                 # The category stays unevaluated (nothing is retired for it),
                 # but the live channels found so far are still added, chosen
-                # the same way as a complete lookup's.
+                # the same way as a complete lookup's. An unvetted pick is
+                # not confirmed yet, so it is not among them.
+                live_streams.pop(unvetted_pick, None)
                 partial_usernames = select_usernames()
                 if partial_usernames:
                     self.__replace_category_campaign_eligibility(
@@ -7677,6 +7713,42 @@ class Twitch(object):
                 or str(pick_stream.get("game_id") or "") == str(game_id)
             ):
                 live_streams[drop_pick] = pick_stream
+
+        if unvetted_pick is not None and unvetted_pick in live_streams:
+            # The directory did not list the pick, and an allow-list says who
+            # may earn a campaign, not whose stream has Drops enabled. Ask
+            # Twitch which campaigns the channel itself offers, as for a
+            # forced category streamer the directory omits.
+            pick_stream = live_streams.pop(unvetted_pick)
+            channel_id = str(pick_stream.get("user_id") or "")
+            channel_campaigns, _, answered = (
+                self.__get_campaigns_from_channel_id(channel_id)
+                if channel_id
+                else ([], False, False)
+            )
+            if not answered:
+                # Unknown, as after a failed live check: the caller keeps the
+                # pick for this refresh only, outside every limit.
+                carried = self.__unverified_pick_eligibility(game_slug, unvetted_pick)
+                if carried is not None:
+                    self.__log_category(
+                        f"Keeping Drops pick '{unvetted_pick}' although its "
+                        "Drops campaign check failed",
+                        extra={"emoji": ":warning:"},
+                    )
+                unverified_pick = (unvetted_pick, carried)
+            elif any(
+                self.__campaign_is_for_game(campaign, game_id, game_slug)
+                for campaign in channel_campaigns
+            ):
+                live_streams[unvetted_pick] = pick_stream
+            else:
+                self.__log_category(
+                    f"Leaving out Drops pick '{unvetted_pick}': it is live in "
+                    f"'{game_name}' but Twitch lists no '{game_name}' Drops "
+                    "campaign on that channel",
+                    extra={"emoji": ":no_entry:"},
+                )
 
         usernames = select_usernames()
         self.__log_category(
