@@ -2358,7 +2358,12 @@ def _mixed_campaign_twitch(
     twitch.category_campaign_eligibility = {}
 
     def stream(login):
-        return {"user_login": login, "game_id": "gzw-id", "viewer_count": live[login]}
+        return {
+            "user_login": login,
+            "user_id": f"{login}-id",
+            "game_id": "gzw-id",
+            "viewer_count": live[login],
+        }
 
     def helix_get(endpoint, params):
         calls.append((endpoint, params))
@@ -2776,6 +2781,271 @@ def test_drops_enabled_allow_listed_channel_keeps_the_slot(monkeypatch):
     assert twitch.category_campaign_eligibility == {
         ("gray-zone-warfare", "withdrops"): (2, 2)
     }
+
+
+GZW_CAMPAIGN = {"id": "madfinger", "game": {"id": "gzw-id"}}
+
+
+def _unvetted_pick_twitch(
+    monkeypatch,
+    live,
+    channel_campaigns=([GZW_CAMPAIGN], True, True),
+    allow_listed=("a1", "a2", "pick"),
+    directory_logins=("a1", "a2", "big"),
+    calls=None,
+):
+    # Issue #494: a complete Drops-enabled directory that omits the current
+    # pick, while the vetted allow-listed channels fill the limit. The pick's
+    # channel answers its campaign query with `channel_campaigns`, a
+    # __get_campaigns_from_channel_id result; the channel IDs it is asked
+    # about are returned with the miner.
+    twitch = _mixed_campaign_twitch(
+        monkeypatch,
+        live=live,
+        allow_listed=allow_listed,
+        directory_logins=directory_logins,
+        calls=calls,
+    )
+    twitch.last_drop_pick_streamer = "pick"
+    channel_queries = []
+
+    def get_campaigns_from_channel_id(self, channel_id):
+        channel_queries.append(channel_id)
+        return channel_campaigns
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_campaigns_from_channel_id", get_campaigns_from_channel_id
+    )
+    return twitch, channel_queries
+
+
+def test_pick_left_out_of_a_complete_directory_keeps_its_slot(monkeypatch):
+    # Albion Online: the pick was allow-listed, live and earning, but the
+    # Drops-enabled directory's pages left it out, so vetting dropped it, the
+    # vetted channels filled the limit and the live pick was retired.
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch, live={"a1": 50, "a2": 40, "pick": 10, "big": 300}
+    )
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "pick"]
+    assert twitch.category_campaign_eligibility[("gray-zone-warfare", "pick")] == (
+        2,
+        2,
+    )
+    assert channel_queries == ["pick-id"]
+
+
+def test_offline_pick_left_out_of_a_complete_directory_is_not_kept(monkeypatch):
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch, live={"a1": 50, "a2": 40, "big": 300}
+    )
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "a2"]
+    assert channel_queries == []
+
+
+def test_pick_without_a_campaign_on_its_channel_is_left_out(monkeypatch):
+    # Issue #184: being allow-listed does not mean the stream has Drops on;
+    # kept, the pick would hold the Drops slot while earning nothing.
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "pick": 10, "big": 300},
+        channel_campaigns=([{"id": "other", "game": {"id": "other-id"}}], True, True),
+    )
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "a2"]
+    assert ("gray-zone-warfare", "pick") not in twitch.category_campaign_eligibility
+    assert twitch.unverified_drop_picks == set()
+    assert channel_queries == ["pick-id"]
+
+
+def test_pick_whose_channel_lists_only_a_quest_is_left_out(monkeypatch):
+    # The channel-campaign lookup can append the stored quests for the game,
+    # which any channel in the category earns, so a quest says nothing about
+    # whether the pick's stream has Drops enabled.
+    quest = {
+        "id": "quest-1",
+        "_watch_reward": {"categories": [{"id": "gzw-id", "displayName": "GZW"}]},
+    }
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "pick": 10, "big": 300},
+        channel_campaigns=([quest], True, True),
+    )
+    # The quest does belong to this game, so only being a quest leaves it out.
+    assert twitch._Twitch__campaign_is_for_game(quest, "gzw-id", "gray-zone-warfare")
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "a2"]
+    assert ("gray-zone-warfare", "pick") not in twitch.category_campaign_eligibility
+    assert twitch.unverified_drop_picks == set()
+    assert channel_queries == ["pick-id"]
+
+
+def test_pick_whose_campaign_check_fails_is_kept_one_refresh(monkeypatch):
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "pick": 10, "big": 300},
+        channel_campaigns=([], False, False),
+    )
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    assert twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    ) == ["a1", "a2", "pick"]
+    assert twitch.category_campaign_eligibility[("gray-zone-warfare", "pick")] == (
+        2,
+        2,
+    )
+    assert twitch.unverified_drop_picks == {("gray-zone-warfare", "pick")}
+    # A second failure in a row no longer keeps it.
+    assert twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    ) == ["a1", "a2"]
+    assert ("gray-zone-warfare", "pick") not in twitch.category_campaign_eligibility
+    assert channel_queries == ["pick-id", "pick-id"]
+
+
+def test_pick_whose_live_check_fails_is_kept_one_refresh(monkeypatch):
+    # The vetted channels fill the cap in the first batch, so the pick, in the
+    # second, gets its own live check, which fails.
+    fillers = [f"filler_{index}" for index in range(98)]
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "big": 300},
+        allow_listed=("a1", "a2", *fillers, "pick"),
+        directory_logins=("a1", "a2", *fillers, "big"),
+    )
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+    fixture_helix_get = Twitch._Twitch__helix_get
+
+    def helix_get(self, endpoint, params):
+        if params.get("user_login") == "pick":
+            return {}  # what __helix_get returns on a request failure
+        return fixture_helix_get(self, endpoint, params)
+
+    monkeypatch.setattr(Twitch, "_Twitch__helix_get", helix_get)
+
+    assert twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    ) == ["a1", "a2", "pick"]
+    assert twitch.unverified_drop_picks == {("gray-zone-warfare", "pick")}
+    assert twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    ) == ["a1", "a2"]
+    assert ("gray-zone-warfare", "pick") not in twitch.category_campaign_eligibility
+    assert channel_queries == []
+
+
+def test_pick_listed_by_the_directory_needs_no_campaign_check(monkeypatch):
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "pick": 10, "big": 300},
+        directory_logins=("a1", "a2", "pick", "big"),
+    )
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "pick"]
+    assert channel_queries == []
+
+
+@pytest.mark.parametrize(
+    "channel_campaigns, expected",
+    [
+        (([GZW_CAMPAIGN], True, True), ["a1", "pick"]),
+        (([], True, True), ["a1"]),
+    ],
+)
+def test_partial_lookup_returns_the_pick_only_once_confirmed(
+    monkeypatch, channel_campaigns, expected
+):
+    # The pick's campaigns are checked as soon as its batch comes back, so
+    # when a later batch fails the partial channels hold the pick only when
+    # its channel lists a campaign for the game.
+    fillers = [f"filler_{index}" for index in range(99)]
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "pick": 10, "b1": 20, "big": 300},
+        allow_listed=("pick", "a1", *fillers, "b1"),
+        directory_logins=("a1", *fillers, "b1", "big"),
+        channel_campaigns=channel_campaigns,
+    )
+    fixture_helix_get = Twitch._Twitch__helix_get
+
+    def helix_get(self, endpoint, params):
+        logins = params.get("user_login")
+        if isinstance(logins, list) and "b1" in logins:
+            return {}  # what __helix_get returns on a request failure
+        return fixture_helix_get(self, endpoint, params)
+
+    monkeypatch.setattr(Twitch, "_Twitch__helix_get", helix_get)
+
+    with pytest.raises(CategoryLookupFailedException) as error:
+        twitch.get_live_streamers_for_category(
+            "Gray Zone Warfare", drops_enabled=True, limit=5
+        )
+
+    assert error.value.usernames == expected
+    assert channel_queries == ["pick-id"]
+
+
+@pytest.mark.parametrize(
+    "channel_campaigns, pick_carried",
+    [
+        # Answered, with no campaign for the game: left out.
+        (([], True, True), False),
+        # Unanswered: carried for this refresh, outside the limit.
+        (([], False, False), True),
+    ],
+)
+def test_pick_left_out_does_not_stop_the_allow_list_lookup_early(
+    monkeypatch, channel_campaigns, pick_carried
+):
+    # The pick leads the allow-list and 100 vetted channels follow it, so the
+    # first batch reaches the cap only by counting the pick. Checked after
+    # the batching had stopped, a pick left out cost the last vetted channel
+    # its slot, which went to a channel discovered for the open campaign.
+    allowed = [f"a{index:03d}" for index in range(100)]
+    calls = []
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"pick": 1, **{login: 100 for login in allowed}, "big": 1000},
+        allow_listed=("pick", *allowed),
+        directory_logins=(*allowed, "big"),
+        channel_campaigns=channel_campaigns,
+        calls=calls,
+    )
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=100
+    )
+
+    assert sorted(set(usernames) - {"pick"}) == allowed
+    assert ("pick" in usernames) is pick_carried
+    assert "big" not in usernames
+    assert allowed[-1] in _helix_login_lookups(calls)
+    assert channel_queries == ["pick-id"]
 
 
 @pytest.mark.parametrize(
