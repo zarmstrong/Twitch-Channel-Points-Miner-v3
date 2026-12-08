@@ -2,6 +2,7 @@
 
 import copy
 import functools
+from collections import UserString
 import pickle
 import random
 from types import SimpleNamespace
@@ -241,6 +242,34 @@ def test_lookup_of_an_id_that_is_no_string_finds_no_keys(drop_id):
     assert twitch._Twitch__newest_saved_drop_minutes(drop_id) == -1
     assert twitch._Twitch__drop_saved_as_failed(drop_id) is False
     assert twitch._Twitch__saved_drop_snapshot_marks(drop_id) == ({}, {})
+
+
+class UnhashableStr(str):
+    # Defining __eq__ without __hash__ makes the subclass unhashable.
+    __eq__ = str.__eq__
+
+
+@pytest.mark.parametrize("make_id", [UnhashableStr, UserString])
+def test_lookup_of_an_id_that_is_no_plain_string_compares_as_before(make_id):
+    # Equal to a key's drop ID, as the scans these replace found it.
+    drop_id = make_id("d10")
+    marks = SavedDropMarks({"d10|b": 3, "d1|a": 9, "d10": 4})
+    assert marks.keys_of(drop_id) == ["d10|b", "d10"]
+    assert marks.items_of(drop_id) == {"d10|b": 3, "d10": 4}
+    twitch = object.__new__(Twitch)
+    twitch.drop_progress_last_saved = marks
+    twitch.drop_status_last_saved = {"d10|b": "failed", "d1|a": "in_progress"}
+    assert twitch._Twitch__newest_saved_drop_minutes(drop_id) == 4
+    assert twitch._Twitch__drop_saved_as_failed(drop_id) is True
+    assert twitch._Twitch__saved_drop_snapshot_marks(drop_id) == (
+        {"d10|b": 3, "d10": 4},
+        {"d10|b": "failed"},
+    )
+    twitch._Twitch__restore_saved_drop_snapshot_marks(drop_id, ({"d10": 1}, {}))
+    assert dict(twitch.drop_progress_last_saved) == {"d1|a": 9, "d10": 1}
+    assert dict(twitch.drop_status_last_saved) == {"d1|a": "in_progress"}
+    assert_index_consistent(twitch.drop_progress_last_saved)
+    assert_index_consistent(twitch.drop_status_last_saved)
 
 
 @pytest.mark.parametrize(

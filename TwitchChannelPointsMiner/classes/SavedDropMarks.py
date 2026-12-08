@@ -44,11 +44,13 @@ class SavedDropMarks(dict):
     drop_id_of = staticmethod(drop_id_of)
 
     def _keys_of(self, drop_id):
-        # Drop IDs are strings (see drop_id_of): any other ID, unhashable
-        # ones included, has no keys, as a scan comparing with it finds.
-        if not isinstance(drop_id, str):
-            return ()
-        return self._by_drop.get(drop_id, ())
+        # The index answers for a plain string, which the miner's drop IDs
+        # are. Any other ID (a str subclass, which may compare or hash
+        # differently, a UserString, an unhashable one) is compared with
+        # each key's drop ID, as before the index.
+        if type(drop_id) is str:
+            return self._by_drop.get(drop_id, ())
+        return [key for key in dict.keys(self) if drop_id_of(key) == drop_id]
 
     def keys_of(self, drop_id) -> list:
         """The drop's keys, in dict order."""
