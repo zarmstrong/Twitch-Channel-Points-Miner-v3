@@ -14774,11 +14774,56 @@ class Twitch(object):
         reward and when it was awarded, so an award reported again (another
         inventory pass, a restart, its row reconciled again after memory's
         row overwrote the file) counts once, and a new award of the same
-        reward counts as a new claim.  Never raises."""
+        reward counts as a new claim.
+
+        The reconcile matches rows by the reward's name (and image), so an
+        award can match a row of another drop, e.g. an earlier drop's row
+        that memory put back in progress.  A row is not recorded for an award
+        made after its drop ended (it can't be that drop's award), and an
+        award that still matches rows of more than one drop in this pass is
+        not recorded at all: the first row would take the award's claim key,
+        and History would count the award for the wrong drop and never for
+        its own.  Never raises."""
         try:
+            resolved = []
             for item in items:
                 try:
-                    self.__journal_awarded_game_event_drop(rewards, item)
+                    claim = self.__awarded_game_event_drop_claim(rewards, item)
+                except Exception:
+                    claim = None
+                    logger.debug(
+                        "Unable to read an awarded game event drop", exc_info=True
+                    )
+                if claim is not None:
+                    resolved.append(claim)
+
+            drops_by_key = {}
+            for claim in resolved:
+                drops_by_key.setdefault(claim["claim_key"], set()).add(claim["drop_id"])
+
+            for claim in resolved:
+                if len(drops_by_key[claim["claim_key"]]) > 1:
+                    logger.debug(
+                        "Not recording awarded game event drop"
+                        f" {claim['name']!r} in History: the award matches"
+                        f" {len(drops_by_key[claim['claim_key']])} drops"
+                    )
+                    continue
+                try:
+                    history_journal.JOURNAL.record_drop(
+                        claim["drop_id"],
+                        claim["claim_key"],
+                        name=claim["name"],
+                        benefits=claim["benefits"],
+                        campaign=claim["campaign"],
+                        campaign_id=None,
+                        game=claim["game"],
+                        quest=claim["quest"],
+                        minutes_required=claim["minutes_required"],
+                        image=claim["image"],
+                        already_claimed=False,
+                        claimed_at=claim["claimed_at"],
+                    )
                 except Exception:
                     logger.debug(
                         "Unable to journal an awarded game event drop", exc_info=True
@@ -14853,7 +14898,11 @@ class Twitch(object):
             [str(reward.get("name") or ""), str(reward.get("imageURL") or "")]
         )
 
-    def __journal_awarded_game_event_drop(self, rewards, item):
+    def __awarded_game_event_drop_claim(self, rewards, item):
+        """What History records for a captured row: a dict of the record's
+        fields, or None when the row has no drop ID, its award can't be told
+        (see __awarded_game_event_drop_for), or the award was made after the
+        row's drop ended."""
         drop_id = item.get("drop_id")
         drop_id = str(drop_id).strip() if drop_id not in [None, ""] else ""
         if not drop_id:
@@ -14861,11 +14910,24 @@ class Twitch(object):
                 "Not recording awarded game event drop"
                 f" {item.get('item_name')!r} in History: its row has no drop id"
             )
-            return
+            return None
         matched = self.__awarded_game_event_drop_for(rewards, item)
         if matched is None:
-            return
+            return None
         reward, awarded_at = matched
+        drop_end_at = item.get("drop_end_at")
+        ends_at = (
+            self.__parse_twitch_datetime(drop_end_at)
+            if isinstance(drop_end_at, str)
+            else None
+        )
+        if ends_at is not None and awarded_at > ends_at:
+            logger.debug(
+                "Not recording awarded game event drop"
+                f" {item.get('item_name')!r} in History: awarded after its"
+                " drop ended"
+            )
+            return None
         awarded_at = awarded_at.replace(tzinfo=timezone.utc)
         claim_key = "|".join(
             [
@@ -14890,20 +14952,18 @@ class Twitch(object):
         # count one claim per drop, so this merges with the drop's copy from
         # the Drops data and any claim of it, and it goes to the channel
         # noted for the drop.
-        history_journal.JOURNAL.record_drop(
-            drop_id,
-            claim_key,
-            name=item.get("item_name"),
-            benefits=benefits,
-            campaign=item.get("campaign"),
-            campaign_id=None,
-            game=item.get("category"),
-            quest=quest,
-            minutes_required=item.get("minutes_required"),
-            image=image,
-            already_claimed=False,
-            claimed_at=awarded_at.timestamp(),
-        )
+        return {
+            "drop_id": drop_id,
+            "claim_key": claim_key,
+            "name": item.get("item_name"),
+            "benefits": benefits,
+            "campaign": item.get("campaign"),
+            "game": item.get("category"),
+            "quest": quest,
+            "minutes_required": item.get("minutes_required"),
+            "image": image,
+            "claimed_at": awarded_at.timestamp(),
+        }
 
     def __claim_lock(self):
         # Defensive getattr: some tests construct Twitch via __new__ and skip

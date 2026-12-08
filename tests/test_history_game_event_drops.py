@@ -196,6 +196,91 @@ def test_a_later_award_of_the_same_reward_is_a_new_claim(tmp_path, twitch, journ
     assert second["claim_key"] != first["claim_key"]
 
 
+def imported(store, journal):
+    JournalImporter(store, journal.folder, monotonic=lambda: 0.0).poll()
+    with closing(sqlite3.connect(store.path)) as connection:
+        return connection.execute(
+            "SELECT drop_id, dedupe_key FROM drops ORDER BY drop_id"
+        ).fetchall()
+
+
+def test_a_later_award_goes_to_its_drop_not_an_ended_drop_put_back_in_progress(
+    tmp_path, twitch, journal, store
+):
+    write_rows(tmp_path, row(drop_end_at="2026-07-05T00:00:00Z"))
+    assert reconcile(twitch, inventory(award())) == 1
+    # Memory puts d1's row back in progress, and d2 is a later drop of the
+    # same reward.
+    write_rows(
+        tmp_path,
+        row(drop_end_at="2026-07-05T00:00:00Z"),
+        row(drop_id="d2", drop_end_at="2026-07-20T00:00:00Z"),
+    )
+
+    later = award(last_awarded_at="2026-07-10T09:00:00Z")
+    assert reconcile(twitch, inventory(later)) == 2
+
+    assert [record["drop_id"] for record in written(journal)] == ["d1", "d2"]
+    assert imported(store, journal) == [
+        ("d1", "c:game-event|r-1|2026-07-03T18:25:20.366000Z"),
+        ("d2", "c:game-event|r-1|2026-07-10T09:00:00.000000Z"),
+    ]
+
+
+def test_an_award_matching_rows_of_several_drops_is_not_recorded(
+    tmp_path, twitch, journal, store
+):
+    write_rows(tmp_path, row())
+    assert reconcile(twitch, inventory(award())) == 1
+    # Neither row says when its drop ended: the later award can't be told
+    # apart, so d1's row doesn't take its claim key from d2.
+    write_rows(tmp_path, row(), row(drop_id="d2"))
+
+    later = award(last_awarded_at="2026-07-10T09:00:00Z")
+    assert reconcile(twitch, inventory(later)) == 2
+
+    rows = read_rows(tmp_path)
+    assert rows["d1"]["status"] == rows["d2"]["status"] == "captured"
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+    assert imported(store, journal) == [
+        ("d1", "c:game-event|r-1|2026-07-03T18:25:20.366000Z")
+    ]
+
+
+def test_an_award_made_after_the_drop_ended_is_not_recorded_for_it(
+    tmp_path, twitch, journal
+):
+    write_rows(tmp_path, row(drop_end_at="2026-07-01T00:00:00Z"))
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    assert written(journal) == []
+
+
+def test_an_award_made_before_the_drop_ended_is_recorded(tmp_path, twitch, journal):
+    write_rows(tmp_path, row(drop_end_at="2026-07-03T18:25:20Z"))
+    # Awarded within the drop's last second still counts; only a later one
+    # is excluded.
+    assert (
+        reconcile(twitch, inventory(award(last_awarded_at="2026-07-03T18:25:20Z"))) == 1
+    )
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+def test_rows_of_one_drop_in_several_categories_record_the_award_once(
+    tmp_path, twitch, journal, store
+):
+    write_rows(tmp_path, row(), row(category="Other Game"))
+
+    assert reconcile(twitch, inventory(award())) == 2
+
+    assert len({record["claim_key"] for record in written(journal)}) == 1
+    assert imported(store, journal) == [
+        ("d1", "c:game-event|r-1|2026-07-03T18:25:20.366000Z")
+    ]
+
+
 def test_nothing_is_recorded_while_the_journal_is_stopped(tmp_path, twitch, journal):
     journal.stop()
     write_rows(tmp_path, row())
