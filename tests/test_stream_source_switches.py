@@ -20,8 +20,11 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     _normalize_streamer_source_priority,
 )
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
-from TwitchChannelPointsMiner.classes.Settings import StreamerSource
-from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.classes.Settings import Settings, StreamerSource
+from TwitchChannelPointsMiner.classes.entities.Streamer import (
+    Streamer,
+    StreamerSettings,
+)
 from TwitchChannelPointsMiner.config_migration import CONFIG_VERSION
 from TwitchChannelPointsMiner.config_editor import (
     SOURCE_ENUM_BY_NAME,
@@ -1438,6 +1441,199 @@ def test_reload_starts_streamers_that_were_off_at_startup(monkeypatch):
     )
 
     assert calls == [("add", ["one", "two"])]
+
+
+class _RecordingThread:
+    """Stands in for threading.Thread so no campaign sync worker runs."""
+
+    created = []
+
+    def __init__(self, target=None, args=(), name=None, **kwargs):
+        self.target = target
+        self.args = args
+        self.name = name
+        self.starts = 0
+        _RecordingThread.created.append(self)
+
+    def start(self):
+        self.starts += 1
+
+
+def _reloading_miner(monkeypatch, twitch=None):
+    """A miner the config watcher drives, as runner.main gives it, with
+    every source off at startup: no campaign sync worker was started."""
+    miner = _bare_miner(twitch or FakeTwitch([], []))
+    miner.running = True
+    miner.sync_campaigns_thread = None
+    miner.workers_stopping = threading.Event()
+    miner.config_reload_lock = threading.RLock()
+    miner.watch_streak_cache = None
+    miner.followers_enabled = False
+    miner.followers_watch_streak = None
+    miner.configured_source_priority = None
+    miner.followed_usernames = frozenset()
+    _RecordingThread.created = []
+    monkeypatch.setattr(miner_module.threading, "Thread", _RecordingThread)
+    return miner
+
+
+def _watch_real_reloads(monkeypatch, miner, initial, *updates):
+    """Run the config watcher over updates against a real miner.
+
+    Unlike _watch_reloads, the miner keeps running while an update is
+    applied (add_streamers does nothing once it stops): the watcher is
+    stopped at its next check, once the updates have run out.
+    """
+    digests = iter([b"initial", *(bytes([index]) for index in range(len(updates)))])
+    last = [b"initial"]
+
+    def digest(_path):
+        try:
+            last[0] = next(digests)
+        except StopIteration:
+            miner.running = False
+        return last[0]
+
+    loads = iter(updates)
+    monkeypatch.setattr(runner, "_config_digest", digest)
+    monkeypatch.setattr(runner.time, "sleep", lambda _interval: None)
+    monkeypatch.setattr(runner, "_load_config", lambda _path: next(loads))
+    runner._watch_config("config.py", miner, initial, 1)
+
+
+def _sync_workers():
+    return [
+        thread
+        for thread in _RecordingThread.created
+        if thread.name == "Sync campaigns/inventory"
+    ]
+
+
+def test_turning_streamers_on_starts_the_campaign_sync_worker_once(monkeypatch):
+    # #489: with every source off at startup no channel claimed Drops, so
+    # no worker was started; the channels Explicit streamers adds at
+    # runtime need it, as they would have had it at startup.
+    miner = _reloading_miner(monkeypatch)
+
+    _watch_real_reloads(
+        monkeypatch,
+        miner,
+        _loaded({"categories": [], "streamers_enabled": False}),
+        _loaded({"categories": []}),
+        _loaded({"categories": []}, streamers=("one", "two", "three")),
+    )
+
+    assert [streamer.username for streamer in miner.streamers] == [
+        "one",
+        "two",
+        "three",
+    ]
+    # One worker for the two channels of the first reload, and none more
+    # for the channel the second adds.
+    workers = _sync_workers()
+    assert len(workers) == 1
+    assert workers[0].target == miner.twitch.sync_campaigns
+    assert workers[0].args == (miner.streamers,)
+    assert workers[0].starts == 1
+    assert miner.sync_campaigns_thread is workers[0]
+
+
+def test_turning_streamers_on_without_drops_starts_no_campaign_sync_worker(
+    monkeypatch,
+):
+    miner = _reloading_miner(monkeypatch)
+    # _bare_miner has just replaced the defaults.
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", False)
+
+    _watch_real_reloads(
+        monkeypatch,
+        miner,
+        _loaded({"categories": [], "streamers_enabled": False}),
+        _loaded({"categories": []}),
+    )
+
+    assert [streamer.username for streamer in miner.streamers] == ["one", "two"]
+    assert _sync_workers() == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_turning_streamers_on_during_shutdown_starts_no_campaign_sync_worker(
+    monkeypatch,
+):
+    miner = _reloading_miner(monkeypatch)
+    miner.workers_stopping.set()
+
+    _watch_real_reloads(
+        monkeypatch,
+        miner,
+        _loaded({"categories": [], "streamers_enabled": False}),
+        _loaded({"categories": []}),
+    )
+
+    assert miner.streamers == []
+    assert _sync_workers() == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_turning_followers_on_still_starts_the_campaign_sync_worker_once(
+    monkeypatch,
+):
+    # The Followers path starts the worker through the same helper.
+    twitch = FakeTwitch([], [])
+    twitch.get_followers = lambda order=None, none_on_error=False: ["alpha", "beta"]
+    miner = _reloading_miner(monkeypatch, twitch)
+
+    miner.refresh_followers({"followers": True})
+
+    assert [streamer.username for streamer in miner.streamers] == ["alpha", "beta"]
+    workers = _sync_workers()
+    assert len(workers) == 1
+    assert workers[0].target == twitch.sync_campaigns
+    assert workers[0].starts == 1
+    assert miner.sync_campaigns_thread is workers[0]
+
+
+def test_listing_an_already_tracked_channel_starts_no_campaign_sync_worker(
+    monkeypatch,
+):
+    # Only channels the call appends count: one already tracked came from a
+    # source that decided about the worker when it added the channel.
+    miner = _reloading_miner(monkeypatch)
+    found = Streamer(
+        "one",
+        settings=StreamerSettings(claim_drops=True, chat=ChatPresence.NEVER),
+        from_category=True,
+    )
+    miner.streamers.append(found)
+    miner.original_streamers.append(0)
+
+    miner.add_streamers(["one"])
+
+    assert miner.streamers == [found]
+    assert found.explicitly_configured is True
+    assert _sync_workers() == []
+    assert miner.sync_campaigns_thread is None
+
+
+def test_channels_added_before_an_error_still_start_the_campaign_sync_worker(
+    monkeypatch,
+):
+    class FailingTwitch(FakeTwitch):
+        def get_channel_id(self, username):
+            if username == "two":
+                raise RuntimeError("lookup failed")
+            return super().get_channel_id(username)
+
+    miner = _reloading_miner(monkeypatch, FailingTwitch([], []))
+
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        miner.add_streamers(["one", "two", "three"])
+
+    assert [streamer.username for streamer in miner.streamers] == ["one"]
+    workers = _sync_workers()
+    assert len(workers) == 1
+    assert workers[0].starts == 1
+    assert miner.sync_campaigns_thread is workers[0]
 
 
 def test_reload_applies_the_categories_switch_without_a_restart(monkeypatch, caplog):
