@@ -987,7 +987,11 @@ class TwitchChannelPointsMiner:
         self.finished_drops_save_blocked = not loaded.writable
         self.finished_drops_save_failing = not loaded.writable
         # Expired or malformed entries left out: rewritten without them.
-        self.twitch.restore_finished_drops(loaded.drops, changed=loaded.stale)
+        self.twitch.restore_finished_drops(
+            loaded.drops, changed=loaded.stale, evidence=loaded.evidence
+        )
+        # The gist-match evidence of the captured rows restored above (#479).
+        self.__sync_finished_drop_evidence()
         # A drop recorded finished is saved at once, by a thread started on
         # the first one, rather than at the main loop's next pass: a crash or
         # a restart in between would lose it, and Twitch may no longer list
@@ -1879,6 +1883,7 @@ class TwitchChannelPointsMiner:
                         exc_info=True,
                     )
                 self.__save_daily_report_state_safely()
+                self.__sync_finished_drop_evidence()
                 self.save_finished_drops()
                 self.__start_claim_worker_for_late_restored_drops(
                     category_drops_enabled, configured_categories
@@ -4513,6 +4518,19 @@ class TwitchChannelPointsMiner:
         # a save the saver is in the middle of may be one that thread holds.
         self.finished_drops_saver_stopped = True
 
+    def __sync_finished_drop_evidence(self):
+        """Have Twitch take the gist-match evidence of the drops captured
+        since the last pass, for the save that follows (#479). Not for end():
+        it takes analytics_mutex."""
+        twitch = getattr(self, "twitch", None)
+        sync = getattr(twitch, "sync_finished_drop_evidence", None)
+        if sync is None:
+            return
+        try:
+            sync()
+        except Exception:
+            logger.debug("Unable to update the finished Drops evidence", exc_info=True)
+
     def save_finished_drops(self):
         """Write the finished drops recorded since the last save, outside
         every Twitch lock. A failed write stays pending for the next pass,
@@ -4557,7 +4575,10 @@ class TwitchChannelPointsMiner:
                             # Moved aside: worth a warning each time.
                             notices.append(loaded.warning)
                         if twitch.restore_finished_drops(
-                            loaded.drops, changed=loaded.stale, wait=False
+                            loaded.drops,
+                            changed=loaded.stale,
+                            wait=False,
+                            evidence=loaded.evidence,
                         ):
                             self.finished_drops_save_blocked = False
                             self.finished_drops_save_failing = False
@@ -4565,12 +4586,12 @@ class TwitchChannelPointsMiner:
                 for _attempt in range(3):
                     if getattr(self, "finished_drops_save_blocked", False):
                         break
-                    pending = twitch.finished_drops_to_save()
+                    pending = twitch.finished_drops_to_save(with_evidence=True)
                     if pending is None:
                         break
-                    entries, version = pending
+                    entries, version, evidence = pending
                     saved = save_finished_drops(
-                        path, entries, warn=False, errors=errors
+                        path, entries, warn=False, errors=errors, evidence=evidence
                     )
                     self.finished_drops_save_failing = not saved
                     if not saved:

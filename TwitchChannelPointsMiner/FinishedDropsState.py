@@ -10,6 +10,23 @@ longer needed: a year after its campaign ends (FINISHED_DROP_EXPIRY_GRACE in
 classes/Twitch.py), or a year from when it was recorded when that end is
 unknown. Expired entries are dropped when the file is loaded, and left out
 whenever it is next written.
+
+A Drop campaign only the shared gist advertises has no Twitch drop IDs, so
+its completion is matched by name instead: game, campaign, reward and end
+(see Twitch.__fallback_reward_was_captured). The optional "evidence" list
+keeps what that match needs from the drops this account captured, so it
+works after a restart without the analytics file too (#479). Each entry is
+{"category", "campaign", "item_name", "drop_end_at"}, the same values a
+captured row of the drop report holds, with drop_end_at as Twitch's
+"%Y-%m-%dT%H:%M:%SZ". An entry is needed only until its drop ends (a gist
+campaign matches it only with the same end), so it is kept
+FINISHED_DROPS_EVIDENCE_GRACE_SECONDS past that, and at most
+FINISHED_DROPS_EVIDENCE_LIMIT of them (the latest ending).
+
+The file stays version 1: an older miner reads only "drops" and keeps
+working with a file that has evidence, and a file without the key loads as
+before. A malformed evidence entry is left out (and the file rewritten
+without it) without touching the drops.
 """
 
 import json
@@ -18,12 +35,25 @@ import math
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
 FINISHED_DROPS_STATE_VERSION = 1
+# Past its drop's end a gist campaign can no longer match an entry; the grace
+# only absorbs clock differences.
+FINISHED_DROPS_EVIDENCE_GRACE_SECONDS = 24 * 60 * 60
+# A safety net: a busy account captures a few hundred drops a year.
+FINISHED_DROPS_EVIDENCE_LIMIT = 2000
+EVIDENCE_FIELDS = ("category", "campaign", "item_name", "drop_end_at")
+_EVIDENCE_END_FORMATS = (
+    "%Y-%m-%dT%H:%M:%S.%fZ",
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%dT%H:%M:%S.%f+00:00",
+    "%Y-%m-%dT%H:%M:%S+00:00",
+)
 
 
 def _expiry(value):
@@ -38,6 +68,76 @@ def _expiry(value):
         return None
 
 
+def _evidence_end(value):
+    # The formats Twitch.__parse_twitch_datetime reads, so an entry kept here
+    # is one the gist match can use.
+    if not isinstance(value, str):
+        return None
+    for fmt in _EVIDENCE_END_FORMATS:
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def finished_drop_evidence_entry(row):
+    """The evidence entry, a (category, campaign, item_name, drop_end_at)
+    tuple, of a captured report row or a saved entry; None when a field is
+    missing or empty, or drop_end_at doesn't parse: the gist match could
+    never use it."""
+    if not isinstance(row, dict):
+        return None
+    values = tuple(row.get(field) for field in EVIDENCE_FIELDS)
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        return None
+    if _evidence_end(values[3]) is None:
+        return None
+    return values
+
+
+def normalize_finished_drop_evidence(entries, now=None):
+    """The entries to keep, as a sorted tuple: valid, deduplicated, not past
+    their drop's end by more than FINISHED_DROPS_EVIDENCE_GRACE_SECONDS, and
+    the FINISHED_DROPS_EVIDENCE_LIMIT latest ending of those."""
+    now = time.time() if now is None else now
+    kept = {}
+    for entry in entries or ():
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != len(EVIDENCE_FIELDS)
+            or finished_drop_evidence_entry(dict(zip(EVIDENCE_FIELDS, entry))) is None
+        ):
+            continue
+        ends_at = _evidence_end(entry[3]).timestamp()
+        if ends_at + FINISHED_DROPS_EVIDENCE_GRACE_SECONDS > now:
+            kept[entry] = ends_at
+    if len(kept) > FINISHED_DROPS_EVIDENCE_LIMIT:
+        latest = sorted(kept, key=lambda entry: (kept[entry], entry), reverse=True)
+        kept = {entry: kept[entry] for entry in latest[:FINISHED_DROPS_EVIDENCE_LIMIT]}
+    return tuple(sorted(kept))
+
+
+def _read_evidence(payload, now):
+    """(entries, stale) from the file's optional "evidence" list."""
+    if "evidence" not in payload:
+        return (), False
+    listed = payload["evidence"]
+    if not isinstance(listed, list):
+        return (), True
+    entries = []
+    stale = False
+    for item in listed:
+        entry = finished_drop_evidence_entry(item)
+        if entry is None:
+            stale = True
+        else:
+            entries.append(entry)
+    kept = normalize_finished_drop_evidence(entries, now)
+    # Expired, repeated or over the limit: rewritten without them.
+    return kept, stale or len(kept) != len(entries)
+
+
 class FinishedDropsLoad(NamedTuple):
     """What read_finished_drops found.
 
@@ -46,12 +146,14 @@ class FinishedDropsLoad(NamedTuple):
     lose every entry it holds, so it must not be written until a later read
     succeeds. stale is True when it held expired or malformed entries, for
     the next write to leave out. warning is the message for the caller to
-    log, if any."""
+    log, if any. evidence holds the gist-match entries, as tuples (see
+    finished_drop_evidence_entry)."""
 
     drops: dict
     writable: bool = True
     stale: bool = False
     warning: Optional[str] = None
+    evidence: tuple = ()
 
 
 def read_finished_drops(path, now=None, warn=True) -> FinishedDropsLoad:
@@ -98,7 +200,8 @@ def _read_finished_drops(path, now):
             stale = True
             continue
         drops[str(drop_id)] = expires_at
-    return FinishedDropsLoad(drops, stale=stale)
+    evidence, evidence_stale = _read_evidence(payload, now)
+    return FinishedDropsLoad(drops, stale=stale or evidence_stale, evidence=evidence)
 
 
 def _move_aside(path):
@@ -134,13 +237,18 @@ def load_finished_drops(path, now=None):
     return read_finished_drops(path, now).drops
 
 
-def save_finished_drops(path, drops, warn=True, errors=None):
-    """Replace the state file with these entries; False when it could not.
+def save_finished_drops(path, drops, warn=True, errors=None, evidence=None):
+    """Replace the state file with these entries, and the evidence entries
+    (tuples, see finished_drop_evidence_entry) still needed; False when it
+    could not. Without evidence the file has no "evidence" key, as before.
 
     With warn False nothing is logged; the error is appended to errors, if
     given, for the caller to log once it holds no lock."""
     target = Path(path)
     payload = {"version": FINISHED_DROPS_STATE_VERSION, "drops": dict(drops)}
+    evidence = normalize_finished_drop_evidence(evidence)
+    if evidence:
+        payload["evidence"] = [dict(zip(EVIDENCE_FIELDS, entry)) for entry in evidence]
     temporary = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

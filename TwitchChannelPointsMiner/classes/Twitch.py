@@ -118,6 +118,13 @@ from TwitchChannelPointsMiner.constants import (
     GQLOperations,
 )
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
+)
+from TwitchChannelPointsMiner.FinishedDropsState import (
+    finished_drop_evidence_entry,
+    normalize_finished_drop_evidence,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
     ANDROID_LOGIN_COLOR,
@@ -467,6 +474,7 @@ class Twitch(object):
         "finished_drop_record_saved_version",
         "finished_drop_record_lock",
         "finished_drop_unlocked_updates",
+        "finished_drop_evidence",
         "finished_drops_listener",
         "accepted_drop_ids",
         "reward_group_finished_ids",
@@ -4608,6 +4616,8 @@ class Twitch(object):
             self.__get_available_badge_names(refresh=True)
             | self.__get_viewer_reward_drop_earned_names()
         )
+        # Saves what the match below reads, for a restart without analytics.
+        self.sync_finished_drop_evidence()
         captured_drop_history = self.__captured_drop_history()
         self.__log_drop_check_json(
             "completedRewardCampaigns signatures available for gist matching",
@@ -5104,10 +5114,15 @@ class Twitch(object):
                 return True
         return False
 
-    @staticmethod
-    def __captured_drop_history():
+    def __captured_drop_history(self):
+        """The captured drop report rows the gist match reads (see
+        __fallback_reward_was_captured): the analytics file's when analytics
+        is on; otherwise the ones this session holds in memory (the file is
+        only their copy on disk) and the evidence saved with the finished
+        drops, in the same shape, so a gist campaign finished in an earlier
+        session stays finished without analytics (#479)."""
         if Settings.enable_analytics is not True:
-            return []
+            return self.__captured_drop_history_without_analytics()
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
@@ -5129,6 +5144,20 @@ class Twitch(object):
             for item in drops
             if isinstance(item, dict) and item.get("status") == "captured"
         ]
+
+    def __captured_drop_history_without_analytics(self):
+        mutex = getattr(self, "analytics_mutex", None)
+        with mutex if mutex is not None else nullcontext():
+            rows = [
+                dict(row)
+                for row in (getattr(self, "drop_report_state", None) or {}).values()
+                if isinstance(row, dict) and row.get("status") == "captured"
+            ]
+        for entry in sorted(self.__finished_drop_evidence()):
+            row = dict(zip(FINISHED_DROP_EVIDENCE_FIELDS, entry))
+            row["status"] = "captured"
+            rows.append(row)
+        return rows
 
     def __fallback_reward_was_captured(
         self, reward_name, campaign, game_name, captured_drop_history
@@ -15534,11 +15563,13 @@ class Twitch(object):
                     "Unable to schedule the finished Drops save", exc_info=True
                 )
 
-    def restore_finished_drops(self, entries, changed=False, wait=True):
+    def restore_finished_drops(self, entries, changed=False, wait=True, evidence=None):
         """Take the finished drops a previous session saved: they count as
         finished in channel checks and category discovery, though Twitch may
         no longer list their campaign. They are not accepted claims, so a
         claim the previous session never got accepted can still be sent.
+        The gist-match evidence saved with them (FinishedDropsLoad.evidence)
+        is taken too.
 
         They are already in the file, so they make no new version to save
         unless changed is True (the file also held entries to leave out).
@@ -15559,6 +15590,8 @@ class Twitch(object):
         ):
             return False
         try:
+            # Before the version: a save that reads the new version reads it.
+            self.__merge_finished_drop_evidence(evidence or (), adds_count=False)
             self.__update_finished_drop_state(
                 entries, adds_count=False, changed=changed
             )
@@ -15581,9 +15614,16 @@ class Twitch(object):
         not saved, since Twitch can hold its reward until a game account is
         linked, and a drop saved as finished would not be handed back to
         the claim then. A row an older version wrote has no marker and is
-        saved as before."""
+        saved as before.
+
+        Their gist-match evidence is saved too (see
+        __finished_drop_evidence_of), so it migrates from the daily-report
+        state along with the IDs."""
         if not isinstance(snapshot, dict):
             return
+        self.__add_finished_drop_evidence(
+            self.__finished_drop_evidence_of(snapshot.values()), wait=True
+        )
         now = time.time() if now is None else now
         captured = {}
         awaiting_claim = set()
@@ -15628,9 +15668,11 @@ class Twitch(object):
                 | frozenset(awaiting_claim)
             )
 
-    def finished_drops_to_save(self, now=None):
+    def finished_drops_to_save(self, now=None, with_evidence=False):
         """(entries, version) when the record changed since it was last
-        saved, without the expired entries; None otherwise.
+        saved, without the expired entries; None otherwise. With
+        with_evidence, (entries, version, evidence): also the gist-match
+        evidence still needed, for save_finished_drops.
 
         Takes no lock, nor does finished_drops_saved: end() saves as a signal
         handler, possibly on a thread interrupted while holding the record
@@ -15639,20 +15681,143 @@ class Twitch(object):
         record, version = self.__finished_drop_entries()
         if version == getattr(self, "finished_drop_record_saved_version", 0):
             return None
-        return (
-            {
-                drop_id: expires_at
-                for drop_id, expires_at in record.items()
-                if expires_at > now
-            },
-            version,
+        entries = {
+            drop_id: expires_at
+            for drop_id, expires_at in record.items()
+            if expires_at > now
+        }
+        if not with_evidence:
+            return entries, version
+        # Read after the version: evidence is assigned before the version
+        # that saves it (see __merge_finished_drop_evidence).
+        evidence = normalize_finished_drop_evidence(
+            self.__finished_drop_evidence(), now
         )
+        return entries, version, evidence
 
     def finished_drops_saved(self, version):
         """The file now holds this version. Not the newest version saved: a
         save interrupted by a signal handler's own can finish last, putting
         an older version back, which the next save must replace."""
         self.finished_drop_record_saved_version = version
+
+    def __finished_drop_evidence(self):
+        # A frozenset of (category, campaign, item_name, drop_end_at) tuples,
+        # replaced whole, so it is read without a lock. Absent in tests that
+        # build Twitch with object.__new__.
+        evidence = getattr(self, "finished_drop_evidence", None)
+        return evidence if isinstance(evidence, frozenset) else frozenset()
+
+    @staticmethod
+    def __finished_drop_evidence_of(rows):
+        """The gist-match evidence of captured report rows: their category,
+        campaign, item name and drop end exactly as the rows hold them, as
+        the analytics file gives them to the match when analytics is on.
+
+        Left out like the IDs restore_captured_drops saves: a row awaiting
+        its claim (and every row of a drop with one), since Twitch may still
+        hold that reward until a game account is linked, and a repeat of a
+        reward group, since one repeat earned doesn't finish its reward. A
+        row without a usable end can never match, and is left out too. This
+        session still matches all of them from memory, or from the analytics
+        file (see __captured_drop_history)."""
+        captured = []
+        awaiting_claim = set()
+        for row in rows or ():
+            if not isinstance(row, dict) or row.get("status") != "captured":
+                continue
+            drop_id = row.get("drop_id")
+            drop_id = None if drop_id in [None, ""] else str(drop_id)
+            if drop_id is not None and is_repeat_drop_id(drop_id):
+                continue
+            if row.get("awaiting_claim") is True:
+                if drop_id is not None:
+                    awaiting_claim.add(drop_id)
+                continue
+            captured.append((drop_id, row))
+        entries = set()
+        for drop_id, row in captured:
+            if drop_id is not None and drop_id in awaiting_claim:
+                continue
+            entry = finished_drop_evidence_entry(row)
+            if entry is not None:
+                entries.add(entry)
+        return entries
+
+    def __merge_finished_drop_evidence(self, entries, adds_count=True):
+        """With the record lock held: merge evidence entries into the held
+        evidence, leaving out those no longer needed. Returns whether any was
+        added; with adds_count (not restored from the file) that makes a new
+        version for the saver too. Pruning alone makes none: a save leaves
+        those out anyway."""
+        while True:
+            before = getattr(self, "finished_drop_evidence", None)
+            current = self.__finished_drop_evidence()
+            merged = frozenset(
+                normalize_finished_drop_evidence(current | frozenset(entries))
+            )
+            if merged == current:
+                return False
+            added = bool(merged - current)
+            # Reentrant lock: a signal handler's save on this thread may have
+            # restored the file's evidence meanwhile; start again from it.
+            if getattr(self, "finished_drop_evidence", None) is not before:
+                continue
+            # Assigned before the version that saves it: a save reading that
+            # version reads this evidence too (see finished_drops_to_save).
+            self.finished_drop_evidence = merged
+            if added and adds_count:
+                self.__update_finished_drop_state({}, changed=True)
+            return added
+
+    def __add_finished_drop_evidence(self, entries, wait=False):
+        """Merge evidence entries, saving the new ones. Idempotent: entries
+        already held take no lock and make no version. Without wait the
+        record lock is waited for only as long as a change waits for it, and
+        nothing is merged when it isn't taken (the next pass tries again)."""
+        entries = frozenset(normalize_finished_drop_evidence(entries))
+        if not entries or entries <= self.__finished_drop_evidence():
+            return False
+        lock = self.__finished_drop_record_lock()
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            added = self.__merge_finished_drop_evidence(entries)
+        finally:
+            lock.release()
+        # Outside the record lock, like __record_finished_drops.
+        listener = getattr(self, "finished_drops_listener", None)
+        if added and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
+        return added
+
+    def sync_finished_drop_evidence(self):
+        """Save the gist-match evidence of the captured rows the drop report
+        holds in memory (with analytics on or off), so a gist-only campaign
+        this account finished stays finished after a restart (#479).
+
+        The claim path records a drop's ID and stores its report row at
+        different moments, so this reconciles rather than hooking either: it
+        runs before each gist match, on every main loop pass and at startup,
+        and changes nothing (no version, no write) once the evidence is held.
+        Takes analytics_mutex, then, after releasing it, the record lock with
+        a timeout: not for end(), nor with either lock held."""
+        mutex = getattr(self, "analytics_mutex", None)
+        with mutex if mutex is not None else nullcontext():
+            rows = [
+                row
+                for row in (getattr(self, "drop_report_state", None) or {}).values()
+                if isinstance(row, dict) and row.get("status") == "captured"
+            ]
+            entries = self.__finished_drop_evidence_of(rows)
+        return self.__add_finished_drop_evidence(entries)
 
     @staticmethod
     def __campaign_link_from_inventory(campaign):
