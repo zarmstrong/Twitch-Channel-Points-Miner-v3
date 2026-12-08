@@ -7628,93 +7628,24 @@ class Twitch(object):
                     usernames.append(drop_pick)
             return usernames
 
-        for login_chunk in create_chunks(queried_logins, 100):
-            response = self.__helix_get(
-                "streams", {"user_login": login_chunk, "first": 100}
-            )
-            if self.__helix_request_failed(response):
-                # The category stays unevaluated (nothing is retired for it),
-                # but the live channels found so far are still added, chosen
-                # the same way as a complete lookup's. An unvetted pick is
-                # not confirmed yet, so it is not among them.
-                live_streams.pop(unvetted_pick, None)
-                partial_usernames = select_usernames()
-                if partial_usernames:
-                    self.__replace_category_campaign_eligibility(
-                        game_slug,
-                        {
-                            login: campaign_eligibility_of(login)
-                            for login in partial_usernames
-                        },
-                        keep_undiscovered=True,
-                    )
-                raise CategoryLookupFailedException(
-                    f"Twitch live-stream lookup for '{game_name}' campaign "
-                    "channels failed",
-                    game_slug=game_slug,
-                    usernames=partial_usernames,
-                )
-            if "rejected_status" not in response:
-                # A rejected batch was not looked at, so a Drops pick in it
-                # still gets its own lookup below.
-                checked_logins.update(login_chunk)
-            for stream in response.get("data", []) or []:
-                if not allow_cross_category and str(stream.get("game_id") or "") != str(
-                    game_id
-                ):
-                    continue
-                login = (stream.get("user_login") or "").lower().strip()
-                if login:
-                    live_streams[login] = stream
-
-            if all(
-                len(logins.intersection(live_streams)) >= target_per_campaign
-                for logins in campaign_logins
-            ):
-                break
-            if max_total is not None and len(live_streams) >= max_total:
-                # Past the cap, keep looking only while some campaign has
-                # neither a live channel nor its whole allow-list checked.
-                if all(
-                    logins <= checked_logins or logins.intersection(live_streams)
-                    for logins in campaign_logins
-                ):
-                    break
-                chunks_past_cap += 1
-                if chunks_past_cap >= 2:
-                    break
-
-        # The pick only needs its own lookup when the chunked search stopped
-        # before reaching it; a pick it did check and not find is offline.
+        # (login, carried eligibility) of a Drops pick whose live or campaign
+        # check failed; see the docstring.
         unverified_pick = None
-        if (
-            drop_pick in overlap_counts
-            and drop_pick not in live_streams
-            and drop_pick not in checked_logins
-        ):
-            try:
-                pick_stream = self.__live_stream_for(drop_pick)
-            except CategoryLookupFailedException as error:
-                pick_stream = None
-                # Unknown, not offline: the caller keeps the pick for this
-                # refresh outside every limit. The pick is global, so only
-                # when it was already eligible in this game: being on one of
-                # its allow-lists says nothing about what it streams.
-                carried = self.__unverified_pick_eligibility(game_slug, drop_pick)
-                if carried is not None:
-                    self.__log_category(
-                        f"Keeping Drops pick '{drop_pick}' although its live "
-                        f"check failed: {error}",
-                        extra={"emoji": ":warning:"},
-                    )
-                unverified_pick = (drop_pick, carried)
-            if pick_stream is not None and (
-                allow_cross_category
-                or str(pick_stream.get("game_id") or "") == str(game_id)
-            ):
-                live_streams[drop_pick] = pick_stream
+        unvetted_pick_checked = False
 
-        if unvetted_pick is not None and unvetted_pick in live_streams:
+        def confirm_unvetted_pick():
+            """Keep an unvetted pick found live in live_streams only when its
+            channel lists a campaign for this game. Runs as soon as the pick
+            is found, so a pick left out never counts toward the batching's
+            stopping conditions, and asks Twitch at most once."""
+            nonlocal unverified_pick, unvetted_pick_checked
+            if (
+                unvetted_pick is None
+                or unvetted_pick_checked
+                or unvetted_pick not in live_streams
+            ):
+                return
+            unvetted_pick_checked = True
             # The directory did not list the pick, and an allow-list says who
             # may earn a campaign, not whose stream has Drops enabled. Ask
             # Twitch which campaigns the channel itself offers, as for a
@@ -7749,6 +7680,93 @@ class Twitch(object):
                     "campaign on that channel",
                     extra={"emoji": ":no_entry:"},
                 )
+
+        for login_chunk in create_chunks(queried_logins, 100):
+            response = self.__helix_get(
+                "streams", {"user_login": login_chunk, "first": 100}
+            )
+            if self.__helix_request_failed(response):
+                # The category stays unevaluated (nothing is retired for it),
+                # but the live channels found so far are still added, chosen
+                # the same way as a complete lookup's (an unvetted pick among
+                # them was confirmed when its batch came back).
+                partial_usernames = select_usernames()
+                if partial_usernames:
+                    self.__replace_category_campaign_eligibility(
+                        game_slug,
+                        {
+                            login: campaign_eligibility_of(login)
+                            for login in partial_usernames
+                        },
+                        keep_undiscovered=True,
+                    )
+                raise CategoryLookupFailedException(
+                    f"Twitch live-stream lookup for '{game_name}' campaign "
+                    "channels failed",
+                    game_slug=game_slug,
+                    usernames=partial_usernames,
+                )
+            if "rejected_status" not in response:
+                # A rejected batch was not looked at, so a Drops pick in it
+                # still gets its own lookup below.
+                checked_logins.update(login_chunk)
+            for stream in response.get("data", []) or []:
+                if not allow_cross_category and str(stream.get("game_id") or "") != str(
+                    game_id
+                ):
+                    continue
+                login = (stream.get("user_login") or "").lower().strip()
+                if login:
+                    live_streams[login] = stream
+            confirm_unvetted_pick()
+
+            if all(
+                len(logins.intersection(live_streams)) >= target_per_campaign
+                for logins in campaign_logins
+            ):
+                break
+            if max_total is not None and len(live_streams) >= max_total:
+                # Past the cap, keep looking only while some campaign has
+                # neither a live channel nor its whole allow-list checked.
+                if all(
+                    logins <= checked_logins or logins.intersection(live_streams)
+                    for logins in campaign_logins
+                ):
+                    break
+                chunks_past_cap += 1
+                if chunks_past_cap >= 2:
+                    break
+
+        # The pick only needs its own lookup when the chunked search stopped
+        # before reaching it; a pick it did check and not find is offline.
+        if (
+            drop_pick in overlap_counts
+            and drop_pick not in live_streams
+            and drop_pick not in checked_logins
+        ):
+            try:
+                pick_stream = self.__live_stream_for(drop_pick)
+            except CategoryLookupFailedException as error:
+                pick_stream = None
+                # Unknown, not offline: the caller keeps the pick for this
+                # refresh outside every limit. The pick is global, so only
+                # when it was already eligible in this game: being on one of
+                # its allow-lists says nothing about what it streams.
+                carried = self.__unverified_pick_eligibility(game_slug, drop_pick)
+                if carried is not None:
+                    self.__log_category(
+                        f"Keeping Drops pick '{drop_pick}' although its live "
+                        f"check failed: {error}",
+                        extra={"emoji": ":warning:"},
+                    )
+                unverified_pick = (drop_pick, carried)
+            if pick_stream is not None and (
+                allow_cross_category
+                or str(pick_stream.get("game_id") or "") == str(game_id)
+            ):
+                live_streams[drop_pick] = pick_stream
+
+        confirm_unvetted_pick()
 
         usernames = select_usernames()
         self.__log_category(

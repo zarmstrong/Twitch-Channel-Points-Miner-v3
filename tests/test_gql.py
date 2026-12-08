@@ -2839,15 +2839,26 @@ def test_pick_listed_by_the_directory_needs_no_campaign_check(monkeypatch):
     assert channel_queries == []
 
 
-def test_unconfirmed_pick_is_not_among_a_partial_lookups_channels(monkeypatch):
-    # The batch after the pick's fails, so the lookup ends before the pick's
-    # campaigns are checked: it must not be returned unconfirmed.
+@pytest.mark.parametrize(
+    "channel_campaigns, expected",
+    [
+        (([GZW_CAMPAIGN], True, True), ["a1", "pick"]),
+        (([], True, True), ["a1"]),
+    ],
+)
+def test_partial_lookup_returns_the_pick_only_once_confirmed(
+    monkeypatch, channel_campaigns, expected
+):
+    # The pick's campaigns are checked as soon as its batch comes back, so
+    # when a later batch fails the partial channels hold the pick only when
+    # its channel lists a campaign for the game.
     fillers = [f"filler_{index}" for index in range(99)]
     twitch, channel_queries = _unvetted_pick_twitch(
         monkeypatch,
         live={"a1": 50, "pick": 10, "b1": 20, "big": 300},
         allow_listed=("pick", "a1", *fillers, "b1"),
         directory_logins=("a1", *fillers, "b1", "big"),
+        channel_campaigns=channel_campaigns,
     )
     fixture_helix_get = Twitch._Twitch__helix_get
 
@@ -2864,8 +2875,47 @@ def test_unconfirmed_pick_is_not_among_a_partial_lookups_channels(monkeypatch):
             "Gray Zone Warfare", drops_enabled=True, limit=5
         )
 
-    assert error.value.usernames == ["a1"]
-    assert channel_queries == []
+    assert error.value.usernames == expected
+    assert channel_queries == ["pick-id"]
+
+
+@pytest.mark.parametrize(
+    "channel_campaigns, pick_carried",
+    [
+        # Answered, with no campaign for the game: left out.
+        (([], True, True), False),
+        # Unanswered: carried for this refresh, outside the limit.
+        (([], False, False), True),
+    ],
+)
+def test_pick_left_out_does_not_stop_the_allow_list_lookup_early(
+    monkeypatch, channel_campaigns, pick_carried
+):
+    # The pick leads the allow-list and 100 vetted channels follow it, so the
+    # first batch reaches the cap only by counting the pick. Checked after
+    # the batching had stopped, a pick left out cost the last vetted channel
+    # its slot, which went to a channel discovered for the open campaign.
+    allowed = [f"a{index:03d}" for index in range(100)]
+    calls = []
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"pick": 1, **{login: 100 for login in allowed}, "big": 1000},
+        allow_listed=("pick", *allowed),
+        directory_logins=(*allowed, "big"),
+        channel_campaigns=channel_campaigns,
+        calls=calls,
+    )
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=100
+    )
+
+    assert sorted(set(usernames) - {"pick"}) == allowed
+    assert ("pick" in usernames) is pick_carried
+    assert "big" not in usernames
+    assert allowed[-1] in _helix_login_lookups(calls)
+    assert channel_queries == ["pick-id"]
 
 
 @pytest.mark.parametrize(
