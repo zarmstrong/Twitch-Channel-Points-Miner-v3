@@ -13423,9 +13423,14 @@ class Twitch(object):
                         level=logging.DEBUG,
                     )
                 if requested or due:
-                    self.__claim_waiting_watch_rewards_by_deadline()
-                    # Before this thread can end, so shutdown's join waits.
-                    self.__sync_finished_drop_evidence_after_work()
+                    try:
+                        self.__claim_waiting_watch_rewards_by_deadline()
+                    finally:
+                        # Before this thread can end, so shutdown's join
+                        # waits; also when the pass raises, before the put
+                        # back below clears the thread: a drop it captured
+                        # first is in the final save. Never raises.
+                        self.__sync_finished_drop_evidence_after_work()
                 with _watch_reward_lock(self):
                     if self.watch_reward_claim_requested is True:
                         continue

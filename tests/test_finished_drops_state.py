@@ -2482,6 +2482,61 @@ def test_the_quest_claim_thread_takes_its_claims_evidence_before_it_ends(
     assert twitch.finished_drops_to_save(with_evidence=True)[2] == (_evidence(end),)
 
 
+def test_the_quest_claim_thread_takes_its_claims_evidence_when_its_pass_fails(
+    tmp_path, monkeypatch
+):
+    # A pass that captures a drop and then raises: the thread ends on the
+    # error, its put back clears it, and shutdown's final save comes with no
+    # other sync (analytics and the daily report off).
+    monkeypatch.setattr(Settings, "enable_analytics", False)
+    end = time.time() + 5 * 86400
+    twitch = _report_twitch()
+    miner = _miner(tmp_path, twitch)
+    # The main loop's last sync and save: nothing captured yet.
+    miner.sync_finished_drop_evidence()
+    miner.save_finished_drops()
+    assert not _restarted_gist_match(miner.finished_drops_state_path, end)
+    twitch.running = False
+    twitch.watch_reward_claim_requested = True
+    twitch.watch_reward_claim_thread = threading.current_thread()
+    synced_while_listed = []
+
+    def failing_pass(self):
+        _capture(self, "drop-1", end)
+        # The real capture path stored the row, and nothing has taken its
+        # evidence yet: as it stands, the final save has nothing new.
+        assert [
+            row.get("drop_id")
+            for row in self.drop_report_state.values()
+            if row.get("status") == "captured"
+        ] == ["drop-1"]
+        assert self.finished_drops_to_save(with_evidence=True) is None
+        raise RuntimeError("boom")
+
+    real_sync = Twitch.sync_finished_drop_evidence
+
+    def sync(self, timeout=None):
+        # Before the put back clears the thread shutdown joins.
+        synced_while_listed.append(self.watch_reward_claim_thread is not None)
+        return real_sync(self, timeout=timeout)
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__claim_waiting_watch_rewards_by_deadline", failing_pass
+    )
+    monkeypatch.setattr(Twitch, "sync_finished_drop_evidence", sync)
+    with pytest.raises(RuntimeError, match="boom"):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+
+    assert twitch.watch_reward_claim_thread is None
+    # Shutdown's final save, after it joined the thread.
+    miner.save_finished_drops()
+    loaded = read_finished_drops(miner.finished_drops_state_path)
+    assert loaded.evidence == (_evidence(end),)
+    assert _restarted_gist_match(miner.finished_drops_state_path, end)
+    # Taken once, while the thread shutdown joins was still listed.
+    assert synced_while_listed == [True]
+
+
 def test_restart_saves_the_evidence_captured_after_the_last_pass(tmp_path, monkeypatch):
     from TwitchChannelPointsMiner import runner
 
