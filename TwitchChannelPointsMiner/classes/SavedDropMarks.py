@@ -30,7 +30,11 @@ class SavedDropMarks(dict):
     def __init__(self, *args, **kwargs):
         dict.__init__(self)
         # {drop ID: {key: None}}: a dict as an ordered set of the keys.
+        # Rebuilt from what the dict holds: a second __init__ call keeps
+        # the items, as dict's does.
         self._by_drop = {}
+        for key in dict.keys(self):
+            self._index_add(key)
         self.update(*args, **kwargs)
 
     def __reduce__(self):
@@ -39,15 +43,20 @@ class SavedDropMarks(dict):
 
     drop_id_of = staticmethod(drop_id_of)
 
+    def _keys_of(self, drop_id):
+        # Drop IDs are strings (see drop_id_of): any other ID, unhashable
+        # ones included, has no keys, as a scan comparing with it finds.
+        if not isinstance(drop_id, str):
+            return ()
+        return self._by_drop.get(drop_id, ())
+
     def keys_of(self, drop_id) -> list:
         """The drop's keys, in dict order."""
-        return list(self._by_drop.get(drop_id, ()))
+        return list(self._keys_of(drop_id))
 
     def items_of(self, drop_id) -> dict:
         """The drop's keys and values, in dict order."""
-        return {
-            key: dict.__getitem__(self, key) for key in self._by_drop.get(drop_id, ())
-        }
+        return {key: dict.__getitem__(self, key) for key in self._keys_of(drop_id)}
 
     def _index_add(self, key):
         self._by_drop.setdefault(drop_id_of(key), {})[key] = None

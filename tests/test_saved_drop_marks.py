@@ -229,6 +229,36 @@ def test_lookup_of_a_drop_with_no_keys_adds_no_entry():
     assert marks._by_drop == {"d10": {"d10|b": None}}
 
 
+@pytest.mark.parametrize("drop_id", [[], {}, ["d10"], 10, None])
+def test_lookup_of_an_id_that_is_no_string_finds_no_keys(drop_id):
+    # As the scans these replace found none: a key's drop ID is a string.
+    marks = SavedDropMarks({"d10|b": 3, "10": 4, "None|x": 5})
+    assert marks.keys_of(drop_id) == []
+    assert marks.items_of(drop_id) == {}
+    twitch = object.__new__(Twitch)
+    twitch.drop_progress_last_saved = marks
+    twitch.drop_status_last_saved = {"10": "failed", "None|x": "failed"}
+    assert twitch._Twitch__newest_saved_drop_minutes(drop_id) == -1
+    assert twitch._Twitch__drop_saved_as_failed(drop_id) is False
+    assert twitch._Twitch__saved_drop_snapshot_marks(drop_id) == ({}, {})
+
+
+@pytest.mark.parametrize(
+    "args, kwargs, expected",
+    [
+        ((), {}, {"d1|a": 10, "d2": 20}),
+        (({"d3|c": 30},), {}, {"d1|a": 10, "d2": 20, "d3|c": 30}),
+        (({"d2": 21},), {"d1|b": 11}, {"d1|a": 10, "d2": 21, "d1|b": 11}),
+    ],
+)
+def test_init_called_again_keeps_the_items_indexed(args, kwargs, expected):
+    # dict.__init__ called on a dict that holds items keeps them.
+    marks = SavedDropMarks({"d1|a": 10, "d2": 20})
+    marks.__init__(*args, **kwargs)
+    assert dict(marks) == expected
+    assert_index_consistent(marks)
+
+
 def test_equal_keys_of_other_types_keep_the_held_key_indexed():
     # 1, 1.0 and True are the same dict key, under other drop IDs.
     marks = SavedDropMarks()
