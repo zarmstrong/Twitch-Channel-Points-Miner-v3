@@ -27,14 +27,29 @@ class FakeClock:
 # The registry
 
 
+def _finish_writes(registry, prefix, count, status=config_requests.APPLIED):
+    for number in range(count):
+        request_id = f"{prefix}-{number}"
+        assert registry.receive(request_id) is None
+        registry.finish(request_id, status)
+
+
 def test_registry_keeps_at_most_max_ids_and_evicts_the_oldest():
     registry = ConfigRequestRegistry(max_ids=3, clock=FakeClock())
-    for number in range(5):
-        assert registry.receive(f"request-{number}") is None
+    _finish_writes(registry, "request", 5)
     assert len(registry) == 3
     # The two oldest are forgotten, so their ids count as new again.
     assert registry.receive("request-0") is None
-    assert registry.receive("request-4") == config_requests.RECEIVED
+    assert registry.receive("request-4") == config_requests.APPLIED
+
+
+def test_writes_in_flight_are_never_evicted():
+    registry = ConfigRequestRegistry(max_ids=3, clock=FakeClock())
+    for number in range(5):
+        assert registry.receive(f"request-{number}") is None
+    assert len(registry) == 5
+    for number in range(5):
+        assert registry.receive(f"request-{number}") == config_requests.RECEIVED
 
 
 def test_registry_forgets_ids_after_the_ttl():
@@ -77,6 +92,120 @@ def test_an_id_never_seen_is_unknown_soon_after_a_start_and_cancelled_later():
     # Either way a POST arriving now is refused.
     assert registry.receive("request-1") == config_requests.CANCELLED
     assert registry.receive("request-2") == config_requests.CANCELLED
+
+
+def _past_the_start(clock):
+    clock.now += config_requests.RESTART_UNCERTAIN_SECONDS + 1
+
+
+def test_a_cancelled_write_in_flight_survives_eviction_and_the_ttl():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _past_the_start(clock)
+    assert registry.receive("request-queued") is None
+    assert registry.settle("request-queued")["status"] == config_requests.CANCELLED
+    # Fill the finished store many times over, and let the TTL pass.
+    _finish_writes(registry, "other", 10)
+    clock.now += 600
+    _finish_writes(registry, "later", 10)
+    assert registry.cancelled("request-queued") is True
+    assert registry.receive("request-queued") == config_requests.CANCELLED
+    # Once the write gives up, it is remembered as cancelled.
+    registry.finish("request-queued", config_requests.FAILED, "x")
+    assert registry.cancelled("request-queued") is True
+    assert registry.settle("request-queued") == {
+        "id": "request-queued",
+        "status": "cancelled",
+        "error": None,
+    }
+
+
+def test_an_id_that_never_called_receive_counts_as_cancelled():
+    registry = ConfigRequestRegistry(clock=FakeClock())
+    assert registry.cancelled("request-unseen") is True
+
+
+def test_an_applied_write_evicted_by_count_is_unknown_and_never_applied_again():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, clock=clock)
+    _past_the_start(clock)
+    _finish_writes(registry, "applied", 1)
+    _finish_writes(registry, "burst", 3)
+    # applied-0 was pushed out minutes after it applied: it may be the write
+    # the reload names, so the reload can't say it was cancelled.
+    outcome = registry.settle("applied-0")
+    assert outcome == {"id": "applied-0", "status": "unknown", "error": None}
+    # A late POST with that id is still refused.
+    assert registry.receive("applied-0") == config_requests.CANCELLED
+    # Asking again gives the same answer.
+    assert registry.settle("applied-0")["status"] == config_requests.UNKNOWN
+
+
+def test_the_eviction_window_passing_makes_unseen_ids_cancelled_again():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, clock=clock)
+    _past_the_start(clock)
+    _finish_writes(registry, "burst", 4)
+    assert registry.settle("request-a")["status"] == config_requests.UNKNOWN
+    clock.now += config_requests.RESTART_UNCERTAIN_SECONDS - 1
+    assert registry.settle("request-b")["status"] == config_requests.UNKNOWN
+    clock.now += 2
+    assert registry.settle("request-c")["status"] == config_requests.CANCELLED
+    for request_id in ("request-a", "request-b", "request-c"):
+        assert registry.receive(request_id) == config_requests.CANCELLED
+
+
+def test_writes_forgotten_by_age_leave_unseen_ids_cancelled():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _finish_writes(registry, "old", 3)
+    _past_the_start(clock)
+    _finish_writes(registry, "new", 1)
+    assert len(registry) == 1
+    assert registry.receive("old-0") is None
+    assert registry.settle("request-unseen")["status"] == config_requests.CANCELLED
+
+
+def test_a_full_tombstone_store_reports_unknown_and_records_nothing():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _past_the_start(clock)
+    for number in range(3):
+        outcome = registry.settle(f"tomb-{number}")
+        assert outcome["status"] == config_requests.CANCELLED
+    assert registry.settle("tomb-extra") == {
+        "id": "tomb-extra",
+        "status": "unknown",
+        "error": None,
+    }
+    assert len(registry) == 3
+    # Unexpired tombstones were kept: their POSTs are still refused.
+    for number in range(3):
+        assert registry.receive(f"tomb-{number}") == config_requests.CANCELLED
+    # Nothing was recorded for the extra one, so its POST may be applied.
+    assert registry.receive("tomb-extra") is None
+
+
+def test_tombstones_are_forgotten_after_the_ttl():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _past_the_start(clock)
+    for number in range(3):
+        registry.settle(f"tomb-{number}")
+    clock.now += 61
+    # Room again: a new tombstone is recorded.
+    assert registry.settle("tomb-new")["status"] == config_requests.CANCELLED
+    assert registry.receive("tomb-new") == config_requests.CANCELLED
+    assert registry.receive("tomb-0") is None
+
+
+def test_finishing_and_reloading_do_not_evict_tombstones():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _past_the_start(clock)
+    registry.settle("tomb-0")
+    _finish_writes(registry, "burst", 10)
+    assert registry.receive("tomb-0") == config_requests.CANCELLED
 
 
 def test_wait_wakes_when_the_id_finishes():
@@ -358,6 +487,45 @@ def test_a_post_arriving_after_the_reload_gave_up_is_refused(server, monkeypatch
     assert response.status_code == 409
     assert "stopped waiting" in response.get_json()["error"]
     assert server["config"].read_bytes() == before
+
+
+def test_a_cancelled_post_stays_refused_however_many_ids_come_and_go(
+    server, monkeypatch
+):
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, ttl_seconds=60, clock=clock)
+    _past_the_start(clock)
+    monkeypatch.setattr(config_requests, "CONFIG_REQUESTS", registry)
+    monkeypatch.setattr(config_requests, "OUTCOME_WAIT_SECONDS", 0)
+    before = server["config"].read_bytes()
+    received, release = _blocked_before_the_mutex(monkeypatch, registry)
+    posting, posted = _run(server["post"], ADD_THREE, "request-late")
+    assert received.wait(JOIN_TIMEOUT)
+    # Only that first POST is held back.
+    monkeypatch.delattr(registry, "receive")
+
+    data = server["get"]("request-late").get_json()
+    assert data["request"]["status"] == "cancelled"
+    # Other saves fill the registry, and the TTL passes.
+    for number in range(5):
+        response = server["post"](
+            {"action": "add", "kind": "streamers", "value": f"other{number}"},
+            f"request-other-{number}",
+        )
+        assert response.status_code == 200
+    clock.now += 600
+    for number in range(5):
+        server["get"](f"request-unseen-{number}")
+    after_others = server["config"].read_bytes()
+    assert after_others != before
+
+    release.set()
+    posting.join(JOIN_TIMEOUT)
+    assert not posting.is_alive()
+    assert posted["response"].status_code == 409
+    assert "stopped waiting" in posted["response"].get_json()["error"]
+    assert server["config"].read_bytes() == after_others
+    assert "three" not in _usernames(server["get"]().get_json())
 
 
 def test_an_id_never_seen_just_after_a_start_is_unknown(server, monkeypatch):

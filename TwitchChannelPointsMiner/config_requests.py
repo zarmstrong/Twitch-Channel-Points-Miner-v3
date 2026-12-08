@@ -14,10 +14,32 @@ hasn't finished in time, the reload cancels it under the mutex, so it can no
 longer be applied, and reads config.py under the same hold: what the reload
 reports matches the config.py it returns.
 
-Memory is bounded: the registry keeps at most ``MAX_REQUEST_IDS`` ids and
-forgets an id ``REQUEST_ID_TTL_SECONDS`` after it was first seen, oldest
-first. A reload is sent within seconds of the lost answer, so an id is only
-forgotten long after anyone could ask about it.
+The registry keeps three stores:
+
+- Writes in flight: a POST between ``receive()`` and ``finish()``. They are
+  never forgotten, so a write a reload cancelled always sees that under the
+  mutex, however many other ids came and went meanwhile. Each one is a
+  request handler thread of the HTTP server (waitress runs ``threads=8``,
+  see ``AnalyticsServer.run()``), so there are never more than that.
+- Finished writes (applied, refused, failed, or cancelled while in flight):
+  at most ``MAX_REQUEST_IDS``, each forgotten ``REQUEST_ID_TTL_SECONDS``
+  after it finished, oldest first. The dashboard asks about a write within
+  seconds of giving up on it (60 s after sending it), so one is only
+  forgotten by age long after anyone could ask about it. A burst of writes
+  can push out one that finished recently, though, and a reload may yet ask
+  about that one, so the registry remembers when the newest write it forgot
+  that way had finished (``_evicted_high_water``).
+- Tombstones of ids a reload cancelled before their POST arrived, so that
+  POST is refused if it comes. At most ``MAX_REQUEST_IDS``, and only age
+  removes one: a tombstone is forgotten ``REQUEST_ID_TTL_SECONDS`` (10
+  minutes) after it was recorded. The dashboard gave up on that POST after
+  60 s; one still queued in the HTTP server 10 minutes later would mean a
+  server stuck far worse than any queue it is built for. When every
+  tombstone is still that young, no new one is recorded, and the reload
+  reports the write as "unknown" (it may still be applied).
+
+A reload reports "unknown" instead of "cancelled" whenever the registry
+can't tell whether it ever saw the write: see ``settle()``.
 """
 
 import re
@@ -33,10 +55,12 @@ MAX_REQUEST_IDS = 256
 REQUEST_ID_TTL_SECONDS = 10 * 60
 # How long a reload waits for the write it names before cancelling it.
 OUTCOME_WAIT_SECONDS = 10
-# A write this process never saw may have been applied by the process before
-# it, if the miner started this recently: the dashboard gives up on a save
-# after 60 s, and its reload waits OUTCOME_WAIT_SECONDS more. Such a write is
-# reported "unknown" instead of "cancelled".
+# A write the registry has no record of may have been applied unseen: by the
+# process before this one, if the miner started this recently, or as one of
+# the finished writes forgotten to make room, if one that finished this
+# recently was. The dashboard gives up on a save after 60 s, and its reload
+# waits OUTCOME_WAIT_SECONDS more. Such a write is reported "unknown"
+# instead of "cancelled".
 RESTART_UNCERTAIN_SECONDS = 5 * 60
 
 RECEIVED = "received"
@@ -64,27 +88,48 @@ class ConfigRequestRegistry:
         self._clock = clock
         self._started = clock()
         self._condition = threading.Condition()
-        # id -> {"status", "error", "arrived", "seen"}, in the order the ids
-        # were first seen. "seen" never changes, so the oldest entry is first.
-        self._entries = OrderedDict()
+        # id -> RECEIVED, or CANCELLED once a reload gave up on it. Never
+        # pruned (see the module docstring).
+        self._in_flight = {}
+        # id -> {"status", "error", "seen"}, "seen" being when it finished,
+        # in that order, so the oldest is first.
+        self._finished = OrderedDict()
+        # id -> {"status" (what the reload reported), "error", "seen"},
+        # oldest first.
+        self._tombstones = OrderedDict()
+        # When the newest finished write forgotten to make room had finished.
+        self._evicted_high_water = None
 
     def _prune(self):
         cutoff = self._clock() - self.ttl_seconds
-        while self._entries:
-            request_id, entry = next(iter(self._entries.items()))
-            if entry["seen"] > cutoff and len(self._entries) <= self.max_ids:
+        while self._finished:
+            request_id, entry = next(iter(self._finished.items()))
+            if entry["seen"] <= cutoff:
+                del self._finished[request_id]
+            elif len(self._finished) > self.max_ids:
+                del self._finished[request_id]
+                if (
+                    self._evicted_high_water is None
+                    or entry["seen"] > self._evicted_high_water
+                ):
+                    self._evicted_high_water = entry["seen"]
+            else:
                 break
-            del self._entries[request_id]
+        while self._tombstones:
+            request_id, entry = next(iter(self._tombstones.items()))
+            if entry["seen"] > cutoff:
+                break
+            del self._tombstones[request_id]
 
-    def _add(self, request_id, status, error=None, arrived=True):
-        # arrived is False for an id a reload cancelled before its POST came.
-        self._entries[request_id] = {
-            "status": status,
-            "error": error,
-            "arrived": arrived,
-            "seen": self._clock(),
-        }
-        self._prune()
+    def _uncertain(self):
+        """True when an id with no record may have been applied unseen."""
+        window_start = self._clock() - RESTART_UNCERTAIN_SECONDS
+        if self._started > window_start:
+            return True
+        return (
+            self._evicted_high_water is not None
+            and self._evicted_high_water >= window_start
+        )
 
     def receive(self, request_id):
         """Records that a POST with this id has started.
@@ -95,40 +140,56 @@ class ConfigRequestRegistry:
         """
         with self._condition:
             self._prune()
-            entry = self._entries.get(request_id)
+            if request_id in self._in_flight:
+                return self._in_flight[request_id]
+            entry = self._finished.get(request_id)
             if entry is not None:
                 return entry["status"]
-            self._add(request_id, RECEIVED)
+            if request_id in self._tombstones:
+                return CANCELLED
+            self._in_flight[request_id] = RECEIVED
             return None
 
     def cancelled(self, request_id):
-        """True when a reload gave up on this id. Ask under CONFIG_FILE_MUTEX,
-        right before applying the write."""
+        """True when a reload gave up on this id. Ask under
+        CONFIG_FILE_MUTEX, right before applying the write. An id that isn't
+        in flight (receive() never recorded it) counts as cancelled: nothing
+        then says a reload hasn't given up on it."""
         with self._condition:
-            entry = self._entries.get(request_id)
-            return entry is not None and entry["status"] == CANCELLED
+            if request_id in self._in_flight:
+                return self._in_flight[request_id] == CANCELLED
+            entry = self._finished.get(request_id)
+            return entry is None or entry["status"] == CANCELLED
 
     def finish(self, request_id, status, error=None):
         """Records the final status of a POST and wakes the reloads waiting
-        for it. A cancelled id stays cancelled."""
+        for it. A cancelled id stays cancelled, and one that already
+        finished keeps its status."""
         with self._condition:
-            entry = self._entries.get(request_id)
-            if entry is None:
-                # Forgotten while the write waited (see the module docstring).
-                self._add(request_id, status, error)
-            elif entry["status"] not in FINAL_STATUSES:
-                entry["status"] = status
-                entry["error"] = error
+            if request_id in self._finished:
+                return
+            if self._in_flight.pop(request_id, None) == CANCELLED:
+                status, error = CANCELLED, None
+            self._finished[request_id] = {
+                "status": status,
+                "error": error,
+                "seen": self._clock(),
+            }
+            self._prune()
             self._condition.notify_all()
+
+    def _has_outcome(self, request_id):
+        return (
+            request_id in self._finished
+            or request_id in self._tombstones
+            or self._in_flight.get(request_id) == CANCELLED
+        )
 
     def wait(self, request_id, timeout):
         """Waits up to timeout seconds for the id to get a final status."""
         deadline = self._clock() + timeout
         with self._condition:
-            while True:
-                entry = self._entries.get(request_id)
-                if entry is not None and entry["status"] in FINAL_STATUSES:
-                    return
+            while not self._has_outcome(request_id):
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     return
@@ -137,33 +198,41 @@ class ConfigRequestRegistry:
     def settle(self, request_id):
         """The outcome of the id, cancelling it if it has none yet. Call it
         under CONFIG_FILE_MUTEX: a write decides whether to apply under that
-        mutex too, so a cancelled one is never applied afterwards."""
+        mutex too, so a cancelled one is never applied afterwards.
+
+        An id with no record gets a tombstone, so its POST is refused if it
+        comes later. It is reported "unknown" when it may have been applied
+        unseen (RESTART_UNCERTAIN_SECONDS), and "cancelled" otherwise. When
+        there is no room for a tombstone, its POST could still be applied,
+        so it is reported "unknown" and nothing is recorded.
+        """
         with self._condition:
-            entry = self._entries.get(request_id)
+            self._prune()
+            if request_id in self._in_flight:
+                # Received but not written yet: now it never will be.
+                self._in_flight[request_id] = CANCELLED
+                self._condition.notify_all()
+                return {"id": request_id, "status": CANCELLED, "error": None}
+            entry = self._finished.get(request_id) or self._tombstones.get(request_id)
             if entry is None:
-                # Not arrived yet: the record makes it refused if it does.
-                self._add(request_id, CANCELLED, arrived=False)
-                entry = self._entries.get(request_id) or {
-                    "status": CANCELLED,
+                if len(self._tombstones) >= self.max_ids:
+                    return {"id": request_id, "status": UNKNOWN, "error": None}
+                entry = {
+                    "status": UNKNOWN if self._uncertain() else CANCELLED,
                     "error": None,
-                    "arrived": False,
+                    "seen": self._clock(),
                 }
+                self._tombstones[request_id] = entry
                 self._condition.notify_all()
-            elif entry["status"] not in FINAL_STATUSES:
-                entry["status"] = CANCELLED
-                entry["error"] = None
-                self._condition.notify_all()
-            status = entry["status"]
-            if (
-                not entry["arrived"]
-                and self._clock() - self._started < RESTART_UNCERTAIN_SECONDS
-            ):
-                status = UNKNOWN
-            return {"id": request_id, "status": status, "error": entry["error"]}
+            return {
+                "id": request_id,
+                "status": entry["status"],
+                "error": entry["error"],
+            }
 
     def __len__(self):
         with self._condition:
-            return len(self._entries)
+            return len(self._in_flight) + len(self._finished) + len(self._tombstones)
 
 
 CONFIG_REQUESTS = ConfigRequestRegistry()

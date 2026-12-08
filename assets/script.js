@@ -2523,12 +2523,29 @@ function saveStreamerSettingsDialog(event) {
         `${username} settings were saved. Restart the miner to apply them.`,
         null, null, {
             quietErrors: true,
-            // After a save that got no answer: what became of it.
+            // After a save that got no answer: what became of it. The
+            // dialog's fields were enabled again when the save timed out, so
+            // the user may have changed them while the reload waited.
             reloaded: function (reload) {
                 var message = reload.ok ? configWriteOutcomeMessage(reload.request) : null;
                 if (!message) return;
                 var open = streamerSettingsDialog === dialog && !dialog.saving;
                 if (reload.request.status === 'applied') {
+                    var drafts = open ? readStreamerSettingsForm() : null;
+                    var edited = drafts !== null && Object.keys(drafts).some(function (name) {
+                        return drafts[name] !== raw[name];
+                    });
+                    if (edited) {
+                        // config.py now holds what the save sent: newer
+                        // changes are read against that, so a field set back
+                        // to its value from before the save is sent too.
+                        dialog.initial = raw;
+                        dialog.initialUnknown = dialog.initialUnknown.filter(function (key) {
+                            return changedKeys.indexOf(key) === -1;
+                        });
+                        showStreamerSettingsError({ message: 'The earlier save reached the miner after all and was saved. Your newer changes are not saved yet: save again to apply them.' });
+                        return;
+                    }
                     if (open) closeStreamerSettings();
                     showConfigMessage(`The miner's answer was lost, but the ${username} settings were saved after all. Restart the miner to apply them.`, false);
                 } else if (open) {
