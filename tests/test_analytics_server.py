@@ -1507,13 +1507,20 @@ def test_config_tab_redraw_keeps_unsaved_edits():
     ):
         assert "button, this);" in _script_function(script, name), name
     assert "button, card);" in _script_function(script, "saveNotificationSettings")
-    assert "configRequests.save(payload, keys)" in _script_function(
+    assert "configRequests.save(payload, keys, saveOptions)" in _script_function(
         script, "updateWebConfig"
     )
 
     # Every /config request goes through the one queue, so replies are drawn
-    # in order.
-    assert script.count("url: '/config'") == 2
+    # in order: the reload after a lost save names its request id.
+    assert script.count("url: '/config'") == 1
+    assert (
+        script.count(
+            "url: requestId ? `/config?request_id=${encodeURIComponent(requestId)}`"
+            " : '/config',"
+        )
+        == 1
+    )
     assert "$.getJSON('/config')" not in script
     # A request that never answers can't hold up the queue.
     assert "timeoutMs: CONFIG_REQUEST_TIMEOUT_MS," in script
