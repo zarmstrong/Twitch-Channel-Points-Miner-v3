@@ -13420,19 +13420,20 @@ class Twitch(object):
         failing, again and again. __note_reward_claim_retry reads the stored
         record again, so a campaign with nothing left to claim gets no
         moment, and a campaign refused again during the pass keeps the
-        moment noted then. Whatever goes wrong here is logged and does not
-        take the place of the error the thread ends on."""
+        moment noted then, as does one another thread noted since.
+        Whatever goes wrong here is logged and does not take the place of
+        the error the thread ends on."""
         with _watch_reward_lock(self):
             taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
             self.watch_reward_claim_taken_retries = {}
             # Cleared first, as on the thread's other ways out: a listing
             # from here on starts another thread.
             self.watch_reward_claim_thread = None
-            retries = self.__reward_claim_retries()
-            lost = [campaign_id for campaign_id in taken if campaign_id not in retries]
-        for campaign_id in lost:
+        for campaign_id in taken:
             try:
-                self.__note_reward_claim_retry(campaign_id)
+                # Looked for under the lock it is noted under: a moment
+                # noted since, by the pass or by another thread, is kept.
+                self.__note_reward_claim_retry(campaign_id, keep_noted=True)
             except Exception as error:
                 self.__log_drop_check(
                     f"unable to note when to send the claims of reward campaign "
@@ -13675,7 +13676,7 @@ class Twitch(object):
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
-    def __note_reward_claim_retry(self, campaign_id) -> bool:
+    def __note_reward_claim_retry(self, campaign_id, keep_noted=False) -> bool:
         """Note when the stored campaign's claims are next sent again (see
         __retry_unaccepted_reward_claims), counted from now. One moment a
         campaign: the one from its last try. False, and nothing is left
@@ -13693,8 +13694,14 @@ class Twitch(object):
         ends the claim thread's wait under the same lock (#382): a thread
         waiting for a later moment would otherwise send the claim only then.
         Nothing waits on that when no thread is there, which is for the
-        caller to see to (see __retry_unaccepted_reward_claims)."""
+        caller to see to (see __retry_unaccepted_reward_claims).
+
+        `keep_noted` leaves a moment already noted for the campaign as it
+        is (True is returned), for a caller putting back one it had taken
+        (see __put_back_taken_reward_claim_retries)."""
         with _watch_reward_lock(self):
+            if keep_noted is True and campaign_id in self.__reward_claim_retries():
+                return True
             stored = self.__watch_reward_campaigns().get(campaign_id)
             retry_at = None
             if stored is not None and self.__is_open_drop_campaign(stored) is True:

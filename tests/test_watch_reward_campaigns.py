@@ -10992,6 +10992,36 @@ def test_claim_taken_for_a_failing_pass_with_nothing_left_to_claim_is_dropped(
     assert claim_retries(twitch) == {}
 
 
+def test_claim_noted_by_another_while_a_failed_pass_puts_it_back_is_kept(
+    monkeypatch,
+):
+    # Noted by another thread after the failed thread let go of the lock and
+    # before it put the moment back: that moment stands, not one put off.
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    failing_claim_pass(monkeypatch)
+    noted_by_another = utc_now() + timedelta(seconds=5)
+    note = Twitch._Twitch__note_reward_claim_retry
+    calls = []
+
+    def noted_meanwhile(self, campaign_id, **kwargs):
+        if not calls:
+            with twitch_module._watch_reward_lock(self):
+                self._Twitch__reward_claim_retries()[campaign_id] = noted_by_another
+        calls.append(campaign_id)
+        return note(self, campaign_id, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__note_reward_claim_retry", noted_meanwhile)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert calls == ["quest-1"]
+    assert claim_retries(twitch) == {"quest-1": noted_by_another}
+
+
 def test_claim_to_send_again_is_not_dropped_for_a_record_replaced_meanwhile(
     monkeypatch,
 ):
