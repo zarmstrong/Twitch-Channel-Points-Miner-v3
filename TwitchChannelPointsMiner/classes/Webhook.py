@@ -1,6 +1,9 @@
 import requests
 
-from TwitchChannelPointsMiner.classes.NotificationError import format_request_failure
+from TwitchChannelPointsMiner.classes.NotificationError import (
+    SendResult,
+    format_request_failure,
+)
 from TwitchChannelPointsMiner.classes.Settings import Events
 
 
@@ -13,7 +16,7 @@ class Webhook(object):
         self.events = [str(e) for e in events]
         self.timeout = timeout
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) in self.events:
             parameters = {"event_name": str(event), "message": message}
 
@@ -33,7 +36,9 @@ class Webhook(object):
                 else:
                     raise ValueError("Invalid method, use POST or GET")
                 response.raise_for_status()
-                return True, None
+                return SendResult(True, None)
             except requests.RequestException as error:
-                return False, format_request_failure("webhook endpoint", error)
-        return False, "This event is not enabled for the webhook."
+                return SendResult(
+                    False, format_request_failure("webhook endpoint", error)
+                )
+        return SendResult(False, "This event is not enabled for the webhook.")

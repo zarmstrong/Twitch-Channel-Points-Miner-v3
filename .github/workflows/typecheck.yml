@@ -1,0 +1,38 @@
+name: Type check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Checks only the opt-in modules listed in pyproject.toml's [tool.mypy]
+  # files; see "Type checking" in CONTRIBUTING.md.
+  mypy:
+    name: mypy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      # The runtime requirements, so imports resolve to the installed
+      # packages, and the mypy version pinned in requirements-dev.txt.
+      - name: Install mypy
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install "$(grep '^mypy==' requirements-dev.txt)"
+
+      - name: Run mypy
+        run: python -m mypy

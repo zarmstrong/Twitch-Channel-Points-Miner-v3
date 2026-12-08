@@ -6,3 +6,31 @@ required-version = "26"
 target-version = ["py311"]
 # Agent worktrees are full checkouts of the repo but are not in .gitignore.
 extend-exclude = '^/\.claude/'
+
+[tool.mypy]
+# Opt-in type checking: only the modules in `files` are checked and reported.
+# Widen the list one module at a time; see "Type checking" in CONTRIBUTING.md.
+python_version = "3.11"
+files = [
+    "TwitchChannelPointsMiner/config_types.py",
+    "TwitchChannelPointsMiner/classes/NotificationError.py",
+    "TwitchChannelPointsMiner/classes/Apprise.py",
+    "TwitchChannelPointsMiner/classes/Discord.py",
+    "TwitchChannelPointsMiner/classes/Email.py",
+    "TwitchChannelPointsMiner/classes/Gotify.py",
+    "TwitchChannelPointsMiner/classes/Matrix.py",
+    "TwitchChannelPointsMiner/classes/Ntfy.py",
+    "TwitchChannelPointsMiner/classes/Pushover.py",
+    "TwitchChannelPointsMiner/classes/Telegram.py",
+    "TwitchChannelPointsMiner/classes/Webhook.py",
+]
+# Other package modules they import are analysed for types, not reported.
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# Third-party packages without type information that the package imports.
+[[tool.mypy.overrides]]
+module = ["apprise", "apprise.*", "requests", "requests.*"]
+ignore_missing_imports = true

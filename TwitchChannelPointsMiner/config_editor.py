@@ -20,6 +20,7 @@ import threading
 import tokenize
 import types
 from pathlib import Path
+from typing import Any
 
 from TwitchChannelPointsMiner.config_migration import (
     WEB_CONFIG_FILENAME,
@@ -29,6 +30,7 @@ from TwitchChannelPointsMiner.config_migration import (
     read_followers_flag,
     rebound_names,
 )
+from TwitchChannelPointsMiner.config_types import ManagedWebConfig
 from TwitchChannelPointsMiner.history import (
     DEFAULT_RETENTION_DAYS,
     RETENTION_ENV_VAR,
@@ -608,7 +610,7 @@ def _inherited_bet_keys(node):
     return {f"bet.{field}" for field in BET_INHERITABLE_FIELDS - own}
 
 
-def _base_web_config(config_path):
+def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
     from TwitchChannelPointsMiner.classes.Settings import Events
 
     source = _read_config_source(config_path)
@@ -904,7 +906,9 @@ def _overrides_path(config_path):
     return Path(config_path).with_name(WEB_CONFIG_FILENAME)
 
 
-def load_web_overrides(config_path):
+def load_web_overrides(config_path: str | os.PathLike[str]) -> dict[str, Any]:
+    """The legacy web-config.json as read: any JSON object, expected to
+    follow config_types.WebOverrides. migrate_web_config validates it."""
     path = _overrides_path(config_path)
     if not path.is_file():
         return {}
@@ -927,12 +931,12 @@ def load_web_overrides(config_path):
 # (the dashboard reloads after a request it gave up on) sees the finished
 # write, never the file half-way through it.
 @_holding_config_mutex
-def read_managed_web_config(config_path):
+def read_managed_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
     return _base_web_config(config_path)
 
 
 @_holding_config_mutex
-def migrate_web_config(config_path):
+def migrate_web_config(config_path: str | os.PathLike[str]) -> bool:
     path = _overrides_path(config_path)
     if not path.is_file():
         return False
@@ -4236,8 +4240,13 @@ def _runtime_notification_events(values):
     return normalized
 
 
-def update_managed_web_config(config_path, payload):
+def update_managed_web_config(
+    config_path: str | os.PathLike[str], payload: object
+) -> ManagedWebConfig:
     """Apply one Config tab action to config.py.
+
+    ``payload`` is the request's JSON, expected to follow
+    config_types.ConfigUpdatePayload; anything else is refused.
 
     A pending web-config.json migration runs first, as its own write: when
     the action is then refused, config.py keeps the migrated settings (and

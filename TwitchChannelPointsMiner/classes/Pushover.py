@@ -5,6 +5,7 @@ import requests
 
 from TwitchChannelPointsMiner.classes.NotificationError import (
     MAX_NOTIFICATION_PARTS,
+    SendResult,
     notification_prefix,
     send_parts,
 )
@@ -27,7 +28,7 @@ class Pushover(object):
         self.sound = sound
         self.events = [str(e) for e in events]
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) in self.events:
             texts = split_message_lines(
                 dedent(message),
@@ -48,7 +49,7 @@ class Pushover(object):
                 return send_parts("Pushover", parts, partial(self._post, session))
             finally:
                 session.close()
-        return False, "This event is not enabled for Pushover."
+        return SendResult(False, "This event is not enabled for Pushover.")
 
     def _post(self, session: requests.Session, part: tuple) -> None:
         text, priority = part

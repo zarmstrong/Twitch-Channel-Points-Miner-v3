@@ -55,6 +55,7 @@ Now that you're a part of the GitHub Docs community, you can keep participating 
   - [Self review](#self-review)
   - [Pull request template](#pull-request-template)
   - [Python Styleguide](#python-styleguide)
+  - [Type checking](#type-checking)
   - [Suggested changes](#suggested-changes)
 
 ## Types of contributions :memo:
@@ -139,6 +140,24 @@ The VS Code Black Formatter extension uses its own bundled Black unless you tell
 ```json
 "black-formatter.importStrategy": "fromEnvironment"
 ```
+
+### Type checking
+Type checking is opt-in, one module at a time. [mypy](https://mypy-lang.org/), pinned in `requirements-dev.txt`, checks only the modules listed in `files` under `[tool.mypy]` in `pyproject.toml`. Run it from the repository root with no arguments, so it reads that configuration:
+```
+python -m mypy
+```
+
+CI runs the same command in the "Type check" workflow. The other modules are read for their types but not reported, so a module that isn't listed can't fail the check.
+
+The contracts that most often drift between modules have their own types:
+- `SendResult` in `TwitchChannelPointsMiner/classes/NotificationError.py` is the `(success, reason)` tuple every notifier's `send()` returns.
+- `TwitchChannelPointsMiner/config_types.py` describes the Config tab's data: what `config_editor.read_managed_web_config()` returns, the action payloads the dashboard sends, and the legacy web-config overrides. `tests/test_config_types.py` fails when the code and these types disagree.
+
+To add a module to the check:
+1. Annotate its public and boundary functions. Reuse or extend the `TypedDict` and `NamedTuple` contracts above instead of passing loose dicts and tuples.
+2. Add its path to `files` in `pyproject.toml`.
+3. Run `python -m mypy` until it reports no issues. Keep the fixes behaviour-neutral: annotations, not rewrites. If a module needs more than a few small fixes, leave it for its own pull request.
+4. Avoid `# type: ignore`. When one can't be avoided, name the error code (`# type: ignore[attr-defined]`) and say why in a comment.
 
 ### Suggested changes
 We may ask for changes to be made before a PR can be merged, either using [suggested changes](https://docs.github.com/en/github/collaborating-with-issues-and-pull-requests/incorporating-feedback-in-your-pull-request) or pull request comments. You can apply suggested changes directly through the UI. You can make any other changes in your fork, then commit them to your branch.

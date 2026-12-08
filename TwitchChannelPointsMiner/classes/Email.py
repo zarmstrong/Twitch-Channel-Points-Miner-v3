@@ -3,6 +3,7 @@ import socket
 import ssl
 from email.message import EmailMessage
 
+from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import Events
 
 
@@ -48,9 +49,9 @@ class Email(object):
         self.starttls = starttls
         self.timeout = timeout
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) not in self.events:
-            return False, "This event is not enabled for email."
+            return SendResult(False, "This event is not enabled for email.")
 
         email = EmailMessage()
         event_name = event.name.replace("_", " ").title()
@@ -67,37 +68,55 @@ class Email(object):
                 if self.username:
                     smtp.login(self.username, self.password or "")
                 smtp.send_message(email)
-            return True, None
+            return SendResult(True, None)
         except smtplib.SMTPAuthenticationError:
-            return False, "SMTP authentication failed. Check the username and password."
+            return SendResult(
+                False, "SMTP authentication failed. Check the username and password."
+            )
         except socket.gaierror:
-            return False, f"Could not resolve SMTP host '{self.host}'."
+            return SendResult(False, f"Could not resolve SMTP host '{self.host}'.")
         except (TimeoutError, socket.timeout):
-            return False, f"SMTP connection to {self.host}:{self.port} timed out."
+            return SendResult(
+                False, f"SMTP connection to {self.host}:{self.port} timed out."
+            )
         except ConnectionRefusedError:
-            return False, f"SMTP server {self.host}:{self.port} refused the connection."
+            return SendResult(
+                False, f"SMTP server {self.host}:{self.port} refused the connection."
+            )
         except ssl.SSLError:
-            return (
+            return SendResult(
                 False,
                 "SMTP TLS negotiation failed. Check the SSL and STARTTLS settings.",
             )
         except smtplib.SMTPRecipientsRefused:
-            return False, "The SMTP server rejected every recipient address."
+            return SendResult(
+                False, "The SMTP server rejected every recipient address."
+            )
         except smtplib.SMTPSenderRefused:
-            return False, "The SMTP server rejected the configured sender address."
+            return SendResult(
+                False, "The SMTP server rejected the configured sender address."
+            )
         except smtplib.SMTPConnectError as error:
-            return False, _smtp_status_error("SMTP connection failed", error)
+            return SendResult(
+                False, _smtp_status_error("SMTP connection failed", error)
+            )
         except smtplib.SMTPDataError as error:
-            return False, _smtp_status_error("SMTP message was rejected", error)
+            return SendResult(
+                False, _smtp_status_error("SMTP message was rejected", error)
+            )
         except smtplib.SMTPServerDisconnected:
-            return False, "The SMTP server disconnected before delivery completed."
+            return SendResult(
+                False, "The SMTP server disconnected before delivery completed."
+            )
         except (ConnectionError, OSError):
-            return False, f"Unable to reach SMTP server {self.host}:{self.port}."
+            return SendResult(
+                False, f"Unable to reach SMTP server {self.host}:{self.port}."
+            )
         except smtplib.SMTPException:
-            return False, "The SMTP server rejected the message."
+            return SendResult(False, "The SMTP server rejected the message.")
 
 
-def _smtp_status_error(prefix, error):
+def _smtp_status_error(prefix: str, error: smtplib.SMTPResponseException) -> str:
     code = getattr(error, "smtp_code", None)
     response = getattr(error, "smtp_error", b"")
     if isinstance(response, bytes):

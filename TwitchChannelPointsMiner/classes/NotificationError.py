@@ -1,5 +1,7 @@
 import socket
 import time
+from collections.abc import Callable, Sequence
+from typing import Any, NamedTuple, TypeVar
 
 import requests
 
@@ -12,22 +14,39 @@ RETRY_AFTER_CAP = 10
 # through rate-limit waits; the last part says what was left out.
 MAX_NOTIFICATION_PARTS = 10
 
+Part = TypeVar("Part")
 
-def notification_prefix():
+
+class SendResult(NamedTuple):
+    """What every notifier's ``send(message, event)`` returns.
+
+    ``success`` is True when the notification was delivered. ``reason`` is
+    None on success, else a message that is safe to log and show on the
+    dashboard (no URLs or credentials). Notifiers return a failure instead of
+    raising. It is a tuple, so ``success, reason = notifier.send(...)`` and
+    comparisons with a plain ``(bool, reason)`` tuple keep working.
+    """
+
+    success: bool
+    reason: str | None
+
+
+def notification_prefix() -> str:
     """Return the username prefix the logger puts at the start of notifications."""
     prefix = getattr(getattr(Settings, "logger", None), "username", None)
     return prefix if isinstance(prefix, str) else ""
 
 
-def send_parts(service, parts, post_one):
+def send_parts(
+    service: str, parts: Sequence[Part], post_one: Callable[[Part], object]
+) -> SendResult:
     """Deliver the parts of a split notification in order.
 
     ``post_one(part)`` performs the request for one part and raises
     ``requests.RequestException`` (for example from ``raise_for_status``) when
     it fails. A part rejected with HTTP 429 is retried once after the wait the
     service asks for, as long as it gave one and it is at most
-    ``RETRY_AFTER_CAP`` seconds. Returns the ``(success, reason)`` tuple
-    notifiers use.
+    ``RETRY_AFTER_CAP`` seconds. Returns the ``SendResult`` notifiers use.
     """
     total = len(parts)
     for index, part in enumerate(parts, start=1):
@@ -41,11 +60,13 @@ def send_parts(service, parts, post_one):
                 time.sleep(delay)
                 post_one(part)
         except requests.RequestException as error:
-            return False, format_request_failure(service, error, index, total)
-    return True, None
+            return SendResult(
+                False, format_request_failure(service, error, index, total)
+            )
+    return SendResult(True, None)
 
 
-def _retry_after_seconds(error):
+def _retry_after_seconds(error: requests.HTTPError) -> float | None:
     """Return the wait a 429 response asks for, or None when it gives none.
 
     The Retry-After header is used first, then the JSON body's
@@ -54,7 +75,7 @@ def _retry_after_seconds(error):
     response = getattr(error, "response", None)
     if getattr(response, "status_code", None) != 429:
         return None
-    headers = getattr(response, "headers", None) or {}
+    headers: Any = getattr(response, "headers", None) or {}
     for hint in (headers.get("Retry-After"), _body_retry_after(response)):
         try:
             return max(0.0, float(hint))
@@ -63,7 +84,7 @@ def _retry_after_seconds(error):
     return None
 
 
-def _body_retry_after(response):
+def _body_retry_after(response: Any) -> Any:
     try:
         body = response.json()
     except (AttributeError, TypeError, ValueError):
@@ -76,7 +97,9 @@ def _body_retry_after(response):
     return body.get("retry_after")
 
 
-def format_request_failure(service, error, part=1, parts=1):
+def format_request_failure(
+    service: str, error: BaseException, part: int = 1, parts: int = 1
+) -> str:
     """Return an actionable notification error without exposing URLs or secrets.
 
     When a notification was split into several parts, ``part`` and ``parts``
@@ -88,7 +111,7 @@ def format_request_failure(service, error, part=1, parts=1):
     return message
 
 
-def _describe_request_failure(service, error):
+def _describe_request_failure(service: str, error: BaseException) -> str:
     if isinstance(error, requests.HTTPError):
         status = getattr(error.response, "status_code", None)
         if status == 401:
@@ -129,7 +152,9 @@ def _describe_request_failure(service, error):
     return f"Could not connect to {service}. Check its URL, network, DNS, and firewall."
 
 
-def _contains_exception(error, exception_type):
+def _contains_exception(
+    error: BaseException, exception_type: type[BaseException]
+) -> bool:
     pending = [error]
     seen = set()
     while pending:
