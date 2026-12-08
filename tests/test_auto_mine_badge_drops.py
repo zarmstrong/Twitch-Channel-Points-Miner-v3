@@ -164,6 +164,8 @@ def test_auto_mine_badge_campaigns_adds_drop_streamers_and_honors_blacklist():
                 # A reward campaign in the game does not open a badge
                 # Drop's search to channels without the Drops tag (#348).
                 "include_watch_rewards": False,
+                # Nothing is tracked from badge campaigns yet (#515).
+                "keep_usernames": (),
             },
         ),
         (
@@ -180,6 +182,7 @@ def test_auto_mine_badge_campaigns_adds_drop_streamers_and_honors_blacklist():
                     }
                 ],
                 "include_watch_rewards": False,
+                "keep_usernames": (),
             },
         ),
     ]

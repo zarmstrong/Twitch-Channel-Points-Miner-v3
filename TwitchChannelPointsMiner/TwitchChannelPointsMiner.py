@@ -2579,6 +2579,14 @@ class TwitchChannelPointsMiner:
             # A lookup that failed part-way still reports what it found.
             record_found(game_slug, getattr(error, "usernames", None) or ())
 
+        def tracked_badge_channels(game_slug):
+            # A random sort keeps these while they stay admissible (#515).
+            return self.__tracked_discovery_usernames(
+                StreamerSource.BADGES,
+                {game_slug},
+                blacklist=self.badge_drop_blacklist,
+            )
+
         for game_slug in dict.fromkeys(unrestricted_games):
             try:
                 found = self.twitch.get_live_streamers_for_category(
@@ -2588,6 +2596,7 @@ class TwitchChannelPointsMiner:
                     sort_by=self.badge_drop_category_sort,
                     respect_campaign_restrictions=False,
                     include_watch_rewards=False,
+                    keep_usernames=tracked_badge_channels(game_slug),
                 )
             except Exception as error:
                 record_failure(game_slug, error)
@@ -2608,6 +2617,7 @@ class TwitchChannelPointsMiner:
                     sort_by=self.badge_drop_category_sort,
                     restricted_campaigns=restricted_campaigns,
                     include_watch_rewards=False,
+                    keep_usernames=tracked_badge_channels(game_slug),
                 )
             except Exception as error:
                 record_failure(game_slug, error)
@@ -2931,6 +2941,26 @@ class TwitchChannelPointsMiner:
             return False
         return self.twitch.get_game_name_slug(game_name) in category_slugs
 
+    def __tracked_discovery_usernames(self, source, category_slugs, blacklist=()):
+        """The tracked channels `source` (a StreamerSource discovery tier)
+        found under one of `category_slugs`, judged as its reconcile judges
+        them (__streamer_in_categories), less the blacklisted ones.
+
+        Passed to Twitch.get_live_streamers_for_category as keep_usernames,
+        so a RANDOM sort keeps them while they stay admissible instead of
+        retiring them for another draw (#515).
+        """
+        excluded = {str(username).lower().strip() for username in blacklist}
+        return tuple(
+            dict.fromkeys(
+                streamer.username
+                for streamer in list(self.streamers)
+                if source in discovery_sources(streamer)
+                and streamer.username not in excluded
+                and self.__streamer_in_categories(streamer, category_slugs)
+            )
+        )
+
     def __reconcile_category_streamers(
         self, discovered_usernames, wildcard=False, unevaluated_category_slugs=()
     ):
@@ -3129,7 +3159,14 @@ class TwitchChannelPointsMiner:
         return set(self.twitch.unevaluated_category_slugs)
 
     def __discover_live_category_streamers(
-        self, categories, drops_enabled, limit, sort_by, tracking=True
+        self,
+        categories,
+        drops_enabled,
+        limit,
+        sort_by,
+        tracking=True,
+        wildcard=False,
+        blacklist=(),
     ):
         """Look up the live channels of each category in turn.
 
@@ -3142,19 +3179,34 @@ class TwitchChannelPointsMiner:
         returned in `usernames`. `category_slugs_by_username` records the
         configured slug each channel was discovered under, for the Streamer.
         `tracking` is False at startup, when nothing is tracked yet and a
-        failed category is simply skipped.
+        failed category is simply skipped. Otherwise the channels the
+        `wildcard` (or preferred) pass tracks for each category, less the
+        `blacklist`, are passed along, so a random sort keeps them (#515).
         """
         usernames = []
         unevaluated_category_slugs = set()
         category_slugs_by_username = {}
+        source = (
+            StreamerSource.WILDCARD_CATEGORIES
+            if wildcard
+            else StreamerSource.CATEGORIES
+        )
         for category in categories:
             category_slugs = self.twitch.get_category_slugs([category])
+            keep_usernames = (
+                self.__tracked_discovery_usernames(
+                    source, category_slugs, blacklist=blacklist
+                )
+                if tracking
+                else ()
+            )
             try:
                 discovered = self.twitch.get_live_streamers_for_category(
                     category,
                     drops_enabled=drops_enabled,
                     limit=limit,
                     sort_by=sort_by,
+                    keep_usernames=keep_usernames,
                 )
             except CategoryLookupFailedException as error:
                 discovered = error.usernames
@@ -3505,6 +3557,8 @@ class TwitchChannelPointsMiner:
             drops_enabled=drops_enabled,
             limit=limit,
             sort_by=sort_by,
+            wildcard=False,
+            blacklist=blacklist,
         )
         # Requested categories the campaign lookup could not evaluate (a
         # secondary source covered the others) are not stale either.
@@ -3610,6 +3664,8 @@ class TwitchChannelPointsMiner:
                 drops_enabled=drops_enabled,
                 limit=wildcard_category_streamer_limit,
                 sort_by=sort_by,
+                wildcard=True,
+                blacklist=blacklist,
             )
             unevaluated_wildcard_slugs |= wildcard_filter_unevaluated_slugs
             if wildcard_discovery_ran:

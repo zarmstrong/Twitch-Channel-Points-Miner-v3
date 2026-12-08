@@ -197,7 +197,7 @@ not supported on a URL; use the category name or slug form.
 | `VIEWERS_ASC` | Lowest viewer count first. |
 | `STARTED_AT_DESC` | Most recently started streams first. |
 | `STARTED_AT_ASC` | Longest-running streams first. |
-| `RANDOM` | Shuffle the eligible candidates. |
+| `RANDOM` | Shuffle the eligible candidates. With Drops enabled, a channel already tracked for the category (or badge Drop game) is kept while Twitch's Drops-enabled directory still lists it and it is still live in that game; only free places are drawn at random. |
 
 For `ORDER` and `VIEWERS_DESC`, the miner requests enough eligible results to
 fill `category_limit`. Other sorts inspect a wider candidate window—up to three
