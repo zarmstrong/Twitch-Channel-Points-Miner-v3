@@ -5167,7 +5167,8 @@ def test_retried_listing_is_ordered_by_the_retry_not_the_first_attempt(monkeypat
         post_request=post,
     )
     gql.claims = []
-    gql.claim_drop_rewards = lambda instance_id: gql.claims.append(
+    # A quest claim goes through the reward-group claim, not claim_drop_rewards.
+    gql.claim_reward_group_rewards = lambda instance_id: gql.claims.append(
         instance_id
     ) or SimpleNamespace(status="ELIGIBLE_FOR_ALL", errors=[])
     twitch = bare_twitch(gql)
