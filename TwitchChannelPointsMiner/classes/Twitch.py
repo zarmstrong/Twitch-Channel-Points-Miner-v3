@@ -13629,6 +13629,7 @@ class Twitch(object):
             campaign_name_override=campaign.get("name"),
             category_name_override=categories[0].get("displayName") or "Unknown",
             campaign_id_override=campaign.get("id"),
+            reward_group=True,
         )
 
     @staticmethod
@@ -16196,6 +16197,7 @@ class Twitch(object):
         category_name_override=None,
         campaign_link=None,
         campaign_id_override=None,
+        reward_group=False,
     ):
         # Held across the request so a concurrent pass sees the accepted claim
         # instead of claiming and notifying a second time.
@@ -16208,6 +16210,7 @@ class Twitch(object):
                 category_name_override=category_name_override,
                 campaign_link=campaign_link,
                 campaign_id_override=campaign_id_override,
+                reward_group=reward_group,
             )
             if getattr(drop, "id", None):
                 self.__update_pending_drop_claim(
@@ -16224,7 +16227,21 @@ class Twitch(object):
         category_name_override=None,
         campaign_link=None,
         campaign_id_override=None,
+        reward_group=False,
     ):
+        # A reward group of a reward campaign (a quest): sent by
+        # __claim_watch_reward_drop (reward_group=True), or by a sync of a
+        # Campaign built from a converted reward campaign, whose
+        # reward_categories are never empty. Every such group is sitewide:
+        # campaign_from_reward_groups keeps only the groups any channel of a
+        # category earns (one limited to channels is left out), and the
+        # dashboard listing only offers those Twitch doesn't mark isSitewide
+        # false (is_watch_reward_listing). The raw isSitewide isn't kept in
+        # the converted record, and needn't be. Its claim is judged as
+        # Twitch's own drops page judges it (see the response checks below).
+        reward_group = reward_group is True or bool(
+            getattr(campaign, "reward_categories", None)
+        )
         if getattr(self, "accepted_drop_claims", None) is None:
             self.accepted_drop_claims = {}
         now = time.monotonic()
@@ -16368,8 +16385,16 @@ class Twitch(object):
             # no new request (one already sent is finished by its caller).
             return False
         self.claim_requests_sent = getattr(self, "claim_requests_sent", 0) + 1
+        send_claim = self.gql.claim_drop_rewards
+        if reward_group:
+            # Reads an answer without a status instead of failing it as
+            # malformed. A client without it (a test stand-in) sends the
+            # claim the strict way.
+            send_claim = (
+                getattr(self.gql, "claim_reward_group_rewards", None) or send_claim
+            )
         try:
-            response = self.gql.claim_drop_rewards(drop.drop_instance_id)
+            response = send_claim(drop.drop_instance_id)
         except RetryError as error:
             logger.error(f"Unable to claim {drop}: {error}")
             return False
@@ -16377,13 +16402,35 @@ class Twitch(object):
             if response.errors:
                 logger.error(f"Unable to claim {drop}: {response.errors}")
                 return False
+            status = response.status
+            if reward_group and (
+                status == "LIMITED"
+                or (status is None and getattr(response, "claim_present", None) is True)
+            ):
+                # Twitch's drops page counts a reward group's claim as
+                # accepted when the answer has a payload whose status is
+                # LIMITED or missing, as well as ELIGIBLE_FOR_ALL or
+                # DROP_INSTANCE_ALREADY_CLAIMED; a null payload is still a
+                # failure. Neither says the reward went out earlier, so it
+                # is recorded and notified as a fresh claim, like
+                # ELIGIBLE_FOR_ALL. A Drop claim answered so stays a failure.
+                self.__log_drop_check(
+                    f"Twitch answered the claim of drop {drop.id} with "
+                    f"{status or 'no status'}; counted as accepted, as for "
+                    "any reward group",
+                    level=logging.DEBUG,
+                )
+                status = "ELIGIBLE_FOR_ALL"
             # Checked before the accepted statuses: an unlinked response is
             # accepted by Twitch but delivers nothing, and must not re-stamp
             # the accepted claim or count as one. An already-claimed drop is
-            # delivered whatever the flag says.
+            # delivered whatever the flag says. A sitewide reward group has
+            # no game account to link, so its flag says nothing about
+            # delivery: the claim is accepted.
             if (
-                response.status == "ELIGIBLE_FOR_ALL"
+                status == "ELIGIBLE_FOR_ALL"
                 and getattr(response, "is_user_account_connected", None) is False
+                and not reward_group
             ):
                 return self.__record_unlinked_claim(
                     drop,
@@ -16393,7 +16440,7 @@ class Twitch(object):
                     campaign_name_override=campaign_name_override,
                     category_name_override=category_name_override,
                 )
-            if response.status in [
+            if status in [
                 "ELIGIBLE_FOR_ALL",
                 "DROP_INSTANCE_ALREADY_CLAIMED",
             ]:
@@ -16416,7 +16463,7 @@ class Twitch(object):
                 self.__mark_drop_accepted(drop)
                 if accepted_at is not None:
                     return True
-                if response.status == "DROP_INSTANCE_ALREADY_CLAIMED":
+                if status == "DROP_INSTANCE_ALREADY_CLAIMED":
                     # Claimed earlier, for example before a restart: that
                     # claim already sent the notification.
                     logger.info(
@@ -16430,7 +16477,13 @@ class Twitch(object):
                     )
                 if unlinked is not None:
                     self.__forget_unlinked_claim(instance_id, unlinked, True)
-                elif response.status == "ELIGIBLE_FOR_ALL":
+                elif (
+                    status == "ELIGIBLE_FOR_ALL"
+                    # A reward group's claim accepted with the flag false
+                    # doesn't say the account got linked.
+                    and getattr(response, "is_user_account_connected", None)
+                    is not False
+                ):
                     # Delivered with the account linked: a campaign a refused
                     # claim warned about, whose entry is gone, is warned about
                     # again if it needs a link later.
@@ -16458,9 +16511,7 @@ class Twitch(object):
                             f"campaign {campaign.id} final drop {drop.id} claimed; "
                             "waiting for inventory completion confirmation"
                         )
-                variants = journal_claim(
-                    response.status == "DROP_INSTANCE_ALREADY_CLAIMED"
-                )
+                variants = journal_claim(status == "DROP_INSTANCE_ALREADY_CLAIMED")
                 # Twitch accepted the claim: the Drops data entries can't make
                 # this report it as failed, and one reward that fails to save
                 # doesn't stop the others.
