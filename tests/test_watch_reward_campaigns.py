@@ -14,6 +14,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -7733,6 +7734,41 @@ def test_claim_report_writer_writes_in_order_past_a_failure(monkeypatch):
     assert done == [1, "failed", 2]
     assert twitch.drop_claim_report_writing is False
     assert not twitch.drop_claim_reports
+
+
+def test_claim_report_writer_stopped_by_a_base_exception_logs_what_is_left(
+    caplog,
+):
+    # A BaseException ends the writer with rows still queued. A later
+    # deferral would start a writer for them, but none comes once the miner
+    # is stopping, so the writer says how many it left.
+    twitch = own_locks(snapshot_twitch())
+    done = []
+
+    class Stop(BaseException):
+        pass
+
+    def stop():
+        done.append("stopped")
+        raise Stop()
+
+    twitch.drop_claim_reports = deque([stop, lambda: done.append(1)])
+    twitch.drop_claim_report_writing = True
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        with pytest.raises(Stop):
+            twitch._Twitch__write_claim_reports()
+
+    assert done == ["stopped"]
+    assert twitch.drop_claim_report_writing is False
+    assert len(twitch.drop_claim_reports) == 1
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "still queued" in record.getMessage()
+    ] == [
+        "Drop claim report writer stopped with 1 accepted claim(s) still queued;"
+        " their rows wait for the next accepted claim"
+    ]
 
 
 def test_shutdown_waits_for_the_claim_report_writer(monkeypatch):

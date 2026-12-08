@@ -15620,9 +15620,18 @@ class Twitch(object):
                         exc_info=True,
                     )
         except BaseException:
-            # A later deferral starts a writer for whatever is left.
+            # A later deferral starts a writer for whatever is left. None
+            # comes once the miner is stopping, so the rows still queued are
+            # never written: log how many.
             with lock:
                 self.drop_claim_report_writing = False
+                left = len(getattr(self, "drop_claim_reports", None) or ())
+            if left:
+                logger.debug(
+                    "Drop claim report writer stopped with %d accepted claim(s)"
+                    " still queued; their rows wait for the next accepted claim",
+                    left,
+                )
             raise
 
     def __mark_drop_accepted(self, drop, defer_report=False):
