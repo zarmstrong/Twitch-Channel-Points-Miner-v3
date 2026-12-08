@@ -5,17 +5,19 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_finished_drops_state import _construct_miner
 
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     DAILY_REPORT_DROP_RETENTION,
     TwitchChannelPointsMiner,
+    _drop_progress_report_entries,
     _load_daily_report_state,
     _recent_drop_progress,
     _save_daily_report_state,
 )
 from TwitchChannelPointsMiner.classes.Settings import Events, Settings
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
-from TwitchChannelPointsMiner.logger import LoggingFormat
+from TwitchChannelPointsMiner.logger import LoggerSettings, LoggingFormat
 
 SAVE_PATH = "TwitchChannelPointsMiner.TwitchChannelPointsMiner._save_daily_report_state"
 
@@ -313,6 +315,36 @@ def test_drop_progress_recorded_before_a_restart_reaches_the_next_report(tmp_pat
     assert "Royal Purple Banana: +60m of 60m, captured" in message
 
 
+def test_drop_saved_under_an_older_key_is_not_reported_again_after_a_restart(
+    tmp_path, monkeypatch
+):
+    # #500: the restored rows go under the keys this session writes their
+    # drops under, and so does the report's baseline. Under its saved key,
+    # a drop unchanged since then would be reported as all new minutes.
+    legacy_key = (
+        "banana||Royal Purple Banana|The Host Drop #1|HITMAN World of Assassination"
+    )
+    captured = _drop(60, "captured")
+    assert _save_daily_report_state(
+        tmp_path / "logs" / ".state" / "daily_report.someone.json",
+        date.today(),
+        {},
+        {legacy_key: captured},
+        {legacy_key: captured},
+    )
+
+    miner = _construct_miner(
+        tmp_path, monkeypatch, LoggerSettings(save=False, daily_report=True)
+    )
+
+    current = miner.twitch.drop_report_snapshot()
+    assert current == {"id|banana|HITMAN World of Assassination": captured}
+    assert miner.daily_report_drop_progress == current
+    assert (
+        _drop_progress_report_entries(miner.daily_report_drop_progress, current) == []
+    )
+
+
 def test_drop_report_mutex_is_reentrant(tmp_path, monkeypatch):
     # end() reads the drop state as a signal handler on the main thread, which
     # may be interrupted while already holding the mutex. A timed acquire
@@ -326,13 +358,17 @@ def test_drop_report_mutex_is_reentrant(tmp_path, monkeypatch):
 
 
 def test_restored_drop_progress_never_overrides_newer_session_progress():
-    twitch = _twitch({"drop": _drop(45)})
+    drop_key = "id|banana|HITMAN World of Assassination"
+    other_key = "id|other|HITMAN World of Assassination"
+    twitch = _twitch({drop_key: _drop(45)})
 
-    twitch.restore_drop_report_state({"drop": _drop(30), "other": _drop(10)})
+    twitch.restore_drop_report_state(
+        {drop_key: _drop(30), other_key: {**_drop(10), "drop_id": "other"}}
+    )
 
     snapshot = twitch.drop_report_snapshot()
-    assert snapshot["drop"]["current_minutes_watched"] == 45
-    assert snapshot["other"]["current_minutes_watched"] == 10
+    assert snapshot[drop_key]["current_minutes_watched"] == 45
+    assert snapshot[other_key]["current_minutes_watched"] == 10
 
 
 def test_stale_or_malformed_saved_drop_progress_is_not_restored():

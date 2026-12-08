@@ -300,8 +300,15 @@ in either list, in the drops list or in **Recent events** opens their
 drill-down. A drill-down for a streamer with nothing in the window shows empty
 window totals, but still their all-time totals. Names are matched without
 case or surrounding spaces, so rows an older version stored as, say, `Alice`
-are listed, shown in the drill-down and deleted together with `alice`'s. The
-windowed **Streamers** table still lists such a spelling as its own row.
+are listed, shown in the drill-down and deleted together with `alice`'s. Every
+list and panel reports those rows under `alice`: the windowed **Streamers**
+table has one row for `alice` with the totals of every spelling (the same
+totals as the drill-down it opens), the activity heatmap one row, and the
+Streamer filter of the other panels (daily chart, sessions, events, activity,
+games and drops) includes them. The overview's streamer counts and each game's
+channel count count `alice` once. A name of spaces only belongs to nobody and
+isn't listed or counted as a streamer, though its points and watch time still
+count in the overview's totals.
 
 There are two ways to delete a streamer's History from the dashboard:
 
@@ -409,12 +416,17 @@ are read-only except `DELETE /history/streamer/<name>` and
 database; the two `/history/import` endpoints also return `503` once History
 has stopped (the Windows app can keep the dashboard open after the miner
 stops). `days=N` covers today and the `N - 1` UTC days
-before it, so `days=1` is today only.
+before it, so `days=1` is today only. `streamer=<name>` is matched without case
+or surrounding spaces, so it includes rows an older version stored under a
+differently spelled name. With or without it, rows are reported under the
+cleaned name (lower case, without surrounding spaces), and the per-streamer
+lists (`/history/streamers`, `/history/activity`) have one item per cleaned
+name.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /history/overview?days=30` | Window and lifetime totals, including `drops`; `imported_before` is when the imported analytics data ends, if any was imported; `games_since` is when the game totals start, for a database that gained them later or imported analytics data |
-| `GET /history/streamers?days=30` | Streamer list and live streak state |
+| `GET /history/streamers?days=30` | Streamer list and live streak state: one item per streamer, with the same totals as the drill-down's `summary` |
 | `GET /history/streamers/all` | Every streamer with any History row, whatever its age, newest first: `streamer` (lower case, without surrounding spaces, as History stores names) and `last_seen` (the newest time History recorded for them, or `null` when none of their rows has a time it can read). These are the streamers [Delete history](#deleting-a-streamer) has something to delete for, including rows an older version stored under a differently spelled name |
 | `GET /history/streamer/<name>?days=90` | Per-streamer drill-down: daily totals and games for the window, and the newest 100 watch sessions, streams, events, points messages and drops credited to the channel in it. Its events are the ones Recent events lists, without the internal `watch_streak_confirmed` rows; `streaks` is the newest 20 `watch_streak` events in the window, which the drill-down's Streak history shows. Both include rows an older version stored under a differently spelled name, reported under the cleaned name |
 | `GET /history/daily?days=30&streamer=<name>` | Daily chart series |

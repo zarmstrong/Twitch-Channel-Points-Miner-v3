@@ -356,10 +356,10 @@ def test_detail_streaks_merge_every_spelling(store, now):
     ]
     assert {item["streamer"] for item in detail["streaks"]} == {"alice"}
     assert {item["type"] for item in detail["streaks"]} == {"watch_streak"}
-    # GET /history/events matches the stored name "alice" only, which holds
-    # none of them; the items have the same shape as its items.
+    # GET /history/events matches every spelling too (#492), and the items
+    # have the same shape as its items.
     single = store.events("watch_streak", days=90, streamer="alice", now=now)
-    assert single["events"] == []
+    assert single["events"] == detail["streaks"]
     expected = store.events("watch_streak", days=90, now=now)["events"]
     assert set(detail["streaks"][0]) == set(expected[0])
 
@@ -459,13 +459,14 @@ def test_detail_prefers_the_cleaned_names_open_session(store, now):
     assert detail["summary"]["last_seen"] == pytest.approx(now - 6)
 
 
-def test_windowed_list_still_groups_by_stored_name(store, now):
-    # Out of scope here: the per-minute list keeps one item per stored name.
+def test_windowed_list_groups_by_cleaned_name(store, now):
+    # The per-minute list has one item per cleaned name too (#488; see
+    # tests/test_history_window_legacy_names.py).
     _insert(store, now)
 
-    names = {item["streamer"] for item in store.streamers(days=90, now=now)}
+    names = [item["streamer"] for item in store.streamers(days=90, now=now)]
 
-    assert {"alice", "Alice", " alice ", "ALICE"} <= names
+    assert sorted(names) == sorted(["alice", *OTHERS])
 
 
 def test_detail_names_come_from_indexed_tables(store):

@@ -14,6 +14,7 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
     campaign_from_channel_progress,
 )
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.Twitch import (
     _drops_dashboard_state,
     CHANNEL_QUERY_FAILURE_LIMIT,
@@ -1977,6 +1978,77 @@ def test_restored_captured_drop_rules_out_campaign_finished_before_restart(
     twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
 
     assert twitch.category_campaign_eligibility[("example-game", "drops-channel")] == (
+        0,
+        1,
+    )
+
+
+def _reporting_daily_campaign_twitch(monkeypatch, tmp_path, inventory=None):
+    # _finished_daily_campaign_twitch with the Drops data on and an inventory
+    # scrape that reads `inventory`, writing its rows the real way.
+    variants = Twitch.__dict__["_Twitch__drop_variant_entries_from_drop"]
+    twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
+    monkeypatch.setattr(Twitch, "_Twitch__drop_variant_entries_from_drop", variants)
+    monkeypatch.setattr(Twitch, "_Twitch__get_inventory", lambda self: inventory.pop(0))
+    monkeypatch.setattr(Settings, "enable_analytics", True)
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    twitch.analytics_mutex = threading.RLock()
+    twitch.drops_report_file_lock = threading.RLock()
+    twitch.drop_report_order_lock = threading.RLock()
+    twitch.watch_reward_lock = threading.RLock()
+    twitch.drop_report_state = {}
+    twitch.drop_progress_last_saved = {}
+    twitch.drop_status_last_saved = {}
+    twitch.track_drop_item_art = False
+    twitch.accepted_drop_ids = frozenset()
+    return twitch, campaign
+
+
+def _daily_drop_rows(twitch, tmp_path):
+    import json
+
+    in_memory = [
+        row
+        for row in twitch.drop_report_snapshot().values()
+        if row.get("drop_id") == "daily-drop"
+    ]
+    data = json.loads((tmp_path / "drops_by_category.json").read_text())
+    in_file = [row for row in data["drops"] if row.get("drop_id") == "daily-drop"]
+    return in_memory, in_file
+
+
+def test_restored_captured_drop_survives_a_stale_inventory_and_a_second_restart(
+    monkeypatch, tmp_path
+):
+    # #483: the first session captured the drop. After a restart the startup
+    # inventory can still show it short of its minutes; saved over the
+    # restored captured row, the next restart would forget it is finished.
+    inventory = []
+    first, campaign = _reporting_daily_campaign_twitch(monkeypatch, tmp_path, inventory)
+    inventory.append(_daily_drop_inventory(campaign, 180))
+    first.scrape_drop_progress_from_inventory()
+    snapshot = first.drop_report_snapshot()
+    assert [row["status"] for row in snapshot.values()] == ["captured"]
+
+    second, _campaign = _reporting_daily_campaign_twitch(
+        monkeypatch, tmp_path, inventory
+    )
+    second.restore_drop_report_state(snapshot)
+    inventory.append(_daily_drop_inventory(campaign, 120))
+    second.scrape_drop_progress_from_inventory()
+
+    in_memory, in_file = _daily_drop_rows(second, tmp_path)
+    assert [row["status"] for row in in_memory] == ["captured"]
+    assert in_file == in_memory
+
+    third, _campaign = _reporting_daily_campaign_twitch(
+        monkeypatch, tmp_path, inventory
+    )
+    third.restore_drop_report_state(second.drop_report_snapshot())
+
+    assert "daily-drop" in third._Twitch__finished_drop_ids()
+    third._Twitch__get_campaign_ids_from_streamer(category_streamer())
+    assert third.category_campaign_eligibility[("example-game", "drops-channel")] == (
         0,
         1,
     )
