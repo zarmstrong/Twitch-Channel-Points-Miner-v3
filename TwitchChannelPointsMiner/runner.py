@@ -613,7 +613,14 @@ def _save_finished_drops_before_restart(miner):
     A restart leaves the campaign sync and quest claim threads running, so
     this comes last; a drop they finish later is still saved by the saver,
     unless the exec cuts it off.
+
+    The gist-match evidence of the rows captured since the main loop's last
+    pass is taken first (#479): this isn't a signal handler, so it may wait
+    for the drop report's lock, which end()'s saves never do.
     """
+    sync = getattr(miner, "sync_finished_drop_evidence", None)
+    if sync is not None:
+        sync()
     save = getattr(miner, "save_finished_drops", None)
     if save is not None:
         save()
