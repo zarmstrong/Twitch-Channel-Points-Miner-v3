@@ -152,12 +152,14 @@ def test_events_merge_every_spelling(store, now):
     assert [item["dedupe_key"] for item in page["events"]] == ["e:streak"]
 
 
-def test_events_without_filter_keep_stored_names(store, now):
+def test_events_without_filter_report_cleaned_names(store, now):
+    # Without a filter too, each event is reported under the cleaned name
+    # (#488).
     _insert(store, now)
 
     events = store.events(days=90, now=now)["events"]
 
-    assert {"alice", "Alice", " alice "} <= {item["streamer"] for item in events}
+    assert {item["streamer"] for item in events} == {"alice", *OTHERS}
 
 
 def test_activity_merges_every_spelling(store, now):
@@ -189,17 +191,17 @@ def test_activity_sums_live_time_of_every_spelling(store, now):
     assert item["days"][utc_day(now)]["live_seconds"] == pytest.approx(1500)
 
 
-def test_activity_without_filter_keys_by_stored_name(store, now):
-    # Out of scope here (#488): without a filter, one row per stored name.
+def test_activity_without_filter_keys_by_cleaned_name(store, now):
+    # Without a filter too, one row per cleaned name (#488), the same row
+    # the filter gives.
     _insert(store, now)
 
     result = store.activity(days=2, now=now)
 
-    rows = {item["streamer"]: item["days"] for item in result["streamers"]}
-    assert {"alice", "Alice", " alice ", "ALICE", *OTHERS} <= set(rows)
-    assert rows["alice"][utc_day(now)]["watch_seconds"] == 100
-    assert rows["Alice"][utc_day(now)]["watch_seconds"] == 50
-    assert rows[" alice "][utc_day(now)]["live_seconds"] == pytest.approx(600)
+    rows = {item["streamer"]: item for item in result["streamers"]}
+    assert sorted(rows) == sorted(["alice", *OTHERS])
+    filtered = store.activity(days=2, streamer="alice", now=now)
+    assert rows["alice"] == filtered["streamers"][0]
 
 
 def test_games_merge_every_spelling(store, now):

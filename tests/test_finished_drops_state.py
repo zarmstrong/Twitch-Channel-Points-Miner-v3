@@ -828,7 +828,7 @@ def test_record_is_safe_to_update_from_several_threads():
     assert set(entries) == {f"d{n}" for n in range(20)}
 
 
-def _construct_miner(tmp_path, monkeypatch):
+def _construct_miner(tmp_path, monkeypatch, logger_settings=None):
     import importlib
     import logging
     import signal
@@ -849,11 +849,11 @@ def _construct_miner(tmp_path, monkeypatch):
     existing_signal_handlers = {sign: signal.getsignal(sign) for sign in signals}
     original_logger_settings = Settings.logger
     try:
-        # The default logger settings: no daily report.
+        # By default, the default logger settings: no daily report.
         miner = miner_module.TwitchChannelPointsMiner(
             "Someone",
             update_check=False,
-            logger_settings=LoggerSettings(save=False),
+            logger_settings=logger_settings or LoggerSettings(save=False),
         )
         miner.queue_listener.stop()
         for handler in miner.queue_listener.handlers:

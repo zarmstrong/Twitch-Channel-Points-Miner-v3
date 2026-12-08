@@ -931,6 +931,12 @@ class TwitchChannelPointsMiner:
             if daily_report_state is not None
             else None
         )
+        # The report's baseline, under the keys the restored rows get (see
+        # restore_drop_report_state), so the two still match drop for drop.
+        if isinstance(self.daily_report_drop_progress, dict):
+            self.daily_report_drop_progress = self.twitch.rekey_drop_report_snapshot(
+                self.daily_report_drop_progress
+            )
         self.daily_report_drop_progress_latest = _recent_drop_progress(
             daily_report_state["drop_progress_latest"]
             if daily_report_state is not None
