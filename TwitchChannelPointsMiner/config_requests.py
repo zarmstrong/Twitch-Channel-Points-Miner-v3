@@ -164,11 +164,14 @@ class ConfigRequestRegistry:
     def finish(self, request_id, status, error=None):
         """Records the final status of a POST and wakes the reloads waiting
         for it. A cancelled id stays cancelled, and one that already
-        finished keeps its status."""
+        finished keeps its status. Only a write in flight is recorded: the
+        POST handler's last-resort "failed" (its ``finally``) must not
+        bring back, as failed, an outcome it recorded that was evicted
+        since."""
         with self._condition:
-            if request_id in self._finished:
+            if request_id not in self._in_flight:
                 return
-            if self._in_flight.pop(request_id, None) == CANCELLED:
+            if self._in_flight.pop(request_id) == CANCELLED:
                 status, error = CANCELLED, None
             self._finished[request_id] = {
                 "status": status,

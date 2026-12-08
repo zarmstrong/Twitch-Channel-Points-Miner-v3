@@ -120,6 +120,29 @@ def test_a_cancelled_write_in_flight_survives_eviction_and_the_ttl():
     }
 
 
+def test_finishing_again_never_brings_back_an_evicted_outcome():
+    clock = FakeClock()
+    registry = ConfigRequestRegistry(max_ids=3, clock=clock)
+    _past_the_start(clock)
+    _finish_writes(registry, "applied", 1)
+    # Other writes push applied-0 out before its handler's cleanup runs.
+    _finish_writes(registry, "burst", 3)
+    registry.finish("applied-0", config_requests.FAILED, "x")
+    # Not recorded as failed: the reload can't tell, so it says unknown.
+    assert registry.settle("applied-0") == {
+        "id": "applied-0",
+        "status": "unknown",
+        "error": None,
+    }
+
+
+def test_finishing_an_id_that_is_not_in_flight_records_nothing():
+    registry = ConfigRequestRegistry(clock=FakeClock())
+    registry.finish("request-unseen", config_requests.APPLIED)
+    assert len(registry) == 0
+    assert registry.receive("request-unseen") is None
+
+
 def test_an_id_that_never_called_receive_counts_as_cancelled():
     registry = ConfigRequestRegistry(clock=FakeClock())
     assert registry.cancelled("request-unseen") is True
