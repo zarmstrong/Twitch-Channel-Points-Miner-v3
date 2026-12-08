@@ -388,6 +388,47 @@ def test_a_post_with_an_id_records_failed(server, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("error", [OSError("disk gone"), TypeError("bad value")])
+def test_a_failed_write_is_recorded_before_the_mutex_is_released(
+    server, monkeypatch, error
+):
+    """A reload whose wait ran out takes CONFIG_FILE_MUTEX as soon as the
+    failed write lets go of it: the write must already be recorded failed,
+    not left in flight for that reload to cancel."""
+    registry = server["registry"]
+    mutex = analytics_server.CONFIG_FILE_MUTEX
+    settled = []
+
+    class ReloadRightAfterRelease:
+        def __enter__(self):
+            return mutex.__enter__()
+
+        def __exit__(self, *exc_info):
+            result = mutex.__exit__(*exc_info)
+            # What the expired reload's settle() sees next.
+            with mutex:
+                settled.append(registry.settle("request-race"))
+            return result
+
+    def broken(config_file, payload):
+        raise error
+
+    monkeypatch.setattr(analytics_server, "update_managed_web_config", broken)
+    monkeypatch.setattr(
+        analytics_server, "CONFIG_FILE_MUTEX", ReloadRightAfterRelease()
+    )
+    response = server["post"](ADD_THREE, "request-race")
+    assert response.status_code == 500
+    failed = {
+        "id": "request-race",
+        "status": "failed",
+        "error": "Unable to access configuration.",
+    }
+    assert settled == [failed]
+    monkeypatch.setattr(analytics_server, "CONFIG_FILE_MUTEX", mutex)
+    assert server["get"]("request-race").get_json()["request"] == failed
+
+
 @pytest.mark.parametrize("request_id", ["short", "has space!", "x" * 65])
 def test_an_invalid_request_id_is_refused(server, request_id):
     before = server["config"].read_bytes()

@@ -907,7 +907,12 @@ def _read_web_config_for(config_file, request_id):
 
 def _update_web_config_for(config_file, payload, request_id):
     """Applies a POST with a request id, recording its outcome before
-    CONFIG_FILE_MUTEX is released. Returns None when a reload cancelled it."""
+    CONFIG_FILE_MUTEX is released. Returns None when a reload cancelled it.
+
+    A write that fails is recorded as failed before the mutex is released
+    too: a reload whose wait ran out could otherwise take the mutex first and
+    cancel it, reporting "not received in time" for a write that failed.
+    """
     registry = config_requests.CONFIG_REQUESTS
     with CONFIG_FILE_MUTEX:
         if registry.cancelled(request_id):
@@ -916,6 +921,13 @@ def _update_web_config_for(config_file, payload, request_id):
             data = update_managed_web_config(config_file, payload)
         except ConfigEditError as error:
             registry.finish(request_id, config_requests.REFUSED, str(error))
+            raise
+        except Exception:
+            registry.finish(
+                request_id,
+                config_requests.FAILED,
+                "Unable to access configuration.",
+            )
             raise
         registry.finish(request_id, config_requests.APPLIED)
         return data
