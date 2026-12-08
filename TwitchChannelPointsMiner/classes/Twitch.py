@@ -551,6 +551,7 @@ class Twitch(object):
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
         "watch_reward_claim_retries",
+        "watch_reward_claim_taken_retries",
         "watch_reward_claim_wake",
         "watch_reward_pending_starts",
         "watch_reward_opening_unevaluated",
@@ -628,8 +629,9 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
-        # The drop_report_state keys whose captured row this session stored
-        # (see __save_drop_claim_analytics). Under analytics_mutex.
+        # The drop_report_state keys whose captured row this session stored,
+        # or restored as finished (see restore_drop_report_state and
+        # __save_drop_claim_analytics). Under analytics_mutex.
         self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
@@ -849,6 +851,9 @@ class Twitch(object):
         # for that moment early: a claim to send now, or a sooner moment.
         self.watch_reward_claim_retries = {}
         self.watch_reward_claim_wake = Event()
+        # The moments it took for the pass it is making (see
+        # __take_due_reward_claim_retries).
+        self.watch_reward_claim_taken_retries = {}
         self.watch_reward_pending_starts = set()
         self.watch_reward_finished_rows = frozenset()
         self.watch_reward_earned_rows = frozenset()
@@ -13383,6 +13388,7 @@ class Twitch(object):
                         # under, so none is told a thread is at work that has
                         # already decided to stop.
                         self.watch_reward_claim_thread = None
+                        self.watch_reward_claim_taken_retries = {}
                         return
                     retry_at = min(retries.values())
                     # Cleared under the lock it is set under: whoever asks
@@ -13398,10 +13404,43 @@ class Twitch(object):
                     ):
                         continue
                     self.watch_reward_claim_thread = None
+                    self.watch_reward_claim_taken_retries = {}
                     return
         except BaseException:
-            self.watch_reward_claim_thread = None
+            self.__put_back_taken_reward_claim_retries()
             raise
+
+    def __put_back_taken_reward_claim_retries(self):
+        """Ending the claim thread on an error: the claims due again that
+        it had taken for its pass are put off as after a refusal (#383).
+
+        Taken off the list for the pass, they would be lost with it, and
+        their campaigns left with no claim to send again. Put back due, the
+        main loop would have a thread started for them at once (see
+        start_unattended_watch_reward_claims), and with a pass that keeps
+        failing, again and again. __note_reward_claim_retry reads the stored
+        record again, so a campaign with nothing left to claim gets no
+        moment, and a campaign refused again during the pass keeps the
+        moment noted then, as does one another thread noted since.
+        Whatever goes wrong here is logged and does not take the place of
+        the error the thread ends on."""
+        with _watch_reward_lock(self):
+            taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
+            self.watch_reward_claim_taken_retries = {}
+            # Cleared first, as on the thread's other ways out: a listing
+            # from here on starts another thread.
+            self.watch_reward_claim_thread = None
+        for campaign_id in taken:
+            try:
+                # Looked for under the lock it is noted under: a moment
+                # noted since, by the pass or by another thread, is kept.
+                self.__note_reward_claim_retry(campaign_id, keep_noted=True)
+            except Exception as error:
+                self.__log_drop_check(
+                    f"unable to note when to send the claims of reward campaign "
+                    f"{campaign_id} again: {error}",
+                    level=logging.DEBUG,
+                )
 
     def __wait_for_reward_claim_retry(self, retry_at, wake) -> bool:
         """Wait on the claim thread until `retry_at`, or until `wake` is
@@ -13437,13 +13476,17 @@ class Twitch(object):
     def __take_due_reward_claim_retries(self) -> bool:
         """Whether a claim is due to be sent again. Those due are taken off
         the list: the pass made for them sends every waiting claim, and
-        notes the next moment for what is refused again. Called with the
+        notes the next moment for what is refused again. What was taken is
+        kept in watch_reward_claim_taken_retries until the next call, for
+        a pass that fails before it notes anything (see
+        __put_back_taken_reward_claim_retries). Called with the
         watch-reward lock held."""
         now = utc_now()
         retries = self.__reward_claim_retries()
         due = [campaign_id for campaign_id, moment in retries.items() if moment <= now]
-        for campaign_id in due:
-            del retries[campaign_id]
+        self.watch_reward_claim_taken_retries = {
+            campaign_id: retries.pop(campaign_id) for campaign_id in due
+        }
         return bool(due)
 
     def __claim_waiting_watch_rewards_by_deadline(self, tried=None):
@@ -13634,7 +13677,7 @@ class Twitch(object):
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
-    def __note_reward_claim_retry(self, campaign_id) -> bool:
+    def __note_reward_claim_retry(self, campaign_id, keep_noted=False) -> bool:
         """Note when the stored campaign's claims are next sent again (see
         __retry_unaccepted_reward_claims), counted from now. One moment a
         campaign: the one from its last try. False, and nothing is left
@@ -13646,8 +13689,20 @@ class Twitch(object):
         waiting, that reward's claim be refused and its moment noted, all
         before the lock was had here: the moment would then be taken away
         for a record that is no longer the stored one, and the thread
-        waiting for it would end with the claim still to send."""
+        waiting for it would end with the claim still to send.
+
+        A moment sooner than every one noted before it, or the first one,
+        ends the claim thread's wait under the same lock (#382): a thread
+        waiting for a later moment would otherwise send the claim only then.
+        Nothing waits on that when no thread is there, which is for the
+        caller to see to (see __retry_unaccepted_reward_claims).
+
+        `keep_noted` leaves a moment already noted for the campaign as it
+        is (True is returned), for a caller putting back one it had taken
+        (see __put_back_taken_reward_claim_retries)."""
         with _watch_reward_lock(self):
+            if keep_noted is True and campaign_id in self.__reward_claim_retries():
+                return True
             stored = self.__watch_reward_campaigns().get(campaign_id)
             retry_at = None
             if stored is not None and self.__is_open_drop_campaign(stored) is True:
@@ -13665,6 +13720,10 @@ class Twitch(object):
                         )
             retries = self.__reward_claim_retries()
             if retry_at is not None:
+                if not retries or retry_at < min(retries.values()):
+                    # Set with no thread waiting, it does no harm: a thread
+                    # clears it under this lock before each wait.
+                    self.__reward_claim_wake().set()
                 retries[campaign_id] = retry_at
                 return True
             if retries.pop(campaign_id, None) is not None:
@@ -14530,9 +14589,10 @@ class Twitch(object):
             # one with a higher number (see __keep_repeat_drop_ids), and a
             # quest window that starts over was never earned (see
             # __forget_snapshots_of_restarted_drops). A captured row restored
-            # from an earlier session (restore_drop_report_state) is not
-            # kept: repeat numbers start over after a restart, so a new
-            # repeat can come under the key of one captured before it.
+            # from an earlier session (restore_drop_report_state) is kept the
+            # same way, unless it is a quest repeat's (repeat numbers start
+            # over after a restart, so a new repeat can come under the key of
+            # one captured before it) or still awaits its claim.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
@@ -14613,13 +14673,38 @@ class Twitch(object):
             }
 
     def restore_drop_report_state(self, snapshot):
-        """Seed the drop state from a previous session without overriding newer entries."""
+        """Seed the drop state from a previous session without overriding
+        newer entries.
+
+        A captured row this session has none of its own for is kept like
+        one captured in this session: a later write of the drop
+        as anything else is from an older copy, such as a stale startup
+        inventory, and saved it would make the next restart forget the drop
+        is finished. A quest repeat's row is not kept, since repeat numbers
+        start over after a restart and a new repeat can come under its key,
+        nor is a row still awaiting its claim, which is finished for this
+        session only (a listing that shows the claim settled keeps it, see
+        __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
             return
         with self.analytics_mutex:
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
             for tracking_key, payload in snapshot.items():
-                if isinstance(payload, dict):
-                    self.drop_report_state.setdefault(tracking_key, payload.copy())
+                if not isinstance(payload, dict):
+                    continue
+                if tracking_key in self.drop_report_state:
+                    continue
+                self.drop_report_state[tracking_key] = payload.copy()
+                drop_id = payload.get("drop_id")
+                if (
+                    payload.get("status") == "captured"
+                    and payload.get("awaiting_claim") is not True
+                    and drop_id not in [None, ""]
+                    and not is_repeat_drop_id(drop_id)
+                ):
+                    captured_keys.add(tracking_key)
         # A captured row means the drop needed no more watch time when the
         # previous session saved it, which matters once Twitch's inventory no
         # longer lists its campaign.
