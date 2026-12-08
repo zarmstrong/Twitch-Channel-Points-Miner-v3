@@ -708,7 +708,10 @@ class HistoryStore(object):
         The version is read first, before a write connection opens: nothing
         is written to a database a newer build has upgraded since it was
         opened (``check_version`` raises), and a database file that was moved
-        aside or deleted is not created again here, empty."""
+        aside or deleted is not created again here, empty.  The version is
+        read again once ``BEGIN IMMEDIATE`` holds the write lock, so an
+        upgrade made between the first read and the lock also raises
+        ``HistorySchemaTooNewError`` before anything is written."""
 
         with self._write_lock:
             # A symlink whose target is gone counts as missing.
@@ -716,8 +719,17 @@ class HistoryStore(object):
                 raise FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), self.path
                 )
-            with self._write_connection(create=False) as connection:
+            # ``wal=False``: switching to WAL rewrites the header before the
+            # version below is read again.  WAL mode is stored in the file,
+            # and ``initialize`` already switched it (``_use_wal``).
+            with self._write_connection(wal=False, create=False) as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version > HISTORY_SCHEMA_VERSION:
+                    # Became newer since the check above (another process), as
+                    # in _initialize_schema: leave its -wal alone on close.
+                    _no_checkpoint_on_close(connection)
+                    raise HistorySchemaTooNewError(self.path, version)
                 yield connection
 
     @contextmanager

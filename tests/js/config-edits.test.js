@@ -15,6 +15,7 @@ const {
   elementFields,
   fieldDrafts,
   mergeEditedOrder,
+  newConfigRequestId,
   putBackElement,
   rebuildRows,
   restoreFieldDrafts,
@@ -113,14 +114,14 @@ function fakeServer() {
   const sent = [];
   return {
     sent,
-    send(payload) {
+    send(payload, requestId) {
       let answer;
       let refuse;
       const promise = new Promise((resolve, reject) => {
         answer = resolve;
         refuse = reject;
       });
-      sent.push({ payload, answer, refuse });
+      sent.push({ payload, requestId, answer, refuse });
       return promise;
     },
   };
@@ -580,69 +581,229 @@ test('a request that never answers times out, is aborted, and frees the queue', 
   assert.equal(clock.timers.size, 0);
 });
 
-test('a failure with a reload delay waits for it, and the next save waits for the reload', async () => {
+// A server whose requests record the request id they were sent with.
+function setupWithIds() {
   const edits = createConfigEdits();
-  const clock = fakeTimers();
   const server = fakeServer();
+  const rendered = [];
   const reloads = [];
-  const delayedFor = [];
+  let counter = 0;
   const requests = createConfigRequests({
     edits,
     send: server.send,
-    render: () => {},
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    reloadDelayMs: (error) => {
-      delayedFor.push(error);
-      return 2000;
-    },
+    render: (config) => rendered.push(config),
     reloaded: (result) => reloads.push(result),
+    requestId: () => `request-${++counter}`,
   });
-  const adding = requests.save({ action: 'add', value: 'dave' }, []);
-  const next = requests.save({ action: 'update_logging' }, []);
+  return { edits, server, rendered, reloads, requests };
+}
+
+test('each save is sent with a new request id, and a load with none', async () => {
+  const { server, requests } = setupWithIds();
+  const loading = requests.load();
+  const first = requests.save({ action: 'update_logging' }, []);
+  const second = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].answer({ ok: 0 });
+  await loading;
+  await settle();
+  server.sent[1].answer({ ok: 1 });
+  await first;
+  await settle();
+  server.sent[2].answer({ ok: 2 });
+  await second;
+  assert.deepEqual(server.sent.map((item) => item.requestId), [null, 'request-1', 'request-2']);
+});
+
+test('a save with no answer reloads straight away, naming its request id', async () => {
+  const { server, requests } = setupWithIds();
+  const saving = requests.save({ action: 'update_logging' }, []);
   await settle();
   server.sent[0].refuse({ status: 0, statusText: 'timeout' });
-  assert.equal((await adding).ok, false);
-  await settle();
-  assert.deepEqual(delayedFor, [{ status: 0, statusText: 'timeout' }]);
-  // Nothing is sent until the delay is over.
-  assert.equal(server.sent.length, 1);
-  assert.deepEqual([...clock.timers.values()].map((timer) => timer.ms), [2000]);
-  clock.fire();
+  assert.equal((await saving).ok, false);
   await settle();
   assert.equal(server.sent.length, 2);
   assert.equal(server.sent[1].payload, null);
-  // The next save still waits for the reload.
-  await settle();
-  assert.equal(server.sent.length, 2);
-  server.sent[1].answer({ names: ['alice', 'dave'] });
-  await settle();
-  assert.deepEqual(reloads, [{ ok: true, config: { names: ['alice', 'dave'] } }]);
-  assert.deepEqual(server.sent[2].payload, { action: 'update_logging' });
-  server.sent[2].answer({ names: ['alice', 'dave'] });
-  assert.equal((await next).ok, true);
+  assert.equal(server.sent[1].requestId, 'request-1');
 });
 
-test('a failure with no reload delay reloads straight away', async () => {
-  const edits = createConfigEdits();
-  const clock = fakeTimers();
-  const server = fakeServer();
-  const requests = createConfigRequests({
-    edits,
-    send: server.send,
-    render: () => {},
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    reloadDelayMs: () => 0,
-  });
+test('a refused save reloads without a request id', async () => {
+  const { server, requests } = setupWithIds();
   const saving = requests.save({ action: 'update_logging' }, []);
   await settle();
   server.sent[0].refuse({ status: 400 });
   await saving;
   await settle();
-  assert.equal(clock.timers.size, 0);
-  assert.equal(server.sent.length, 2);
   assert.equal(server.sent[1].payload, null);
+  assert.equal(server.sent[1].requestId, null);
+});
+
+test('a retry after a lost save is sent with a new request id', async () => {
+  const { server, requests } = setupWithIds();
+  const saving = requests.save({ action: 'add', value: 'dave' }, []);
+  const retry = requests.save({ action: 'add', value: 'dave' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  await saving;
+  await settle();
+  server.sent[1].answer({ request: { id: 'request-1', status: 'cancelled', error: null } });
+  await settle();
+  assert.equal(server.sent[2].requestId, 'request-2');
+  server.sent[2].answer({ ok: 1 });
+  assert.equal((await retry).ok, true);
+});
+
+test('a lost save the reload reports applied counts as saved', async () => {
+  const { edits, server, rendered, reloads, requests } = setupWithIds();
+  edits.mark('console-log-level');
+  edits.mark('category-limit');
+  const saving = requests.save({ action: 'update_logging' }, ['console-log-level']);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  await saving;
+  await settle();
+  const outcome = { id: 'request-1', status: 'applied', error: null };
+  server.sent[1].answer({ version: 2, request: outcome });
+  await settle();
+  // The outcome goes with the result, not to the tab.
+  assert.deepEqual(rendered, [{ version: 2 }]);
+  assert.deepEqual(reloads, [{ ok: true, config: { version: 2 }, request: outcome }]);
+  assert.equal(edits.isEdited('console-log-level'), false);
+  assert.equal(edits.isEdited('category-limit'), true);
+});
+
+for (const status of ['cancelled', 'refused', 'failed', 'unknown']) {
+  test(`a lost save the reload reports ${status} keeps its edits`, async () => {
+    const { edits, server, reloads, requests } = setupWithIds();
+    edits.mark('console-log-level');
+    const saving = requests.save({ action: 'update_logging' }, ['console-log-level']);
+    await settle();
+    server.sent[0].refuse({ status: 0 });
+    await saving;
+    await settle();
+    const outcome = { id: 'request-1', status, error: status === 'refused' ? 'No.' : null };
+    server.sent[1].answer({ version: 1, request: outcome });
+    await settle();
+    assert.deepEqual(reloads, [{ ok: true, config: { version: 1 }, request: outcome }]);
+    assert.equal(edits.isEdited('console-log-level'), true);
+  });
+}
+
+test('an outcome for another request id is not taken as this save\'s', async () => {
+  const { edits, server, reloads, requests } = setupWithIds();
+  edits.mark('console-log-level');
+  const saving = requests.save({ action: 'update_logging' }, ['console-log-level']);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  await saving;
+  await settle();
+  server.sent[1].answer({ version: 1 });
+  await settle();
+  assert.deepEqual(reloads, [{ ok: true, config: { version: 1 } }]);
+  assert.equal(edits.isEdited('console-log-level'), true);
+});
+
+test('a reload that throws after a lost save is still reported, as a failure', async () => {
+  const { edits, server, reloads, requests } = setupWithIds();
+  const broken = new Error('cannot mark saved');
+  edits.saved = () => {
+    throw broken;
+  };
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  assert.equal((await saving).ok, false);
+  await settle();
+  server.sent[1].answer({ version: 2, request: { id: 'request-1', status: 'applied', error: null } });
+  await settle();
+  // The Configure dialog waits for this report: it must come.
+  assert.deepEqual(reloads, [{ ok: false, error: broken }]);
+  assert.equal(requests.pending(), false);
+});
+
+test('a save reports its reload to its own reloaded() when given one', async () => {
+  const { server, reloads, requests } = setupWithIds();
+  const own = [];
+  const saving = requests.save({ action: 'update_logging' }, [], { reloaded: (result) => own.push(result) });
+  await settle();
+  server.sent[0].refuse({ status: 500 });
+  await saving;
+  await settle();
+  server.sent[1].answer({ ok: 1 });
+  await settle();
+  assert.deepEqual(own, [{ ok: true, config: { ok: 1 } }]);
+  assert.deepEqual(reloads, []);
+});
+
+test('a reload report comes with the failed save\'s own error', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const reports = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    reloaded: (result, error) => reports.push({ result, error }),
+    requestId: () => 'request-1',
+  });
+  const own = [];
+  const lost = requests.save({ action: 'update_logging' }, [], {
+    reloaded: (result, error) => own.push({ result, error }),
+  });
+  const refused = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  await lost;
+  await settle();
+  // A failed reload is reported with the save's error, not the reload's.
+  server.sent[1].refuse({ status: 500 });
+  await settle();
+  assert.deepEqual(own, [{ result: { ok: false, error: { status: 500 } }, error: { status: 0 } }]);
+  server.sent[2].refuse({ status: 400 });
+  await refused;
+  await settle();
+  server.sent[3].answer({ ok: 1 });
+  await settle();
+  assert.deepEqual(reports, [{ result: { ok: true, config: { ok: 1 } }, error: { status: 400 } }]);
+});
+
+test('a save whose request id cannot be made is sent without one', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    requestId: () => {
+      throw new Error('no ids');
+    },
+  });
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  assert.equal(server.sent[0].requestId, null);
+  server.sent[0].refuse({ status: 0 });
+  await saving;
+  await settle();
+  assert.equal(server.sent[1].requestId, null);
+});
+
+test('new request ids are ones the miner accepts, and differ', () => {
+  const ids = new Set();
+  for (let i = 0; i < 50; i += 1) {
+    const id = newConfigRequestId();
+    assert.match(id, /^[A-Za-z0-9_-]{8,64}$/);
+    ids.add(id);
+  }
+  assert.equal(ids.size, 50);
+  // Without crypto: the Math.random() fallback.
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true, writable: true });
+  try {
+    assert.match(newConfigRequestId(), /^[A-Za-z0-9_-]{8,64}$/);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'crypto', saved);
+    else delete globalThis.crypto;
+  }
 });
 
 test('without a timeout the request is used as it is', async () => {
@@ -690,35 +851,6 @@ test('pending() counts every queued load, save and after() job', async () => {
   assert.equal(requests.pending(), true);
   finish();
   await waiting;
-  await settle();
-  assert.equal(requests.pending(), false);
-});
-
-test('pending() stays true through the reload delay after a failed save', async () => {
-  const edits = createConfigEdits();
-  const clock = fakeTimers();
-  const server = fakeServer();
-  const requests = createConfigRequests({
-    edits,
-    send: server.send,
-    render: () => {},
-    setTimeout: clock.setTimeout,
-    clearTimeout: clock.clearTimeout,
-    reloadDelayMs: () => 2000,
-  });
-  const saving = requests.save({ action: 'update_logging' }, []);
-  await settle();
-  server.sent[0].refuse({ status: 0, statusText: 'timeout' });
-  assert.equal((await saving).ok, false);
-  await settle();
-  // Answered, but the reload is waiting for its delay.
-  assert.equal(clock.timers.size, 1);
-  assert.equal(requests.pending(), true);
-  clock.fire();
-  await settle();
-  assert.equal(server.sent[1].payload, null);
-  assert.equal(requests.pending(), true);
-  server.sent[1].answer({ ok: 1 });
   await settle();
   assert.equal(requests.pending(), false);
 });

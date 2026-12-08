@@ -59,6 +59,12 @@ a year after its campaign ends (Twitch can extend a campaign), or for a year
 when the miner doesn't know that date. Expired entries are dropped when the
 miner starts and whenever the file is next written.
 
+A campaign only the shared Drops list (gist) advertises has no Twitch drop IDs,
+so the miner recognises it as finished by its game, campaign name, reward name
+and end date. The same file keeps those details for the Drops it captured, so
+such a campaign stays finished after a restart whether or not analytics is on.
+Each of these entries is kept until a day after its drop ends.
+
 If the file exists but can't be read (for example, another program has it
 locked), the miner starts without it and doesn't write it until a later read
 succeeds, so the Drops it holds aren't lost. A file that can't be parsed is
