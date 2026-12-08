@@ -2024,10 +2024,19 @@ class Twitch(object):
         category_name_override=None,
         status_override=None,
         status_change=False,
+        restore_on_error=False,
     ):
         """Save a snapshot of the drop's progress to the report, if it is
         new (see __save_drop_snapshot_if_new). `status_change` also saves
-        one whose status alone changed (see __should_save_drop_snapshot)."""
+        one whose status alone changed (see __should_save_drop_snapshot).
+
+        A drop is saved once per variant, each its own file replace of the
+        drop's report row. With `restore_on_error` (__reconcile_quest_rows),
+        a variant whose write fails has what was saved for the drop, and its
+        rows in the in-memory report, put back as they were before that
+        variant (see __restore_drop_report_rows), and the error is raised:
+        the variants written before it stay written, so memory and the file
+        agree on each row."""
         drop_self = drop_dict.get("self")
         if not isinstance(drop_self, dict):
             return
@@ -2087,6 +2096,7 @@ class Twitch(object):
             )
         )
 
+        drop_id = str(drop.id)
         for variant in self.__drop_variant_entries_from_drop(drop):
             variant_key = "|".join(
                 [
@@ -2095,25 +2105,45 @@ class Twitch(object):
                     str(variant.get("item_art_url") or ""),
                 ]
             )
-            self.__save_drop_snapshot_if_new(
-                variant_key,
-                drop.current_minutes_watched,
-                effective_status,
-                functools.partial(
-                    self.__save_drop_progress_analytics,
-                    drop,
-                    campaign=campaign,
-                    streamer_username=streamer_username,
-                    campaign_name_override=campaign_name_override,
-                    category_name_override=category_name_override,
-                    status_override=effective_status,
-                    item_name_override=variant.get("name"),
-                    benefit_override=variant.get("benefit"),
-                    item_art_url_override=variant.get("item_art_url"),
-                ),
-                status_change=status_change,
-                awaiting_claim=awaiting_claim,
-            )
+
+            def save_variant(variant=variant, variant_key=variant_key):
+                self.__save_drop_snapshot_if_new(
+                    variant_key,
+                    drop.current_minutes_watched,
+                    effective_status,
+                    functools.partial(
+                        self.__save_drop_progress_analytics,
+                        drop,
+                        campaign=campaign,
+                        streamer_username=streamer_username,
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                        status_override=effective_status,
+                        item_name_override=variant.get("name"),
+                        benefit_override=variant.get("benefit"),
+                        item_art_url_override=variant.get("item_art_url"),
+                    ),
+                    status_change=status_change,
+                    awaiting_claim=awaiting_claim,
+                )
+
+            if not restore_on_error:
+                save_variant()
+                continue
+            # Read, written and put back under the report-order lock, so
+            # nothing else saves the drop in between. The variants written
+            # before this one stay written, as they are in the file.
+            with _drop_report_order_lock(self):
+                with _watch_reward_lock(self):
+                    marks = self.__saved_drop_snapshot_marks(drop_id)
+                    rows = self.__drop_report_rows_of(drop_id)
+                try:
+                    save_variant()
+                except (OSError, ValueError):
+                    with _watch_reward_lock(self):
+                        self.__restore_saved_drop_snapshot_marks(drop_id, marks)
+                        self.__restore_drop_report_rows(drop_id, rows)
+                    raise
 
     def scrape_drop_progress_from_inventory(self, reason="startup"):
         self.__log_drop_check(f"inventory scrape started ({reason})")
@@ -13001,12 +13031,16 @@ class Twitch(object):
         __should_save_drop_snapshot), so this costs no write once it has
         gone through, and is called for every listing naming a stored quest
         and every sync pass (see __reconcile_quests_rows). A write that
-        fails leaves what was saved for the drop, and its rows in the
-        in-memory report, as they were before (see
+        fails leaves what was saved for the row, and the drop's rows in the
+        in-memory report, as they were before it (see
         __restore_drop_report_rows), as the file is: the next of them tries
         it again, and memory never holds a status the file does not, which
         no later reconcile would put right once the quest's word turned
-        back.
+        back. A drop saved in several writes (one per variant, each its own
+        file replace) is rolled back only for the variant whose write
+        failed (see __save_drop_snapshot_from_dict): memory and the file
+        agree on each row, and the next try writes the variants not
+        written.
 
         What it decides on (the listings' word, see
         __quest_listing_generation, and the stored record) is read before
@@ -13079,8 +13113,8 @@ class Twitch(object):
                 # Decided and written under the report-order lock, as
                 # __save_drop_snapshot_if_new does (it is reentrant): the
                 # minutes read here are still the newest when the row is
-                # written, and what was saved for the drop is put back as
-                # it was if the write fails.
+                # written, and what was saved for a row is put back as it
+                # was if its write fails.
                 with _drop_report_order_lock(self):
                     with _watch_reward_lock(self):
                         if (
@@ -13106,8 +13140,6 @@ class Twitch(object):
                             drop_self.get("currentMinutesWatched") or 0,
                             self.__newest_saved_drop_minutes(drop_id),
                         )
-                        marks = self.__saved_drop_snapshot_marks(drop_id)
-                        rows = self.__drop_report_rows_of(drop_id)
                     if (
                         closed
                         and minutes >= (drop_dict.get("requiredMinutesWatched") or 0)
@@ -13125,17 +13157,16 @@ class Twitch(object):
                             status_override="failed" if closed else None,
                             # From failed, at the minutes it was failed at.
                             status_change=not closed,
+                            # Recorded as saved, and stored in memory, before
+                            # the write is tried. Both are put back as they
+                            # were for a row not written, like the file: left
+                            # so, the next try would pass for one already
+                            # made, and memory would keep a status the file
+                            # does not have even once the quest's word turns
+                            # back (nothing is to be written then).
+                            restore_on_error=True,
                         )
                     except (OSError, ValueError) as error:
-                        # Recorded as saved, and stored in memory, before the
-                        # write was tried. Both are put back as they were,
-                        # like the file: left so, the next try would pass for
-                        # one already made, and memory would keep a status
-                        # the file does not have even once the quest's word
-                        # turns back (nothing is to be written then).
-                        with _watch_reward_lock(self):
-                            self.__restore_saved_drop_snapshot_marks(drop_id, marks)
-                            self.__restore_drop_report_rows(drop_id, rows)
                         self.__log_drop_check(
                             f"unable to report the drop {drop_id} of "
                             + (
@@ -13215,8 +13246,9 @@ class Twitch(object):
 
     def __saved_drop_snapshot_marks(self, drop_id) -> tuple:
         """What was last saved to the report for the drop, for
-        __restore_saved_drop_snapshot_marks. Called with the report-order
-        and watch-reward locks held."""
+        __restore_saved_drop_snapshot_marks: read before each variant's
+        write (see __save_drop_snapshot_from_dict). Called with the
+        report-order and watch-reward locks held."""
         return tuple(
             {
                 key: value
@@ -13227,9 +13259,11 @@ class Twitch(object):
         )
 
     def __restore_saved_drop_snapshot_marks(self, drop_id, marks):
-        """Put back what __saved_drop_snapshot_marks read for the drop.
-        Called with the report-order lock held since it read them, so that
-        nothing else saved the drop meanwhile, and the watch-reward lock."""
+        """Put back what __saved_drop_snapshot_marks read for the drop,
+        after the write of one of its variants failed: the variants written
+        before it keep their marks, as the file keeps their rows. Called
+        with the report-order lock held since it read them, so that nothing
+        else saved the drop meanwhile, and the watch-reward lock."""
         for saved, before in zip(
             (self.drop_progress_last_saved, self.drop_status_last_saved), marks
         ):
@@ -13240,8 +13274,9 @@ class Twitch(object):
 
     def __drop_report_rows_of(self, drop_id) -> dict:
         """Copies of the drop's rows in the in-memory report, by report key,
-        for __restore_drop_report_rows. Called with the report-order and
-        watch-reward locks held."""
+        for __restore_drop_report_rows: read before each variant's write
+        (see __save_drop_snapshot_from_dict). Called with the report-order
+        and watch-reward locks held."""
         with self.analytics_mutex:
             return {
                 key: row.copy()
@@ -13251,9 +13286,11 @@ class Twitch(object):
 
     def __restore_drop_report_rows(self, drop_id, before):
         """Put the drop's rows in the in-memory report back as
-        __drop_report_rows_of read them, after a write of the drop that did
-        not reach the file: memory holds what the file does, and the next
-        reconcile writes both (see __reconcile_quest_rows).
+        __drop_report_rows_of read them, after the write of one of its
+        variants did not reach the file: the rows of the variants written
+        before it are kept, so memory holds what the file does, row by row,
+        and the next reconcile writes the rest (see
+        __reconcile_quest_rows).
 
         Called with the report-order lock held since they were read, so no
         progress snapshot of the drop was stored meanwhile (the sync and the
