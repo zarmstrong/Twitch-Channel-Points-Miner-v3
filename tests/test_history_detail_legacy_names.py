@@ -459,13 +459,14 @@ def test_detail_prefers_the_cleaned_names_open_session(store, now):
     assert detail["summary"]["last_seen"] == pytest.approx(now - 6)
 
 
-def test_windowed_list_still_groups_by_stored_name(store, now):
-    # Out of scope here: the per-minute list keeps one item per stored name.
+def test_windowed_list_groups_by_cleaned_name(store, now):
+    # The per-minute list has one item per cleaned name too (#488; see
+    # tests/test_history_window_legacy_names.py).
     _insert(store, now)
 
-    names = {item["streamer"] for item in store.streamers(days=90, now=now)}
+    names = [item["streamer"] for item in store.streamers(days=90, now=now)]
 
-    assert {"alice", "Alice", " alice ", "ALICE"} <= names
+    assert sorted(names) == sorted(["alice", *OTHERS])
 
 
 def test_detail_names_come_from_indexed_tables(store):

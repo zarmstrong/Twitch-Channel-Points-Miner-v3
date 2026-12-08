@@ -18,8 +18,10 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
 from TwitchChannelPointsMiner.classes.entities import (
     RewardCampaign as reward_campaign_module,
 )
@@ -45,6 +47,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     with_reward_category,
 )
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL
 from TwitchChannelPointsMiner.classes.Settings import Events
 from TwitchChannelPointsMiner.classes.Twitch import (
     DROP_FULL_INVENTORY_SYNC_SECONDS,
@@ -59,9 +62,13 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     MAIN_LOOP_REWARD_CHECK_SECONDS,
     TwitchChannelPointsMiner,
 )
+from TwitchChannelPointsMiner.utils import AttemptStrategy
 
 miner_module = importlib.import_module(
     "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+)
+attempt_strategy_module = importlib.import_module(
+    "TwitchChannelPointsMiner.utils.AttemptStrategy"
 )
 # The claim thread's wait for a claim it is to send again, which the tests
 # that run the thread inline replace (see claims_run_inline).
@@ -5001,6 +5008,94 @@ def test_slow_listing_does_not_undo_a_claim_made_from_a_newer_one(monkeypatch):
     assert gql.claims == ["viewer-1#quest-1#group-watch"]
 
 
+def test_retried_listing_is_ordered_by_the_retry_not_the_first_attempt(monkeypatch):
+    # Issue #362: a listing fails and waits to retry. Meanwhile another
+    # thread lists the quest at 59 of 60 minutes. The retry, sent after that,
+    # answers that the reward is claimable: it is the newer answer.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    in_progress = watch_group(progress(minutes=59, window=open_window()))
+    claimable = watch_group(
+        progress(status="CLAIMABLE", minutes=60, window=open_window())
+    )
+    sends = []
+
+    def post(url, json, headers):
+        channel_id = json["variables"]["channelID"]
+        sends.append(channel_id)
+        if sends == ["1"]:
+            raise requests.ConnectionError("temporary")
+        group = in_progress if channel_id == "2" else claimable
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "data": {"channelDropCampaignsProgress": [reward_campaign(group)]},
+                "extensions": {"operationName": "DropChannelCampaignsProgress"},
+            },
+        )
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    gql = GQL(
+        ClientSession(
+            login=login,
+            user_agent="test-agent",
+            version="test-version",
+            device_id="test-device",
+            session_id="test-session",
+        ),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=1),
+        post_request=post,
+    )
+    gql.claims = []
+    gql.claim_drop_rewards = lambda instance_id: gql.claims.append(
+        instance_id
+    ) or SimpleNamespace(status="ELIGIBLE_FOR_ALL", errors=[])
+    twitch = bare_twitch(gql)
+    # A coarse clock stamps every send alike; their order still counts.
+    stopped = time.time()
+    monkeypatch.setattr(twitch_module.time, "time", lambda: stopped)
+
+    def retry_wait(seconds):
+        # The other thread's listing runs while this one waits to retry.
+        twitch._Twitch__get_campaigns_from_channel_id("2")
+        [drop] = twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+        assert drop["_reward_group"]["claimable"] is False
+
+    monkeypatch.setattr(
+        attempt_strategy_module, "time", SimpleNamespace(sleep=retry_wait)
+    )
+
+    [campaign], _, _ = twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert sends == ["1", "2", "1"]
+    assert campaign is twitch.watch_reward_campaigns["quest-1"]
+    [drop] = campaign["timeBasedDrops"]
+    assert drop["_reward_group"]["claimable"] is True
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+
+
+def test_channel_query_without_before_send_is_called_as_before():
+    # Stubs and queries without the hook keep the stamp taken before the call.
+    calls = []
+
+    def progress_query(channel_id):
+        calls.append(channel_id)
+        return SimpleNamespace(campaigns=[], campaigns_available=True)
+
+    assert Twitch._Twitch__accepts_before_send(progress_query) is False
+    assert Twitch._Twitch__accepts_before_send(lambda channel_id, **kwargs: None)
+    assert Twitch._Twitch__accepts_before_send(GQL.get_channel_drop_campaigns_progress)
+    twitch = bare_twitch(
+        SimpleNamespace(get_channel_drop_campaigns_progress=progress_query)
+    )
+
+    assert twitch._Twitch__get_campaigns_from_channel_id("1") == ([], True, True)
+    assert calls == ["1"]
+
+
 def test_progress_read_passes_over_only_the_categories_it_tried(monkeypatch):
     # Channels that list nothing use up the read's four channel listings
     # after two categories; the other two are tried by the next read.
@@ -8903,6 +8998,135 @@ def test_reopening_not_written_leaves_memory_as_the_file_when_closed_again(
     note_listing(twitch, listing())
     assert calls == [True, False]
     row = assert_row_in_memory_and_file(twitch, tmp_path, "in_progress", 45)
+    assert row["drop_end_at"] == open_window()["expiresAt"]
+
+
+VARIANT_NAMES = ("Chest Variant A", "Chest Variant B")
+
+
+def report_variants(monkeypatch):
+    """Have every drop saved as two variants, each its own row write."""
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drop_variant_entries_from_drop",
+        lambda self, drop: [
+            {
+                "name": name,
+                "benefit": f"{name} benefit",
+                "item_art_url": f"https://example.invalid/{index}.png",
+            }
+            for index, name in enumerate(VARIANT_NAMES)
+        ],
+    )
+
+
+def fail_second_replace(monkeypatch):
+    """Have the next os.replace go through, the one after it fail, and the
+    ones after that go through. Returns the calls made, by whether each
+    failed."""
+    calls = []
+    replace = twitch_module.os.replace
+
+    def flaky_replace(*args, **kwargs):
+        calls.append(len(calls) == 1)
+        if calls[-1]:
+            raise OSError("disk unavailable")
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(twitch_module.os, "replace", flaky_replace)
+    return calls
+
+
+def drop_rows(twitch, tmp_path=None):
+    """All rows of group-watch#0, by report key: this session's, or the
+    saved file's."""
+    if tmp_path is None:
+        return {
+            key: row
+            for key, row in twitch.drop_report_state.items()
+            if row["drop_id"] == "group-watch#0"
+        }
+    return {
+        twitch._Twitch__drop_report_identity_key(row): row
+        for row in json.loads((tmp_path / "drops_by_category.json").read_text())[
+            "drops"
+        ]
+        if row["drop_id"] == "group-watch#0"
+    }
+
+
+def assert_variant_rows(twitch, tmp_path, row_variant, status, saved):
+    """Memory and the file hold the same rows of the drop (its variants
+    share one report row: the last written, `row_variant`, at `status`),
+    and what was saved for each variant is `saved`."""
+    rows = drop_rows(twitch)
+    assert rows == drop_rows(twitch, tmp_path)
+    [row] = rows.values()
+    assert (row["item_name"], row["status"]) == (VARIANT_NAMES[row_variant], status)
+    assert row["failed_to_achieve"] is (status == "failed")
+    assert {
+        name: status
+        for key, status in twitch.drop_status_last_saved.items()
+        for name in VARIANT_NAMES
+        if str(key).startswith("group-watch#0|") and f"|{name}|" in key
+    } == dict(zip(VARIANT_NAMES, saved))
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_closure_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # The first variant's failed row was written, the second's was not. Put
+    # back as before the whole drop, memory held the row in progress while
+    # the file held it failed.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "failed", ["failed", "in_progress"])
+
+    # The next try writes the second variant alone.
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_reopening_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # Both variants failed; named open again, the first variant's row went
+    # back in progress, the second's write did not go through. The drop is
+    # still saved as failed by the second, so it is tried again.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing())
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "in_progress", ["in_progress", "failed"])
+
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing())
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    [row] = drop_rows(twitch).values()
     assert row["drop_end_at"] == open_window()["expiresAt"]
 
 
