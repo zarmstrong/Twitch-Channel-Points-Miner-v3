@@ -699,7 +699,10 @@ class HistoryStore(object):
                 raise FileNotFoundError(
                     errno.ENOENT, os.strerror(errno.ENOENT), self.path
                 )
-            with self._write_connection(create=False) as connection:
+            # ``wal=False``: switching to WAL rewrites the header before the
+            # version below is read again.  WAL mode is stored in the file,
+            # and ``initialize`` already switched it (``_use_wal``).
+            with self._write_connection(wal=False, create=False) as connection:
                 connection.execute("BEGIN IMMEDIATE")
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 if version > HISTORY_SCHEMA_VERSION:

@@ -1104,6 +1104,36 @@ def test_a_database_upgraded_before_a_write_takes_its_lock_is_left_unchanged(
         assert_left_unchanged(upgraded, after)
 
 
+def upgrade_to_rollback_journal(path):
+    """``upgrade`` by a newer build that also switched the file from WAL
+    back to rollback-journal mode."""
+
+    with closing(sqlite3.connect(path)) as connection:
+        mode = connection.execute("PRAGMA journal_mode=delete").fetchone()[0]
+        assert mode == "delete"
+    upgrade(path)
+    with open(path, "rb") as handle:
+        # Header bytes 18-19: 1 = rollback journal, 2 = WAL.
+        assert handle.read(100)[18:20] == b"\x01\x01"
+
+
+def test_a_rollback_journal_database_upgraded_before_a_write_is_left_unchanged(
+    running, monkeypatch
+):
+    store = running.recorder.store
+    upgraded = _upgraded_after_the_check(
+        monkeypatch, running.path, upgrade_to_rollback_journal
+    )
+
+    with pytest.raises(HistorySchemaTooNewError) as error:
+        with store.transaction():
+            pytest.fail("wrote to a newer database")
+    assert error.value.version == NEWER
+    # Still in rollback-journal mode, byte for byte: the write connection
+    # did not switch the file to WAL before it read the version again.
+    assert_left_unchanged(upgraded, database_files(running.tmp_path))
+
+
 def test_an_upgrade_before_an_import_takes_its_lock_turns_history_off(
     running, monkeypatch, caplog
 ):
