@@ -1009,6 +1009,156 @@ def test_a_database_removed_just_before_a_write_opens_creates_no_file(
     assert database_files(running.tmp_path) == {}
 
 
+def upgrade_into_wal(path):
+    """``upgrade``, left in the -wal: the newer build's connection closes
+    without copying it into the database, as a crash would leave it."""
+
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("CREATE TABLE IF NOT EXISTS future (value TEXT)")
+        connection.execute(f"PRAGMA user_version={NEWER}")
+        connection.commit()
+        connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    finally:
+        connection.close()
+    with open(path, "rb") as handle:
+        assert int.from_bytes(handle.read(100)[60:64], "big") != NEWER
+    assert os.path.getsize(path + "-wal") > 0
+
+
+def _upgraded_after_the_check(monkeypatch, path, upgrade_with=upgrade):
+    """The first version check passes, then a newer build upgrades the
+    database before the write takes its lock.  Later checks are left alone.
+    Returns the database files as the upgrade left them."""
+
+    check_version = HistoryStore.check_version
+    upgraded = {}
+
+    def check_then_upgrade(self):
+        version = check_version(self)
+        if not upgraded:
+            upgrade_with(path)
+            upgraded.update(database_files(os.path.dirname(path)))
+        return version
+
+    monkeypatch.setattr(HistoryStore, "check_version", check_then_upgrade)
+    return upgraded
+
+
+def _spy_no_checkpoint(monkeypatch):
+    """The connections ``transaction`` opened to write (read-write, never
+    creating the file) and the connections closed without a checkpoint."""
+
+    opened = []
+    spared = []
+    connect = store_module.sqlite3.connect
+    no_checkpoint_on_close = store_module._no_checkpoint_on_close
+
+    def counted(target, *args, **kwargs):
+        connection = connect(target, *args, **kwargs)
+        if kwargs.get("uri") and str(target).endswith("?mode=rw"):
+            opened.append(connection)
+        return connection
+
+    def spy(connection):
+        spared.append(connection)
+        no_checkpoint_on_close(connection)
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", counted)
+    monkeypatch.setattr(store_module, "_no_checkpoint_on_close", spy)
+    return opened, spared
+
+
+@pytest.mark.parametrize("left_in_wal", [False, True])
+def test_a_database_upgraded_before_a_write_takes_its_lock_is_left_unchanged(
+    running, monkeypatch, left_in_wal
+):
+    if left_in_wal and not hasattr(sqlite3.Connection, "setconfig"):
+        pytest.skip("needs Python 3.12+ to keep the upgrade in the -wal")
+    store = running.recorder.store
+    upgraded = _upgraded_after_the_check(
+        monkeypatch,
+        running.path,
+        upgrade_into_wal if left_in_wal else upgrade,
+    )
+    opened, spared = _spy_no_checkpoint(monkeypatch)
+
+    with pytest.raises(HistorySchemaTooNewError) as error:
+        with store.transaction():
+            pytest.fail("wrote to a newer database")
+    assert error.value.version == NEWER
+    # The write connection found the upgrade under its lock and closed
+    # without a checkpoint.
+    assert len(opened) == 1
+    assert spared == opened
+    after = database_files(running.tmp_path)
+    if left_in_wal:
+        # The newer build's -wal is neither copied into the database nor
+        # removed (SQLite may rewrite its -shm index).
+        kept = ("history.sqlite3", "history.sqlite3-wal")
+        assert {name: after.get(name) for name in kept} == {
+            name: upgraded[name] for name in kept
+        }
+    else:
+        assert_left_unchanged(upgraded, after)
+
+
+def upgrade_to_rollback_journal(path):
+    """``upgrade`` by a newer build that also switched the file from WAL
+    back to rollback-journal mode."""
+
+    with closing(sqlite3.connect(path)) as connection:
+        mode = connection.execute("PRAGMA journal_mode=delete").fetchone()[0]
+        assert mode == "delete"
+    upgrade(path)
+    with open(path, "rb") as handle:
+        # Header bytes 18-19: 1 = rollback journal, 2 = WAL.
+        assert handle.read(100)[18:20] == b"\x01\x01"
+
+
+def test_a_rollback_journal_database_upgraded_before_a_write_is_left_unchanged(
+    running, monkeypatch
+):
+    store = running.recorder.store
+    upgraded = _upgraded_after_the_check(
+        monkeypatch, running.path, upgrade_to_rollback_journal
+    )
+
+    with pytest.raises(HistorySchemaTooNewError) as error:
+        with store.transaction():
+            pytest.fail("wrote to a newer database")
+    assert error.value.version == NEWER
+    # Still in rollback-journal mode, byte for byte: the write connection
+    # did not switch the file to WAL before it read the version again.
+    assert_left_unchanged(upgraded, database_files(running.tmp_path))
+
+
+def test_an_upgrade_before_an_import_takes_its_lock_turns_history_off(
+    running, monkeypatch, caplog
+):
+    recorder = running.recorder
+    earn(running.journal, running.clock, 25)
+    # The poll relies on the import's own check.
+    _checked_now(recorder)
+    upgraded = _upgraded_after_the_check(monkeypatch, running.path)
+    segments = files(running.folder)
+
+    with caplog.at_level(logging.WARNING):
+        assert recorder.poll_once() is False
+    assert upgraded, "the import did not read the version"
+    assert recorder.refused is not None
+    assert recorder.store.ready is False
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+    ] == [recorder.refused]
+    assert_left_unchanged(upgraded, database_files(running.tmp_path))
+    assert files(running.folder) == segments
+    assert not any(".bak-" in name for name in os.listdir(running.tmp_path))
+
+
 def test_a_database_deleted_inside_the_interval_is_started_anew(running):
     recorder = running.recorder
     earn(running.journal, running.clock, 25)
