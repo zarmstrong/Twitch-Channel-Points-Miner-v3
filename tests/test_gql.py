@@ -2769,6 +2769,33 @@ def test_pick_without_a_campaign_on_its_channel_is_left_out(monkeypatch):
     assert channel_queries == ["pick-id"]
 
 
+def test_pick_whose_channel_lists_only_a_quest_is_left_out(monkeypatch):
+    # The channel-campaign lookup can append the stored quests for the game,
+    # which any channel in the category earns, so a quest says nothing about
+    # whether the pick's stream has Drops enabled.
+    quest = {
+        "id": "quest-1",
+        "_watch_reward": {"categories": [{"id": "gzw-id", "displayName": "GZW"}]},
+    }
+    twitch, channel_queries = _unvetted_pick_twitch(
+        monkeypatch,
+        live={"a1": 50, "a2": 40, "pick": 10, "big": 300},
+        channel_campaigns=([quest], True, True),
+    )
+    # The quest does belong to this game, so only being a quest leaves it out.
+    assert twitch._Twitch__campaign_is_for_game(quest, "gzw-id", "gray-zone-warfare")
+    twitch.category_campaign_eligibility = {("gray-zone-warfare", "pick"): (2, 2)}
+
+    usernames = twitch.get_live_streamers_for_category(
+        "Gray Zone Warfare", drops_enabled=True, limit=2
+    )
+
+    assert usernames == ["a1", "a2"]
+    assert ("gray-zone-warfare", "pick") not in twitch.category_campaign_eligibility
+    assert twitch.unverified_drop_picks == set()
+    assert channel_queries == ["pick-id"]
+
+
 def test_pick_whose_campaign_check_fails_is_kept_one_refresh(monkeypatch):
     twitch, channel_queries = _unvetted_pick_twitch(
         monkeypatch,

@@ -7674,7 +7674,11 @@ class Twitch(object):
                     )
                 unverified_pick = (unvetted_pick, carried)
             elif any(
-                self.__campaign_is_for_game(campaign, game_id, game_slug)
+                # The lookup can add the stored quests for the game, which
+                # every channel in the category earns: a quest does not show
+                # that this stream has Drops enabled.
+                not is_watch_reward_campaign(campaign)
+                and self.__campaign_is_for_game(campaign, game_id, game_slug)
                 for campaign in channel_campaigns
             ):
                 live_streams[unvetted_pick] = pick_stream
