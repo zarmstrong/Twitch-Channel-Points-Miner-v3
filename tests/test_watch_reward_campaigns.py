@@ -8859,6 +8859,135 @@ def test_reopening_not_written_leaves_memory_as_the_file_when_closed_again(
     assert row["drop_end_at"] == open_window()["expiresAt"]
 
 
+VARIANT_NAMES = ("Chest Variant A", "Chest Variant B")
+
+
+def report_variants(monkeypatch):
+    """Have every drop saved as two variants, each its own row write."""
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drop_variant_entries_from_drop",
+        lambda self, drop: [
+            {
+                "name": name,
+                "benefit": f"{name} benefit",
+                "item_art_url": f"https://example.invalid/{index}.png",
+            }
+            for index, name in enumerate(VARIANT_NAMES)
+        ],
+    )
+
+
+def fail_second_replace(monkeypatch):
+    """Have the next os.replace go through, the one after it fail, and the
+    ones after that go through. Returns the calls made, by whether each
+    failed."""
+    calls = []
+    replace = twitch_module.os.replace
+
+    def flaky_replace(*args, **kwargs):
+        calls.append(len(calls) == 1)
+        if calls[-1]:
+            raise OSError("disk unavailable")
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(twitch_module.os, "replace", flaky_replace)
+    return calls
+
+
+def drop_rows(twitch, tmp_path=None):
+    """All rows of group-watch#0, by report key: this session's, or the
+    saved file's."""
+    if tmp_path is None:
+        return {
+            key: row
+            for key, row in twitch.drop_report_state.items()
+            if row["drop_id"] == "group-watch#0"
+        }
+    return {
+        twitch._Twitch__drop_report_identity_key(row): row
+        for row in json.loads((tmp_path / "drops_by_category.json").read_text())[
+            "drops"
+        ]
+        if row["drop_id"] == "group-watch#0"
+    }
+
+
+def assert_variant_rows(twitch, tmp_path, row_variant, status, saved):
+    """Memory and the file hold the same rows of the drop (its variants
+    share one report row: the last written, `row_variant`, at `status`),
+    and what was saved for each variant is `saved`."""
+    rows = drop_rows(twitch)
+    assert rows == drop_rows(twitch, tmp_path)
+    [row] = rows.values()
+    assert (row["item_name"], row["status"]) == (VARIANT_NAMES[row_variant], status)
+    assert row["failed_to_achieve"] is (status == "failed")
+    assert {
+        name: status
+        for key, status in twitch.drop_status_last_saved.items()
+        for name in VARIANT_NAMES
+        if str(key).startswith("group-watch#0|") and f"|{name}|" in key
+    } == dict(zip(VARIANT_NAMES, saved))
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_closure_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # The first variant's failed row was written, the second's was not. Put
+    # back as before the whole drop, memory held the row in progress while
+    # the file held it failed.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "failed", ["failed", "in_progress"])
+
+    # The next try writes the second variant alone.
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_reopening_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # Both variants failed; named open again, the first variant's row went
+    # back in progress, the second's write did not go through. The drop is
+    # still saved as failed by the second, so it is tried again.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing())
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "in_progress", ["in_progress", "failed"])
+
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing())
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    [row] = drop_rows(twitch).values()
+    assert row["drop_end_at"] == open_window()["expiresAt"]
+
+
 def test_quest_named_open_again_costs_no_write_once_its_row_is_back(
     monkeypatch, tmp_path
 ):
