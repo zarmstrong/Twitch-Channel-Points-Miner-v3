@@ -275,9 +275,11 @@ to it. Releases up to 3.24.0 rebuild such a database instead, which loses older
 History.
 
 On Python 3.11, one more case can touch a newer version's files. If a newer
-version upgrades the database just as an older one starts History (after the
-older one's first check), the older one still turns History off, but closing
-its connection may copy the newer version's `-wal` file into `history.sqlite3`.
+version upgrades the database just as an older one starts History or writes to
+it (after the older one's check, before it locks the database to write), the
+older one reads the version again once it holds the lock and still turns
+History off, writing nothing. But closing its connection may copy the newer
+version's `-wal` file into `history.sqlite3`.
 That changes no data. Python 3.12 and later leave the `-wal` alone.
 
 ## Deleting a streamer
