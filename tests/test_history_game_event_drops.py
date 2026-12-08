@@ -282,6 +282,68 @@ def test_a_captured_row_of_a_drop_that_ended_before_the_award_doesnt_block_it(
     assert [record["drop_id"] for record in written(journal)] == ["d1"]
 
 
+def test_an_award_a_row_without_art_could_be_is_not_recorded_for_another_drop(
+    tmp_path, twitch, journal, store
+):
+    other = "https://static-cdn.jtvnw.net/twitch-quests-assets/REWARD/other.jpeg"
+    # d2's captured row has no image, so it could be either award, and
+    # d1's row can't be told apart from it for the award with d1's image.
+    write_rows(
+        tmp_path,
+        row(item_art_url=IMAGE),
+        row(drop_id="d2", status="captured"),
+    )
+
+    assert (
+        reconcile(
+            twitch,
+            inventory(
+                award(),
+                award(
+                    reward_id="r-2",
+                    image=other,
+                    last_awarded_at="2026-07-02T00:00:00Z",
+                ),
+            ),
+        )
+        == 1
+    )
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    assert written(journal) == []
+    assert imported(store, journal) == []
+
+
+def test_a_captured_row_the_reconcile_wouldnt_match_doesnt_block_an_award(
+    tmp_path, twitch, journal
+):
+    other = "https://static-cdn.jtvnw.net/twitch-quests-assets/REWARD/other.jpeg"
+    # d2's row has another image than any award of the reward: the
+    # reconcile doesn't match it, so it can't be this award's drop.
+    write_rows(
+        tmp_path,
+        row(item_art_url=IMAGE, drop_end_at="2026-07-20T00:00:00Z"),
+        row(
+            drop_id="d2",
+            status="captured",
+            item_art_url=other,
+            drop_end_at="2026-07-20T00:00:00Z",
+        ),
+    )
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+def test_a_row_without_a_drop_id_still_competes_for_an_award(tmp_path, twitch, journal):
+    write_rows(tmp_path, row(), row(drop_id="", status="captured"))
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert written(journal) == []
+
+
 def test_an_award_made_after_the_drop_ended_is_not_recorded_for_it(
     tmp_path, twitch, journal
 ):

@@ -72,8 +72,9 @@ channel and the drops credited to it.
   awarded more than once, with nothing to tell them apart) or doesn't say when
   it was awarded, the drop is still marked captured but not recorded. The
   same goes for an award made after the drop ended, and for an award that
-  matches the rows of more than one drop in the Drops data, already captured
-  ones included (the reward's name is all the inventory gives to match it by).
+  another drop's row in the Drops data could also be, already captured ones
+  included (the reward's name and image are all the inventory gives to match
+  it by).
 - **Channel:** a drop is credited to the channel Twitch last named for its
   progress (Twitch counts a drop's progress on one channel at a time, and can
   name a channel other than the one the miner asked about). The miner learns

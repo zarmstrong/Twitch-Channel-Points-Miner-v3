@@ -14776,16 +14776,17 @@ class Twitch(object):
         row overwrote the file) counts once, and a new award of the same
         reward counts as a new claim.
 
-        The reconcile matches rows by the reward's name (and image), so an
-        award can match a row of another drop, e.g. an earlier drop's row
-        that memory put back in progress.  A row is not recorded for an award
-        made after its drop ended (it can't be that drop's award), and an
-        award that matches rows of more than one drop in the file (``rows``,
-        all the rows just saved, captured ones too) is not recorded at all:
-        the first row recorded would take the award's claim key, and History
-        would count the award for the wrong drop and never for its own.  A
-        row captured in an earlier pass counts there too, as memory can put
-        only one of the drops' rows back in progress.  Never raises."""
+        An award names only its reward, and the reconcile matches rows by
+        that name (and image), so an award can match a row of another drop,
+        e.g. an earlier drop's row that memory put back in progress.  A
+        captured row is recorded only when the award behind it is the one
+        award it can be (see __game_event_award_candidates), and that award
+        can be no other drop's: no other row in the file (``rows``, all the
+        rows just saved, captured ones too) could be it.  Otherwise the first
+        row recorded would take the award's claim key, and History would
+        count the award for the wrong drop and never for its own.  A row
+        captured in an earlier pass counts too, as memory can put only one
+        of the drops' rows back in progress.  Never raises."""
         try:
             resolved = []
             for item in items:
@@ -14799,28 +14800,32 @@ class Twitch(object):
                 if claim is not None:
                     resolved.append(claim)
 
-            drops_by_key = {}
-            for claim in resolved:
-                drops_by_key.setdefault(claim["claim_key"], set()).add(claim["drop_id"])
+            # Every drop each award recorded here could be, from every row
+            # that could be it, also one that can't tell its own award.
+            drops_by_award = {claim["award"]: set() for claim in resolved}
             names = {claim["name"] for claim in resolved}
-            for row in rows if drops_by_key else ():
+            for index, row in enumerate(rows if resolved else ()):
                 if not isinstance(row, dict) or row.get("item_name") not in names:
                     continue
                 try:
-                    other = self.__awarded_game_event_drop_claim(
-                        rewards, row, log=False
-                    )
+                    candidates = self.__game_event_award_candidates(rewards, row)
                 except Exception:
-                    other = None
-                if other is not None and other["claim_key"] in drops_by_key:
-                    drops_by_key[other["claim_key"]].add(other["drop_id"])
+                    continue
+                drop_id = row.get("drop_id")
+                drop_id = str(drop_id).strip() if drop_id not in [None, ""] else ""
+                # A row without a drop ID is a drop of its own.
+                drop = drop_id or ("row", index)
+                for award in candidates:
+                    if award in drops_by_award:
+                        drops_by_award[award].add(drop)
 
             for claim in resolved:
-                if len(drops_by_key[claim["claim_key"]]) > 1:
+                competing = drops_by_award[claim["award"]] | {claim["drop_id"]}
+                if len(competing) > 1:
                     logger.debug(
                         "Not recording awarded game event drop"
                         f" {claim['name']!r} in History: the award matches"
-                        f" {len(drops_by_key[claim['claim_key']])} drops"
+                        f" {len(competing)} drops"
                     )
                     continue
                 try:
@@ -14847,20 +14852,24 @@ class Twitch(object):
                 "Unable to journal the awarded game event drops", exc_info=True
             )
 
-    def __awarded_game_event_drop_for(self, rewards, item, log=True):
-        """The award behind a captured row as (reward, its award time as a
-        naive UTC datetime), or None when it can't be told: the awards whose
-        name is the row's item name, narrowed to those with the row's image
-        when it is one of theirs (the reconcile's match rule).  None when
-        several distinct awards match, or the one that does has no award
-        time that can be read."""
+    def __game_event_award_candidates(self, rewards, item):
+        """The awards a report row could be, as {(reward identity, award
+        time): (reward, award time as a naive UTC datetime, or None when it
+        can't be read)}, by the reconcile's match rule: the awards (those
+        with a lastAwardedAt) whose name is the row's item name; none when
+        the row has an image and the awards have images but not the row's
+        (the reconcile rejects that row); else, when the row's image is one
+        of theirs, the awards with that image and those without one.  An
+        award made after the row's drop ended (its drop_end_at) can't be
+        the drop's and is left out."""
         item_name = item.get("item_name")
+        if item_name in [None, ""]:
+            return {}
         named = [
             reward
             for reward in rewards
             if isinstance(reward, dict)
             and reward.get("lastAwardedAt") not in [None, ""]
-            and reward.get("name") not in [None, ""]
             and reward.get("name") == item_name
         ]
         known_images = {
@@ -14869,39 +14878,36 @@ class Twitch(object):
             if reward.get("imageURL") not in [None, ""]
         }
         item_art_url = item.get("item_art_url")
-        if item_art_url not in [None, ""] and item_art_url in known_images:
+        if item_art_url not in [None, ""] and known_images:
+            if item_art_url not in known_images:
+                return {}
             named = [
-                reward for reward in named if reward.get("imageURL") == item_art_url
+                reward
+                for reward in named
+                if reward.get("imageURL") in [None, "", item_art_url]
             ]
 
-        distinct = {}
+        drop_end_at = item.get("drop_end_at")
+        ends_at = (
+            self.__parse_twitch_datetime(drop_end_at)
+            if isinstance(drop_end_at, str)
+            else None
+        )
+        candidates = {}
         for reward in named:
             awarded_at = self.__parse_twitch_datetime(reward.get("lastAwardedAt"))
+            if awarded_at is not None and ends_at is not None and awarded_at > ends_at:
+                continue
             when = (
                 awarded_at.isoformat()
                 if awarded_at is not None
                 else str(reward.get("lastAwardedAt"))
             )
-            distinct.setdefault(
+            candidates.setdefault(
                 (self.__game_event_reward_identity(reward), when),
                 (reward, awarded_at),
             )
-        if len(distinct) != 1:
-            if log:
-                logger.debug(
-                    f"Not recording awarded game event drop {item_name!r} in History:"
-                    f" {len(distinct)} matching awards"
-                )
-            return None
-        reward, awarded_at = next(iter(distinct.values()))
-        if awarded_at is None:
-            if log:
-                logger.debug(
-                    f"Not recording awarded game event drop {item_name!r} in History:"
-                    " its award time can't be read"
-                )
-            return None
-        return reward, awarded_at
+        return candidates
 
     @staticmethod
     def __game_event_reward_identity(reward):
@@ -14914,37 +14920,33 @@ class Twitch(object):
             [str(reward.get("name") or ""), str(reward.get("imageURL") or "")]
         )
 
-    def __awarded_game_event_drop_claim(self, rewards, item, log=True):
+    def __awarded_game_event_drop_claim(self, rewards, item):
         """What History records for a captured row: a dict of the record's
-        fields, or None when the row has no drop ID, its award can't be told
-        (see __awarded_game_event_drop_for), or the award was made after the
-        row's drop ended."""
+        fields, or None when the row has no drop ID, or it isn't exactly one
+        award it can be (see __game_event_award_candidates) with an award
+        time that can be read."""
+        item_name = item.get("item_name")
         drop_id = item.get("drop_id")
         drop_id = str(drop_id).strip() if drop_id not in [None, ""] else ""
         if not drop_id:
-            if log:
-                logger.debug(
-                    "Not recording awarded game event drop"
-                    f" {item.get('item_name')!r} in History: its row has no drop id"
-                )
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                " its row has no drop id"
+            )
             return None
-        matched = self.__awarded_game_event_drop_for(rewards, item, log)
-        if matched is None:
+        candidates = self.__game_event_award_candidates(rewards, item)
+        if len(candidates) != 1:
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                f" {len(candidates)} awards it can be"
+            )
             return None
-        reward, awarded_at = matched
-        drop_end_at = item.get("drop_end_at")
-        ends_at = (
-            self.__parse_twitch_datetime(drop_end_at)
-            if isinstance(drop_end_at, str)
-            else None
-        )
-        if ends_at is not None and awarded_at > ends_at:
-            if log:
-                logger.debug(
-                    "Not recording awarded game event drop"
-                    f" {item.get('item_name')!r} in History: awarded after its"
-                    " drop ended"
-                )
+        award, (reward, awarded_at) = next(iter(candidates.items()))
+        if awarded_at is None:
+            logger.debug(
+                f"Not recording awarded game event drop {item_name!r} in History:"
+                " its award time can't be read"
+            )
             return None
         awarded_at = awarded_at.replace(tzinfo=timezone.utc)
         claim_key = "|".join(
@@ -14971,9 +14973,10 @@ class Twitch(object):
         # the Drops data and any claim of it, and it goes to the channel
         # noted for the drop.
         return {
+            "award": award,
             "drop_id": drop_id,
             "claim_key": claim_key,
-            "name": item.get("item_name"),
+            "name": item_name,
             "benefits": benefits,
             "campaign": item.get("campaign"),
             "game": item.get("category"),
