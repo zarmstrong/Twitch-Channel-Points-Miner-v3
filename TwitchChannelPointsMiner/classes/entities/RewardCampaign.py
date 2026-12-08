@@ -38,10 +38,10 @@ EARNED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
 # The (group ID, status) pairs of unknown group statuses already logged in
 # this process, so a listing read every few minutes logs each one once.
 # Conversions run on several threads (channel listings, campaign details), so
-# the set is only read and changed under its lock. Twitch has a handful of
-# statuses and a campaign a handful of groups, so it stays small; past the
-# cap it starts over, which at worst logs a pair again.
-_UNKNOWN_STATUS_LOG_CAP = 1024
+# the set is only read and changed under its lock. It only grows by a group
+# that reports a status the miner does not know, and Twitch has a handful of
+# statuses and a campaign a handful of groups, so it stays small; it is
+# never cleared, so a pair is never logged twice.
 _logged_unknown_statuses = set()
 _logged_unknown_statuses_lock = threading.Lock()
 
@@ -53,8 +53,6 @@ def _log_unknown_group_status(group, campaign, status) -> None:
     with _logged_unknown_statuses_lock:
         if key in _logged_unknown_statuses:
             return
-        if len(_logged_unknown_statuses) >= _UNKNOWN_STATUS_LOG_CAP:
-            _logged_unknown_statuses.clear()
         _logged_unknown_statuses.add(key)
     logger.info(
         f'Reward group "{group.get("name") or group.get("id")}" '

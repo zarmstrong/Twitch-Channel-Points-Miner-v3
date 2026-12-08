@@ -669,6 +669,28 @@ def test_unknown_group_status_is_logged_once_per_group_and_status(monkeypatch, c
         assert result["_watch_reward"]["progress_known"] is True
 
 
+def test_unknown_group_status_is_never_logged_twice_however_many_pairs(
+    monkeypatch, caplog
+):
+    # The record of logged pairs is never cleared: after many other pairs,
+    # the first one still logs nothing more.
+    monkeypatch.setattr(reward_campaign_module, "_logged_unknown_statuses", set())
+    campaign = {"id": "quest-1"}
+
+    with caplog.at_level(logging.INFO):
+        for index in range(2000):
+            reward_campaign_module._log_unknown_group_status(
+                {"id": f"group-{index}"}, campaign, "SOMETHING_NEW"
+            )
+        reward_campaign_module._log_unknown_group_status(
+            {"id": "group-0"}, campaign, "SOMETHING_NEW"
+        )
+
+    logs = unknown_status_logs(caplog)
+    assert len(logs) == 2000
+    assert sum("(group-0)" in log for log in logs) == 1
+
+
 def test_known_group_statuses_log_nothing(monkeypatch, caplog):
     monkeypatch.setattr(reward_campaign_module, "_logged_unknown_statuses", set())
 
