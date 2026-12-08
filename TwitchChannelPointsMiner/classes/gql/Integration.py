@@ -882,12 +882,33 @@ class GQL:
         :return: The response.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
+        return self.__claim_drop_rewards(
+            drop_instance_id, self.parser.parse_drop_page_claim_drop_rewards
+        )
+
+    def claim_reward_group_rewards(
+        self, drop_instance_id: str
+    ) -> DropsPageClaimDropsResponse:
+        """
+        Claims the rewards of a reward group (quest) with the given claim id.
+        The same request as claim_drop_rewards, but an answer whose
+        claimDropRewards payload has no status is returned (status None,
+        claim_present True) instead of failing as malformed.
+        :param drop_instance_id: The claim id of the reward group.
+        :return: The response.
+        :raises RetryError: If one or more errors occurred while attempting the request.
+        """
+        return self.__claim_drop_rewards(
+            drop_instance_id, self.parser.parse_reward_group_claim_drop_rewards
+        )
+
+    def __claim_drop_rewards(self, drop_instance_id: str, parse):
         json_data = copy.deepcopy(GQLOperations.DropsPage_ClaimDropRewards)
         json_data["variables"] = {"input": {"dropInstanceID": drop_instance_id}}
         return self.post_gql_request_single(
             GQLOperations.DropsPage_ClaimDropRewards["operationName"],
             json_data,
-            self.parser.parse_drop_page_claim_drop_rewards,
+            parse,
             # A claim that failed is not sent again once the miner stops.
             should_stop=getattr(self, "claims_cancelled", None),
             # A stop also ends the wait before a retry.

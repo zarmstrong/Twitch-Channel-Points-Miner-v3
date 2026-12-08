@@ -1044,10 +1044,16 @@ class Parser:
                     raw_campaign=copy.deepcopy(user.get("dropCampaign")),
                 )
 
-    def parse_drop_page_claim_drop_rewards(self, response: Any):
+    def parse_drop_page_claim_drop_rewards(
+        self, response: Any, status_optional: bool = False
+    ):
         """
         Parses responses to DropPage_ClaimDropRewards requests.
         :param response: The response to parse.
+        :param status_optional: Whether a claimDropRewards payload may come
+            without a status (missing or null), read as None. Off by default:
+            a Drop claim's payload must say its status. Reward group (quest)
+            claims turn it on (see parse_reward_group_claim_drop_rewards).
         :return: The parsed response.
         :raises: GQLError: If the response contains errors or there is an issue parsing the response.
         """
@@ -1061,9 +1067,14 @@ class Parser:
             # Apparently this can be None but I couldn't find a case where it was
             if claim_drop_rewards is not None:
                 with JsonParentContext("claimDropRewards"):
-                    status = parse_expected_value(
-                        claim_drop_rewards, "status", expect_str
-                    )
+                    if status_optional:
+                        status = parse_value(
+                            claim_drop_rewards, "status", optional_parser(expect_str)
+                        )
+                    else:
+                        status = parse_expected_value(
+                            claim_drop_rewards, "status", expect_str
+                        )
                     is_user_account_connected = parse_value(
                         claim_drop_rewards,
                         "isUserAccountConnected",
@@ -1072,8 +1083,23 @@ class Parser:
 
             data_errors = parse_value(data, "errors", optional_parser(expect_list))
             return Drops.DropsPageClaimDropsResponse(
-                status, data_errors, is_user_account_connected
+                status,
+                data_errors,
+                is_user_account_connected,
+                claim_present=claim_drop_rewards is not None,
             )
+
+    def parse_reward_group_claim_drop_rewards(self, response: Any):
+        """
+        Parses responses to DropPage_ClaimDropRewards requests that claim a
+        reward group (quest): like parse_drop_page_claim_drop_rewards, but a
+        payload without a status is read rather than refused, so the caller
+        can tell it (claim_present True, status None) from a null payload.
+        :param response: The response to parse.
+        :return: The parsed response.
+        :raises: GQLError: If the response contains errors or there is an issue parsing the response.
+        """
+        return self.parse_drop_page_claim_drop_rewards(response, status_optional=True)
 
     def parse_user_points_contribution(
         self, response: Any
