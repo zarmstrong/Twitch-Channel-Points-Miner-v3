@@ -2735,12 +2735,7 @@ class TwitchChannelPointsMiner:
                     )
 
             if added > 0 and self.sync_campaigns_thread is None:
-                self.sync_campaigns_thread = threading.Thread(
-                    target=self.twitch.sync_campaigns,
-                    args=(self.streamers,),
-                    name="Sync campaigns/inventory",
-                )
-                self.sync_campaigns_thread.start()
+                self.__start_campaign_sync_worker()
 
         badge_count = sum(len(record.get("eligible_drops", [])) for record in campaigns)
         logger.info(
@@ -3373,12 +3368,7 @@ class TwitchChannelPointsMiner:
                 )
             ):
                 return
-            self.sync_campaigns_thread = threading.Thread(
-                target=self.twitch.sync_campaigns,
-                args=(self.streamers,),
-            )
-            self.sync_campaigns_thread.name = "Sync campaigns/inventory"
-            self.sync_campaigns_thread.start()
+            self.__start_campaign_sync_worker()
 
     def __refresh_scheduled_categories(self, configured_categories, **options):
         """The main loop's scheduled category refresh.
@@ -3662,12 +3652,7 @@ class TwitchChannelPointsMiner:
             and self.sync_campaigns_thread is None
             and not self._stopping()
         ):
-            self.sync_campaigns_thread = threading.Thread(
-                target=self.twitch.sync_campaigns,
-                args=(self.streamers,),
-            )
-            self.sync_campaigns_thread.name = "Sync campaigns/inventory"
-            self.sync_campaigns_thread.start()
+            self.__start_campaign_sync_worker()
 
         if discovery_unavailable:
             # Replaces the summary below, which would read "0 active
@@ -3708,7 +3693,37 @@ class TwitchChannelPointsMiner:
                 # Shutdown took its snapshot under the lock and won't
                 # retire a channel added after it.
                 return
-            self._add_streamers(streamers)
+            tracked_before = {id(streamer) for streamer in self.streamers}
+            try:
+                self._add_streamers(streamers)
+            finally:
+                # As startup does when a loaded channel claims Drops: with
+                # every source off at startup no worker was started, and
+                # turning Explicit streamers on is the first chance. Only
+                # channels this call appended count (one already tracked
+                # was loaded by a source that started the worker if it
+                # needed one), including those appended before an error.
+                if any(
+                    id(streamer) not in tracked_before
+                    and streamer.settings.claim_drops is True
+                    for streamer in self.streamers
+                ):
+                    self.__start_campaign_sync_worker()
+
+    def __start_campaign_sync_worker(self):
+        """Start the Sync campaigns/inventory worker unless one exists.
+
+        Callers hold config_reload_lock and checked _stopping() under it:
+        shutdown sets workers_stopping under that lock, so no worker starts
+        once shutdown began."""
+        if getattr(self, "sync_campaigns_thread", None) is not None:
+            return
+        self.sync_campaigns_thread = threading.Thread(
+            target=self.twitch.sync_campaigns,
+            args=(self.streamers,),
+            name="Sync campaigns/inventory",
+        )
+        self.sync_campaigns_thread.start()
 
     def remove_streamers(self, usernames):
         """Remove explicit streamers from a running miner safely."""
@@ -4157,12 +4172,7 @@ class TwitchChannelPointsMiner:
             and getattr(self, "sync_campaigns_thread", None) is None
         ):
             # As startup does when a loaded channel claims Drops.
-            self.sync_campaigns_thread = threading.Thread(
-                target=self.twitch.sync_campaigns,
-                args=(self.streamers,),
-                name="Sync campaigns/inventory",
-            )
-            self.sync_campaigns_thread.start()
+            self.__start_campaign_sync_worker()
         return added
 
     def __finish_followed_streamers(self, added):
