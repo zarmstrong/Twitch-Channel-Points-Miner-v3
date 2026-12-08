@@ -628,8 +628,9 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
-        # The drop_report_state keys whose captured row this session stored
-        # (see __save_drop_claim_analytics). Under analytics_mutex.
+        # The drop_report_state keys whose captured row this session stored,
+        # or restored as finished (see restore_drop_report_state and
+        # __save_drop_claim_analytics). Under analytics_mutex.
         self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
@@ -14530,9 +14531,10 @@ class Twitch(object):
             # one with a higher number (see __keep_repeat_drop_ids), and a
             # quest window that starts over was never earned (see
             # __forget_snapshots_of_restarted_drops). A captured row restored
-            # from an earlier session (restore_drop_report_state) is not
-            # kept: repeat numbers start over after a restart, so a new
-            # repeat can come under the key of one captured before it.
+            # from an earlier session (restore_drop_report_state) is kept the
+            # same way, unless it is a quest repeat's (repeat numbers start
+            # over after a restart, so a new repeat can come under the key of
+            # one captured before it) or still awaits its claim.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
@@ -14613,13 +14615,38 @@ class Twitch(object):
             }
 
     def restore_drop_report_state(self, snapshot):
-        """Seed the drop state from a previous session without overriding newer entries."""
+        """Seed the drop state from a previous session without overriding
+        newer entries.
+
+        A captured row this session has none of its own for is kept like
+        one captured in this session: a later write of the drop
+        as anything else is from an older copy, such as a stale startup
+        inventory, and saved it would make the next restart forget the drop
+        is finished. A quest repeat's row is not kept, since repeat numbers
+        start over after a restart and a new repeat can come under its key,
+        nor is a row still awaiting its claim, which is finished for this
+        session only (a listing that shows the claim settled keeps it, see
+        __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
             return
         with self.analytics_mutex:
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
             for tracking_key, payload in snapshot.items():
-                if isinstance(payload, dict):
-                    self.drop_report_state.setdefault(tracking_key, payload.copy())
+                if not isinstance(payload, dict):
+                    continue
+                if tracking_key in self.drop_report_state:
+                    continue
+                self.drop_report_state[tracking_key] = payload.copy()
+                drop_id = payload.get("drop_id")
+                if (
+                    payload.get("status") == "captured"
+                    and payload.get("awaiting_claim") is not True
+                    and drop_id not in [None, ""]
+                    and not is_repeat_drop_id(drop_id)
+                ):
+                    captured_keys.add(tracking_key)
         # A captured row means the drop needed no more watch time when the
         # previous session saved it, which matters once Twitch's inventory no
         # longer lists its campaign.
