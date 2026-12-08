@@ -18,8 +18,10 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
 from TwitchChannelPointsMiner.classes.entities import (
     RewardCampaign as reward_campaign_module,
 )
@@ -45,6 +47,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     with_reward_category,
 )
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL
 from TwitchChannelPointsMiner.classes.Settings import Events
 from TwitchChannelPointsMiner.classes.Twitch import (
     DROP_FULL_INVENTORY_SYNC_SECONDS,
@@ -59,9 +62,13 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     MAIN_LOOP_REWARD_CHECK_SECONDS,
     TwitchChannelPointsMiner,
 )
+from TwitchChannelPointsMiner.utils import AttemptStrategy
 
 miner_module = importlib.import_module(
     "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+)
+attempt_strategy_module = importlib.import_module(
+    "TwitchChannelPointsMiner.utils.AttemptStrategy"
 )
 # The claim thread's wait for a claim it is to send again, which the tests
 # that run the thread inline replace (see claims_run_inline).
@@ -5001,6 +5008,94 @@ def test_slow_listing_does_not_undo_a_claim_made_from_a_newer_one(monkeypatch):
     assert gql.claims == ["viewer-1#quest-1#group-watch"]
 
 
+def test_retried_listing_is_ordered_by_the_retry_not_the_first_attempt(monkeypatch):
+    # Issue #362: a listing fails and waits to retry. Meanwhile another
+    # thread lists the quest at 59 of 60 minutes. The retry, sent after that,
+    # answers that the reward is claimable: it is the newer answer.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    in_progress = watch_group(progress(minutes=59, window=open_window()))
+    claimable = watch_group(
+        progress(status="CLAIMABLE", minutes=60, window=open_window())
+    )
+    sends = []
+
+    def post(url, json, headers):
+        channel_id = json["variables"]["channelID"]
+        sends.append(channel_id)
+        if sends == ["1"]:
+            raise requests.ConnectionError("temporary")
+        group = in_progress if channel_id == "2" else claimable
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "data": {"channelDropCampaignsProgress": [reward_campaign(group)]},
+                "extensions": {"operationName": "DropChannelCampaignsProgress"},
+            },
+        )
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    gql = GQL(
+        ClientSession(
+            login=login,
+            user_agent="test-agent",
+            version="test-version",
+            device_id="test-device",
+            session_id="test-session",
+        ),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=1),
+        post_request=post,
+    )
+    gql.claims = []
+    gql.claim_drop_rewards = lambda instance_id: gql.claims.append(
+        instance_id
+    ) or SimpleNamespace(status="ELIGIBLE_FOR_ALL", errors=[])
+    twitch = bare_twitch(gql)
+    # A coarse clock stamps every send alike; their order still counts.
+    stopped = time.time()
+    monkeypatch.setattr(twitch_module.time, "time", lambda: stopped)
+
+    def retry_wait(seconds):
+        # The other thread's listing runs while this one waits to retry.
+        twitch._Twitch__get_campaigns_from_channel_id("2")
+        [drop] = twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+        assert drop["_reward_group"]["claimable"] is False
+
+    monkeypatch.setattr(
+        attempt_strategy_module, "time", SimpleNamespace(sleep=retry_wait)
+    )
+
+    [campaign], _, _ = twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert sends == ["1", "2", "1"]
+    assert campaign is twitch.watch_reward_campaigns["quest-1"]
+    [drop] = campaign["timeBasedDrops"]
+    assert drop["_reward_group"]["claimable"] is True
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+
+
+def test_channel_query_without_before_send_is_called_as_before():
+    # Stubs and queries without the hook keep the stamp taken before the call.
+    calls = []
+
+    def progress_query(channel_id):
+        calls.append(channel_id)
+        return SimpleNamespace(campaigns=[], campaigns_available=True)
+
+    assert Twitch._Twitch__accepts_before_send(progress_query) is False
+    assert Twitch._Twitch__accepts_before_send(lambda channel_id, **kwargs: None)
+    assert Twitch._Twitch__accepts_before_send(GQL.get_channel_drop_campaigns_progress)
+    twitch = bare_twitch(
+        SimpleNamespace(get_channel_drop_campaigns_progress=progress_query)
+    )
+
+    assert twitch._Twitch__get_campaigns_from_channel_id("1") == ([], True, True)
+    assert calls == ["1"]
+
+
 def test_progress_read_passes_over_only_the_categories_it_tried(monkeypatch):
     # Channels that list nothing use up the read's four channel listings
     # after two categories; the other two are tried by the next read.
@@ -8906,6 +9001,135 @@ def test_reopening_not_written_leaves_memory_as_the_file_when_closed_again(
     assert row["drop_end_at"] == open_window()["expiresAt"]
 
 
+VARIANT_NAMES = ("Chest Variant A", "Chest Variant B")
+
+
+def report_variants(monkeypatch):
+    """Have every drop saved as two variants, each its own row write."""
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drop_variant_entries_from_drop",
+        lambda self, drop: [
+            {
+                "name": name,
+                "benefit": f"{name} benefit",
+                "item_art_url": f"https://example.invalid/{index}.png",
+            }
+            for index, name in enumerate(VARIANT_NAMES)
+        ],
+    )
+
+
+def fail_second_replace(monkeypatch):
+    """Have the next os.replace go through, the one after it fail, and the
+    ones after that go through. Returns the calls made, by whether each
+    failed."""
+    calls = []
+    replace = twitch_module.os.replace
+
+    def flaky_replace(*args, **kwargs):
+        calls.append(len(calls) == 1)
+        if calls[-1]:
+            raise OSError("disk unavailable")
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(twitch_module.os, "replace", flaky_replace)
+    return calls
+
+
+def drop_rows(twitch, tmp_path=None):
+    """All rows of group-watch#0, by report key: this session's, or the
+    saved file's."""
+    if tmp_path is None:
+        return {
+            key: row
+            for key, row in twitch.drop_report_state.items()
+            if row["drop_id"] == "group-watch#0"
+        }
+    return {
+        twitch._Twitch__drop_report_identity_key(row): row
+        for row in json.loads((tmp_path / "drops_by_category.json").read_text())[
+            "drops"
+        ]
+        if row["drop_id"] == "group-watch#0"
+    }
+
+
+def assert_variant_rows(twitch, tmp_path, row_variant, status, saved):
+    """Memory and the file hold the same rows of the drop (its variants
+    share one report row: the last written, `row_variant`, at `status`),
+    and what was saved for each variant is `saved`."""
+    rows = drop_rows(twitch)
+    assert rows == drop_rows(twitch, tmp_path)
+    [row] = rows.values()
+    assert (row["item_name"], row["status"]) == (VARIANT_NAMES[row_variant], status)
+    assert row["failed_to_achieve"] is (status == "failed")
+    assert {
+        name: status
+        for key, status in twitch.drop_status_last_saved.items()
+        for name in VARIANT_NAMES
+        if str(key).startswith("group-watch#0|") and f"|{name}|" in key
+    } == dict(zip(VARIANT_NAMES, saved))
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_closure_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # The first variant's failed row was written, the second's was not. Put
+    # back as before the whole drop, memory held the row in progress while
+    # the file held it failed.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "failed", ["failed", "in_progress"])
+
+    # The next try writes the second variant alone.
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing(status="EXPIRED"))
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+
+
+@pytest.mark.parametrize("retry", ["sync", "listing"])
+def test_reopening_of_a_drop_saved_as_variants_rolls_back_only_the_one_not_written(
+    monkeypatch, tmp_path, retry
+):
+    # Both variants failed; named open again, the first variant's row went
+    # back in progress, the second's write did not go through. The drop is
+    # still saved as failed by the second, so it is tried again.
+    report_variants(monkeypatch)
+    twitch = closed_quest_report(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_inventory", lambda self: {"dropCampaignsInProgress": []}
+    )
+    note_listing(twitch, listing(status="EXPIRED"))
+    assert_variant_rows(twitch, tmp_path, 1, "failed", ["failed", "failed"])
+    calls = fail_second_replace(monkeypatch)
+
+    note_listing(twitch, listing())
+    assert calls == [False, True]
+    assert_variant_rows(twitch, tmp_path, 0, "in_progress", ["in_progress", "failed"])
+
+    if retry == "sync":
+        twitch._Twitch__sync_campaigns([])
+    else:
+        note_listing(twitch, listing())
+    assert calls == [False, True, False]
+    assert_variant_rows(twitch, tmp_path, 1, "in_progress", ["in_progress"] * 2)
+    [row] = drop_rows(twitch).values()
+    assert row["drop_end_at"] == open_window()["expiresAt"]
+
+
 def test_quest_named_open_again_costs_no_write_once_its_row_is_back(
     monkeypatch, tmp_path
 ):
@@ -10888,6 +11112,185 @@ def test_claim_thread_ends_when_another_gets_the_claim_it_waited_to_send_again(
     assert not thread.is_alive()
     assert twitch.watch_reward_claim_thread is None
     assert real_claim_thread.started == [thread]
+
+
+def test_sooner_claim_moment_noted_ends_the_wait_of_the_claim_thread(
+    monkeypatch, real_claim_thread
+):
+    # Noted on its own, with nothing asking the thread to start or wake
+    # (#382): the thread waiting for a later moment sends it when it is due.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    gql, sent = refusing_gql()
+    twitch = bare_twitch(gql)
+    real_claim_thread.twitches.append(twitch)
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1))
+    )
+    waits = []
+    waiting = threading.Event()
+
+    def wait_seen(self, retry_at, wake):
+        waits.append(retry_at)
+        waiting.set()
+        return REAL_CLAIM_RETRY_WAIT(self, retry_at, wake)
+
+    monkeypatch.setattr(Twitch, "_Twitch__wait_for_reward_claim_retry", wait_seen)
+    later = utc_now() + timedelta(seconds=10 * WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    with twitch_module._watch_reward_lock(twitch):
+        twitch._Twitch__reward_claim_retries()["quest-1"] = later
+    twitch._Twitch__start_reward_claim_thread()
+    [thread] = real_claim_thread.started
+    assert waiting.wait(5)
+    assert waits == [later]
+
+    assert twitch._Twitch__note_reward_claim_retry("quest-1") is True
+    sooner = claim_retries(twitch)["quest-1"]
+    assert sooner < later
+
+    real_claim_thread.ahead = timedelta(
+        seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1
+    )
+    assert eventually(lambda: len(sent) == 1)
+    assert sent == ["viewer-1#quest-1#group-watch"]
+    assert real_claim_thread.started == [thread]
+
+
+def failing_claim_pass(monkeypatch, before_failing=None):
+    """Have the next claim pass fail with a RuntimeError, after it has
+    called `before_failing`, if given. Passes after it run as usual."""
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+    failed = []
+
+    def fail_once(self, tried=None):
+        if failed:
+            return claim_pass(self, tried)
+        failed.append(True)
+        if before_failing is not None:
+            before_failing(self)
+        raise RuntimeError("claim pass failed")
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__claim_waiting_watch_rewards_by_deadline", fail_once
+    )
+
+
+def claim_thread_fails_on_its_pass(twitch):
+    """Run the claim thread, started for a claim due again, through a pass
+    that fails (see failing_claim_pass)."""
+    twitch.watch_reward_claim_thread = HeldThread(target=None)
+    with pytest.raises(RuntimeError, match="claim pass failed"):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+    assert twitch.watch_reward_claim_thread is None
+
+
+def test_claim_due_again_is_put_off_when_the_claim_pass_fails(monkeypatch):
+    # The thread took the moment off the list for its pass (#383). Lost
+    # with it, nothing would send the claim again; put back due, the main
+    # loop would start a thread for it at once, and again on each failure.
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    gql.claim_drop_rewards = gql.accept
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    failing_claim_pass(monkeypatch)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert gql.claims == []
+    [retry_at] = claim_retries(twitch).values()
+    assert (retry_at - utc_now()).total_seconds() == pytest.approx(
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS, abs=5
+    )
+    started = list(InlineThread.started)
+    twitch.start_unattended_watch_reward_claims()
+    assert InlineThread.started == started
+
+    # When it is due, the main loop has a thread started that sends it.
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    twitch.start_unattended_watch_reward_claims()
+
+    assert len(InlineThread.started) == len(started) + 1
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert claim_retries(twitch) == {}
+    assert twitch.watch_reward_claim_thread is None
+
+
+def test_claim_refused_during_a_failing_pass_keeps_the_moment_noted_then(
+    monkeypatch,
+):
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    clock = SimpleNamespace(ahead=timedelta(0), noted=[])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: utc_now() + clock.ahead)
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+
+    def refused_then_fail(self):
+        claim_pass(self)
+        clock.noted.append(claim_retries(self).get("quest-1"))
+        # Put off from here, the moment would be a minute later.
+        clock.ahead = timedelta(seconds=60)
+
+    failing_claim_pass(monkeypatch, refused_then_fail)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    [noted] = clock.noted
+    assert noted is not None
+    assert claim_retries(twitch) == {"quest-1": noted}
+
+
+def test_claim_taken_for_a_failing_pass_with_nothing_left_to_claim_is_dropped(
+    monkeypatch,
+):
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    gql.claim_drop_rewards = gql.accept
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+    failing_claim_pass(monkeypatch, lambda self: claim_pass(self))
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert claim_retries(twitch) == {}
+
+
+def test_claim_noted_by_another_while_a_failed_pass_puts_it_back_is_kept(
+    monkeypatch,
+):
+    # Noted by another thread after the failed thread let go of the lock and
+    # before it put the moment back: that moment stands, not one put off.
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    failing_claim_pass(monkeypatch)
+    noted_by_another = utc_now() + timedelta(seconds=5)
+    note = Twitch._Twitch__note_reward_claim_retry
+    calls = []
+
+    def noted_meanwhile(self, campaign_id, **kwargs):
+        if not calls:
+            with twitch_module._watch_reward_lock(self):
+                self._Twitch__reward_claim_retries()[campaign_id] = noted_by_another
+        calls.append(campaign_id)
+        return note(self, campaign_id, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__note_reward_claim_retry", noted_meanwhile)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert calls == ["quest-1"]
+    assert claim_retries(twitch) == {"quest-1": noted_by_another}
 
 
 def test_claim_to_send_again_is_not_dropped_for_a_record_replaced_meanwhile(

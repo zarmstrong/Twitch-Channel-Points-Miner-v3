@@ -610,6 +610,26 @@ def _window_end(now):
     return day_start(utc_day(now)) + SECONDS_PER_DAY
 
 
+def _reported_name(stored, streamer):
+    """The name a panel reports a row stored under ``stored`` as: the
+    cleaned name of the panel's Streamer filter (``streamer``), or without
+    one ``clean_streamer(stored)``, so every panel names a streamer the
+    same way whatever spelling an earlier build stored.  A row without a
+    channel (a drop whose channel isn't known) keeps None."""
+
+    if streamer is not None:
+        return streamer
+    return None if stored is None else clean_streamer(stored)
+
+
+def _streamer_in(names):
+    """``streamer IN (?, ...)`` with one placeholder per name in ``names``
+    (``HistoryStore._filter_names``); the names are bound, never written
+    into the SQL."""
+
+    return f"streamer IN ({', '.join('?' for _ in names)})"
+
+
 class HistoryStore(object):
     """Small, thread-safe SQLite history store.
 
@@ -1010,13 +1030,43 @@ class HistoryStore(object):
         it reads only the tables it shows that are indexed by ``streamer``
         (``_DETAIL_NAME_TABLES``): one index seek per name each.  It still
         reads ``daily_stats`` in full, one ``GROUP BY`` pass per open and
-        refresh (``_detail_names``), as ``streamers()`` does for the list."""
+        refresh (``_detail_names``), as ``streamers()`` does for the list.
+        The other panels' Streamer filter (``_filter_names``) refreshes every
+        minute too, so it reads only the indexed tables each panel shows,
+        and ``daily_stats``'s names only from the window's days."""
 
         names = {streamer}
         for table in tables:
             for name in HistoryStore._table_names(connection, table):
                 if clean_streamer(name) == streamer:
                     names.add(name)
+        return sorted(names, key=str)
+
+    @staticmethod
+    def _filter_names(connection, streamer, tables, daily_since=None):
+        """The stored names a panel's Streamer filter matches (see
+        ``_stored_names``), or None when there is no filter.
+
+        ``streamer`` is the cleaned name.  ``tables`` are the tables in
+        ``_STREAMER_INDEXED_TABLES`` the panel reads, one index seek per
+        name each.  ``daily_stats`` has no index that starts with
+        ``streamer``, so a panel reading it passes ``daily_since``, the
+        window's first day: its names come from the window's days only (the
+        ``day`` index), the rows the panel reads anyway."""
+
+        if streamer is None:
+            return None
+        if not streamer:
+            # A name of spaces only is nobody's: don't gather those.
+            return [streamer]
+        names = set(HistoryStore._stored_names(connection, streamer, tables))
+        if daily_since is not None:
+            for row in connection.execute(
+                "SELECT DISTINCT streamer FROM daily_stats WHERE day >= ?",
+                (daily_since,),
+            ):
+                if clean_streamer(row[0]) == streamer:
+                    names.add(row[0])
         return sorted(names, key=str)
 
     @staticmethod
@@ -1157,8 +1207,7 @@ class HistoryStore(object):
             SELECT COALESCE(SUM(points_gained), 0) AS points_gained,
                    COALESCE(SUM(points_spent), 0) AS points_spent,
                    COALESCE(SUM(watch_seconds), 0) AS watch_seconds,
-                   COALESCE(SUM(streak_count), 0) AS streak_count,
-                   COUNT(DISTINCT streamer) AS streamers
+                   COALESCE(SUM(streak_count), 0) AS streak_count
             FROM daily_stats
         """
         with self._read_connection() as connection:
@@ -1173,11 +1222,11 @@ class HistoryStore(object):
                        COALESCE(SUM(points_spent), 0) AS points_spent,
                        COALESCE(SUM(watch_seconds), 0) AS watch_seconds,
                        COALESCE(SUM(streak_count), 0) AS streak_count,
-                       COUNT(DISTINCT streamer) AS streamers,
                        MIN(day) AS first_day,
                        MAX(day) AS last_day
                 FROM daily_stats
                 """).fetchone()
+            counts = self._streamer_counts(connection, cutoff_day, today)
             active_watch = len(self._active_watches(connection, now))
             live_streams = len(self._live_streams(connection, now))
             last_point = connection.execute("SELECT MAX(ts) FROM points").fetchone()[0]
@@ -1213,9 +1262,17 @@ class HistoryStore(object):
             "generated_at": now,
             "days": int(days),
             "since_day": cutoff_day,
-            "today": dict(today_row, drops=drop_counts["today"]),
-            "window": dict(window, drops=drop_counts["window"]),
-            "lifetime": dict(lifetime, drops=drop_counts["lifetime"]),
+            "today": dict(
+                today_row, streamers=counts["today"], drops=drop_counts["today"]
+            ),
+            "window": dict(
+                window, streamers=counts["window"], drops=drop_counts["window"]
+            ),
+            "lifetime": dict(
+                lifetime,
+                streamers=counts["lifetime"],
+                drops=drop_counts["lifetime"],
+            ),
             # Watch time and points before this have no game; None when they
             # never lacked one.
             "games_since": games_since,
@@ -1231,6 +1288,39 @@ class HistoryStore(object):
                 if imported_before is not None
                 else None
             ),
+        }
+
+    @staticmethod
+    def _streamer_counts(connection, first_day, today):
+        """How many streamers have daily totals in the window (``first_day``
+        to ``today``), today and ever, each counted once by the name
+        ``clean_streamer`` makes, as the Streamers list lists them: one pass
+        over ``daily_stats``, with the names compared in Python (see
+        ``_stored_names``).  A name that cleans to "" is nobody's and isn't
+        counted, as ``all_streamers`` doesn't list it."""
+
+        window, on_today, lifetime = set(), set(), set()
+        for row in connection.execute(
+            """
+            SELECT streamer,
+                   MAX(day >= ? AND day <= ?) AS in_window,
+                   MAX(day = ?) AS on_today
+            FROM daily_stats GROUP BY streamer
+            """,
+            (first_day, today, today),
+        ):
+            streamer = clean_streamer(row["streamer"])
+            if not streamer:
+                continue
+            lifetime.add(streamer)
+            if row["in_window"]:
+                window.add(streamer)
+            if row["on_today"]:
+                on_today.add(streamer)
+        return {
+            "window": len(window),
+            "today": len(on_today),
+            "lifetime": len(lifetime),
         }
 
     @staticmethod
@@ -1275,7 +1365,22 @@ class HistoryStore(object):
         )
 
     def streamers(self, days=30, now=None, connection=None):
-        """Per-streamer totals; ``connection`` reads within a caller's snapshot."""
+        """Per-streamer totals; ``connection`` reads within a caller's snapshot.
+
+        One item per streamer, under the name ``clean_streamer`` makes: rows
+        an earlier build stored under another spelling ("Alice", " alice ")
+        are merged into it, as ``all_streamers`` lists them, so an item is
+        what the drill-down (``streamer_detail``) reports as its ``summary``
+        for the same window.  A stored name that cleans to "" (spaces only)
+        is nobody's and isn't listed, as in ``all_streamers``.  The list
+        refreshes every minute, so the names are merged in Python from one
+        grouped pass per table, never a query per streamer; the stream
+        history and streak claims of the streamers live now are read under
+        every spelling ``streams`` and ``events`` hold (``_table_names``, one
+        index seek per name).  ``lifetime`` is empty for a streamer with no
+        daily totals at all.  Newest ``last_seen`` in the window first, then
+        by name; the streamers live or watched now without a day in the
+        window last, by name."""
 
         now = float(now or time.time())
         cutoff_day = first_window_day(now, days)
@@ -1285,7 +1390,7 @@ class HistoryStore(object):
             else self._read_connection()
         )
         with reading as connection:
-            rows = connection.execute(
+            window_rows = connection.execute(
                 """
                 SELECT streamer,
                        COALESCE(SUM(points_gained), 0) AS points_gained,
@@ -1297,74 +1402,160 @@ class HistoryStore(object):
                        MIN(first_seen) AS first_seen,
                        MAX(last_seen) AS last_seen
                 FROM daily_stats WHERE day >= ? AND day <= ?
-                GROUP BY streamer ORDER BY last_seen DESC
+                GROUP BY streamer
                 """,
                 # Days after today (the clock went back) are not in the
                 # daily chart either.
                 (cutoff_day, utc_day(now)),
             ).fetchall()
-            lifetime = {row["streamer"]: row for row in connection.execute("""
-                    SELECT streamer,
-                           COALESCE(SUM(points_gained), 0) AS points_gained,
-                           COALESCE(SUM(points_spent), 0) AS points_spent,
-                           COALESCE(SUM(watch_seconds), 0) AS watch_seconds,
-                           COALESCE(SUM(streak_count), 0) AS streak_count
-                    FROM daily_stats GROUP BY streamer
-                    """).fetchall()}
+            lifetime_rows = connection.execute("""
+                SELECT streamer,
+                       COALESCE(SUM(points_gained), 0) AS points_gained,
+                       COALESCE(SUM(points_spent), 0) AS points_spent,
+                       COALESCE(SUM(watch_seconds), 0) AS watch_seconds,
+                       COALESCE(SUM(streak_count), 0) AS streak_count
+                FROM daily_stats GROUP BY streamer
+                """).fetchall()
             active_watch = self._active_watches(connection, now)
             live_streams = self._live_streams(connection, now)
-            last_streak = {row["streamer"]: row["ts"] for row in connection.execute("""
+            last_streak = {}
+            for row in connection.execute("""
                     SELECT streamer, MAX(ts) AS ts FROM events
                     WHERE type = 'watch_streak' GROUP BY streamer
-                    """).fetchall()}
+                    """):
+                name = clean_streamer(row["streamer"])
+                if row["ts"] is not None and (
+                    last_streak.get(name) is None or row["ts"] > last_streak[name]
+                ):
+                    last_streak[name] = row["ts"]
+            live = {clean_streamer(name) for name in live_streams} - {""}
             stream_history = {}
             streak_claims = {}
-            if live_streams:
-                placeholders = ",".join("?" for _ in live_streams)
+            if live:
+                # One stream history and one set of claims per streamer
+                # across their spellings, as in the drill-down, so a
+                # broadcast stored under another spelling still joins the
+                # logical stream.
+                names = [
+                    name
+                    for name in self._table_names(connection, "streams")
+                    if clean_streamer(name) in live
+                ]
                 for row in connection.execute(
                     f"""
                     SELECT streamer, broadcast_id, started_at, ended_at, end_reason
-                    FROM streams WHERE streamer IN ({placeholders})
-                    ORDER BY streamer, started_at, id
+                    FROM streams WHERE {_streamer_in(names)}
+                    ORDER BY started_at, id
                     """,
-                    tuple(live_streams),
-                ).fetchall():
-                    stream_history.setdefault(row["streamer"], []).append(dict(row))
-                for row in connection.execute(
-                    f"""
-                    SELECT streamer, ts, metadata FROM events
-                    WHERE type IN ('watch_streak', 'watch_streak_confirmed')
-                      AND streamer IN ({placeholders})
-                    """,
-                    tuple(live_streams),
-                ).fetchall():
-                    streak_claims.setdefault(row["streamer"], []).append(
-                        (float(row["ts"]), _metadata_broadcast_id(row["metadata"]))
-                    )
-        rows = [dict(row) for row in rows]
-        # A streamer live or watched now belongs in the list even without
-        # activity in the window, such as a broadcast that started yesterday.
-        listed = {row["streamer"] for row in rows}
-        for streamer in sorted((set(live_streams) | set(active_watch)) - listed):
-            rows.append(
+                    names,
+                ):
+                    stream_history.setdefault(
+                        clean_streamer(row["streamer"]), []
+                    ).append(dict(row))
+                names = [
+                    name
+                    for name in self._table_names(connection, "events")
+                    if clean_streamer(name) in live
+                ]
+                if names:
+                    for row in connection.execute(
+                        f"""
+                        SELECT streamer, ts, metadata FROM events
+                        WHERE type IN ('watch_streak', 'watch_streak_confirmed')
+                          AND {_streamer_in(names)}
+                        """,
+                        names,
+                    ):
+                        streak_claims.setdefault(
+                            clean_streamer(row["streamer"]), []
+                        ).append(
+                            (float(row["ts"]), _metadata_broadcast_id(row["metadata"]))
+                        )
+
+        def empty(streamer):
+            return {
+                "streamer": streamer,
+                "points_gained": 0,
+                "points_spent": 0,
+                "watch_seconds": 0.0,
+                "watch_sessions": 0,
+                "stream_sessions": 0,
+                "streak_count": 0,
+                "first_seen": None,
+                "last_seen": None,
+            }
+
+        merged = {}
+        for row in window_rows:
+            streamer = clean_streamer(row["streamer"])
+            if not streamer:
+                continue
+            item = merged.setdefault(streamer, empty(streamer))
+            for key in (
+                "points_gained",
+                "points_spent",
+                "watch_sessions",
+                "stream_sessions",
+                "streak_count",
+            ):
+                item[key] += int(row[key] or 0)
+            item["watch_seconds"] += float(row["watch_seconds"] or 0.0)
+            if row["first_seen"] is not None and (
+                item["first_seen"] is None or row["first_seen"] < item["first_seen"]
+            ):
+                item["first_seen"] = row["first_seen"]
+            if row["last_seen"] is not None and (
+                item["last_seen"] is None or row["last_seen"] > item["last_seen"]
+            ):
+                item["last_seen"] = row["last_seen"]
+        lifetime = {}
+        for row in lifetime_rows:
+            streamer = clean_streamer(row["streamer"])
+            if not streamer:
+                continue
+            totals = lifetime.setdefault(
+                streamer,
                 {
                     "streamer": streamer,
                     "points_gained": 0,
                     "points_spent": 0,
                     "watch_seconds": 0.0,
-                    "watch_sessions": 0,
-                    "stream_sessions": 0,
                     "streak_count": 0,
-                    "first_seen": None,
-                    "last_seen": None,
-                }
+                },
             )
+            totals["points_gained"] += int(row["points_gained"] or 0)
+            totals["points_spent"] += int(row["points_spent"] or 0)
+            totals["watch_seconds"] += float(row["watch_seconds"] or 0.0)
+            totals["streak_count"] += int(row["streak_count"] or 0)
+        # The stored names of each streamer's open watch session and live
+        # stream, for _current_of.
+        spellings = {}
+        for name in set(live_streams) | set(active_watch):
+            streamer = clean_streamer(name)
+            if streamer:
+                spellings.setdefault(streamer, set()).add(name)
+        # Newest last seen in the window first (as the window's rows had it,
+        # before the open sessions move it up).
+        rows = sorted(
+            merged.values(),
+            key=lambda item: (
+                item["last_seen"] is None,
+                -(item["last_seen"] or 0.0),
+                item["streamer"],
+            ),
+        )
+        # A streamer live or watched now belongs in the list even without
+        # activity in the window, such as a broadcast that started yesterday.
+        rows.extend(
+            empty(streamer) for streamer in sorted(set(spellings) - set(merged))
+        )
         result = []
         for item in rows:
             streamer = item["streamer"]
+            names = sorted(spellings.get(streamer, ()), key=str)
             item["lifetime"] = dict(lifetime.get(streamer, {}))
-            item["active_watch"] = active_watch.get(streamer)
-            item["live_stream"] = live_streams.get(streamer)
+            item["active_watch"] = self._current_of(active_watch, streamer, names)
+            item["live_stream"] = self._current_of(live_streams, streamer, names)
             item["last_streak_at"] = last_streak.get(streamer)
             item["live_streak_at"] = None
             if item["live_stream"] is not None:
@@ -1614,8 +1805,8 @@ class HistoryStore(object):
             ).fetchall()
             # The Streak history list: the newest 20 awards in the window,
             # apart from the list above, which other events can fill.  Read
-            # here rather than through events(), which matches one stored
-            # name only.
+            # here, from the same snapshot and names as the rest of the
+            # drill-down.
             streak_rows = connection.execute(
                 f"""
                 SELECT * FROM events WHERE {matches} AND ts >= ? AND ts < ?
@@ -1687,13 +1878,26 @@ class HistoryStore(object):
         first_day = first_window_day(now, days)
         streamer = clean_streamer(streamer) if streamer else None
         with self._read_connection() as connection:
-            if streamer:
+            names = self._filter_names(connection, streamer, (), first_day)
+            if names is not None:
+                # Two spellings can each have a row for a day: one row per
+                # day, under the cleaned name, as in the drill-down.
                 rows = connection.execute(
-                    """
-                    SELECT * FROM daily_stats
-                    WHERE day >= ? AND streamer = ? ORDER BY day
+                    f"""
+                    SELECT day, ? AS streamer,
+                           SUM(watch_seconds) AS watch_seconds,
+                           SUM(watch_sessions) AS watch_sessions,
+                           SUM(stream_sessions) AS stream_sessions,
+                           SUM(points_gained) AS points_gained,
+                           SUM(points_spent) AS points_spent,
+                           SUM(streak_count) AS streak_count,
+                           MIN(first_seen) AS first_seen,
+                           MAX(last_seen) AS last_seen
+                    FROM daily_stats
+                    WHERE day >= ? AND {_streamer_in(names)}
+                    GROUP BY day ORDER BY day
                     """,
-                    (first_day, streamer),
+                    (streamer, first_day, *names),
                 ).fetchall()
             else:
                 rows = connection.execute(
@@ -1750,8 +1954,11 @@ class HistoryStore(object):
         offset = max(0, int(offset))
         with self._read_connection() as connection:
             if kind == "stream":
-                where = f"{_OVERLAPS_WINDOW} AND (? IS NULL OR streamer = ?)"
-                params = (end, cutoff, cutoff, streamer, streamer)
+                names = self._filter_names(connection, streamer, ("streams",))
+                where, params = _OVERLAPS_WINDOW, (end, cutoff, cutoff)
+                if names is not None:
+                    where += f" AND {_streamer_in(names)}"
+                    params += tuple(names)
                 total = connection.execute(
                     f"SELECT COUNT(*) FROM streams WHERE {where}", params
                 ).fetchone()[0]
@@ -1770,6 +1977,7 @@ class HistoryStore(object):
                 items = []
                 for row in rows:
                     item = dict(row)
+                    item["streamer"] = _reported_name(item["streamer"], streamer)
                     item["active"] = item["id"] in live_ids
                     finished = item["ended_at"]
                     if finished is None:
@@ -1801,8 +2009,11 @@ class HistoryStore(object):
                     item["duration_seconds"] = max(0.0, finished - item["started_at"])
                     items.append(item)
             else:
-                where = f"{_OVERLAPS_WINDOW} AND (? IS NULL OR streamer = ?)"
-                params = (end, cutoff, cutoff, streamer, streamer)
+                names = self._filter_names(connection, streamer, ("watch_sessions",))
+                where, params = _OVERLAPS_WINDOW, (end, cutoff, cutoff)
+                if names is not None:
+                    where += f" AND {_streamer_in(names)}"
+                    params += tuple(names)
                 total = connection.execute(
                     f"SELECT COUNT(*) FROM watch_sessions WHERE {where}", params
                 ).fetchone()[0]
@@ -1822,6 +2033,7 @@ class HistoryStore(object):
                 items = []
                 for row in rows:
                     item = dict(row)
+                    item["streamer"] = _reported_name(item["streamer"], streamer)
                     item["duration_seconds"] = max(
                         0.0, float(item["watch_seconds"] or 0.0)
                     )
@@ -1851,14 +2063,15 @@ class HistoryStore(object):
         event_type = str(event_type).strip().lower() if event_type else None
         limit = max(1, min(int(limit), 500))
         offset = max(0, int(offset))
-        where = (
-            "ts >= ? AND ts < ? AND (? IS NULL OR streamer = ?) "
-            "AND (? IS NULL OR type = ?)"
-        )
-        params = (cutoff, _window_end(now), streamer, streamer, event_type, event_type)
+        where = "ts >= ? AND ts < ? AND (? IS NULL OR type = ?)"
+        params = (cutoff, _window_end(now), event_type, event_type)
         if event_type is None:
             where += f" AND {_LISTED_EVENT_TYPES}"
         with self._read_connection() as connection:
+            names = self._filter_names(connection, streamer, ("events",))
+            if names is not None:
+                where += f" AND {_streamer_in(names)}"
+                params += tuple(names)
             total = connection.execute(
                 f"SELECT COUNT(*) FROM events WHERE {where}", params
             ).fetchone()[0]
@@ -1874,11 +2087,19 @@ class HistoryStore(object):
             "limit": limit,
             "offset": offset,
             "total": int(total or 0),
-            "events": [dict(row) for row in rows],
+            "events": [
+                dict(row, streamer=_reported_name(row["streamer"], streamer))
+                for row in rows
+            ],
         }
 
     def activity(self, days=30, streamer=None, now=None):
-        """Return per-streamer, per-day watch and live time for a heatmap."""
+        """Return per-streamer, per-day watch and live time for a heatmap.
+
+        One row per streamer under the name ``clean_streamer`` makes, each
+        day summed over every spelling their rows are stored under, as in
+        the Streamers list; without a filter, a stored name that cleans to
+        "" is nobody's and has no row (``all_streamers``)."""
 
         now = float(now or time.time())
         days = max(1, int(days))
@@ -1902,40 +2123,56 @@ class HistoryStore(object):
             return cells[key]
 
         with self._read_connection() as connection:
+            stored = self._filter_names(connection, streamer, ("streams",), first_day)
+            if stored is None:
+                matches, parameters = "", ()
+            else:
+                matches, parameters = f"AND {_streamer_in(stored)}", tuple(stored)
+
+            def row_name(row):
+                # Every spelling is one row under the cleaned name.
+                return clean_streamer(row["streamer"]) if stored is None else streamer
+
             daily_rows = connection.execute(
-                """
+                f"""
                 SELECT day, streamer,
                        COALESCE(SUM(watch_seconds), 0) AS watch_seconds,
                        COALESCE(SUM(points_gained), 0) AS points_gained,
                        COALESCE(SUM(streak_count), 0) AS streak_count
                 FROM daily_stats
-                WHERE day >= ? AND day <= ? AND (? IS NULL OR streamer = ?)
+                WHERE day >= ? AND day <= ? {matches}
                 GROUP BY day, streamer
                 """,
-                (day_list[0], day_list[-1], streamer, streamer),
+                (day_list[0], day_list[-1], *parameters),
             ).fetchall()
             for row in daily_rows:
-                item = cell(row["streamer"], row["day"])
-                item["watch_seconds"] = float(row["watch_seconds"] or 0.0)
-                item["points_gained"] = int(row["points_gained"] or 0)
-                item["streak_count"] = int(row["streak_count"] or 0)
+                name = row_name(row)
+                if stored is None and not name:
+                    continue
+                item = cell(name, row["day"])
+                item["watch_seconds"] += float(row["watch_seconds"] or 0.0)
+                item["points_gained"] += int(row["points_gained"] or 0)
+                item["streak_count"] += int(row["streak_count"] or 0)
             stream_rows = connection.execute(
-                """
+                f"""
                 SELECT id, streamer, started_at, ended_at, last_seen_at
                 FROM streams
                 WHERE started_at <= ?
                   -- An open stream may still be live, however old its
                   -- newest record; its end is decided below.
                   AND (ended_at IS NULL OR ended_at >= ?)
-                  AND (? IS NULL OR streamer = ?)
+                  {matches}
                 """,
-                (now, cutoff, streamer, streamer),
+                (now, cutoff, *parameters),
             ).fetchall()
             live_ids = {
                 item["id"] for item in self._live_streams(connection, now).values()
             }
 
         for row in stream_rows:
+            name = row_name(row)
+            if stored is None and not name:
+                continue
             start = max(float(row["started_at"]), cutoff)
             finished = row["ended_at"]
             if finished is None:
@@ -1945,9 +2182,7 @@ class HistoryStore(object):
                 day = utc_day(start)
                 chunk_end = min(end, day_start(day) + SECONDS_PER_DAY)
                 if day in day_list:
-                    cell(row["streamer"], day)["live_seconds"] += max(
-                        0.0, chunk_end - start
-                    )
+                    cell(name, day)["live_seconds"] += max(0.0, chunk_end - start)
                 start = chunk_end
 
         names = sorted({key[0] for key in cells})
@@ -1974,10 +2209,11 @@ class HistoryStore(object):
         ``last_day``, and the claims from ``start`` until ``end``.  Drops
         without a game (most quests) are one row with ``game`` None.
 
-        ``names`` (stored names) limits them to those streamers; the
-        channels per game are then counted by cleaned name, so one
-        streamer's spellings count once.  Without it, every streamer's
-        rows count, each stored name as a channel."""
+        ``names`` (stored names) limits them to those streamers; without
+        it, every streamer's rows count.  The channels per game are counted
+        by the name ``clean_streamer`` makes, so one streamer's spellings
+        count once, and a name that cleans to "" is no channel (as
+        ``all_streamers`` doesn't list it)."""
 
         if names is None:
             matches = ""
@@ -2028,10 +2264,9 @@ class HistoryStore(object):
             """,
             (first_day, last_day, *parameters, start, end, *parameters),
         ):
-            name = row["streamer"]
-            if names is not None:
-                name = clean_streamer(name)
-            channels.setdefault(row["game"], set()).add(name)
+            name = clean_streamer(row["streamer"])
+            if name:
+                channels.setdefault(row["game"], set()).add(name)
         for row in connection.execute(
             f"""
             SELECT game, COUNT(*) AS drops, COALESCE(SUM(quest), 0) AS quests,
@@ -2078,8 +2313,9 @@ class HistoryStore(object):
                 utc_day(now),
                 day_start(first_day),
                 _window_end(now),
-                # A name that cleans to "" matches nothing, as before.
-                [streamer] if streamer is not None else None,
+                # Every stored spelling; a name that cleans to "" matches
+                # nothing, as before.
+                self._filter_names(connection, streamer, ("daily_game_stats", "drops")),
             )
             since = self._games_since(connection)
         return {
@@ -2105,12 +2341,13 @@ class HistoryStore(object):
         game = str(game).strip() if game else None
         limit = max(1, min(int(limit), 500))
         offset = max(0, int(offset))
-        where = (
-            "ts >= ? AND ts < ? AND (? IS NULL OR streamer = ?) "
-            "AND (? IS NULL OR game = ?)"
-        )
-        params = (cutoff, _window_end(now), streamer, streamer, game, game)
+        where = "ts >= ? AND ts < ? AND (? IS NULL OR game = ?)"
+        params = (cutoff, _window_end(now), game, game)
         with self._read_connection() as connection:
+            names = self._filter_names(connection, streamer, ("drops",))
+            if names is not None:
+                where += f" AND {_streamer_in(names)}"
+                params += tuple(names)
             total = connection.execute(
                 f"SELECT COUNT(*) FROM drops WHERE {where}", params
             ).fetchone()[0]
@@ -2126,7 +2363,13 @@ class HistoryStore(object):
             "limit": limit,
             "offset": offset,
             "total": int(total or 0),
-            "drops": [_drop_item(row) for row in rows],
+            "drops": [
+                dict(
+                    _drop_item(row),
+                    streamer=_reported_name(row["streamer"], streamer),
+                )
+                for row in rows
+            ],
         }
 
 
