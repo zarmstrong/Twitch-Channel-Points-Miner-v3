@@ -356,10 +356,10 @@ def test_detail_streaks_merge_every_spelling(store, now):
     ]
     assert {item["streamer"] for item in detail["streaks"]} == {"alice"}
     assert {item["type"] for item in detail["streaks"]} == {"watch_streak"}
-    # GET /history/events matches the stored name "alice" only, which holds
-    # none of them; the items have the same shape as its items.
+    # GET /history/events matches every spelling too (#492), and the items
+    # have the same shape as its items.
     single = store.events("watch_streak", days=90, streamer="alice", now=now)
-    assert single["events"] == []
+    assert single["events"] == detail["streaks"]
     expected = store.events("watch_streak", days=90, now=now)["events"]
     assert set(detail["streaks"][0]) == set(expected[0])
 
