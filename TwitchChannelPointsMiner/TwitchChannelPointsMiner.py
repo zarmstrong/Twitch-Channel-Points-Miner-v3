@@ -49,7 +49,10 @@ from TwitchChannelPointsMiner.classes.Settings import (
     Settings,
     StreamerSource,
 )
-from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.Twitch import (
+    FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS,
+    Twitch,
+)
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.constants import (
     GITHUB_REPOSITORY_URL,
@@ -991,7 +994,7 @@ class TwitchChannelPointsMiner:
             loaded.drops, changed=loaded.stale, evidence=loaded.evidence
         )
         # The gist-match evidence of the captured rows restored above (#479).
-        self.__sync_finished_drop_evidence()
+        self.sync_finished_drop_evidence()
         # A drop recorded finished is saved at once, by a thread started on
         # the first one, rather than at the main loop's next pass: a crash or
         # a restart in between would lose it, and Twitch may no longer list
@@ -1883,7 +1886,7 @@ class TwitchChannelPointsMiner:
                         exc_info=True,
                     )
                 self.__save_daily_report_state_safely()
-                self.__sync_finished_drop_evidence()
+                self.sync_finished_drop_evidence()
                 self.save_finished_drops()
                 self.__start_claim_worker_for_late_restored_drops(
                     category_drops_enabled, configured_categories
@@ -4509,6 +4512,12 @@ class TwitchChannelPointsMiner:
             self.finished_drops_wake.wait()
             self.finished_drops_wake.clear()
             if not self.finished_drops_saver_stopped:
+                # A worker thread, never a signal handler: it may wait for
+                # the drop report's lock, for a bounded time (a thread end()
+                # interrupted may hold it).
+                self.sync_finished_drop_evidence(
+                    timeout=FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS
+                )
                 self.save_finished_drops()
 
     def __stop_finished_drops_saver(self):
@@ -4518,16 +4527,20 @@ class TwitchChannelPointsMiner:
         # a save the saver is in the middle of may be one that thread holds.
         self.finished_drops_saver_stopped = True
 
-    def __sync_finished_drop_evidence(self):
+    def sync_finished_drop_evidence(self, timeout=None):
         """Have Twitch take the gist-match evidence of the drops captured
-        since the last pass, for the save that follows (#479). Not for end():
-        it takes analytics_mutex."""
+        since the last pass, for the save that follows (#479), waiting at
+        most timeout seconds for the drop report's lock when given. Not for
+        end(): it takes analytics_mutex. Never raises."""
         twitch = getattr(self, "twitch", None)
         sync = getattr(twitch, "sync_finished_drop_evidence", None)
         if sync is None:
             return
         try:
-            sync()
+            if timeout is None:
+                sync()
+            else:
+                sync(timeout=timeout)
         except Exception:
             logger.debug("Unable to update the finished Drops evidence", exc_info=True)
 

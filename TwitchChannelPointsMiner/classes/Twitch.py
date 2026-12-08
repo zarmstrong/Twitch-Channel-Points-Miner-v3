@@ -175,6 +175,13 @@ CAPTURED_AWAITING_CLAIM = "captured_awaiting_claim"
 # the unlocked updates instead. Held for no more than a dict copy, the lock is
 # only held longer by a thread a signal handler interrupted.
 FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
+# How long a worker thread finishing a claim or a pass waits for the in-memory
+# drop report (analytics_mutex) to take its captured rows' gist-match evidence
+# (see Twitch.sync_finished_drop_evidence). Held only for in-memory updates,
+# the lock is held longer only by the main thread interrupted by end(), which
+# then waits for this worker: without a bound, shutdown would wait for it in
+# vain.
+FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS = 5
 # How much later a recorded finished drop's new expiry must be to count as a
 # change. A drop whose campaign end is unknown is stamped a year from now each
 # time it is seen (every light pass, for one), which would otherwise rewrite
@@ -13403,6 +13410,8 @@ class Twitch(object):
                     )
                 if requested or due:
                     self.__claim_waiting_watch_rewards_by_deadline()
+                    # Before this thread can end, so shutdown's join waits.
+                    self.__sync_finished_drop_evidence_after_work()
                 with _watch_reward_lock(self):
                     if self.watch_reward_claim_requested is True:
                         continue
@@ -15798,26 +15807,59 @@ class Twitch(object):
                 )
         return added
 
-    def sync_finished_drop_evidence(self):
+    def sync_finished_drop_evidence(self, timeout=None):
         """Save the gist-match evidence of the captured rows the drop report
         holds in memory (with analytics on or off), so a gist-only campaign
         this account finished stays finished after a restart (#479).
 
         The claim path records a drop's ID and stores its report row at
         different moments, so this reconciles rather than hooking either: it
-        runs before each gist match, on every main loop pass and at startup,
-        and changes nothing (no version, no write) once the evidence is held.
-        Takes analytics_mutex, then, after releasing it, the record lock with
-        a timeout: not for end(), nor with either lock held."""
+        runs before each gist match, on every main loop pass, at startup,
+        before a requested restart saves, and as each worker that claims
+        drops finishes (see __sync_finished_drop_evidence_after_work), so a
+        claim shutdown waits for is in its final save. It changes nothing (no
+        version, no write) once the evidence is held.
+
+        Takes analytics_mutex, waiting at most timeout seconds when given
+        (False, nothing taken, when it wasn't had), then, after releasing it,
+        the record lock with a timeout: not for end(), nor with either lock
+        held."""
         mutex = getattr(self, "analytics_mutex", None)
-        with mutex if mutex is not None else nullcontext():
-            rows = [
-                row
-                for row in (getattr(self, "drop_report_state", None) or {}).values()
-                if isinstance(row, dict) and row.get("status") == "captured"
-            ]
-            entries = self.__finished_drop_evidence_of(rows)
+        if mutex is None or timeout is None:
+            with mutex if mutex is not None else nullcontext():
+                entries = self.__captured_finished_drop_evidence()
+        elif mutex.acquire(timeout=timeout):
+            try:
+                entries = self.__captured_finished_drop_evidence()
+            finally:
+                mutex.release()
+        else:
+            return False
         return self.__add_finished_drop_evidence(entries)
+
+    def __captured_finished_drop_evidence(self):
+        # With analytics_mutex held.
+        return self.__finished_drop_evidence_of(
+            row
+            for row in (getattr(self, "drop_report_state", None) or {}).values()
+            if isinstance(row, dict) and row.get("status") == "captured"
+        )
+
+    def __sync_finished_drop_evidence_after_work(self):
+        """On a worker thread that may have claimed drops, as it finishes a
+        claim or a pass: take the evidence of the rows it captured. The main
+        loop's sync may have run for the last time already (shutdown waits
+        for these workers, then saves without another sync, as end() can't
+        take analytics_mutex), so this is what puts them in that save.
+
+        Never on a signal handler (they run on the main thread), and with a
+        bounded wait, since shutdown waits for this thread. Never raises."""
+        try:
+            self.sync_finished_drop_evidence(
+                timeout=FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS
+            )
+        except Exception:
+            logger.debug("Unable to update the finished Drops evidence", exc_info=True)
 
     @staticmethod
     def __campaign_link_from_inventory(campaign):
@@ -16636,6 +16678,8 @@ class Twitch(object):
             try:
                 target(*args)
             finally:
+                # Still listed, so join_drop_claim_workers waits for this too.
+                self.__sync_finished_drop_evidence_after_work()
                 with lock:
                     threads.discard(thread)
 
@@ -17488,6 +17532,15 @@ class Twitch(object):
         return result
 
     def sync_campaigns(self, streamers, chunk_size=3):
+        """The campaign sync and inventory claim thread."""
+        try:
+            self.__sync_campaigns_loop(streamers, chunk_size)
+        finally:
+            # A claim of its last pass, which shutdown waits for, is in
+            # shutdown's final save (see sync_finished_drop_evidence).
+            self.__sync_finished_drop_evidence_after_work()
+
+    def __sync_campaigns_loop(self, streamers, chunk_size):
         # Full dashboard refresh every 15 minutes. A failed refresh keeps the
         # previous campaigns and is retried after CAMPAIGNS_RETRY_SECONDS
         # rather than blanking every stream's campaigns until the next slot.

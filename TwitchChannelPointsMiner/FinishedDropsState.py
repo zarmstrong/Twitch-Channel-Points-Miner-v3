@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -48,11 +49,15 @@ FINISHED_DROPS_EVIDENCE_GRACE_SECONDS = 24 * 60 * 60
 # A safety net: a busy account captures a few hundred drops a year.
 FINISHED_DROPS_EVIDENCE_LIMIT = 2000
 EVIDENCE_FIELDS = ("category", "campaign", "item_name", "drop_end_at")
-_EVIDENCE_END_FORMATS = (
-    "%Y-%m-%dT%H:%M:%S.%fZ",
-    "%Y-%m-%dT%H:%M:%SZ",
-    "%Y-%m-%dT%H:%M:%S.%f+00:00",
-    "%Y-%m-%dT%H:%M:%S+00:00",
+# What datetime.strptime accepts for the four formats Twitch's
+# __parse_twitch_datetime reads ("%Y-%m-%dT%H:%M:%S[.%f]Z" and the same with
+# "+00:00"): a four-digit year, one or two digits for the other fields, one
+# to six for the fraction, letters in either case. Matched without strptime:
+# its format cache lock isn't reentrant, and the saves that read the end run
+# in end(), a signal handler that may interrupt a strptime holding it.
+_EVIDENCE_END_PATTERN = re.compile(
+    r"(\d{4})-(\d{1,2})-(\d{1,2})[Tt](\d{1,2}):(\d{1,2}):(\d{1,2})"
+    r"(?:\.(\d{1,6}))?(?:[Zz]|\+00:00)"
 )
 
 
@@ -69,16 +74,32 @@ def _expiry(value):
 
 
 def _evidence_end(value):
-    # The formats Twitch.__parse_twitch_datetime reads, so an entry kept here
-    # is one the gist match can use.
+    """The end, in epoch seconds, of a drop_end_at the gist match can read
+    (the formats Twitch.__parse_twitch_datetime reads); None otherwise.
+
+    Takes no lock and reads no locale (see _EVIDENCE_END_PATTERN): it runs
+    in every finished Drops save, end()'s included."""
     if not isinstance(value, str):
         return None
-    for fmt in _EVIDENCE_END_FORMATS:
-        try:
-            return datetime.strptime(value, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
+    match = _EVIDENCE_END_PATTERN.fullmatch(value)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, fraction = match.groups()
+    try:
+        return datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour),
+            int(minute),
+            int(second),
+            # Like %f: the digits given, padded to microseconds.
+            int((fraction or "").ljust(6, "0")),
+            tzinfo=timezone.utc,
+        ).timestamp()
+    except (ValueError, OverflowError):
+        # Out of range, such as February 30 or second 60, as for strptime.
+        return None
 
 
 def finished_drop_evidence_entry(row):
@@ -109,7 +130,7 @@ def normalize_finished_drop_evidence(entries, now=None):
             or finished_drop_evidence_entry(dict(zip(EVIDENCE_FIELDS, entry))) is None
         ):
             continue
-        ends_at = _evidence_end(entry[3]).timestamp()
+        ends_at = _evidence_end(entry[3])
         if ends_at + FINISHED_DROPS_EVIDENCE_GRACE_SECONDS > now:
             kept[entry] = ends_at
     if len(kept) > FINISHED_DROPS_EVIDENCE_LIMIT:
