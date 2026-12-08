@@ -1,5 +1,35 @@
 # Changelog
 
+## [3.27.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.26.0...3.27.0) (2026-12-08)
+
+
+### Features
+
+* **history:** record game event drops awarded without a claim ([#503](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/503)) ([ab8891a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ab8891a0afc81f60002aef7e18f63aa55c998c71))
+
+
+### Bug Fixes
+
+* **config:** make the reload after an unanswered save wait for that exact write ([#505](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/505)) ([5642b6e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5642b6e60ff22c23acf2552d12fe52e6809c557a))
+* **drops:** keep a restored captured drop over a stale inventory write ([#501](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/501)) ([588e23d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/588e23d87a0833dec413a0277db54e38f2f3615d)), closes [#483](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/483)
+* **drops:** keep gist-only finished campaigns finished after a restart without analytics ([#504](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/504)) ([00f0863](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/00f0863715831f304ac7acb38918106041b6a199))
+* **drops:** keep still-live incumbents under random category sort ([#516](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/516)) ([195d556](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/195d556087f3f6248e3f85387f9142426ddd0253))
+* **drops:** keep the Drops pick when the Drops-enabled directory omits it in a mixed game ([#499](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/499)) ([12fb9fb](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/12fb9fbe9cde1a04ff44eb8f4647d29846259072))
+* **drops:** re-key restored report rows so a drop under an old key keeps one row ([#508](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/508)) ([142aafc](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/142aafc3976161792525f6af346cc21decb4b4cd))
+* **drops:** roll back only the variant whose quest-row write failed ([#497](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/497)) ([4287a03](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4287a03201a59d5ce056b1bd780e61a87b09e885)), closes [#490](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/490)
+* **history:** list every stored streamer spelling under its cleaned name ([#509](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/509)) ([61320c4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/61320c4857ee75925fb3aa092460086a49fc5048))
+* **history:** match every stored streamer spelling in the panels' streamer filter ([#498](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/498)) ([cae1134](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/cae1134e1dc76b25a4ef90f14b9e29691936c410)), closes [#492](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/492)
+* **history:** re-read the database version after a write takes its lock ([#506](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/506)) ([72691e7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/72691e704e0f053dd729b0e2aa4af83398af36f0))
+* **quests:** accept limited and statusless reward-group claims, skip account-link check, log unknown group statuses ([#502](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/502)) ([a868832](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a868832b5ec15cc6a93f3901f8e0815731d19a13))
+* **quests:** order a retried channel listing by the send that answered ([#507](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/507)) ([cd65b66](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/cd65b664a90a3d01b948441aebb643cd11cabcd1)), closes [#362](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/362)
+* **quests:** wake the claim thread for a sooner retry and keep the retries a failed pass took ([#510](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/510)) ([0b62308](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0b6230845ffd7e0d5cf52ecd370372cdb4259122))
+* **streamers:** start the campaign sync worker when explicit streamers is turned on at runtime ([#496](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/496)) ([d6470a1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d6470a1bdb73a75bd29972a8727e6186d8765ea4)), closes [#489](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/489)
+
+
+### Documentation
+
+* **agents:** say a restored captured drop row is kept like one captured this session ([#514](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/514)) ([d838c3f](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d838c3fd2f78184ab3fe8ca0281e80d53fed6bb8))
+
 ## [3.26.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.25.2...3.26.0) (2026-12-07)
 
 
