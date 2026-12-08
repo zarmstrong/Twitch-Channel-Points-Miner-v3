@@ -183,9 +183,11 @@ def test_an_award_reported_again_counts_once(tmp_path, twitch, journal, store):
 
 
 def test_a_later_award_of_the_same_reward_is_a_new_claim(tmp_path, twitch, journal):
-    write_rows(tmp_path, row())
+    ended = "2026-07-05T00:00:00Z"
+    write_rows(tmp_path, row(drop_end_at=ended))
     assert reconcile(twitch, inventory(award())) == 1
-    write_rows(tmp_path, row(status="captured"), row(drop_id="d2"))
+    # d1's captured row ended before the later award, so it can't be d1's.
+    write_rows(tmp_path, row(status="captured", drop_end_at=ended), row(drop_id="d2"))
 
     later = award(last_awarded_at="2026-07-10T09:00:00Z")
     assert reconcile(twitch, inventory(later)) == 1
@@ -245,6 +247,39 @@ def test_an_award_matching_rows_of_several_drops_is_not_recorded(
     assert imported(store, journal) == [
         ("d1", "c:game-event|r-1|2026-07-03T18:25:20.366000Z")
     ]
+
+
+def test_a_captured_row_of_another_drop_keeps_an_award_ambiguous(
+    tmp_path, twitch, journal, store
+):
+    write_rows(tmp_path, row())
+    assert reconcile(twitch, inventory(award())) == 1
+    later = inventory(award(last_awarded_at="2026-07-10T09:00:00Z"))
+    write_rows(tmp_path, row(), row(drop_id="d2"))
+    assert reconcile(twitch, later) == 2
+    # Memory puts only d1's row back in progress: d2's captured row still
+    # matches the later award, so d1's row doesn't take its claim key.
+    write_rows(tmp_path, row(), row(drop_id="d2", status="captured"))
+    assert reconcile(twitch, later) == 1
+
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+    assert imported(store, journal) == [
+        ("d1", "c:game-event|r-1|2026-07-03T18:25:20.366000Z")
+    ]
+
+
+def test_a_captured_row_of_a_drop_that_ended_before_the_award_doesnt_block_it(
+    tmp_path, twitch, journal
+):
+    write_rows(
+        tmp_path,
+        row(drop_id="d0", status="captured", drop_end_at="2026-06-01T00:00:00Z"),
+        row(),
+    )
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
 
 
 def test_an_award_made_after_the_drop_ended_is_not_recorded_for_it(
@@ -351,15 +386,24 @@ def test_an_award_without_an_id_is_known_by_its_name_and_image(
 def test_a_failing_journal_doesnt_stop_the_reconcile(
     tmp_path, twitch, journal, monkeypatch
 ):
-    def fail(*args, **kwargs):
-        raise RuntimeError("boom")
+    real_record_drop = journal.record_drop
+    calls = []
 
-    monkeypatch.setattr(journal, "record_drop", fail)
-    write_rows(tmp_path, row(), row(drop_id="d2"))
+    def fail_first(*args, **kwargs):
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real_record_drop(*args, **kwargs)
 
-    assert reconcile(twitch, inventory(award())) == 2
+    monkeypatch.setattr(journal, "record_drop", fail_first)
+    write_rows(tmp_path, row(), row(drop_id="d2", item_name="AK"))
+
+    assert reconcile(twitch, inventory(award(), award(name="AK", reward_id="r-2"))) == 2
 
     assert {item["status"] for item in read_rows(tmp_path).values()} == {"captured"}
+    # The failing write didn't stop the next row's.
+    assert calls == ["d1", "d2"]
+    assert [record["drop_id"] for record in written(journal)] == ["d2"]
 
 
 def test_the_journal_is_written_after_the_file_and_outside_its_lock(
