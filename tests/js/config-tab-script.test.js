@@ -612,8 +612,11 @@ const TAB_FUNCTIONS = [
   'buildNotificationField',
   'reportConfigRenderError',
   'reportConfigOutcomeUnknown',
+  'createLostConfigSaveNotice',
   'loadWebConfig',
   'reportConfigLoad',
+  'configWriteOutcomeMessage',
+  'reportConfigWriteOutcome',
   'addWebConfigValue',
   'updateWebConfig',
   'saveCategorySettings',
@@ -638,6 +641,7 @@ const TAB_FUNCTIONS = [
   'showStreamerSettingsBusy',
   'keepStreamerSettingsFocus',
   'saveStreamerSettingsDialog',
+  'reportLostStreamerSettingsSave',
   'saveNotificationSettings',
   'saveSourceSettings',
   'saveUpdateSettings',
@@ -678,6 +682,7 @@ function configTab() {
           request.aborted = true;
         };
         request.url = options.url;
+        request.headers = options.headers || {};
         request.payload = options.method === 'POST' && options.data !== undefined ? JSON.parse(options.data) : null;
         // The restart's callbacks; the Config tab's requests pass none.
         reply.then(
@@ -694,7 +699,15 @@ function configTab() {
     window: { dispatchEvent: () => {} },
     CustomEvent: class CustomEvent {},
     console: { error: (...items) => errors.push(items) },
-    showConfigMessage: (message, isError) => messages.push({ message, isError }),
+    // Like the real one, returns the toast's dismiss function: a dismissed
+    // toast is marked dismissed.
+    showConfigMessage: (message, isError) => {
+      const entry = { message, isError };
+      messages.push(entry);
+      return () => {
+        entry.dismissed = true;
+      };
+    },
     // What makeSortable() passes its onEnd to.
     Sortable: {
       create(container, options) {
@@ -733,7 +746,6 @@ function configTab() {
     scriptStatement('var STREAMER_SETTING_UNKNOWN', '\n'),
     scriptStatement('var SOURCE_LABELS = {', '\n};\n'),
     scriptStatement('var CONFIG_REQUEST_TIMEOUT_MS', '\n'),
-    scriptStatement('var CONFIG_RELOAD_DELAY_MS', '\n'),
     scriptStatement('var configRequests = createConfigRequests({', '\n});\n'),
     ...TAB_FUNCTIONS.map(scriptFunction),
   ].join('\n'), context);
@@ -755,6 +767,8 @@ function configTab() {
     errors,
     sortables,
     settle,
+    // The toasts still shown, as { message, isError }.
+    visible: () => messages.filter((item) => !item.dismissed).map(({ message, isError }) => ({ message, isError })),
     $: context.$,
     field: (selector) => {
       const nodes = select([root], selector);
@@ -826,20 +840,18 @@ async function loadedTab() {
 const ALICE_ROW = '.config-streamer[data-username="alice"]';
 const CHAT_ID = '.notification-config[data-provider="telegram"] [data-field="chat_id"]';
 
-// After a request with no answer, the tab waits before reloading: the miner
-// may still write it. Fires that wait, checking the reload is sent only then.
-async function fireReloadDelay(tab) {
-  const sentBefore = tab.sent.length;
-  // The last request is still the one that got no answer.
-  assert.notEqual(tab.sent[sentBefore - 1].payload, null);
-  const delay = tab.timers[tab.timers.length - 1];
-  assert.equal(delay.ms, 2000);
+// The reload sent straight after a save that got no answer: it names that
+// save's request id, so the miner can say what became of it.
+async function expectOutcomeReload(tab) {
   await tab.settle();
-  assert.equal(tab.sent.length, sentBefore);
-  delay.callback();
-  await tab.settle();
-  assert.equal(tab.sent.length, sentBefore + 1);
-  assert.equal(tab.sent[sentBefore].payload, null);
+  const reload = tab.sent[tab.sent.length - 1];
+  const save = tab.sent[tab.sent.length - 2];
+  assert.equal(reload.payload, null);
+  assert.notEqual(save.payload, null);
+  const requestId = save.headers['X-Config-Request-Id'];
+  assert.match(requestId, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.equal(reload.url, `/config?request_id=${requestId}`);
+  return requestId;
 }
 
 const TOKEN = '.notification-config[data-provider="telegram"] [data-field="token"]';
@@ -964,8 +976,8 @@ test('a save with no answer reloads instead of reporting a failure', async () =>
 
   assert.equal(tab.sent[1].aborted, true);
   assert.match(tab.messages[0].message, /may or may not have been saved/);
-  // config.py did get carol: the reload, after a short wait, shows her.
-  await fireReloadDelay(tab);
+  // config.py did get carol: the reload shows her.
+  await expectOutcomeReload(tab);
   assert.equal(tab.sent[2].payload, null);
   await tab.answer(configReply({
     streamers: [
@@ -986,7 +998,7 @@ test('a section save with no answer reloads and keeps its edits', async () => {
   assert.equal(tab.sent[1].aborted, true);
   assert.deepEqual(tab.messages.map((item) => item.isError), [true]);
   assert.match(tab.messages[0].message, /may or may not have been saved/);
-  await fireReloadDelay(tab);
+  await expectOutcomeReload(tab);
   assert.equal(tab.sent[2].payload, null);
   await tab.answer(configReply({
     logging: { console_level: 'ERROR', file_level: 'WARNING', daily_report: false, daily_report_time: '09:00' },
@@ -1200,17 +1212,509 @@ test('a refused dialog save keeps the dialog open with what the user entered', a
   assert.equal(dialogOpen(tab), false);
 });
 
-test('a dialog save with no answer says it may have been saved', async () => {
+// The dialog is busy: no field, Save or Close can be used.
+function assertDialogBusy(tab) {
+  ['follow_raid', 'points_limit', 'favorite'].forEach((name) => assert.equal(dialogField(tab, name).props.disabled, true, name));
+  ['#streamer-settings-save', '#streamer-settings-close', '#streamer-settings-cancel']
+    .forEach((selector) => assert.equal(tab.field(selector).props.disabled, true, selector));
+}
+
+// A dialog save that got no answer, then the reload naming it. changes are
+// the dialog fields the save sends.
+async function lostDialogSave(changes = { follow_raid: false }) {
   const tab = await dialogTab();
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  setDialogField(tab, 'follow_raid', false);
+  Object.entries(changes).forEach(([name, value]) => setDialogField(tab, name, value));
   submitDialog(tab);
   await tab.settle();
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
+  const requestId = await expectOutcomeReload(tab);
+  return { tab, requestId };
+}
+
+test('a dialog save with no answer keeps the dialog busy until the reload says what became of it', async () => {
+  const { tab } = await lostDialogSave();
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent,
+    /The miner did not answer\. Checking whether the settings were saved\.\.\./);
+  assertDialogBusy(tab);
+  // Neither Close nor Save does anything meanwhile.
+  const sent = tab.sent.length;
+  tab.click('#streamer-settings-close');
+  tab.click('#streamer-settings-cancel');
+  assert.equal(confirmOpen(tab), false);
+  assert.equal(dialogOpen(tab), true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+
+  // The miner can't tell: the dialog says it may have been saved, and can
+  // be used again.
+  await tab.answer(aliceReply());
   assert.equal(dialogOpen(tab), true);
   assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-close').props.disabled, false);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-save'));
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
 });
+
+test('a dialog save whose reload fails too can be used again', async () => {
+  const { tab } = await lostDialogSave();
+  await tab.fail({ status: 0, statusText: 'error' });
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+});
+
+test('a dialog save the reload reports applied closes the dialog and says it was saved', async () => {
+  const { tab, requestId } = await lostDialogSave();
+  const events = [];
+  tab.context.window.dispatchEvent = (event) => events.push(event);
+  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(events.length, 1);
+  const last = tab.messages[tab.messages.length - 1];
+  assert.equal(last.isError, false);
+  assert.match(last.message, /alice settings were saved after all/);
+  // Only that toast: the dialog's own report replaces the generic one.
+  assert.equal(tab.messages.filter((item) => /saved after all/.test(item.message)).length, 1);
+});
+
+test('a dialog can\'t be edited or saved again until a lost save\'s outcome is known', async () => {
+  // A retry made while the reload waited was read against what the dialog
+  // opened with, so a setting set back to that was dropped.
+  const { tab, requestId } = await lostDialogSave();
+  assertDialogBusy(tab);
+  const sent = tab.sent.length;
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(tab.sent.length, sent);
+
+  // Opened again, the dialog reads its changes against config.py now.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  setDialogField(tab, 'follow_raid', true);
+  setDialogField(tab, 'points_limit', '300');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { follow_raid: true, points_limit: 300 } });
+});
+
+test('a lost dialog save the reload reports cancelled keeps what the user entered, and Save sends it again', async () => {
+  const { tab, requestId } = await lostDialogSave({ follow_raid: false, points_limit: '300' });
+  assertDialogBusy(tab);
+  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'cancelled', error: null } }));
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /did not receive the change in time, so it was not saved/);
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  assert.equal(dialogField(tab, 'points_limit').value, '300');
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+
+  // config.py still has follow_raid=True and points_limit=100: both are sent.
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { follow_raid: false, points_limit: 300 } });
+  await tab.answer(aliceReply({ follow_raid: false, points_limit: 300 }));
+  assert.equal(dialogOpen(tab), false);
+});
+
+test('a setting set back after a cancelled lost save is not sent', async () => {
+  const { tab, requestId } = await lostDialogSave({ follow_raid: false, points_limit: '300' });
+  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'cancelled', error: null } }));
+  // config.py kept follow_raid=True: setting it back is no change.
+  setDialogField(tab, 'follow_raid', true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { points_limit: 300 } });
+});
+
+for (const status of ['refused', 'failed']) {
+  test(`a lost dialog save the reload reports ${status} shows why in the dialog`, async () => {
+    const { tab, requestId } = await lostDialogSave();
+    await tab.answer(aliceReply({}, {}, { request: { id: requestId, status, error: 'alice is listed more than once.' } }));
+    assert.equal(dialogOpen(tab), true);
+    assert.equal(tab.field('#streamer-settings-error').textContent, 'alice is listed more than once.');
+    assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+    assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+    assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  });
+}
+
+test('a setting the lost save filled in opens as known once that save is applied', async () => {
+  const tab = await dialogTab(aliceReply({}, {}, {
+    streamers: [{ username: 'alice', settings: aliceSettings(), unknown: ['bet.filter_condition'], locked: [] }],
+  }));
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, true);
+  setDialogField(tab, 'filter_enabled', true);
+  setDialogField(tab, 'filter_by', 'ODDS');
+  setDialogField(tab, 'filter_where', 'GTE');
+  setDialogField(tab, 'filter_value', '1.5');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings,
+    { bet: { filter_condition: { by: 'ODDS', where: 'GTE', value: 1.5 } } });
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  const requestId = await expectOutcomeReload(tab);
+  assertDialogBusy(tab);
+  const filter = { by: 'ODDS', where: 'GTE', value: 1.5 };
+  await tab.answer(configReply({
+    streamers: [{ username: 'alice', settings: aliceSettings({}, { filter_condition: filter }), unknown: [], locked: [] }],
+    request: { id: requestId, status: 'applied', error: null },
+  }));
+  assert.equal(dialogOpen(tab), false);
+
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, false);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  setDialogField(tab, 'filter_value', '2');
+  submitDialog(tab);
+  await tab.settle();
+  // config.py holds the saved filter now: only the part changed since is sent.
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { bet: { filter_condition: { value: 2 } } });
+});
+
+// The tab's requests, replaced by one save the test answers itself: the
+// lost save's result and the reload's report then come in the order the
+// test picks.
+function heldDialogSave(tab) {
+  const held = {};
+  tab.context.configRequests = {
+    save(payload, keys, options) {
+      held.payload = payload;
+      held.reloaded = options.reloaded;
+      return new Promise((resolve) => { held.resolve = resolve; });
+    },
+  };
+  return held;
+}
+
+const LOST = { status: 0, statusText: 'timeout' };
+
+for (const [order, status, closes] of [
+  ['before', 'applied', true],
+  ['before', 'cancelled', false],
+  ['before', null, false],
+  ['after', 'applied', true],
+  ['after', 'cancelled', false],
+  ['after', null, false],
+]) {
+  test(`a lost dialog save whose reload reports ${status || 'nothing'} ${order} the save's result never stays busy`, async () => {
+    const tab = await dialogTab();
+    tab.click(`${ALICE_ROW} .configure-streamer`);
+    setDialogField(tab, 'follow_raid', false);
+    const held = heldDialogSave(tab);
+    submitDialog(tab);
+    assertDialogBusy(tab);
+    const reload = status
+      ? { ok: true, config: {}, request: { id: 'abcdefgh', status, error: null } }
+      : { ok: false, error: LOST };
+    if (order === 'before') {
+      held.reloaded(reload, LOST);
+      assertDialogBusy(tab);
+      held.resolve({ ok: false, error: LOST });
+      await tab.settle();
+    } else {
+      held.resolve({ ok: false, error: LOST });
+      await tab.settle();
+      assertDialogBusy(tab);
+      held.reloaded(reload, LOST);
+    }
+    assert.equal(dialogOpen(tab), !closes);
+    // The dialog reports it: no error toast, not even for a failed reload.
+    assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+    if (closes) {
+      assert.match(tab.messages[tab.messages.length - 1].message, /alice settings were saved after all/);
+    } else {
+      assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+      assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+      assert.doesNotMatch(tab.field('#streamer-settings-error').textContent, /Checking/);
+    }
+  });
+}
+
+test('the reload after a refused dialog save leaves the dialog as the refusal left it', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'follow_raid', false);
+  const held = heldDialogSave(tab);
+  submitDialog(tab);
+  const refusal = { status: 400, responseJSON: { error: 'Refused.' } };
+  held.resolve({ ok: false, error: refusal });
+  await tab.settle();
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+  held.reloaded({ ok: true, config: {} }, refusal);
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+});
+
+test('each save is sent with a new request id, and a load with none', async () => {
+  const tab = await loadedTab();
+  assert.equal(tab.sent[0].url, '/config');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  const ids = [tab.sent[1], tab.sent[2]].map((request) => request.headers['X-Config-Request-Id']);
+  ids.forEach((id) => assert.match(id, /^[A-Za-z0-9_-]{8,64}$/));
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test('a refused save reloads without a request id', async () => {
+  const tab = await loadedTab();
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.fail({ status: 400, responseJSON: { error: 'No.' } });
+  assert.equal(tab.sent[2].payload, null);
+  assert.equal(tab.sent[2].url, '/config');
+});
+
+// A logging save that got no answer, and the reload naming it.
+async function lostLoggingSave() {
+  const tab = await loadedTab();
+  tab.change('#console-log-level', 'ERROR');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.settle();
+  tab.timers[tab.timers.length - 1].callback();
+  await tab.settle();
+  assert.match(tab.messages[0].message, /may or may not have been saved/);
+  const requestId = await expectOutcomeReload(tab);
+  return { tab, requestId };
+}
+
+const ERROR_LOGGING = { console_level: 'ERROR', file_level: 'DEBUG', daily_report: false, daily_report_time: '09:00' };
+
+test('a lost save the reload reports applied counts as saved', async () => {
+  const { tab, requestId } = await lostLoggingSave();
+  const events = [];
+  tab.context.window.dispatchEvent = (event) => events.push(event);
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+  await tab.answer(configReply({ logging: ERROR_LOGGING, request: { id: requestId, status: 'applied', error: null } }));
+  assert.equal(tab.context.configEdits.isEdited('console-log-level'), false);
+  assert.equal(events.length, 1);
+  assert.deepEqual(tab.messages[1], { message: 'The miner\'s answer was lost, but the change was saved after all.', isError: false });
+  // The outcome isn't drawn as a setting.
+  assert.equal(tab.context.webConfigState.request, undefined);
+});
+
+for (const [status, error, expected] of [
+  ['cancelled', null, 'The miner did not receive the change in time, so it was not saved. You can try again.'],
+  ['refused', 'The update interval must be a number.', 'The update interval must be a number.'],
+  ['failed', 'Unable to access configuration.', 'Unable to access configuration.'],
+]) {
+  test(`a lost save the reload reports ${status} says so and keeps the edit`, async () => {
+    const { tab, requestId } = await lostLoggingSave();
+    await tab.answer(configReply({ request: { id: requestId, status, error } }));
+    assert.deepEqual(tab.messages.slice(1), [{ message: expected, isError: true }]);
+    assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+    assert.equal(tab.field('#console-log-level').value, 'ERROR');
+  });
+}
+
+for (const [name, extra] of [
+  ['the miner could not tell', { request: { id: 'other', status: 'unknown', error: null } }],
+  ['no outcome', {}],
+]) {
+  test(`a lost save whose reload has ${name} keeps the may-or-may-not message`, async () => {
+    const { tab, requestId } = await lostLoggingSave();
+    const reply = { ...extra };
+    if (reply.request) reply.request = { ...reply.request, id: requestId };
+    await tab.answer(configReply(reply));
+    assert.equal(tab.messages.length, 1);
+    assert.deepEqual(tab.visible(), [{ message: MAY_OR_MAY_NOT, isError: true }]);
+    assert.equal(tab.context.configEdits.isEdited('console-log-level'), true);
+  });
+}
+
+const MAY_OR_MAY_NOT = 'The miner did not answer, so the change may or may not have been saved. Reloading the configuration: check it before trying again.';
+
+// The tab's saves, replaced by ones the test answers itself, in the order
+// they are made: a save's result and its reload's report then come in the
+// order the test picks.
+function heldSaves(tab) {
+  const saves = [];
+  tab.context.configRequests = {
+    save(payload, keys, options) {
+      const held = { payload, reloaded: options && options.reloaded };
+      saves.push(held);
+      return new Promise((resolve) => { held.resolve = resolve; });
+    },
+  };
+  return saves;
+}
+
+// Saves a toast reports on: an added streamer, and a section.
+const TOAST_SAVES = {
+  add(tab) {
+    tab.field('#new-streamer').value = 'carol';
+    tab.context.addWebConfigValue('streamers', tab.$('#new-streamer'));
+  },
+  logging(tab) {
+    tab.change('#console-log-level', 'ERROR');
+    tab.submit('logging-settings-form', 'saveLoggingSettings');
+  },
+};
+
+const LOST_OUTCOMES = [
+  ['applied', null, { message: 'The miner\'s answer was lost, but the change was saved after all.', isError: false }],
+  ['cancelled', null, { message: 'The miner did not receive the change in time, so it was not saved. You can try again.', isError: true }],
+  ['refused', 'The update interval must be a number.', { message: 'The update interval must be a number.', isError: true }],
+  ['failed', 'Unable to access configuration.', { message: 'Unable to access configuration.', isError: true }],
+];
+
+for (const [kind, makeSave] of Object.entries(TOAST_SAVES)) {
+  for (const [status, error, expected] of LOST_OUTCOMES) {
+    test(`a lost ${kind} save the reload reports ${status} leaves only that toast`, async () => {
+      const tab = await loadedTab();
+      makeSave(tab);
+      await tab.settle();
+      tab.timers[tab.timers.length - 1].callback();
+      await tab.settle();
+      assert.deepEqual(tab.visible(), [{ message: MAY_OR_MAY_NOT, isError: true }]);
+      const requestId = await expectOutcomeReload(tab);
+      await tab.answer(configReply({ request: { id: requestId, status, error } }));
+      assert.deepEqual(tab.visible(), [expected]);
+      // The may-or-may-not toast was shown, then dismissed.
+      assert.equal(tab.messages[0].message, MAY_OR_MAY_NOT);
+      assert.equal(tab.messages[0].dismissed, true);
+    });
+
+    for (const order of ['after', 'before']) {
+      test(`a lost ${kind} save whose reload reports ${status} ${order} its result shows only that toast`, async () => {
+        const tab = await loadedTab();
+        const saves = heldSaves(tab);
+        makeSave(tab);
+        assert.equal(saves.length, 1);
+        assert.equal(typeof saves[0].reloaded, 'function');
+        const reload = { ok: true, config: {}, request: { id: 'abcdefgh', status, error } };
+        if (order === 'after') {
+          saves[0].resolve({ ok: false, error: LOST });
+          await tab.settle();
+          assert.deepEqual(tab.visible(), [{ message: MAY_OR_MAY_NOT, isError: true }]);
+          saves[0].reloaded(reload, LOST);
+        } else {
+          saves[0].reloaded(reload, LOST);
+          saves[0].resolve({ ok: false, error: LOST });
+          await tab.settle();
+          // Never shown: the outcome was already known.
+          assert.equal(tab.messages.some((item) => item.message === MAY_OR_MAY_NOT), false);
+        }
+        assert.deepEqual(tab.visible(), [expected]);
+      });
+    }
+  }
+
+  for (const order of ['after', 'before']) {
+    test(`a lost ${kind} save whose reload reports unknown ${order} its result keeps the may-or-may-not toast`, async () => {
+      const tab = await loadedTab();
+      const saves = heldSaves(tab);
+      makeSave(tab);
+      const reload = { ok: true, config: {}, request: { id: 'abcdefgh', status: 'unknown', error: null } };
+      if (order === 'after') {
+        saves[0].resolve({ ok: false, error: LOST });
+        await tab.settle();
+        saves[0].reloaded(reload, LOST);
+      } else {
+        saves[0].reloaded(reload, LOST);
+        saves[0].resolve({ ok: false, error: LOST });
+        await tab.settle();
+      }
+      assert.deepEqual(tab.visible(), [{ message: MAY_OR_MAY_NOT, isError: true }]);
+    });
+  }
+
+  test(`a lost ${kind} save whose reload fails keeps the may-or-may-not toast and says the reload failed`, async () => {
+    const tab = await loadedTab();
+    makeSave(tab);
+    await tab.settle();
+    tab.timers[tab.timers.length - 1].callback();
+    await tab.settle();
+    await expectOutcomeReload(tab);
+    await tab.fail({ status: 0, statusText: 'error' });
+    assert.deepEqual(tab.visible(), [
+      { message: MAY_OR_MAY_NOT, isError: true },
+      { message: 'Unable to load configuration.', isError: true },
+    ]);
+  });
+}
+
+test('one lost save\'s outcome does not dismiss another lost save\'s toast', async () => {
+  const tab = await loadedTab();
+  const saves = heldSaves(tab);
+  TOAST_SAVES.logging(tab);
+  TOAST_SAVES.add(tab);
+  assert.equal(saves.length, 2);
+  saves[0].resolve({ ok: false, error: LOST });
+  saves[1].resolve({ ok: false, error: LOST });
+  await tab.settle();
+  assert.equal(tab.messages.length, 2);
+  const applied = { message: 'The miner\'s answer was lost, but the change was saved after all.', isError: false };
+  saves[0].reloaded({ ok: true, config: {}, request: { id: 'first-id', status: 'applied', error: null } }, LOST);
+  assert.equal(tab.messages[0].dismissed, true);
+  assert.deepEqual(tab.visible(), [{ message: MAY_OR_MAY_NOT, isError: true }, applied]);
+  // The second save's outcome dismisses only its own toast.
+  saves[1].reloaded({ ok: true, config: {}, request: { id: 'second-id', status: 'cancelled', error: null } }, LOST);
+  assert.equal(tab.messages[1].dismissed, true);
+  assert.deepEqual(tab.visible(), [
+    applied,
+    { message: 'The miner did not receive the change in time, so it was not saved. You can try again.', isError: true },
+  ]);
+});
+
+test('a lost dialog save whose reload fails shows no load-failure toast', async () => {
+  const { tab } = await lostDialogSave();
+  await tab.fail({ status: 0, statusText: 'error' });
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.deepEqual(tab.messages, []);
+});
+
+test('a refused dialog save whose reload fails still says the reload failed', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'follow_raid', false);
+  submitDialog(tab);
+  await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+  await tab.fail({ status: 0, statusText: 'error' });
+  assert.deepEqual(tab.visible(), [{ message: 'Unable to load configuration.', isError: true }]);
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+});
+
+for (const order of ['after', 'before']) {
+  test(`a dialog save's failed reload reported ${order} its result is toasted only when the save was refused`, async () => {
+    for (const [saveError, toasted] of [[LOST, false], [{ status: 400, responseJSON: { error: 'Refused.' } }, true]]) {
+      const tab = await dialogTab();
+      tab.click(`${ALICE_ROW} .configure-streamer`);
+      setDialogField(tab, 'follow_raid', false);
+      const held = heldDialogSave(tab);
+      submitDialog(tab);
+      const reload = { ok: false, error: { status: 0, statusText: 'error' } };
+      if (order === 'after') {
+        held.resolve({ ok: false, error: saveError });
+        await tab.settle();
+        held.reloaded(reload, saveError);
+      } else {
+        held.reloaded(reload, saveError);
+        held.resolve({ ok: false, error: saveError });
+        await tab.settle();
+      }
+      assert.deepEqual(tab.visible(), toasted ? [{ message: 'Unable to load configuration.', isError: true }] : []);
+    }
+  });
+}
 
 test('a dialog save checks the changed values before sending them', async () => {
   const tab = await dialogTab();
@@ -1981,14 +2485,15 @@ test('a refused dialog save shows its reason in the dialog only', async () => {
   await tab.settle();
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
+  await expectOutcomeReload(tab);
+  await tab.answer(aliceReply());
   assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
   assert.deepEqual(tab.messages.filter((item) => item.isError), []);
 
   // The other sections still report their failures.
   tab.click('#streamer-settings-cancel');
   tab.click('#confirm-modal-confirm');
-  await fireReloadDelay(tab);
-  await tab.answer(aliceReply());
+  assert.equal(dialogOpen(tab), false);
   tab.submit('category-settings-form', 'saveCategorySettings');
   await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
   assert.deepEqual(tab.messages.filter((item) => item.isError), [{ message: 'Refused.', isError: true }]);
@@ -2440,8 +2945,8 @@ test('a reorder waiting behind an add whose answer was lost includes the added s
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
   assert.match(tab.messages[0].message, /may or may not have been saved/);
-  // config.py is read again, after a short wait, before the reorder is sent.
-  await fireReloadDelay(tab);
+  // config.py is read again before the reorder is sent.
+  await expectOutcomeReload(tab);
   assert.equal(tab.sent[2].payload, null);
   const withDave = ['alice', 'bob', 'carol', 'dave'].map((username) => ({ username, settings: {} }));
   await tab.answer(configReply({ streamers: withDave }));
