@@ -735,6 +735,38 @@ test('a save reports its reload to its own reloaded() when given one', async () 
   assert.deepEqual(reloads, []);
 });
 
+test('a reload report comes with the failed save\'s own error', async () => {
+  const edits = createConfigEdits();
+  const server = fakeServer();
+  const reports = [];
+  const requests = createConfigRequests({
+    edits,
+    send: server.send,
+    render: () => {},
+    reloaded: (result, error) => reports.push({ result, error }),
+    requestId: () => 'request-1',
+  });
+  const own = [];
+  const lost = requests.save({ action: 'update_logging' }, [], {
+    reloaded: (result, error) => own.push({ result, error }),
+  });
+  const refused = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  await lost;
+  await settle();
+  // A failed reload is reported with the save's error, not the reload's.
+  server.sent[1].refuse({ status: 500 });
+  await settle();
+  assert.deepEqual(own, [{ result: { ok: false, error: { status: 500 } }, error: { status: 0 } }]);
+  server.sent[2].refuse({ status: 400 });
+  await refused;
+  await settle();
+  server.sent[3].answer({ ok: 1 });
+  await settle();
+  assert.deepEqual(reports, [{ result: { ok: true, config: { ok: 1 } }, error: { status: 400 } }]);
+});
+
 test('a save whose request id cannot be made is sent without one', async () => {
   const edits = createConfigEdits();
   const server = fakeServer();

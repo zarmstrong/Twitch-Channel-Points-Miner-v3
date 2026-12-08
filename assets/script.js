@@ -1945,7 +1945,8 @@ function renderSourceSettings(config, sourceOrder) {
 // Renders save/error feedback as a stack of temporary toasts (top-right,
 // position: fixed) instead of a single notification the user has to scroll
 // down to see. Multiple toasts can be visible at once; each manages its own
-// dismiss timer/animation independently.
+// dismiss timer/animation independently. Returns a function that dismisses
+// the toast (calling it again does nothing).
 function showConfigMessage(message, isError) {
     var toast = $('<div>')
         .addClass('toast notification')
@@ -1978,6 +1979,7 @@ function showConfigMessage(message, isError) {
     if (!isError) {
         setTimeout(dismiss, 5000);
     }
+    return dismiss;
 }
 
 // A /config request worked, but its reply couldn't be drawn (a bug in a row's
@@ -1993,9 +1995,33 @@ function reportConfigRenderError(result) {
 // A /config request that got no answer (configOutcomeUnknown()): the server
 // may still have applied it, so the tab is reloaded from config.py instead of
 // inviting a retry that would apply it twice.
-// (configRequests reloads the tab after any failed action.)
+// (configRequests reloads the tab after any failed action.) Returns the
+// toast's dismiss function (showConfigMessage()).
 function reportConfigOutcomeUnknown() {
-    showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration: check it before trying again.', true);
+    return showConfigMessage('The miner did not answer, so the change may or may not have been saved. Reloading the configuration: check it before trying again.', true);
+}
+
+// The "may or may not have been saved" toast (reportConfigOutcomeUnknown())
+// of one save, and only that one. The save's result and the report of the
+// reload after it may come in either order. Once that reload says what
+// became of the save (configWriteOutcomeMessage()), its own toast says so:
+// this one is then dismissed, or never shown. It stays when the miner
+// couldn't tell, or the reload failed.
+function createLostConfigSaveNotice() {
+    var dismiss = null;
+    var known = false;
+    return {
+        // The save got no answer.
+        lost: function () {
+            if (!known && !dismiss) dismiss = reportConfigOutcomeUnknown();
+        },
+        // The reload after the save was reported (reportConfigLoad()).
+        reloaded: function (reload) {
+            if (!reload || !reload.ok || !configWriteOutcomeMessage(reload.request)) return;
+            known = true;
+            if (dismiss) dismiss();
+        }
+    };
 }
 
 function loadWebConfig() {
@@ -2004,14 +2030,17 @@ function loadWebConfig() {
 
 // Reports how a reload of the tab from config.py went, and the outcome of
 // the save it was made after when the miner reported one (result.request).
-// With options.quiet, that outcome isn't shown: the caller shows it itself.
+// With options.quiet, the caller reports what the reload learned of that
+// save itself: neither its outcome nor a failure to reload is shown.
 function reportConfigLoad(result, options) {
+    var quiet = Boolean(options && options.quiet);
     if (result.ok) {
         configLoaded = true;
-        if (result.request) reportConfigWriteOutcome(result.request, Boolean(options && options.quiet));
+        if (result.request) reportConfigWriteOutcome(result.request, quiet);
         reportConfigRenderError(result);
         return;
     }
+    if (quiet) return;
     var xhr = result.error;
     showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
         ? xhr.responseJSON.error : 'Unable to load configuration.', true);
@@ -2048,12 +2077,19 @@ function addWebConfigValue(kind, input) {
     var value = input.val().trim();
     if (!value) return;
     var button = input.closest('form').find('button').prop('disabled', true);
-    configRequests.save({ action: 'add', kind: kind, value: value }, []).then(function (result) {
+    var notice = createLostConfigSaveNotice();
+    var saveOptions = {
+        reloaded: function (reload) {
+            reportConfigLoad(reload);
+            notice.reloaded(reload);
+        }
+    };
+    configRequests.save({ action: 'add', kind: kind, value: value }, [], saveOptions).then(function (result) {
         button.prop('disabled', false);
         if (!result.ok) {
             var xhr = result.error;
             if (configOutcomeUnknown(xhr)) {
-                reportConfigOutcomeUnknown();
+                notice.lost();
                 return;
             }
             showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
@@ -2071,13 +2107,17 @@ function addWebConfigValue(kind, input) {
 // builds it when it is sent (createConfigRequests()). section is the form or
 // row whose enabled fields the save sends: once it succeeds, they show what config.py now holds, while the
 // other sections keep the user's unsaved edits. Resolves with the request's
-// result (createConfigRequests()) once it has been reported. With
-// options.quietErrors, a failure (refused or unanswered), and what the
-// reload after an unanswered one learns of it, aren't reported: the caller
-// shows them itself, from options.reloaded(result), which gets that
-// reload's result.
+// result (createConfigRequests()) once it has been reported. When a save
+// got no answer, its "may or may not have been saved" toast goes once the
+// reload after it says what became of it (createLostConfigSaveNotice()).
+// With options.quietErrors, a failure (refused or unanswered), and what the
+// reload after an unanswered one learns of it (including that the reload
+// failed), aren't reported: the caller shows them itself, from
+// options.reloaded(result), which gets that reload's result. A reload that
+// fails after a refused save is still reported, as the caller doesn't.
 function updateWebConfig(payload, successMessage, button, section, options) {
     var quiet = Boolean(options && options.quietErrors);
+    var notice = createLostConfigSaveNotice();
     if (button) button.prop('disabled', true);
     // A disabled field isn't sent (the update interval while startup-only is
     // on), so its edit stays.
@@ -2087,11 +2127,14 @@ function updateWebConfig(payload, successMessage, button, section, options) {
         return editKeyOf(this);
     }).get() : [];
     var saveOptions = {
-        reloaded: function (reload) {
+        // error is the save's own: it tells whether the save got no answer,
+        // whether or not its result has come yet.
+        reloaded: function (reload, error) {
             // The caller hears of it even if reporting it fails: the
             // Configure dialog stays busy until it does.
             try {
-                reportConfigLoad(reload, { quiet: quiet });
+                reportConfigLoad(reload, { quiet: quiet && configOutcomeUnknown(error) });
+                if (!quiet) notice.reloaded(reload);
             } finally {
                 if (options && options.reloaded) options.reloaded(reload);
             }
@@ -2108,7 +2151,7 @@ function updateWebConfig(payload, successMessage, button, section, options) {
         var xhr = result.error;
         if (quiet) return result;
         if (configOutcomeUnknown(xhr)) {
-            reportConfigOutcomeUnknown();
+            notice.lost();
             return result;
         }
         // configRequests reloads the tab before the next request: the DOM

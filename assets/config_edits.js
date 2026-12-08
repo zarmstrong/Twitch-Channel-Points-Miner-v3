@@ -141,7 +141,8 @@ function elementFields(elements) {
 // tracker. A request that hasn't answered after options.timeoutMs is aborted
 // (when it has abort()) and fails, so it can't hold up the ones after it;
 // options.setTimeout and options.clearTimeout default to the global ones.
-// options.reloaded(result) is told how the reload after a failed action went.
+// options.reloaded(result, error) is told how the reload after a failed
+// action went; error is that action's own error (see save()).
 // options.requestId() makes the request ids (newConfigRequestId() if left
 // out).
 function createConfigRequests(options) {
@@ -249,8 +250,11 @@ function createConfigRequests(options) {
     // have moved rows on the page (a refused drag), so the tab is reloaded
     // from config.py before the next request is sent: requests built when
     // they are sent build on what config.py holds. That reload's result,
-    // like load()'s, goes to saveOptions.reloaded(result) if given, else to
-    // options.reloaded(result).
+    // like load()'s, goes to saveOptions.reloaded(result, error) if given,
+    // else to options.reloaded(result, error), where error is the failed
+    // action's own error: whichever of the action's result and that report
+    // comes first, the caller can tell from it whether the action got no
+    // answer (configOutcomeUnknown(error)).
     //
     // Each save is sent with a new request id. When it got no answer
     // (configOutcomeUnknown()), the reload names that id, so the miner
@@ -278,9 +282,9 @@ function createConfigRequests(options) {
                     // Reported even if the reload throws (edits.saved(),
                     // say): a caller may be waiting for it.
                     return reload(waitFor, point).then(function (result) {
-                        if (report) report(result);
-                    }, function (error) {
-                        if (report) report({ ok: false, error: error });
+                        if (report) report(result, error);
+                    }, function (reloadError) {
+                        if (report) report({ ok: false, error: reloadError }, error);
                     });
                 });
             }).catch(function (error) {
