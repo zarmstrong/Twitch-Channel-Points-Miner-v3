@@ -40,7 +40,7 @@ DEFAULT_CONFIG_TEMPLATE = Path("/usr/src/app/config.example.py")
 logger = logging.getLogger(__name__)
 
 
-def _load_config(path, attempts=3):
+def _load_config(path: Path, attempts: int = 3) -> types.ModuleType:
     # The dashboard writes config.py under this lock, and so does a repair
     # below: migrate and read it under it too, so neither a migration nor
     # this read sees a write in progress.
@@ -48,7 +48,7 @@ def _load_config(path, attempts=3):
         return _load_config_locked(path, attempts)
 
 
-def _load_config_locked(path, attempts):
+def _load_config_locked(path: Path, attempts: int) -> types.ModuleType:
     try:
         migrated = migrate_config(path)
     except (ConfigMigrationError, OSError) as error:

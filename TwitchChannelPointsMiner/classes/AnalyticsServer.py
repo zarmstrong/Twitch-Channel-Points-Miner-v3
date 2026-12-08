@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 from flask import Flask, Response, cli, g, render_template, request
 
 from TwitchChannelPointsMiner import __version__, config_requests
+from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import (
     ANALYTICS_FILE_MUTEX,
     DROPS_FILE_MUTEX,
@@ -1029,7 +1030,8 @@ def test_web_notification(provider):
         event_name = str(Events.CONFIGURATION)
         if event_name not in notification.events:
             notification.events.append(event_name)
-        result = notification.send(
+        # Notifiers return a SendResult; a bare False is still handled.
+        result: SendResult | bool = notification.send(
             "This is a test notification from Twitch Channel Points Miner.",
             Events.CONFIGURATION,
         )

@@ -2,7 +2,9 @@ import logging
 import re
 import sys
 from textwrap import dedent
+from typing import Any
 
+from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import Events
 
 logger = logging.getLogger(__name__)
@@ -57,8 +59,9 @@ class Apprise(object):
         self.urls = [url for url in self.urls if url not in EXAMPLE_URLS]
         self.events = [str(event) for event in events]
         self.title = title
-        self._client = None
-        self._reason = "No Apprise URL is configured."
+        # An apprise.Apprise once a URL is accepted (apprise is optional).
+        self._client: Any = None
+        self._reason: str | None = "No Apprise URL is configured."
         if not self.urls:
             return
         try:
@@ -81,17 +84,19 @@ class Apprise(object):
         self._client = client
         self._reason = None
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) not in self.events:
-            return False, "This event is not enabled for Apprise."
+            return SendResult(False, "This event is not enabled for Apprise.")
         if self._client is None:
-            return False, self._reason
+            return SendResult(False, self._reason)
         try:
             title = self.title.replace("{event}", str(event))
             delivered = self._client.notify(title=title, body=dedent(message))
         except Exception as error:
             # Only the type is kept: error text can quote the service URL.
-            return False, f"Apprise raised {type(error).__name__}."
+            return SendResult(False, f"Apprise raised {type(error).__name__}.")
         if not delivered:
-            return False, "Apprise could not deliver the notification to every service."
-        return True, None
+            return SendResult(
+                False, "Apprise could not deliver the notification to every service."
+            )
+        return SendResult(True, None)

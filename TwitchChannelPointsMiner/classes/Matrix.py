@@ -3,11 +3,15 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from textwrap import dedent
+from typing import Any
 from urllib.parse import quote
 
 import requests
 
-from TwitchChannelPointsMiner.classes.NotificationError import format_request_failure
+from TwitchChannelPointsMiner.classes.NotificationError import (
+    SendResult,
+    format_request_failure,
+)
 from TwitchChannelPointsMiner.classes.Settings import Events
 
 # After a failed login, wait this long before the next attempt, doubling on
@@ -17,7 +21,7 @@ LOGIN_RETRY_INITIAL_SECONDS = 60
 LOGIN_RETRY_MAX_SECONDS = 3600
 
 
-def _describe_delay(seconds):
+def _describe_delay(seconds: float) -> str:
     # Rounded up, so the message never promises a retry sooner than it comes.
     seconds = math.ceil(seconds)
     if seconds < 120:
@@ -25,7 +29,7 @@ def _describe_delay(seconds):
     return f"{math.ceil(seconds / 60)} minutes"
 
 
-def _retry_after_seconds(response, body):
+def _retry_after_seconds(response: Any, body: Any) -> float | None:
     """How long a 429 asks to wait, in seconds, or None.
 
     Reads the Retry-After header, as seconds or an HTTP date, then the
@@ -80,10 +84,10 @@ class Matrix(object):
         self.homeserver = homeserver
         self.room_id = quote(room_id)
         self.events = [str(e) for e in events]
-        self.access_token = None
-        self.login_retry_at = None
-        self.login_retry_delay = None
-        self.login_failure = None
+        self.access_token: str | None = None
+        self.login_retry_at: float | None = None
+        self.login_retry_delay: float | None = None
+        self.login_failure: str | None = None
 
     def __repr__(self):
         # Never show the password or token.
@@ -144,7 +148,7 @@ class Matrix(object):
             )
         return self._login_failed(f"Matrix login failed (HTTP {status}).")
 
-    def _login_failed(self, reason, retry_after=None):
+    def _login_failed(self, reason: str, retry_after: float | None = None) -> str:
         delay = (
             LOGIN_RETRY_INITIAL_SECONDS
             if self.login_retry_delay is None
@@ -161,14 +165,14 @@ class Matrix(object):
         )
         return self.login_failure
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) not in self.events:
-            return False, "This event is not enabled for Matrix."
+            return SendResult(False, "This event is not enabled for Matrix.")
         for attempt in range(2):
             if not self.access_token:
                 reason = self._login()
                 if reason:
-                    return False, reason
+                    return SendResult(False, reason)
             try:
                 response = requests.post(
                     url=f"https://{self.homeserver}/_matrix/client/r0/rooms/{self.room_id}/send/m.room.message",
@@ -186,11 +190,16 @@ class Matrix(object):
                     self.access_token = None
                     if attempt == 0:
                         continue
-                    return False, self._login_failed(
-                        "Matrix rejected the new access token (HTTP 401)."
+                    return SendResult(
+                        False,
+                        self._login_failed(
+                            "Matrix rejected the new access token (HTTP 401)."
+                        ),
                     )
                 response.raise_for_status()
                 self.login_retry_delay = None
-                return True, None
+                return SendResult(True, None)
             except requests.RequestException as error:
-                return False, format_request_failure("Matrix", error)
+                return SendResult(False, format_request_failure("Matrix", error))
+        # The second attempt always returns; this tells type checkers so.
+        raise AssertionError("Matrix.send left its retry loop without a result.")

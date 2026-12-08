@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import Enum
 from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
 from pathlib import Path
+from typing import Any
 
 import emoji
 import pytz
@@ -22,6 +23,7 @@ from TwitchChannelPointsMiner.classes.Discord import Discord
 from TwitchChannelPointsMiner.classes.Email import Email
 from TwitchChannelPointsMiner.classes.Gotify import Gotify
 from TwitchChannelPointsMiner.classes.Matrix import Matrix
+from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Ntfy import Ntfy
 from TwitchChannelPointsMiner.classes.Pushover import Pushover
 from TwitchChannelPointsMiner.classes.Settings import Events
@@ -508,10 +510,14 @@ class NotificationHandler(logging.Handler):
                 result = self._dispatch(provider, record, message)
             except Exception as error:
                 # One failing provider must not stop the others.
-                result = (False, f"The notifier raised {type(error).__name__}.")
+                result = SendResult(
+                    False, f"The notifier raised {type(error).__name__}."
+                )
             self._report_result(provider, result)
 
-    def _dispatch(self, provider, record, message):
+    def _dispatch(
+        self, provider: str, record: logging.LogRecord, message: str
+    ) -> SendResult | None:
         notifier = getattr(self.settings, provider, None)
         if (
             notifier is None
@@ -521,7 +527,7 @@ class NotificationHandler(logging.Handler):
             return None
         return self._send(notifier, record, message)
 
-    def _report_result(self, provider, result):
+    def _report_result(self, provider: str, result: SendResult | None) -> None:
         # Notifiers catch their own delivery errors and return a reason that
         # is already safe to show, without URLs or credentials.
         if not (isinstance(result, tuple) and len(result) == 2):
@@ -542,7 +548,9 @@ class NotificationHandler(logging.Handler):
             log.debug(f"Notifications to {provider} are still failing: {reason}")
 
     @staticmethod
-    def _send(notifier, record, message):
+    def _send(
+        notifier: Any, record: logging.LogRecord, message: str
+    ) -> SendResult | None:
         """Send a record, optionally bypassing a notifier's event allowlist."""
         event = str(record.event)
         force_alert = getattr(record, "force_alert", False)

@@ -6,6 +6,7 @@ import requests
 
 from TwitchChannelPointsMiner.classes.NotificationError import (
     MAX_NOTIFICATION_PARTS,
+    SendResult,
     notification_prefix,
     send_parts,
 )
@@ -28,7 +29,7 @@ class Discord(object):
         self.webhook_api = webhook_api
         self.events = [str(e) for e in events]
 
-    def send(self, message: str, event: Events) -> tuple[bool, str | None]:
+    def send(self, message: str, event: Events) -> SendResult:
         if str(event) in self.events:
             contents = self._format_contents(dedent(message).strip())
             session = requests.Session()
@@ -36,7 +37,7 @@ class Discord(object):
                 return send_parts("Discord", contents, partial(self._post, session))
             finally:
                 session.close()
-        return False, "This event is not enabled for Discord."
+        return SendResult(False, "This event is not enabled for Discord.")
 
     def _post(self, session: requests.Session, content: str) -> None:
         # ``wait=true`` makes Discord confirm each part before the next is sent,
