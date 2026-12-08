@@ -1,8 +1,10 @@
 """A report file write that stalls does not hold up readers of the in-memory
 Drops report (#392), and writers of the same file still run one at a time."""
 
+import copy
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -94,7 +96,7 @@ def test_stalled_drops_file_write_does_not_hold_up_the_report_readers(
         reader = run(
             lambda: (
                 snapshots.append(twitch.drop_report_snapshot()),
-                twitch.restore_drop_report_state({"restored": {"drop_id": "r"}}),
+                twitch.restore_drop_report_state({"id|r|unknown": {"drop_id": "r"}}),
             )
         )
         reader.join(timeout=5)
@@ -106,7 +108,7 @@ def test_stalled_drops_file_write_does_not_hold_up_the_report_readers(
 
     assert read_meanwhile and still_writing
     assert [row["drop_id"] for row in snapshots[0].values()] == ["first"]
-    assert "restored" in twitch.drop_report_state
+    assert "id|r|unknown" in twitch.drop_report_state
     assert set(read_rows(tmp_path)) == {"first"}
 
 
@@ -469,6 +471,186 @@ def test_restored_captured_row_does_not_replace_or_protect_this_sessions_row(
 
     row = memory_row(twitch, "d")
     assert (row["status"], row["streamer"]) == ("in_progress", "this session")
+    assert twitch.drop_report_captured_keys == set()
+
+    save_progress(twitch, drop("d", minutes=40), streamer="later")
+    assert memory_row(twitch, "d")["streamer"] == "later"
+
+
+# #500: older versions keyed a drop's row by its name and campaign. This
+# session writes the drop under its ID (id|<drop_id>|<category>).
+CANONICAL_KEY = "id|{}|Example Game"
+WRITTEN_AT = round(time.time() * 1000)
+
+
+def legacy_key(drop_id):
+    return f"{drop_id}||Reward {drop_id}|Campaign|Example Game"
+
+
+def saved_row(drop_id, status, minutes, written=0, streamer="saved", **extra):
+    row = {
+        "x": WRITTEN_AT + written,
+        "drop_id": drop_id,
+        "status": status,
+        "streamer": streamer,
+        "category": "Example Game",
+        "campaign": "Campaign",
+        "item_name": f"Reward {drop_id}",
+        "current_minutes_watched": minutes,
+        "minutes_required": 60,
+    }
+    row.update(extra)
+    return row
+
+
+def test_captured_row_restored_under_an_older_key_is_kept_over_progress(
+    tmp_path, twitch
+):
+    captured = saved_row("d", "captured", 60, streamer="claim")
+    restarted = restarted_from({legacy_key("d"): captured})
+    save_progress(restarted, drop("d", minutes=5), streamer="stale inventory")
+    save_snapshot(restarted, drop("d", minutes=5), "failed")
+
+    snapshot = restarted.drop_report_snapshot()
+    assert snapshot == {CANONICAL_KEY.format("d"): captured}
+    assert read_rows(tmp_path)["d"] == captured
+
+    again = restarted_from(snapshot)
+    assert "d" in again.restored_finished_drop_ids
+
+
+def test_drop_saved_under_two_keys_keeps_its_captured_row_over_a_newer_one(
+    tmp_path, twitch
+):
+    # How #500 left it: the captured row under the old key, and a stale
+    # write of the drop in progress under the new one.
+    captured = saved_row("d", "captured", 60, written=-10, streamer="claim")
+    restarted = restarted_from(
+        {
+            legacy_key("d"): captured,
+            CANONICAL_KEY.format("d"): saved_row("d", "in_progress", 5),
+        }
+    )
+
+    assert restarted.drop_report_snapshot() == {CANONICAL_KEY.format("d"): captured}
+    save_progress(restarted, drop("d", minutes=6), streamer="stale inventory")
+    assert memory_row(restarted, "d") == captured
+
+
+def test_quest_repeat_saved_under_two_keys_keeps_its_newer_row(tmp_path, twitch):
+    # Repeat numbers start over after a restart: the newer row is a new
+    # repeat's.
+    newer = saved_row("group#1", "in_progress", 5, streamer="new repeat")
+    restarted = restarted_from(
+        {
+            legacy_key("group#1"): saved_row("group#1", "captured", 60, written=-10),
+            CANONICAL_KEY.format("group#1"): newer,
+        }
+    )
+
+    assert restarted.drop_report_snapshot() == {CANONICAL_KEY.format("group#1"): newer}
+    assert restarted.drop_report_captured_keys == set()
+
+
+def test_row_awaiting_its_claim_is_replaced_by_a_newer_row_under_another_key(
+    tmp_path, twitch
+):
+    newer = saved_row("d", "in_progress", 5)
+    restarted = restarted_from(
+        {
+            legacy_key("d"): saved_row(
+                "d", "captured", 60, written=-10, awaiting_claim=True
+            ),
+            CANONICAL_KEY.format("d"): newer,
+        }
+    )
+
+    assert restarted.drop_report_snapshot() == {CANONICAL_KEY.format("d"): newer}
+
+
+def test_newer_row_awaiting_its_claim_is_kept_but_not_over_a_later_write(
+    tmp_path, twitch
+):
+    awaiting = saved_row("d", "captured", 60, awaiting_claim=True)
+    restarted = restarted_from(
+        {
+            legacy_key("d"): awaiting,
+            CANONICAL_KEY.format("d"): saved_row("d", "in_progress", 5, written=-10),
+        }
+    )
+
+    assert restarted.drop_report_snapshot() == {CANONICAL_KEY.format("d"): awaiting}
+    assert restarted.drop_report_captured_keys == set()
+    save_progress(restarted, drop("d", minutes=6), streamer="again")
+    row = memory_row(restarted, "d")
+    assert (row["status"], row["streamer"]) == ("in_progress", "again")
+
+
+def test_drop_captured_under_two_keys_keeps_the_newer_captured_row(tmp_path, twitch):
+    awaiting = saved_row("d", "captured", 60, awaiting_claim=True)
+    restarted = restarted_from(
+        {
+            CANONICAL_KEY.format("d"): awaiting,
+            legacy_key("d"): saved_row("d", "captured", 60, written=-10),
+        }
+    )
+
+    assert restarted.drop_report_snapshot() == {CANONICAL_KEY.format("d"): awaiting}
+    assert restarted.drop_report_captured_keys == set()
+
+
+@pytest.mark.parametrize("written", [None, "later", True, float("nan")])
+def test_row_without_a_numeric_write_time_counts_as_the_oldest(
+    tmp_path, twitch, written
+):
+    newest = saved_row("d", "in_progress", 10)
+    undated = saved_row("d", "in_progress", 20, streamer="undated")
+    if written is None:
+        del undated["x"]
+    else:
+        undated["x"] = written
+
+    rekeyed = twitch.rekey_drop_report_snapshot(
+        {CANONICAL_KEY.format("d"): newest, legacy_key("d"): undated}
+    )
+
+    assert rekeyed == {CANONICAL_KEY.format("d"): newest}
+
+
+def test_rekeyed_snapshot_is_a_copy_and_keeps_rows_without_a_drop_id(tmp_path, twitch):
+    unnamed = saved_row("", "in_progress", 10)
+    snapshot = {
+        "||Reward|Campaign|Example Game": unnamed,
+        legacy_key("d"): saved_row("d", "captured", 60),
+        "not a row": 10,
+    }
+    saved = copy.deepcopy(snapshot)
+
+    rekeyed = twitch.rekey_drop_report_snapshot(snapshot)
+
+    assert rekeyed == {
+        "||Reward|Campaign|Example Game": unnamed,
+        CANONICAL_KEY.format("d"): snapshot[legacy_key("d")],
+    }
+    assert snapshot == saved
+    assert all(
+        row is not original
+        for row in rekeyed.values()
+        for original in snapshot.values()
+    )
+
+
+def test_row_restored_under_an_older_key_does_not_replace_this_sessions_row(
+    tmp_path, twitch
+):
+    save_progress(twitch, drop("d", minutes=30), streamer="this session")
+    twitch.restore_drop_report_state(
+        {legacy_key("d"): saved_row("d", "captured", 60, streamer="claim")}
+    )
+
+    snapshot = twitch.drop_report_snapshot()
+    assert list(snapshot) == [CANONICAL_KEY.format("d")]
+    assert snapshot[CANONICAL_KEY.format("d")]["streamer"] == "this session"
     assert twitch.drop_report_captured_keys == set()
 
     save_progress(twitch, drop("d", minutes=40), streamer="later")

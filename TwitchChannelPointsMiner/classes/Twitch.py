@@ -14737,9 +14737,81 @@ class Twitch(object):
                 for tracking_key, payload in self.drop_report_state.items()
             }
 
+    @staticmethod
+    def __restored_row_is_kept(payload):
+        """Whether a restored row is kept over a later write of its drop as
+        anything but captured, like a row captured in this session (see
+        restore_drop_report_state)."""
+        drop_id = payload.get("drop_id")
+        return (
+            payload.get("status") == "captured"
+            and payload.get("awaiting_claim") is not True
+            and drop_id not in [None, ""]
+            and not is_repeat_drop_id(drop_id)
+        )
+
+    def rekey_drop_report_snapshot(self, snapshot):
+        """A copy of a saved drop report with each row of a drop under the
+        key this session writes the drop under (__drop_report_identity_key).
+
+        Older versions keyed rows differently, so a saved report can hold a
+        drop under a key no write of it reaches now, or hold the same drop
+        under two keys. A row without a drop_id keeps its saved key, and
+        anything but a dict is left out. The snapshot is not changed.
+
+        The rows that come under one key are replayed in the order they were
+        written (their "x", oldest first; a row without a numeric "x" counts
+        as oldest, and rows written at the same time keep the snapshot's
+        order), with the rule __save_drop_claim_analytics applies to a
+        restored row: a captured row always replaces the one before it, and
+        any other row replaces it unless that row is one
+        restore_drop_report_state keeps (captured, not awaiting its claim,
+        not a quest repeat). So such a captured row stays over a newer row
+        in progress or failed, which is how a stale write left the drop
+        under two keys (#483, #500); otherwise, as among captured rows, the
+        newer row is kept."""
+        if not isinstance(snapshot, dict):
+            return {}
+
+        def written_at(row):
+            x = row[1].get("x")
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x:
+                return float("-inf")
+            return x
+
+        rows = []
+        for tracking_key, payload in snapshot.items():
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("drop_id") or ""):
+                tracking_key = self.__drop_report_identity_key(payload)
+            rows.append((tracking_key, payload))
+
+        kept = {}
+        for tracking_key, payload in sorted(rows, key=written_at):
+            current = kept.get(tracking_key)
+            if (
+                current is None
+                or payload.get("status") == "captured"
+                or not self.__restored_row_is_kept(current)
+            ):
+                kept[tracking_key] = payload
+        # In the snapshot's order, each drop where its first row was.
+        return {
+            tracking_key: kept[tracking_key].copy()
+            for tracking_key in dict.fromkeys(key for key, _ in rows)
+        }
+
     def restore_drop_report_state(self, snapshot):
         """Seed the drop state from a previous session without overriding
         newer entries.
+
+        The snapshot's rows are first put under the keys this session
+        writes their drops under (rekey_drop_report_snapshot): a row kept
+        under an older version's key would sit next to the drop's next
+        write instead of being replaced or kept over it (#500). Where the
+        snapshot held a drop under several keys, that picks the row its
+        writes would have left.
 
         A captured row this session has none of its own for is kept like
         one captured in this session: a later write of the drop
@@ -14752,27 +14824,21 @@ class Twitch(object):
         __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
             return
+        rekeyed = self.rekey_drop_report_snapshot(snapshot)
         with self.analytics_mutex:
             captured_keys = getattr(self, "drop_report_captured_keys", None)
             if captured_keys is None:
                 captured_keys = self.drop_report_captured_keys = set()
-            for tracking_key, payload in snapshot.items():
-                if not isinstance(payload, dict):
-                    continue
+            for tracking_key, payload in rekeyed.items():
                 if tracking_key in self.drop_report_state:
                     continue
-                self.drop_report_state[tracking_key] = payload.copy()
-                drop_id = payload.get("drop_id")
-                if (
-                    payload.get("status") == "captured"
-                    and payload.get("awaiting_claim") is not True
-                    and drop_id not in [None, ""]
-                    and not is_repeat_drop_id(drop_id)
-                ):
+                self.drop_report_state[tracking_key] = payload
+                if self.__restored_row_is_kept(payload):
                     captured_keys.add(tracking_key)
         # A captured row means the drop needed no more watch time when the
         # previous session saved it, which matters once Twitch's inventory no
-        # longer lists its campaign.
+        # longer lists its campaign. Given the snapshot as saved, as the miner
+        # gives it too: it reads the rows only, not their keys.
         self.restore_captured_drops(snapshot)
 
     def __save_drop_progress_analytics(
