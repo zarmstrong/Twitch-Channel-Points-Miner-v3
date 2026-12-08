@@ -142,6 +142,104 @@ def test_claim_drop_rewards_parser_without_account_link_flag():
     assert response.is_user_account_connected is None
 
 
+@pytest.mark.parametrize(
+    "payload", [{"isUserAccountConnected": True}, {"status": None}]
+)
+def test_claim_drop_rewards_parser_still_needs_a_status(payload):
+    # A Drop claim's answer must say its status, as before: the request
+    # fails.
+    with pytest.raises(InvalidJsonShapeException):
+        Parser().parse_drop_page_claim_drop_rewards(
+            {"data": {"claimDropRewards": payload}}
+        )
+
+
+def test_claim_drop_rewards_parser_says_whether_the_payload_was_there():
+    parser = Parser()
+    present = parser.parse_drop_page_claim_drop_rewards(
+        {"data": {"claimDropRewards": {"status": "ELIGIBLE_FOR_ALL"}}}
+    )
+    null = parser.parse_drop_page_claim_drop_rewards(
+        {"data": {"claimDropRewards": None}}
+    )
+
+    assert (present.status, present.claim_present) == ("ELIGIBLE_FOR_ALL", True)
+    assert (null.status, null.claim_present) == (None, False)
+
+
+@pytest.mark.parametrize(
+    "payload", [{"isUserAccountConnected": True}, {"status": None}]
+)
+def test_reward_group_claim_parser_reads_a_payload_without_a_status(payload):
+    response = Parser().parse_reward_group_claim_drop_rewards(
+        {"data": {"claimDropRewards": payload}}
+    )
+
+    assert response.status is None
+    assert response.claim_present is True
+    assert response.errors is None
+
+
+def test_reward_group_claim_parser_tells_a_null_payload_apart():
+    response = Parser().parse_reward_group_claim_drop_rewards(
+        {"data": {"claimDropRewards": None}}
+    )
+
+    assert response.status is None
+    assert response.claim_present is False
+
+
+def test_reward_group_claim_parser_reads_a_status_like_the_drop_parser():
+    response = Parser().parse_reward_group_claim_drop_rewards(
+        {
+            "data": {
+                "claimDropRewards": {
+                    "status": "LIMITED",
+                    "isUserAccountConnected": False,
+                }
+            }
+        }
+    )
+
+    assert response.status == "LIMITED"
+    assert response.is_user_account_connected is False
+    assert response.claim_present is True
+    # A status that isn't text is still malformed.
+    with pytest.raises(InvalidJsonShapeException):
+        Parser().parse_reward_group_claim_drop_rewards(
+            {"data": {"claimDropRewards": {"status": 1}}}
+        )
+
+
+def test_only_the_reward_group_claim_reads_an_answer_without_a_status():
+    payload = {
+        "data": {"claimDropRewards": {"isUserAccountConnected": True}},
+        "extensions": {"operationName": "DropsPage_ClaimDropRewards"},
+    }
+    posts = []
+
+    def post(url, json, headers):
+        posts.append(json["variables"])
+        return FakeResponse(payload)
+
+    gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=0),
+        post_request=post,
+    )
+    gql.claims_cancelled = lambda: False
+
+    response = gql.claim_reward_group_rewards("1#quest-1#group-1")
+
+    assert (response.status, response.claim_present) == (None, True)
+    assert posts == [{"input": {"dropInstanceID": "1#quest-1#group-1"}}]
+    # The Drop claim is unchanged: the answer is malformed, and the request
+    # fails.
+    with pytest.raises(RetryError):
+        gql.claim_drop_rewards("instance-1")
+    assert len(posts) == 2
+
+
 def test_available_drops_parser_preserves_channel_campaign_data():
     campaign = {
         "id": "campaign-1",

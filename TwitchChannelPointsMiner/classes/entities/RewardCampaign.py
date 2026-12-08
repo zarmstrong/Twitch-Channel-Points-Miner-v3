@@ -14,10 +14,14 @@ The functions here turn such a campaign into the Drop campaign shape the rest
 of the miner reads, with one time-based drop per watchable reward group.
 """
 
+import logging
+import threading
 from datetime import datetime
 from typing import Optional
 
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
+
+logger = logging.getLogger(__name__)
 
 # Marks a converted campaign, and each of its drops, with what the Drop
 # campaign shape cannot carry.
@@ -30,6 +34,36 @@ KNOWN_GROUP_STATUSES = frozenset(
     ["IN_PROGRESS", "CLAIMABLE", "CLAIMED", "FULFILLED", "EXPIRED"]
 )
 EARNED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
+
+# The (group ID, status) pairs of unknown group statuses already logged in
+# this process, so a listing read every few minutes logs each one once.
+# Conversions run on several threads (channel listings, campaign details), so
+# the set is only read and changed under its lock. Twitch has a handful of
+# statuses and a campaign a handful of groups, so it stays small; past the
+# cap it starts over, which at worst logs a pair again.
+_UNKNOWN_STATUS_LOG_CAP = 1024
+_logged_unknown_statuses = set()
+_logged_unknown_statuses_lock = threading.Lock()
+
+
+def _log_unknown_group_status(group, campaign, status) -> None:
+    """Log, once per (group, status) in this process, that a reward group
+    reports a status the miner does not know, and is left out for it."""
+    key = (str(group.get("id")), str(status))
+    with _logged_unknown_statuses_lock:
+        if key in _logged_unknown_statuses:
+            return
+        if len(_logged_unknown_statuses) >= _UNKNOWN_STATUS_LOG_CAP:
+            _logged_unknown_statuses.clear()
+        _logged_unknown_statuses.add(key)
+    logger.info(
+        f'Reward group "{group.get("name") or group.get("id")}" '
+        f"({group.get('id')}) of reward campaign {campaign.get('id')} reports "
+        f"status {status!r}, which the miner does not know; not watching for "
+        "it",
+        extra={"emoji": ":mag:"},
+    )
+
 
 TWITCH_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -335,6 +369,7 @@ def _reward_group_drop(group, campaign, progress_known, now) -> Optional[dict]:
         group_self = {}
     status = group_self.get("status")
     if status is not None and status not in KNOWN_GROUP_STATUSES:
+        _log_unknown_group_status(group, campaign, status)
         return None
 
     repeat = criteria.get("repeatableConfig")

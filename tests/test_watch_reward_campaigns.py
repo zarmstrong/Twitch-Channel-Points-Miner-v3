@@ -629,6 +629,101 @@ def test_campaign_whose_watch_groups_are_all_left_out_keeps_an_empty_record():
         assert Campaign(result).drops == []
 
 
+def unknown_status_logs(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == reward_campaign_module.__name__
+        and "does not know" in record.getMessage()
+    ]
+
+
+def test_unknown_group_status_is_logged_once_per_group_and_status(monkeypatch, caplog):
+    monkeypatch.setattr(reward_campaign_module, "_logged_unknown_statuses", set())
+    other = watch_group(progress(status="SOMETHING_NEW"))
+    other["id"] = "group-other"
+    other["name"] = "Weekly Chest"
+
+    with caplog.at_level(logging.INFO):
+        first = convert(watch_group(progress(status="SOMETHING_NEW")))
+        # A later listing with the same group and status logs nothing more.
+        again = convert(watch_group(progress(status="SOMETHING_NEW")))
+        assert len(unknown_status_logs(caplog)) == 1
+        # Another status of the group, or the status on another group, does.
+        convert(watch_group(progress(status="SOMETHING_NEWER")))
+        convert(other)
+        convert(other, watch_group(progress(status="SOMETHING_NEWER")))
+
+    logs = unknown_status_logs(caplog)
+    assert len(logs) == 3
+    assert logs[0] == (
+        'Reward group "Daily Chest" (group-watch) of reward campaign quest-1 '
+        "reports status 'SOMETHING_NEW', which the miner does not know; not "
+        "watching for it"
+    )
+    assert "'SOMETHING_NEWER'" in logs[1] and "(group-watch)" in logs[1]
+    assert "'SOMETHING_NEW'" in logs[2] and "(group-other)" in logs[2]
+    # The group is still left out.
+    for result in (first, again):
+        assert result["timeBasedDrops"] == []
+        assert result["_watch_reward"]["progress_known"] is True
+
+
+def test_known_group_statuses_log_nothing(monkeypatch, caplog):
+    monkeypatch.setattr(reward_campaign_module, "_logged_unknown_statuses", set())
+
+    with caplog.at_level(logging.DEBUG):
+        for status in ("IN_PROGRESS", "CLAIMABLE", "CLAIMED", "EXPIRED", None):
+            convert(watch_group(progress(status=status, window=open_window())))
+
+    assert unknown_status_logs(caplog) == []
+
+
+def test_unknown_group_status_logs_once_across_threads(monkeypatch, caplog):
+    monkeypatch.setattr(reward_campaign_module, "_logged_unknown_statuses", set())
+    start = threading.Barrier(8)
+
+    def convert_after_the_others_start():
+        start.wait(5)
+        convert(watch_group(progress(status="SOMETHING_NEW")))
+
+    threads = [
+        threading.Thread(target=convert_after_the_others_start) for _ in range(8)
+    ]
+    with caplog.at_level(logging.INFO):
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(unknown_status_logs(caplog)) == 1
+
+
+def test_channel_listing_claim_answered_limited_is_accepted(monkeypatch):
+    # #358: __claim_watch_reward_drop sends a quest's claim as a reward
+    # group's, which counts LIMITED as accepted.
+    gql, _ = channel_listing(
+        watch_group(progress(status="CLAIMABLE", minutes=60, window=open_window()))
+    )
+    gql.claim_drop_rewards = lambda instance_id: gql.claims.append(
+        instance_id
+    ) or SimpleNamespace(status="LIMITED", errors=[])
+    twitch = bare_twitch(gql)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert "viewer-1#quest-1#group-watch" in twitch.accepted_drop_claims
+    # Accepted, so the next listing still reporting it claimable sends
+    # nothing.
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+
+
 def test_malformed_campaign_is_not_converted():
     campaign = reward_campaign(watch_group(progress()))
     del campaign["endAt"]
