@@ -88,17 +88,25 @@ CATEGORY = {"id": "777", "displayName": "Example Game", "__typename": "Game"}
 OTHER_CATEGORY = {"id": "888", "displayName": "Other Game", "__typename": "Game"}
 
 
+# The name of the thread that writes the report rows of accepted quest
+# claims (see Twitch.__defer_claim_report). The thread doubles below run it
+# at once and leave it out of `started`, which counts the claim threads.
+REPORT_WRITER = "Drop claim report"
+
+
 class InlineThread:
     """Stands in for the thread a channel listing claims on: the claim
     runs when it is started, so a test sees its result at once."""
 
     started = []
 
-    def __init__(self, target, **kwargs):
+    def __init__(self, target, name=None, **kwargs):
         self.target = target
+        self.name = name
 
     def start(self):
-        InlineThread.started.append(self)
+        if self.name != REPORT_WRITER:
+            InlineThread.started.append(self)
         self.target()
 
     def is_alive(self):
@@ -109,10 +117,13 @@ class HeldThread(InlineThread):
     """A claim thread that has started and not finished."""
 
     def start(self):
+        if self.name == REPORT_WRITER:
+            self.target()
+            return
         InlineThread.started.append(self)
 
     def is_alive(self):
-        return True
+        return self.name != REPORT_WRITER
 
 
 @pytest.fixture(autouse=True)
@@ -7399,7 +7410,14 @@ def test_stalled_report_write_does_not_keep_a_claim_from_being_sent_again(
         return answer
 
     gql.claim_drop_rewards = accept
-    monkeypatch.setattr(twitch_module, "Thread", threading.Thread)
+    started = []
+
+    class RecordedThread(threading.Thread):
+        def start(self):
+            started.append(self)
+            super().start()
+
+    monkeypatch.setattr(twitch_module, "Thread", RecordedThread)
     seen = []
     claim_threads = []
 
@@ -7408,7 +7426,11 @@ def test_stalled_report_write_does_not_keep_a_claim_from_being_sent_again(
         seen.append(twitch.watch_reward_start_due())
         seen.append(twitch.take_opened_watch_reward_start())
         twitch.start_unattended_watch_reward_claims()
-        claim_threads.append(twitch.watch_reward_claim_thread)
+        # The claim thread it started; it may have ended already, now that
+        # the accepted claim's rows are not written on it (#377).
+        claim_threads.extend(
+            thread for thread in started if thread.name != REPORT_WRITER
+        )
 
     main_loop = threading.Thread(target=main_loop_pass, daemon=True)
     write = StalledWrite(twitch, watcher)
@@ -7420,14 +7442,13 @@ def test_stalled_report_write_does_not_keep_a_claim_from_being_sent_again(
         still_writing = write.written == []
     finally:
         write.end()
-    for claim_thread in claim_threads:
-        if claim_thread is not None:
-            claim_thread.join(timeout=5)
-            assert not claim_thread.is_alive()
+    for thread in started:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
 
     assert not main_loop.is_alive()
     assert seen == [True, True]
-    assert claim_threads and claim_threads[0] is not None
+    assert len(claim_threads) == 1
     assert claimed_meanwhile and still_writing
     assert gql.claims == ["viewer-1#quest-1#group-watch"]
     assert twitch.watch_reward_claim_thread is None
@@ -7515,6 +7536,274 @@ def test_row_decided_before_a_record_changed_is_written_before_it_does(
         assert twitch._Twitch__save_drop_snapshot_if_new(
             "group-watch#0|art", 5, "in_progress", lambda: None
         )
+
+
+class RecordedThreads:
+    """Real threads for Twitch, recorded as they start: `started`."""
+
+    def __init__(self, monkeypatch):
+        self.started = []
+        recorded = self
+
+        class RecordedThread(threading.Thread):
+            def start(self):
+                recorded.started.append(self)
+                super().start()
+
+        monkeypatch.setattr(twitch_module, "Thread", RecordedThread)
+
+    def names(self):
+        return [thread.name for thread in self.started]
+
+    def join(self):
+        for thread in self.started:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+def quest_claim_twitch(twitch, *campaigns):
+    """The Twitch, with its own claim pass lock, the campaigns stored and a
+    gql stub that accepts every claim (gql.claims)."""
+    gql, _ = channel_listing()
+    twitch.gql = gql
+    twitch.watch_reward_claim_pass_lock = threading.RLock()
+    for campaign in campaigns:
+        twitch._Twitch__remember_watch_reward_campaign(campaign)
+    return gql
+
+
+def claimable_quest():
+    return convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1))
+
+
+def test_stalled_report_write_does_not_hold_up_the_next_waiting_claim(monkeypatch):
+    # Two rewards wait to be claimed; the second campaign ends soon after
+    # the first. A report row is being written to a disk that does not
+    # answer. Twitch accepts the first claim: the second is still sent
+    # before its end, without waiting for the write (#377).
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    twitch = own_locks(snapshot_twitch())
+    first = claimable_quest()
+    first["endAt"] = stamp(NOW + timedelta(minutes=10))
+    second = other_campaign(progress(status="CLAIMABLE", minutes=60))
+    second["endAt"] = stamp(NOW + timedelta(minutes=20))
+    gql = quest_claim_twitch(twitch, first, second)
+    clock = SimpleNamespace(ahead=timedelta(0))
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: utc_now() + clock.ahead)
+    threads = RecordedThreads(monkeypatch)
+    claim_pass = threading.Thread(
+        target=twitch._Twitch__claim_waiting_watch_rewards_by_deadline, daemon=True
+    )
+    write = StalledWrite(twitch, watcher=False)
+    write.start()
+    try:
+        claim_pass.start()
+        claim_pass.join(timeout=5)
+        passed_meanwhile = not claim_pass.is_alive()
+        still_writing = write.written == []
+        # Past the second campaign's end.
+        clock.ahead = timedelta(minutes=30)
+    finally:
+        write.end()
+    claim_pass.join(timeout=5)
+    assert twitch.join_drop_claim_workers(5) == []
+    threads.join()
+
+    assert not claim_pass.is_alive()
+    assert gql.claims == [
+        "viewer-1#quest-1#group-watch",
+        "viewer-1#quest-2#group-two",
+    ]
+    assert passed_meanwhile and still_writing
+
+
+def test_row_decided_before_a_quest_claim_was_accepted_is_written_before_its_row(
+    monkeypatch, tmp_path
+):
+    # The sync decided the drop's row, waiting for its claim, and is writing
+    # it to a disk that does not answer. The claim pass sends the claim and
+    # Twitch accepts it: what the claim needs is done at once and the pass
+    # ends, but the claim's own row is written after the sync's.
+    twitch = own_locks(report_twitch(monkeypatch, tmp_path))
+    gql = quest_claim_twitch(twitch, claimable_quest())
+    [drop_dict] = twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+    saving = threading.Event()
+    finish = threading.Event()
+    written = []
+    save_row = Twitch._Twitch__save_drop_claim_analytics
+
+    def stalled_save_row(self, drop, *args, **kwargs):
+        if threading.current_thread() is sync:
+            saving.set()
+            finish.wait(timeout=30)
+        save_row(self, drop, *args, **kwargs)
+        written.append(
+            (
+                "sync" if threading.current_thread() is sync else "claim",
+                report_rows(self)[drop.id]["status"],
+            )
+        )
+
+    monkeypatch.setattr(Twitch, "_Twitch__save_drop_claim_analytics", stalled_save_row)
+    sync = threading.Thread(
+        target=twitch._Twitch__save_drop_snapshot_from_dict,
+        args=(copy.deepcopy(drop_dict),),
+        kwargs={
+            "campaign_name_override": "Launch Celebration",
+            "category_name_override": "Example Game",
+        },
+        daemon=True,
+    )
+    threads = RecordedThreads(monkeypatch)
+    sync.start()
+    try:
+        assert saving.wait(timeout=5)
+        claim_pass = threading.Thread(
+            target=twitch._Twitch__claim_waiting_watch_rewards_by_deadline,
+            daemon=True,
+        )
+        claim_pass.start()
+        claim_pass.join(timeout=5)
+        passed_meanwhile = not claim_pass.is_alive()
+        accepted = "group-watch" in twitch.accepted_drop_ids
+        claim_id = drop_dict["self"]["dropInstanceID"]
+        written_meanwhile = list(written)
+    finally:
+        finish.set()
+    sync.join(timeout=5)
+    assert not sync.is_alive()
+    assert twitch.join_drop_claim_workers(5) == []
+    threads.join()
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert passed_meanwhile and accepted and claim_id is None
+    assert written_meanwhile == []
+    assert threads.names() == [REPORT_WRITER]
+    # The sync's row first, then the claim's, which is the one kept.
+    assert written == [("sync", "captured"), ("claim", "captured")]
+    for rows in (report_rows(twitch), report_rows(twitch, tmp_path)):
+        assert rows["group-watch"]["status"] == "captured"
+        assert "awaiting_claim" not in rows["group-watch"]
+
+
+def blocked_report_writer(twitch, monkeypatch, *works):
+    """Queue the works for the claim report writer, a real thread, while
+    the report-order lock is held elsewhere, as by a row being written.
+    Returns the Event that lets the lock go, and the threads started."""
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with twitch.drop_report_order_lock:
+            held.set()
+            release.wait(timeout=30)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(timeout=5)
+    threads = RecordedThreads(monkeypatch)
+    for work in works:
+        twitch._Twitch__defer_claim_report(work)
+    assert threads.names() == [REPORT_WRITER]
+    return release, threads
+
+
+def test_claim_report_writer_writes_in_order_past_a_failure(monkeypatch):
+    twitch = own_locks(snapshot_twitch())
+    done = []
+
+    def fail():
+        done.append("failed")
+        raise OSError("disk full")
+
+    release, threads = blocked_report_writer(
+        twitch,
+        monkeypatch,
+        lambda: done.append(1),
+        fail,
+        lambda: done.append(2),
+    )
+    assert done == []
+    release.set()
+    assert twitch.join_drop_claim_workers(5) == []
+    threads.join()
+
+    assert done == [1, "failed", 2]
+    assert twitch.drop_claim_report_writing is False
+    assert not twitch.drop_claim_reports
+
+
+def test_shutdown_waits_for_the_claim_report_writer(monkeypatch):
+    # A row is being written to a disk that does not answer: shutdown waits
+    # for the accepted claims' rows as for the claim threads, and the writer
+    # writes them though the miner is stopping.
+    twitch = own_locks(snapshot_twitch())
+    done = []
+    release, threads = blocked_report_writer(
+        twitch, monkeypatch, lambda: done.append(1), lambda: done.append(2)
+    )
+
+    assert twitch.join_drop_claim_workers(0.05) == [REPORT_WRITER]
+    assert done == []
+    release.set()
+    assert twitch.join_drop_claim_workers(5) == []
+    threads.join()
+    assert done == [1, 2]
+
+    # Once stopping, with no writer left, they are written at once.
+    twitch._Twitch__defer_claim_report(lambda: done.append(3))
+    assert done == [1, 2, 3]
+    assert threads.names() == [REPORT_WRITER]
+
+
+def test_quest_claim_accepted_as_the_miner_stops_writes_its_rows_before_returning(
+    monkeypatch, tmp_path
+):
+    # The claim was sent before the miner stopped, and its answer came after:
+    # no thread is started for its rows, which are written before the claim
+    # pass ends.
+    twitch = own_locks(report_twitch(monkeypatch, tmp_path))
+    gql = quest_claim_twitch(twitch, claimable_quest())
+    accept = gql.claim_drop_rewards
+
+    def stop_then_accept(instance_id):
+        twitch.stop_drop_claim_workers()
+        return accept(instance_id)
+
+    gql.claim_drop_rewards = stop_then_accept
+    threads = RecordedThreads(monkeypatch)
+
+    twitch._Twitch__claim_waiting_watch_rewards_by_deadline()
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert threads.started == []
+    assert report_rows(twitch)["group-watch"]["status"] == "captured"
+    assert report_rows(twitch, tmp_path)["group-watch"]["status"] == "captured"
+
+
+def test_ordinary_claim_writes_its_rows_before_returning(monkeypatch, tmp_path):
+    # Only the quest claim pass leaves the rows to the writer: a Drop's
+    # claim, whose callers read the report next, writes them itself.
+    twitch = own_locks(report_twitch(monkeypatch, tmp_path))
+    gql = quest_claim_twitch(twitch, claimable_quest())
+    [drop_dict] = twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+    drop = Drop(drop_dict)
+    drop.update(dict(drop_dict["self"]))
+    threads = RecordedThreads(monkeypatch)
+
+    assert twitch.claim_drop(
+        drop,
+        campaign_name_override="Launch Celebration",
+        category_name_override="Example Game",
+        reward_group=True,
+    )
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert threads.started == []
+    assert report_rows(twitch)["group-watch"]["status"] == "captured"
+    assert report_rows(twitch, tmp_path)["group-watch"]["status"] == "captured"
 
 
 def category_retry_twitch(group_self, end_at=END_AT):
@@ -11060,7 +11349,10 @@ def real_claim_thread(monkeypatch):
 
     class CountedThread(threading.Thread):
         def start(self):
-            clock.started.append(self)
+            # The report writer ends once the rows are written: not counted
+            # (see REPORT_WRITER).
+            if self.name != REPORT_WRITER:
+                clock.started.append(self)
             super().start()
 
     monkeypatch.setattr(twitch_module, "Thread", CountedThread)
