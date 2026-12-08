@@ -1457,8 +1457,8 @@
     }
 
     // A streamer name as the server matches it (clean_streamer): without
-    // surrounding spaces, in any case.  The Streamer filter keeps the names
-    // as stored, which an earlier build may have spelled otherwise.
+    // surrounding spaces, in any case.  The server reports every name this
+    // way, but a name typed in or kept from an older page may not be.
     function cleanStreamer(name) {
         return String(name || '').trim().toLowerCase();
     }
