@@ -9,10 +9,21 @@ web-config.json file is untrusted JSON, and ``config_editor.py`` still checks
 it before using it.
 
 ``tests/test_config_types.py`` compares these shapes with what the code
-produces and reads, so a key added on one side only fails a test.
+produces and reads, so a key added on one side only fails a test, and checks
+the values ``read_managed_web_config`` returns against the field types.
 """
 
 from typing import Any, Literal, Required, TypedDict
+
+# A value read from config.py by ``config_editor._simple_value`` without
+# running the file, so it is whatever the user wrote there: a constant (of
+# any type), a list, a dict, an attribute's name as a string (``logging.INFO``
+# reads as "INFO"), a dict with "__call__" (the name), "__args__" and the
+# keyword arguments for a call such as ``float("inf")``, or None for an
+# expression the reader can't evaluate, such as a variable. Each field using
+# it names the type the miner usually gets there; the dashboard checks the
+# value before using it.
+ConfigLiteral = Any
 
 # The Config tab's stream sources (config_editor.SOURCE_NAMES).
 SourceName = Literal[
@@ -46,7 +57,8 @@ class ManagedStreamer(TypedDict):
 
     username: str
     # The streamer's effective StreamerSettings by name, including a nested
-    # "bet" dict. Open-ended: it follows STREAMER_SETTING_DEFAULTS.
+    # "bet" dict. Open-ended: it follows STREAMER_SETTING_DEFAULTS, and the
+    # values are read from config.py (see ConfigLiteral).
     settings: dict[str, Any]
     # Setting names the dashboard can't read (shown as unknown).
     unknown: list[str]
@@ -57,28 +69,32 @@ class ManagedStreamer(TypedDict):
 
 
 class ManagedCategorySettings(TypedDict):
-    """``ManagedWebConfig["category"]``: MINE_CONFIG's category settings."""
+    """``ManagedWebConfig["category"]``: MINE_CONFIG's category settings,
+    as read from config.py (the miner's default when a key is missing)."""
 
-    limit: int
-    sort: str
-    refresh_interval_hours: float
-    drops_enabled: bool
+    limit: ConfigLiteral  # usually an int
+    sort: ConfigLiteral  # usually a CategorySort name (str)
+    refresh_interval_hours: ConfigLiteral  # usually an int or float
+    drops_enabled: ConfigLiteral  # usually a bool
 
 
 class ManagedLoggingSettings(TypedDict):
-    """``ManagedWebConfig["logging"]``: LoggerSettings values (level names)."""
+    """``ManagedWebConfig["logging"]``: LoggerSettings values, as read from
+    config.py (the default when an argument is missing)."""
 
-    console_level: str
-    file_level: str
-    daily_report: bool
-    daily_report_time: str
+    console_level: ConfigLiteral  # usually a level name (str) or number (int)
+    file_level: ConfigLiteral  # usually a level name (str) or number (int)
+    daily_report: ConfigLiteral  # usually a bool
+    daily_report_time: ConfigLiteral  # usually "HH:MM" (str)
 
 
 class ManagedUpdateSettings(TypedDict):
     """``ManagedWebConfig["updates"]``: the release check."""
 
-    enabled: bool
-    interval_hours: float
+    enabled: ConfigLiteral  # usually a bool
+    # Usually an int or float; 24 when startup_only is True.
+    interval_hours: ConfigLiteral
+    # Whether the interval is float("inf") (or "inf"): check at startup only.
     startup_only: bool
 
 
@@ -106,15 +122,17 @@ class ManagedNotification(TypedDict):
     """
 
     enabled: bool
-    # Non-secret constructor arguments, by NOTIFICATION_SCHEMAS "fields" name.
-    fields: dict[str, Any]
+    # Non-secret constructor arguments, by NOTIFICATION_SCHEMAS "fields" name,
+    # as read from config.py (or NOTIFICATION_FIELD_DEFAULTS).
+    fields: dict[str, ConfigLiteral]
     # Whether each secret in NOTIFICATION_SCHEMAS "secrets" is set.
     secrets: dict[str, bool]
     test_available: bool
 
 
 class NotificationSchema(TypedDict):
-    """One value of config_editor.NOTIFICATION_SCHEMAS (lists in JSON)."""
+    """One value of config_editor.NOTIFICATION_SCHEMAS: tuples of names
+    (lists once sent as JSON)."""
 
     fields: tuple[str, ...]
     secrets: tuple[str, ...]
@@ -157,7 +175,8 @@ class ConfigUpdatePayload(TypedDict, total=False):
 
     Sent by ``assets/script.js`` (and built by ``migrate_web_config``) and
     consumed by ``config_editor.update_managed_web_config``. Which keys an
-    action uses depends on ``action``. The HTTP layer passes whatever JSON
+    action uses depends on ``action``. This is the shape the dashboard is
+    expected to send, not a guarantee: the HTTP layer passes whatever JSON
     arrived, so the editor validates every key before using it.
     """
 
@@ -198,7 +217,8 @@ class WebOverrides(TypedDict, total=False):
     load_web_overrides`` reads it (any JSON object) and ``migrate_web_config``,
     which ``runner.py`` calls when it loads config.py, moves these keys into
     config.py and retires the file. The miner no longer writes it. Each nested
-    dict holds the ``values`` of the matching Config tab action.
+    dict holds the ``values`` of the matching Config tab action. This is the
+    shape the file is expected to have; the migration validates it.
     """
 
     streamers: list[dict[str, Any]]

@@ -147,7 +147,7 @@ Type checking is opt-in, one module at a time. [mypy](https://mypy-lang.org/), p
 python -m mypy
 ```
 
-CI runs the same command in the "Type check" workflow. The other modules are read for their types but not reported, so a module that isn't listed can't fail the check.
+CI runs the same command in the "Type check" workflow, which skips its steps on documentation-only pull requests. The other modules are read for their types but not reported, so a module that isn't listed can't fail the check.
 
 The contracts that most often drift between modules have their own types:
 - `SendResult` in `TwitchChannelPointsMiner/classes/NotificationError.py` is the `(success, reason)` tuple every notifier's `send()` returns.

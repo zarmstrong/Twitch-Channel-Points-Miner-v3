@@ -4,8 +4,11 @@ reads, and the opt-in type check's module list stays valid."""
 import ast
 import inspect
 import tomllib
+import types
 import typing
 from pathlib import Path
+
+import pytest
 
 import TwitchChannelPointsMiner.config_editor as config_editor
 from TwitchChannelPointsMiner.config_types import (
@@ -79,6 +82,157 @@ def test_managed_web_config_matches_what_the_editor_returns(tmp_path):
         assert set(schema) == keys(NotificationSchema)
     assert set(data["sources"]) == set(typing.get_args(SourceName))
     assert set(data["source_order"]) == set(typing.get_args(SourceName))
+
+
+def mismatches(value, hint, path="value"):
+    """Where a runtime value doesn't fit a type hint, as a list of paths.
+
+    Covers the hints config_types.py uses. bool and int are told apart (an
+    int field holding True is a mismatch); a float field accepts an int.
+    """
+    if hint is typing.Any:
+        return []
+    if hint is None or hint is type(None):
+        return [] if value is None else [path]
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin in (typing.Union, types.UnionType):
+        fits = any(not mismatches(value, arg, path) for arg in args)
+        return [] if fits else [path]
+    if origin is typing.Literal:
+        fits = any(type(value) is type(arg) and value == arg for arg in args)
+        return [] if fits else [path]
+    if typing.is_typeddict(hint):
+        if not isinstance(value, dict) or set(value) != keys(hint):
+            return [path]
+        hints = typing.get_type_hints(hint)
+        return [
+            found
+            for key, item in value.items()
+            for found in mismatches(item, hints[key], f"{path}[{key!r}]")
+        ]
+    if origin in (list, tuple):
+        if not isinstance(value, origin):
+            return [path]
+        item_hint = args[0]  # list[T] or tuple[T, ...]
+        return [
+            found
+            for index, item in enumerate(value)
+            for found in mismatches(item, item_hint, f"{path}[{index}]")
+        ]
+    if origin is dict:
+        if not isinstance(value, dict):
+            return [path]
+        key_hint, item_hint = args
+        return [
+            found
+            for key, item in value.items()
+            for found in mismatches(key, key_hint, f"{path} key {key!r}")
+            + mismatches(item, item_hint, f"{path}[{key!r}]")
+        ]
+    if hint is float:
+        return [] if type(value) in (int, float) else [path]
+    if hint in (bool, int, str):
+        return [] if type(value) is hint else [path]
+    raise AssertionError(f"mismatches() doesn't handle {hint!r} at {path}")
+
+
+def test_mismatches_helper_checks_values():
+    assert mismatches(True, int) == ["value"]
+    assert mismatches(1, bool) == ["value"]
+    assert mismatches(None, int | None) == []
+    assert mismatches({"x": [1, "a"]}, dict[str, list[int]]) == ["value['x'][1]"]
+    assert mismatches("other", SourceName) == ["value"]
+
+
+# Literal settings the editor copies from config.py as written: variables
+# (read as None), level numbers and calls, plus notifiers, an environment
+# retention override and a startup-only update check.
+VARIABLE_BACKED_CONFIG = """\
+from TwitchChannelPointsMiner.logger import LoggerSettings
+
+INTERVAL = 24
+LIMIT = 5
+MINER_CONFIG = {
+    "username": "example",
+    "logger_settings": LoggerSettings(console_level=20, file_level=10),
+    "update_check_interval_hours": INTERVAL,
+}
+STREAMERS = []
+MINE_CONFIG = {"categories": [], "category_limit": LIMIT}
+"""
+NOTIFIERS_AND_CALLS_CONFIG = """\
+import logging
+from TwitchChannelPointsMiner.classes.Email import Email
+from TwitchChannelPointsMiner.classes.Settings import CategorySort, Events, StreamerSource
+from TwitchChannelPointsMiner.classes.Telegram import Telegram
+from TwitchChannelPointsMiner.logger import LoggerSettings
+
+MINER_CONFIG = {
+    "username": "example",
+    "android_login": True,
+    "update_check_interval_hours": float("inf"),
+    "streamer_source_priority": [StreamerSource.CATEGORIES, StreamerSource.STREAMERS],
+    "logger_settings": LoggerSettings(
+        console_level=logging.INFO,
+        telegram=Telegram(chat_id=123, token="secret", events=[Events.STREAMER_ONLINE]),
+        email=Email(
+            host="mail.example",
+            port=587,
+            sender="miner@example.com",
+            recipients=["me@example.com"],
+            password="secret",
+        ),
+    ),
+}
+STREAMERS = ["one"]
+MINE_CONFIG = {
+    "categories": ["alpha"],
+    "category_refresh_interval_hours": float(6),
+    "category_sort": CategorySort.VIEWERS_DESC,
+    "auto_mine_badge_drops": True,
+}
+ANALYTICS_CONFIG = {"history_retention_days": 90, "history_import_analytics": False}
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "retention_env"),
+    [
+        (None, None),
+        (VARIABLE_BACKED_CONFIG, "not-a-number"),
+        (NOTIFIERS_AND_CALLS_CONFIG, "30"),
+    ],
+    ids=["example", "variables-and-level-numbers", "notifiers-and-calls"],
+)
+def test_managed_web_config_values_fit_the_types(
+    tmp_path, monkeypatch, source, retention_env
+):
+    config = tmp_path / "config.py"
+    if source is None:
+        write_config(config)
+    else:
+        config.write_text(source, encoding="utf-8")
+    if retention_env is None:
+        monkeypatch.delenv(config_editor.HISTORY_RETENTION_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(config_editor.HISTORY_RETENTION_ENV_VAR, retention_env)
+
+    data = config_editor.read_managed_web_config(config)
+
+    assert mismatches(data, ManagedWebConfig, "data") == []
+    # The configs exercise what they are meant to.
+    if source is VARIABLE_BACKED_CONFIG:
+        assert data["category"]["limit"] is None
+        assert data["updates"]["interval_hours"] is None
+        assert data["logging"]["console_level"] == 20
+        assert data["history"]["retention_env_ignored"] is True
+    elif source is NOTIFIERS_AND_CALLS_CONFIG:
+        assert data["category"]["refresh_interval_hours"]["__call__"] == "float"
+        assert data["updates"]["startup_only"] is True
+        assert data["notifications"]["telegram"]["enabled"] is True
+        assert data["notifications"]["email"]["secrets"] == {"password": True}
+        assert data["history"]["retention_env_override"] == 30
+        assert data["history"]["import_analytics"] is False
 
 
 def test_closed_value_sets_match_the_editor():
