@@ -388,6 +388,17 @@ def test_nothing_is_recorded_while_the_journal_is_stopped(tmp_path, twitch, jour
     assert written(journal) == []
 
 
+def test_a_row_captured_before_isnt_recorded_by_a_later_pass(tmp_path, twitch, journal):
+    # Marked captured while the journal wasn't running (or by an older
+    # version): the reconcile skips it, so only the Drops data import can
+    # count it (docs/history.md).
+    write_rows(tmp_path, row(status="captured"))
+
+    assert reconcile(twitch, inventory(award())) == 0
+
+    assert written(journal) == []
+
+
 @pytest.mark.parametrize(
     "entry, rewards",
     [

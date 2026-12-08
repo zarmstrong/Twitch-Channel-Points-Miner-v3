@@ -74,7 +74,13 @@ channel and the drops credited to it.
   same goes for an award made after the drop ended, and for an award that
   another drop's row in the Drops data could also be, already captured ones
   included (the reward's name and image are all the inventory gives to match
-  it by).
+  it by). A drop is recorded only in the pass that marks its row captured, so
+  one marked captured before (by a version without this, or in a run whose
+  journal couldn't start; the journal runs whenever analytics is on) isn't
+  recorded later. The one-time import of the Drops data (see
+  [Importing existing analytics data](#importing-existing-analytics-data))
+  counts such a drop only if it runs after the row was marked captured;
+  otherwise the drop is missing from History.
 - **Channel:** a drop is credited to the channel Twitch last named for its
   progress (Twitch counts a drop's progress on one channel at a time, and can
   name a channel other than the one the miner asked about). The miner learns

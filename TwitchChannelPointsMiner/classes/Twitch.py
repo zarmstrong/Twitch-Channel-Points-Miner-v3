@@ -14770,7 +14770,11 @@ class Twitch(object):
 
         History records only what that reconcile marks captured, so nothing
         is recorded while analytics is off or drops_by_category.json is
-        missing (it returns before marking anything).  The claim key is the
+        missing (it returns before marking anything).  A row is recorded
+        only in the pass that marks it captured: one already captured (by
+        an older version, or while the journal wasn't running) is skipped
+        by the reconcile and never recorded here; only the one-time Drops
+        data import (history/backfill.py) can count it.  The claim key is the
         reward and when it was awarded, so an award reported again (another
         inventory pass, a restart, its row reconciled again after memory's
         row overwrote the file) counts once, and a new award of the same
@@ -14855,13 +14859,15 @@ class Twitch(object):
     def __game_event_award_candidates(self, rewards, item):
         """The awards a report row could be, as {(reward identity, award
         time): (reward, award time as a naive UTC datetime, or None when it
-        can't be read)}, by the reconcile's match rule: the awards (those
-        with a lastAwardedAt) whose name is the row's item name; none when
-        the row has an image and the awards have images but not the row's
-        (the reconcile rejects that row); else, when the row's image is one
-        of theirs, the awards with that image and those without one.  An
-        award made after the row's drop ended (its drop_end_at) can't be
-        the drop's and is left out."""
+        can't be read)}: the awards (those with a lastAwardedAt) whose name
+        is the row's item name; none when the row has an image and the
+        awards have images but not the row's (the reconcile rejects that
+        row too).  This is stricter than the reconcile's match rule: the
+        reconcile marks a row captured when its image is any of the awards'
+        images, while this also narrows the awards to those with the row's
+        image and those without one, so an award with another image isn't
+        counted as one the row could be.  An award made after the row's drop
+        ended (its drop_end_at) can't be the drop's and is left out."""
         item_name = item.get("item_name")
         if item_name in [None, ""]:
             return {}
