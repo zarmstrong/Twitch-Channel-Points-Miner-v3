@@ -21,6 +21,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      docker: ${{ steps.filter.outputs.docker }}
     steps:
       - name: Check for changes outside documentation
         id: filter
@@ -29,9 +30,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          # Pushes to master and manual runs always test everything.
+          # Pushes to master and manual runs always test everything. The
+          # Docker image build (docker_build) is for pull requests only.
           if [ -z "${PR_NUMBER}" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "docker=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Include a rename's old path so moving code into a .md still runs CI.
@@ -41,21 +44,33 @@ jobs:
             # Don't treat an unexpected empty list as docs-only.
             echo "No changed files reported; running everything."
             code=true
+            docker=true
           else
             code=false
+            docker=false
             while IFS= read -r file; do
               case "${file}" in
                 *.md | LICENSE | .git-blame-ignore-revs | .vscode/* | \
                   .github/ISSUE_TEMPLATE/* | .github/FUNDING.yml | .github/stale.yml | .github/dependabot.yml) ;;
                 *)
-                  echo "Code change: ${file}"
+                  if [ "${code}" = false ]; then
+                    echo "Code change: ${file}"
+                  fi
                   code=true
-                  break
+                  ;;
+              esac
+              # What the Docker image is built from, plus this workflow, so a
+              # change to the build job runs it too.
+              case "${file}" in
+                Dockerfile | .dockerignore | requirements*.txt | .github/workflows/tests.yml)
+                  echo "Docker image change: ${file}"
+                  docker=true
                   ;;
               esac
             done <<< "${files}"
           fi
           echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "docker=${docker}" >> "$GITHUB_OUTPUT"
 
   release_issue_automation:
     name: Release issue automation
@@ -295,3 +310,51 @@ jobs:
             dist/TwitchChannelPointsMiner-Portable.exe
             dist/TwitchChannelPointsMiner-0.0.0-pr${{ github.event.pull_request.number || github.run_number }}-Setup.exe
           if-no-files-found: error
+
+  # Builds the Docker image for pull requests into master that change what
+  # it is built from (see the changes job), so a broken Dockerfile, base
+  # image or requirement fails here rather than in the nightly or release
+  # build. AMD64 only and pushed nowhere, like the nightly dry run, with no
+  # registry login or secrets, so it also runs for pull requests from forks.
+  # Not a required check, so other pull requests can skip the whole job.
+  docker_build:
+    name: Docker image
+    needs: changes
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'pull_request' &&
+        github.base_ref == 'master' &&
+        needs.changes.outputs.docker != 'false'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: twitch-channel-points-miner:pr-${{ github.event.pull_request.number }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # load: true puts the image in the runner's Docker for the smoke test.
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+          platforms: linux/amd64
+          cache-from: type=gha
+
+      # Prints the image's OpenSSL version (the post-quantum TLS check from
+      # #478) and imports the miner and the optional packages the image
+      # installs, so a requirement that installs but can't import fails too.
+      - name: Smoke-test Docker image
+        run: |
+          docker run --rm --entrypoint python "${IMAGE}" -c \
+            "import ssl; print(ssl.OPENSSL_VERSION); import TwitchChannelPointsMiner, TwitchChannelPointsMiner.runner, apprise; print('Imports OK')"
