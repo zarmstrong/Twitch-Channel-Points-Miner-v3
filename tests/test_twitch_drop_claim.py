@@ -6795,3 +6795,198 @@ def test_open_campaign_log_keeps_reward_tag_over_untagged_duplicate(monkeypatch)
         twitch._Twitch__streamer_drops_description(label_streamer())
         == "Example Game drops"
     )
+
+
+# Issue #358: a reward group (quest) claim is judged as Twitch's drops page
+# judges it; a Drop claim is not.
+
+
+def claim_answer(status, connected=None, claim_present=None):
+    return SimpleNamespace(
+        status=status,
+        errors=None,
+        is_user_account_connected=connected,
+        claim_present=claim_present,
+    )
+
+
+def reward_group_claim_twitch(monkeypatch, answer):
+    """claim_recording_twitch whose client also has the reward group claim.
+    Both claims answer `answer`; each request is recorded as (claim, ID)."""
+    twitch, drop, requests, saved, now = claim_recording_twitch(monkeypatch)
+
+    def claim_drop_rewards(drop_instance_id):
+        requests.append(("drop", drop_instance_id))
+        return answer
+
+    def claim_reward_group_rewards(drop_instance_id):
+        requests.append(("reward_group", drop_instance_id))
+        return answer
+
+    twitch.gql = SimpleNamespace(
+        claim_drop_rewards=claim_drop_rewards,
+        claim_reward_group_rewards=claim_reward_group_rewards,
+    )
+    return twitch, drop, requests, saved, now
+
+
+def reward_campaign_entity():
+    # What sync_drops passes for a Campaign built from a converted reward
+    # campaign: one with reward_categories.
+    return SimpleNamespace(
+        id="quest-1",
+        name="Launch Celebration",
+        game={"displayName": "Example Game"},
+        reward_categories=[{"id": "777"}],
+        drops=[],
+    )
+
+
+def assert_claim_accepted(twitch, saved, caplog):
+    assert twitch.accepted_drop_claims == {"instance-1": 1_000.0}
+    assert twitch.accepted_claim_drop_ids == {"instance-1": "drop-1"}
+    assert "drop-1" in twitch._Twitch__finished_drop_ids()
+    assert len(saved) == 1
+    assert len(drop_claim_events(caplog)) == 1
+    assert "Unable to claim" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        claim_answer("LIMITED", claim_present=True),
+        # A stand-in without claim_present: a status says a payload was there.
+        claim_answer("LIMITED"),
+        claim_answer(None, claim_present=True),
+        claim_answer(None, connected=True, claim_present=True),
+    ],
+)
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_reward_group_claim_answered_limited_or_without_status_is_accepted(
+    monkeypatch, caplog, answer, from_sync
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(monkeypatch, answer)
+    # Sent by __claim_watch_reward_drop, or by a reward campaign's sync.
+    claim = (
+        {"campaign": reward_campaign_entity()}
+        if from_sync
+        else {"campaign_id_override": "quest-1", "reward_group": True}
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, **claim) is True
+
+    assert requests == [("reward_group", "instance-1")]
+    assert_claim_accepted(twitch, saved, caplog)
+
+
+def test_reward_group_claim_with_a_null_payload_still_fails(monkeypatch, caplog):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer(None, claim_present=False)
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, reward_group=True) is False
+        # Nor without claim_present: nothing says a payload was there.
+        twitch.gql.claim_reward_group_rewards = lambda instance_id: claim_answer(None)
+        assert twitch.claim_drop(drop, campaign=reward_campaign_entity()) is False
+
+    assert twitch.accepted_drop_claims == {}
+    assert saved == []
+    assert drop_claim_events(caplog) == []
+    assert caplog.text.count("unexpected status None") == 2
+
+
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_sitewide_reward_group_claim_needs_no_game_account_link(
+    monkeypatch, caplog, from_sync
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=False)
+    )
+    claim = (
+        {"campaign": reward_campaign_entity()}
+        if from_sync
+        else {"campaign_id_override": "quest-1", "reward_group": True}
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            twitch.claim_drop(
+                drop, campaign_name_override="Launch Celebration", **claim
+            )
+            is True
+        )
+
+    assert_claim_accepted(twitch, saved, caplog)
+    assert twitch.unlinked_drop_claims == {}
+    assert link_required_events(caplog) == []
+    assert not getattr(twitch, "reward_group_link_warned", None)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        claim_answer("LIMITED", claim_present=True),
+        claim_answer(None, claim_present=True),
+    ],
+)
+def test_drop_claim_answered_limited_or_without_status_still_fails(
+    monkeypatch, caplog, answer
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(monkeypatch, answer)
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop) is False
+        assert twitch.claim_drop(drop, campaign=Campaign(campaign_data())) is False
+
+    # Sent the strict way, which fails an answer without a status.
+    assert requests == [("drop", "instance-1")] * 2
+    assert twitch.accepted_drop_claims == {}
+    assert saved == []
+    assert drop_claim_events(caplog) == []
+    assert caplog.text.count("unexpected status " + str(answer.status)) == 2
+
+
+def test_drop_claim_answered_without_a_status_still_fails_the_request(
+    monkeypatch, caplog
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL")
+    )
+
+    def malformed(drop_instance_id):
+        # What the strict claim raises for an answer without a status.
+        requests.append(("drop", drop_instance_id))
+        raise RetryError("DropsPage_ClaimDropRewards", [])
+
+    twitch.gql.claim_drop_rewards = malformed
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop) is False
+
+    assert requests == [("drop", "instance-1")]
+    assert twitch.accepted_drop_claims == {}
+    assert "Unable to claim" in caplog.text
+
+
+def test_drop_claim_for_an_unlinked_game_account_is_still_held(monkeypatch, caplog):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=False)
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            twitch.claim_drop(
+                drop,
+                campaign=Campaign(campaign_data()),
+                campaign_link=unlinked_campaign_link(),
+            )
+            is False
+        )
+
+    assert requests == [("drop", "instance-1")]
+    assert set(twitch.unlinked_drop_claims) == {"instance-1"}
+    assert len(link_required_events(caplog)) == 1
+    assert drop_claim_events(caplog) == []
+    assert twitch.accepted_drop_claims == {}
