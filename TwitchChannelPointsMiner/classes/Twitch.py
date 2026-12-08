@@ -6,6 +6,7 @@
 
 import copy
 import functools
+import inspect
 import itertools
 import json
 import logging
@@ -551,6 +552,7 @@ class Twitch(object):
         "watch_reward_claim_pass_lock",
         "watch_reward_claim_requested",
         "watch_reward_claim_retries",
+        "watch_reward_claim_taken_retries",
         "watch_reward_claim_wake",
         "watch_reward_pending_starts",
         "watch_reward_opening_unevaluated",
@@ -628,8 +630,9 @@ class Twitch(object):
         self.last_watch_status = None
         self.last_watch_status_logged_at = 0
         self.drop_report_state = {}
-        # The drop_report_state keys whose captured row this session stored
-        # (see __save_drop_claim_analytics). Under analytics_mutex.
+        # The drop_report_state keys whose captured row this session stored,
+        # or restored as finished (see restore_drop_report_state and
+        # __save_drop_claim_analytics). Under analytics_mutex.
         self.drop_report_captured_keys = set()
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
@@ -849,6 +852,9 @@ class Twitch(object):
         # for that moment early: a claim to send now, or a sooner moment.
         self.watch_reward_claim_retries = {}
         self.watch_reward_claim_wake = Event()
+        # The moments it took for the pass it is making (see
+        # __take_due_reward_claim_retries).
+        self.watch_reward_claim_taken_retries = {}
         self.watch_reward_pending_starts = set()
         self.watch_reward_finished_rows = frozenset()
         self.watch_reward_earned_rows = frozenset()
@@ -2019,10 +2025,19 @@ class Twitch(object):
         category_name_override=None,
         status_override=None,
         status_change=False,
+        restore_on_error=False,
     ):
         """Save a snapshot of the drop's progress to the report, if it is
         new (see __save_drop_snapshot_if_new). `status_change` also saves
-        one whose status alone changed (see __should_save_drop_snapshot)."""
+        one whose status alone changed (see __should_save_drop_snapshot).
+
+        A drop is saved once per variant, each its own file replace of the
+        drop's report row. With `restore_on_error` (__reconcile_quest_rows),
+        a variant whose write fails has what was saved for the drop, and its
+        rows in the in-memory report, put back as they were before that
+        variant (see __restore_drop_report_rows), and the error is raised:
+        the variants written before it stay written, so memory and the file
+        agree on each row."""
         drop_self = drop_dict.get("self")
         if not isinstance(drop_self, dict):
             return
@@ -2082,6 +2097,7 @@ class Twitch(object):
             )
         )
 
+        drop_id = str(drop.id)
         for variant in self.__drop_variant_entries_from_drop(drop):
             variant_key = "|".join(
                 [
@@ -2090,25 +2106,45 @@ class Twitch(object):
                     str(variant.get("item_art_url") or ""),
                 ]
             )
-            self.__save_drop_snapshot_if_new(
-                variant_key,
-                drop.current_minutes_watched,
-                effective_status,
-                functools.partial(
-                    self.__save_drop_progress_analytics,
-                    drop,
-                    campaign=campaign,
-                    streamer_username=streamer_username,
-                    campaign_name_override=campaign_name_override,
-                    category_name_override=category_name_override,
-                    status_override=effective_status,
-                    item_name_override=variant.get("name"),
-                    benefit_override=variant.get("benefit"),
-                    item_art_url_override=variant.get("item_art_url"),
-                ),
-                status_change=status_change,
-                awaiting_claim=awaiting_claim,
-            )
+
+            def save_variant(variant=variant, variant_key=variant_key):
+                self.__save_drop_snapshot_if_new(
+                    variant_key,
+                    drop.current_minutes_watched,
+                    effective_status,
+                    functools.partial(
+                        self.__save_drop_progress_analytics,
+                        drop,
+                        campaign=campaign,
+                        streamer_username=streamer_username,
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                        status_override=effective_status,
+                        item_name_override=variant.get("name"),
+                        benefit_override=variant.get("benefit"),
+                        item_art_url_override=variant.get("item_art_url"),
+                    ),
+                    status_change=status_change,
+                    awaiting_claim=awaiting_claim,
+                )
+
+            if not restore_on_error:
+                save_variant()
+                continue
+            # Read, written and put back under the report-order lock, so
+            # nothing else saves the drop in between. The variants written
+            # before this one stay written, as they are in the file.
+            with _drop_report_order_lock(self):
+                with _watch_reward_lock(self):
+                    marks = self.__saved_drop_snapshot_marks(drop_id)
+                    rows = self.__drop_report_rows_of(drop_id)
+                try:
+                    save_variant()
+                except (OSError, ValueError):
+                    with _watch_reward_lock(self):
+                        self.__restore_saved_drop_snapshot_marks(drop_id, marks)
+                        self.__restore_drop_report_rows(drop_id, rows)
+                    raise
 
     def scrape_drop_progress_from_inventory(self, reason="startup"):
         self.__log_drop_check(f"inventory scrape started ({reason})")
@@ -10629,6 +10665,20 @@ class Twitch(object):
             extra={"emoji": ":warning:"},
         )
 
+    @staticmethod
+    def __accepts_before_send(query) -> bool:
+        # Whether a channel query takes the before_send hook: test stubs and
+        # older callers don't, and are called as before.
+        try:
+            parameters = inspect.signature(query).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            parameter.name == "before_send"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+
     def __get_campaigns_from_channel_id(
         self, channel_id: str
     ) -> Tuple[List[dict], bool, bool]:
@@ -10665,8 +10715,20 @@ class Twitch(object):
             )
         elif callable(progress_query):
             try:
-                requested = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
-                response = progress_query(str(channel_id))
+                # Stamped again right before every send, retries included:
+                # the answer comes from the last one, and a retry can answer
+                # after a listing that started later (issue #362). The
+                # stamp taken here stands for queries without the hook.
+                stamp = [(time.time(), next(_WATCH_REWARD_REQUEST_ORDER))]
+
+                def before_send():
+                    stamp[0] = (time.time(), next(_WATCH_REWARD_REQUEST_ORDER))
+
+                if self.__accepts_before_send(progress_query):
+                    response = progress_query(str(channel_id), before_send=before_send)
+                else:
+                    response = progress_query(str(channel_id))
+                requested = stamp[0]
                 if response.campaigns_available:
                     self.__remember_finished_reward_groups(
                         response.campaigns, requested
@@ -11155,8 +11217,9 @@ class Twitch(object):
         group is current. A record without progress (from the reward-group
         lookup) never replaces one that has it, and neither does a listing
         requested before the stored one was: two threads list channels, and
-        the slower answer can be the older one. `requested` is the listing
-        request's (time, order number)."""
+        the slower answer can be the older one. `requested` is the (time,
+        order number) of the listing's send that produced the answer, taken
+        again on each retry."""
         if not is_watch_reward_campaign(campaign):
             return None
         campaign_id = str(campaign.get("id") or "")
@@ -12996,12 +13059,16 @@ class Twitch(object):
         __should_save_drop_snapshot), so this costs no write once it has
         gone through, and is called for every listing naming a stored quest
         and every sync pass (see __reconcile_quests_rows). A write that
-        fails leaves what was saved for the drop, and its rows in the
-        in-memory report, as they were before (see
+        fails leaves what was saved for the row, and the drop's rows in the
+        in-memory report, as they were before it (see
         __restore_drop_report_rows), as the file is: the next of them tries
         it again, and memory never holds a status the file does not, which
         no later reconcile would put right once the quest's word turned
-        back.
+        back. A drop saved in several writes (one per variant, each its own
+        file replace) is rolled back only for the variant whose write
+        failed (see __save_drop_snapshot_from_dict): memory and the file
+        agree on each row, and the next try writes the variants not
+        written.
 
         What it decides on (the listings' word, see
         __quest_listing_generation, and the stored record) is read before
@@ -13074,8 +13141,8 @@ class Twitch(object):
                 # Decided and written under the report-order lock, as
                 # __save_drop_snapshot_if_new does (it is reentrant): the
                 # minutes read here are still the newest when the row is
-                # written, and what was saved for the drop is put back as
-                # it was if the write fails.
+                # written, and what was saved for a row is put back as it
+                # was if its write fails.
                 with _drop_report_order_lock(self):
                     with _watch_reward_lock(self):
                         if (
@@ -13101,8 +13168,6 @@ class Twitch(object):
                             drop_self.get("currentMinutesWatched") or 0,
                             self.__newest_saved_drop_minutes(drop_id),
                         )
-                        marks = self.__saved_drop_snapshot_marks(drop_id)
-                        rows = self.__drop_report_rows_of(drop_id)
                     if (
                         closed
                         and minutes >= (drop_dict.get("requiredMinutesWatched") or 0)
@@ -13120,17 +13185,16 @@ class Twitch(object):
                             status_override="failed" if closed else None,
                             # From failed, at the minutes it was failed at.
                             status_change=not closed,
+                            # Recorded as saved, and stored in memory, before
+                            # the write is tried. Both are put back as they
+                            # were for a row not written, like the file: left
+                            # so, the next try would pass for one already
+                            # made, and memory would keep a status the file
+                            # does not have even once the quest's word turns
+                            # back (nothing is to be written then).
+                            restore_on_error=True,
                         )
                     except (OSError, ValueError) as error:
-                        # Recorded as saved, and stored in memory, before the
-                        # write was tried. Both are put back as they were,
-                        # like the file: left so, the next try would pass for
-                        # one already made, and memory would keep a status
-                        # the file does not have even once the quest's word
-                        # turns back (nothing is to be written then).
-                        with _watch_reward_lock(self):
-                            self.__restore_saved_drop_snapshot_marks(drop_id, marks)
-                            self.__restore_drop_report_rows(drop_id, rows)
                         self.__log_drop_check(
                             f"unable to report the drop {drop_id} of "
                             + (
@@ -13210,8 +13274,9 @@ class Twitch(object):
 
     def __saved_drop_snapshot_marks(self, drop_id) -> tuple:
         """What was last saved to the report for the drop, for
-        __restore_saved_drop_snapshot_marks. Called with the report-order
-        and watch-reward locks held."""
+        __restore_saved_drop_snapshot_marks: read before each variant's
+        write (see __save_drop_snapshot_from_dict). Called with the
+        report-order and watch-reward locks held."""
         return tuple(
             {
                 key: value
@@ -13222,9 +13287,11 @@ class Twitch(object):
         )
 
     def __restore_saved_drop_snapshot_marks(self, drop_id, marks):
-        """Put back what __saved_drop_snapshot_marks read for the drop.
-        Called with the report-order lock held since it read them, so that
-        nothing else saved the drop meanwhile, and the watch-reward lock."""
+        """Put back what __saved_drop_snapshot_marks read for the drop,
+        after the write of one of its variants failed: the variants written
+        before it keep their marks, as the file keeps their rows. Called
+        with the report-order lock held since it read them, so that nothing
+        else saved the drop meanwhile, and the watch-reward lock."""
         for saved, before in zip(
             (self.drop_progress_last_saved, self.drop_status_last_saved), marks
         ):
@@ -13235,8 +13302,9 @@ class Twitch(object):
 
     def __drop_report_rows_of(self, drop_id) -> dict:
         """Copies of the drop's rows in the in-memory report, by report key,
-        for __restore_drop_report_rows. Called with the report-order and
-        watch-reward locks held."""
+        for __restore_drop_report_rows: read before each variant's write
+        (see __save_drop_snapshot_from_dict). Called with the report-order
+        and watch-reward locks held."""
         with self.analytics_mutex:
             return {
                 key: row.copy()
@@ -13246,9 +13314,11 @@ class Twitch(object):
 
     def __restore_drop_report_rows(self, drop_id, before):
         """Put the drop's rows in the in-memory report back as
-        __drop_report_rows_of read them, after a write of the drop that did
-        not reach the file: memory holds what the file does, and the next
-        reconcile writes both (see __reconcile_quest_rows).
+        __drop_report_rows_of read them, after the write of one of its
+        variants did not reach the file: the rows of the variants written
+        before it are kept, so memory holds what the file does, row by row,
+        and the next reconcile writes the rest (see
+        __reconcile_quest_rows).
 
         Called with the report-order lock held since they were read, so no
         progress snapshot of the drop was stored meanwhile (the sync and the
@@ -13383,6 +13453,7 @@ class Twitch(object):
                         # under, so none is told a thread is at work that has
                         # already decided to stop.
                         self.watch_reward_claim_thread = None
+                        self.watch_reward_claim_taken_retries = {}
                         return
                     retry_at = min(retries.values())
                     # Cleared under the lock it is set under: whoever asks
@@ -13398,10 +13469,43 @@ class Twitch(object):
                     ):
                         continue
                     self.watch_reward_claim_thread = None
+                    self.watch_reward_claim_taken_retries = {}
                     return
         except BaseException:
-            self.watch_reward_claim_thread = None
+            self.__put_back_taken_reward_claim_retries()
             raise
+
+    def __put_back_taken_reward_claim_retries(self):
+        """Ending the claim thread on an error: the claims due again that
+        it had taken for its pass are put off as after a refusal (#383).
+
+        Taken off the list for the pass, they would be lost with it, and
+        their campaigns left with no claim to send again. Put back due, the
+        main loop would have a thread started for them at once (see
+        start_unattended_watch_reward_claims), and with a pass that keeps
+        failing, again and again. __note_reward_claim_retry reads the stored
+        record again, so a campaign with nothing left to claim gets no
+        moment, and a campaign refused again during the pass keeps the
+        moment noted then, as does one another thread noted since.
+        Whatever goes wrong here is logged and does not take the place of
+        the error the thread ends on."""
+        with _watch_reward_lock(self):
+            taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
+            self.watch_reward_claim_taken_retries = {}
+            # Cleared first, as on the thread's other ways out: a listing
+            # from here on starts another thread.
+            self.watch_reward_claim_thread = None
+        for campaign_id in taken:
+            try:
+                # Looked for under the lock it is noted under: a moment
+                # noted since, by the pass or by another thread, is kept.
+                self.__note_reward_claim_retry(campaign_id, keep_noted=True)
+            except Exception as error:
+                self.__log_drop_check(
+                    f"unable to note when to send the claims of reward campaign "
+                    f"{campaign_id} again: {error}",
+                    level=logging.DEBUG,
+                )
 
     def __wait_for_reward_claim_retry(self, retry_at, wake) -> bool:
         """Wait on the claim thread until `retry_at`, or until `wake` is
@@ -13437,13 +13541,17 @@ class Twitch(object):
     def __take_due_reward_claim_retries(self) -> bool:
         """Whether a claim is due to be sent again. Those due are taken off
         the list: the pass made for them sends every waiting claim, and
-        notes the next moment for what is refused again. Called with the
+        notes the next moment for what is refused again. What was taken is
+        kept in watch_reward_claim_taken_retries until the next call, for
+        a pass that fails before it notes anything (see
+        __put_back_taken_reward_claim_retries). Called with the
         watch-reward lock held."""
         now = utc_now()
         retries = self.__reward_claim_retries()
         due = [campaign_id for campaign_id, moment in retries.items() if moment <= now]
-        for campaign_id in due:
-            del retries[campaign_id]
+        self.watch_reward_claim_taken_retries = {
+            campaign_id: retries.pop(campaign_id) for campaign_id in due
+        }
         return bool(due)
 
     def __claim_waiting_watch_rewards_by_deadline(self, tried=None):
@@ -13634,7 +13742,7 @@ class Twitch(object):
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
-    def __note_reward_claim_retry(self, campaign_id) -> bool:
+    def __note_reward_claim_retry(self, campaign_id, keep_noted=False) -> bool:
         """Note when the stored campaign's claims are next sent again (see
         __retry_unaccepted_reward_claims), counted from now. One moment a
         campaign: the one from its last try. False, and nothing is left
@@ -13646,8 +13754,20 @@ class Twitch(object):
         waiting, that reward's claim be refused and its moment noted, all
         before the lock was had here: the moment would then be taken away
         for a record that is no longer the stored one, and the thread
-        waiting for it would end with the claim still to send."""
+        waiting for it would end with the claim still to send.
+
+        A moment sooner than every one noted before it, or the first one,
+        ends the claim thread's wait under the same lock (#382): a thread
+        waiting for a later moment would otherwise send the claim only then.
+        Nothing waits on that when no thread is there, which is for the
+        caller to see to (see __retry_unaccepted_reward_claims).
+
+        `keep_noted` leaves a moment already noted for the campaign as it
+        is (True is returned), for a caller putting back one it had taken
+        (see __put_back_taken_reward_claim_retries)."""
         with _watch_reward_lock(self):
+            if keep_noted is True and campaign_id in self.__reward_claim_retries():
+                return True
             stored = self.__watch_reward_campaigns().get(campaign_id)
             retry_at = None
             if stored is not None and self.__is_open_drop_campaign(stored) is True:
@@ -13665,6 +13785,10 @@ class Twitch(object):
                         )
             retries = self.__reward_claim_retries()
             if retry_at is not None:
+                if not retries or retry_at < min(retries.values()):
+                    # Set with no thread waiting, it does no harm: a thread
+                    # clears it under this lock before each wait.
+                    self.__reward_claim_wake().set()
                 retries[campaign_id] = retry_at
                 return True
             if retries.pop(campaign_id, None) is not None:
@@ -14530,9 +14654,10 @@ class Twitch(object):
             # one with a higher number (see __keep_repeat_drop_ids), and a
             # quest window that starts over was never earned (see
             # __forget_snapshots_of_restarted_drops). A captured row restored
-            # from an earlier session (restore_drop_report_state) is not
-            # kept: repeat numbers start over after a restart, so a new
-            # repeat can come under the key of one captured before it.
+            # from an earlier session (restore_drop_report_state) is kept the
+            # same way, unless it is a quest repeat's (repeat numbers start
+            # over after a restart, so a new repeat can come under the key of
+            # one captured before it) or still awaits its claim.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
@@ -14612,17 +14737,108 @@ class Twitch(object):
                 for tracking_key, payload in self.drop_report_state.items()
             }
 
+    @staticmethod
+    def __restored_row_is_kept(payload):
+        """Whether a restored row is kept over a later write of its drop as
+        anything but captured, like a row captured in this session (see
+        restore_drop_report_state)."""
+        drop_id = payload.get("drop_id")
+        return (
+            payload.get("status") == "captured"
+            and payload.get("awaiting_claim") is not True
+            and drop_id not in [None, ""]
+            and not is_repeat_drop_id(drop_id)
+        )
+
+    def rekey_drop_report_snapshot(self, snapshot):
+        """A copy of a saved drop report with each row of a drop under the
+        key this session writes the drop under (__drop_report_identity_key).
+
+        Older versions keyed rows differently, so a saved report can hold a
+        drop under a key no write of it reaches now, or hold the same drop
+        under two keys. A row without a drop_id keeps its saved key, and
+        anything but a dict is left out. The snapshot is not changed.
+
+        The rows that come under one key are replayed in the order they were
+        written (their "x", oldest first; a row without a numeric "x" counts
+        as oldest, and rows written at the same time keep the snapshot's
+        order), with the rule __save_drop_claim_analytics applies to a
+        restored row: a captured row always replaces the one before it, and
+        any other row replaces it unless that row is one
+        restore_drop_report_state keeps (captured, not awaiting its claim,
+        not a quest repeat). So such a captured row stays over a newer row
+        in progress or failed, which is how a stale write left the drop
+        under two keys (#483, #500); otherwise, as among captured rows, the
+        newer row is kept."""
+        if not isinstance(snapshot, dict):
+            return {}
+
+        def written_at(row):
+            x = row[1].get("x")
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x:
+                return float("-inf")
+            return x
+
+        rows = []
+        for tracking_key, payload in snapshot.items():
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("drop_id") or ""):
+                tracking_key = self.__drop_report_identity_key(payload)
+            rows.append((tracking_key, payload))
+
+        kept = {}
+        for tracking_key, payload in sorted(rows, key=written_at):
+            current = kept.get(tracking_key)
+            if (
+                current is None
+                or payload.get("status") == "captured"
+                or not self.__restored_row_is_kept(current)
+            ):
+                kept[tracking_key] = payload
+        # In the snapshot's order, each drop where its first row was.
+        return {
+            tracking_key: kept[tracking_key].copy()
+            for tracking_key in dict.fromkeys(key for key, _ in rows)
+        }
+
     def restore_drop_report_state(self, snapshot):
-        """Seed the drop state from a previous session without overriding newer entries."""
+        """Seed the drop state from a previous session without overriding
+        newer entries.
+
+        The snapshot's rows are first put under the keys this session
+        writes their drops under (rekey_drop_report_snapshot): a row kept
+        under an older version's key would sit next to the drop's next
+        write instead of being replaced or kept over it (#500). Where the
+        snapshot held a drop under several keys, that picks the row its
+        writes would have left.
+
+        A captured row this session has none of its own for is kept like
+        one captured in this session: a later write of the drop
+        as anything else is from an older copy, such as a stale startup
+        inventory, and saved it would make the next restart forget the drop
+        is finished. A quest repeat's row is not kept, since repeat numbers
+        start over after a restart and a new repeat can come under its key,
+        nor is a row still awaiting its claim, which is finished for this
+        session only (a listing that shows the claim settled keeps it, see
+        __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
             return
+        rekeyed = self.rekey_drop_report_snapshot(snapshot)
         with self.analytics_mutex:
-            for tracking_key, payload in snapshot.items():
-                if isinstance(payload, dict):
-                    self.drop_report_state.setdefault(tracking_key, payload.copy())
+            captured_keys = getattr(self, "drop_report_captured_keys", None)
+            if captured_keys is None:
+                captured_keys = self.drop_report_captured_keys = set()
+            for tracking_key, payload in rekeyed.items():
+                if tracking_key in self.drop_report_state:
+                    continue
+                self.drop_report_state[tracking_key] = payload
+                if self.__restored_row_is_kept(payload):
+                    captured_keys.add(tracking_key)
         # A captured row means the drop needed no more watch time when the
         # previous session saved it, which matters once Twitch's inventory no
-        # longer lists its campaign.
+        # longer lists its campaign. Given the snapshot as saved, as the miner
+        # gives it too: it reads the rows only, not their keys.
         self.restore_captured_drops(snapshot)
 
     def __save_drop_progress_analytics(
