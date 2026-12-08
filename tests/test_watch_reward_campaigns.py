@@ -11411,6 +11411,131 @@ def test_claim_noted_by_another_while_a_failed_pass_puts_it_back_is_kept(
     assert claim_retries(twitch) == {"quest-1": noted_by_another}
 
 
+def requested_claim_twitch(monkeypatch):
+    """A Twitch with a claimable campaign stored and nothing noted to send
+    again, whose claim pass is asked for as a listing asks for it, and the
+    gql stub, which accepts claims."""
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    gql.claim_drop_rewards = gql.accept
+    twitch.watch_reward_claim_retries.clear()
+    twitch.watch_reward_claim_requested = True
+    return twitch, gql
+
+
+def test_pass_requested_during_a_failing_pass_runs_later_without_a_listing(
+    monkeypatch,
+):
+    # A listing asked for a pass while the thread's pass ran, saw the thread
+    # at work and started none (#512). Nothing else is noted to send again.
+    twitch, gql = requested_claim_twitch(monkeypatch)
+    started = list(InlineThread.started)
+
+    def listing_requests_a_pass(self):
+        assert self._Twitch__start_reward_claim_thread(requested=True) is True
+        assert InlineThread.started == started
+
+    failing_claim_pass(monkeypatch, listing_requests_a_pass)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    # Put off as after a refusal, so the main loop does not start a thread
+    # for it at once.
+    assert twitch.watch_reward_claim_requested is False
+    [retry_at] = claim_retries(twitch).values()
+    assert (retry_at - utc_now()).total_seconds() == pytest.approx(
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS, abs=5
+    )
+    twitch.start_unattended_watch_reward_claims()
+    assert InlineThread.started == started
+    assert gql.claims == []
+
+    # When it is due, the main loop has a thread started that sends it.
+    ahead = timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1)
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: utc_now() + ahead)
+    twitch.start_unattended_watch_reward_claims()
+
+    assert len(InlineThread.started) == len(started) + 1
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert claim_retries(twitch) == {}
+    assert twitch.watch_reward_claim_thread is None
+    assert twitch.watch_reward_claim_requested is False
+
+
+def test_pass_requested_during_a_pass_that_always_fails_is_put_off_each_time(
+    monkeypatch,
+):
+    # Each pass fails, and each time a listing asks for another meanwhile:
+    # the main loop runs it about once a refusal's wait, not over and over.
+    twitch, gql = requested_claim_twitch(monkeypatch)
+    clock = SimpleNamespace(ahead=timedelta(0))
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: utc_now() + clock.ahead)
+    passes = []
+
+    def requested_then_fail(self, tried=None):
+        passes.append(clock.ahead)
+        self._Twitch__start_reward_claim_thread(requested=True)
+        raise ValueError("claim pass failed")
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__claim_waiting_watch_rewards_by_deadline", requested_then_fail
+    )
+    twitch.watch_reward_claim_thread = HeldThread(target=None)
+    with pytest.raises(ValueError, match="claim pass failed"):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+
+    for second in range(1, 3 * WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1):
+        clock.ahead = timedelta(seconds=second)
+        try:
+            twitch.start_unattended_watch_reward_claims()
+        except ValueError:
+            pass
+
+    # The first pass, then one a refusal's wait after each failure.
+    assert 2 <= len(passes) <= 4
+    assert gql.claims == []
+    assert twitch.watch_reward_claim_thread is None
+    assert claim_retries(twitch)
+
+
+def test_pass_requested_after_a_failed_thread_let_go_is_kept_for_its_own_thread(
+    monkeypatch,
+):
+    # A listing asks for a pass once the failed thread has cleared itself,
+    # while it notes the moment for the pass asked for during its own: the
+    # listing starts its own thread, which keeps the listing's request.
+    twitch, gql = requested_claim_twitch(monkeypatch)
+    failing_claim_pass(
+        monkeypatch,
+        lambda self: self._Twitch__start_reward_claim_thread(requested=True),
+    )
+    note = Twitch._Twitch__note_reward_claim_retry
+    calls = []
+
+    def listing_meanwhile(self, campaign_id, **kwargs):
+        if not calls:
+            monkeypatch.setattr(twitch_module, "Thread", HeldThread)
+            assert self._Twitch__start_reward_claim_thread(requested=True) is True
+        calls.append(campaign_id)
+        return note(self, campaign_id, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__note_reward_claim_retry", listing_meanwhile)
+    started = list(InlineThread.started)
+    twitch.watch_reward_claim_thread = HeldThread(target=None)
+
+    with pytest.raises(RuntimeError, match="claim pass failed"):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+
+    assert calls == ["quest-1"]
+    [listing_thread] = InlineThread.started[len(started) :]
+    assert isinstance(listing_thread, HeldThread)
+    assert twitch.watch_reward_claim_thread is listing_thread
+    assert twitch.watch_reward_claim_requested is True
+    assert list(claim_retries(twitch)) == ["quest-1"]
+
+
 def test_claim_to_send_again_is_not_dropped_for_a_record_replaced_meanwhile(
     monkeypatch,
 ):

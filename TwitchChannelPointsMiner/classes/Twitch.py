@@ -96,6 +96,7 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
     is_persisted_query_not_found,
 )
 from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
+from TwitchChannelPointsMiner.classes.SavedDropMarks import SavedDropMarks
 from TwitchChannelPointsMiner.classes.Settings import (
     DROPS_FILE_MUTEX,
     Events,
@@ -460,8 +461,8 @@ class Twitch(object):
         "twilight_build_id_pattern",
         "analytics_mutex",
         "channel_points_semaphore",
-        "drop_progress_last_saved",
-        "drop_status_last_saved",
+        "_drop_progress_marks",
+        "_drop_status_marks",
         "last_watch_status",
         "last_watch_status_logged_at",
         "drop_report_state",
@@ -1157,6 +1158,39 @@ class Twitch(object):
                 str(campaign_name or ""),
                 str(category_name or ""),
             ]
+        )
+
+    @property
+    def drop_progress_last_saved(self):
+        """The minutes last saved to the report, by tracking key, indexed by
+        drop ID (see SavedDropMarks). None on a Twitch built without
+        __init__."""
+        return getattr(self, "_drop_progress_marks", None)
+
+    @drop_progress_last_saved.setter
+    def drop_progress_last_saved(self, value):
+        # Any dict assigned (__init__'s, a test's) is wrapped, so that every
+        # change goes through the index.
+        self._drop_progress_marks = (
+            value
+            if value is None or isinstance(value, SavedDropMarks)
+            else SavedDropMarks(value)
+        )
+
+    @property
+    def drop_status_last_saved(self):
+        """The status last saved to the report, by tracking key, indexed by
+        drop ID (see SavedDropMarks). None on a Twitch built without
+        __init__."""
+        return getattr(self, "_drop_status_marks", None)
+
+    @drop_status_last_saved.setter
+    def drop_status_last_saved(self, value):
+        # Wrapped as drop_progress_last_saved is.
+        self._drop_status_marks = (
+            value
+            if value is None or isinstance(value, SavedDropMarks)
+            else SavedDropMarks(value)
         )
 
     def __should_save_drop_snapshot(
@@ -12257,13 +12291,17 @@ class Twitch(object):
         if not drop_ids:
             return
         # Keys are the drop ID alone (the watcher's) or start with it and a
-        # separator (see __drop_tracking_key).
+        # separator (see __drop_tracking_key), and are indexed by that drop
+        # ID (see SavedDropMarks). A drop ID that is no string matches no
+        # key, as before the index.
         for saved in (
             getattr(self, "drop_progress_last_saved", None),
             getattr(self, "drop_status_last_saved", None),
         ):
-            for key in list(saved or {}):
-                if str(key).split("|", 1)[0] in drop_ids:
+            if not saved:
+                continue
+            for drop_id in drop_ids:
+                for key in saved.keys_of(drop_id):
                     saved.pop(key, None)
 
     def __request_watch_reward_groups(self, campaign_id):
@@ -13538,9 +13576,8 @@ class Twitch(object):
         Called with the watch-reward lock held."""
         return any(
             status == "failed"
-            for key, status in self.drop_status_last_saved.items()
-            # Keyed as __forget_saved_drop_snapshots says.
-            if str(key).split("|", 1)[0] == drop_id
+            # Indexed as __forget_saved_drop_snapshots says.
+            for status in self.drop_status_last_saved.items_of(drop_id).values()
         )
 
     def __newest_saved_drop_minutes(self, drop_id) -> int:
@@ -13554,12 +13591,8 @@ class Twitch(object):
         before (see __should_save_drop_snapshot). Called with the
         report-order and watch-reward locks held."""
         return max(
-            (
-                minutes
-                for key, minutes in self.drop_progress_last_saved.items()
-                # Keyed as __forget_saved_drop_snapshots says.
-                if str(key).split("|", 1)[0] == drop_id
-            ),
+            # Indexed as __forget_saved_drop_snapshots says.
+            self.drop_progress_last_saved.items_of(drop_id).values(),
             default=-1,
         )
 
@@ -13569,11 +13602,7 @@ class Twitch(object):
         write (see __save_drop_snapshot_from_dict). Called with the
         report-order and watch-reward locks held."""
         return tuple(
-            {
-                key: value
-                for key, value in saved.items()
-                if str(key).split("|", 1)[0] == drop_id
-            }
+            saved.items_of(drop_id)
             for saved in (self.drop_progress_last_saved, self.drop_status_last_saved)
         )
 
@@ -13586,8 +13615,8 @@ class Twitch(object):
         for saved, before in zip(
             (self.drop_progress_last_saved, self.drop_status_last_saved), marks
         ):
-            for key in list(saved):
-                if str(key).split("|", 1)[0] == drop_id and key not in before:
+            for key in saved.keys_of(drop_id):
+                if key not in before:
                     del saved[key]
             saved.update(before)
 
@@ -13786,14 +13815,26 @@ class Twitch(object):
         moment, and a campaign refused again during the pass keeps the
         moment noted then, as does one another thread noted since.
         Whatever goes wrong here is logged and does not take the place of
-        the error the thread ends on."""
+        the error the thread ends on.
+
+        A pass a listing asked for while this one ran is put off the same
+        way (#512): that listing saw the thread at work and started none,
+        and the main loop starts a thread for a moment that is due, not for
+        a pass asked for. Each stored campaign with a reward waiting gets a
+        moment as after a refusal, and the pass the thread started for it
+        then runs sends every waiting claim."""
         with _watch_reward_lock(self):
             taken = getattr(self, "watch_reward_claim_taken_retries", None) or {}
             self.watch_reward_claim_taken_retries = {}
+            # Read and cleared with the thread: a listing from here on sets
+            # it again for the thread it starts itself, and keeps it.
+            requested = getattr(self, "watch_reward_claim_requested", False) is True
+            self.watch_reward_claim_requested = False
+            stored = list(self.__watch_reward_campaigns()) if requested else []
             # Cleared first, as on the thread's other ways out: a listing
             # from here on starts another thread.
             self.watch_reward_claim_thread = None
-        for campaign_id in taken:
+        for campaign_id in dict.fromkeys([*taken, *stored]):
             try:
                 # Looked for under the lock it is noted under: a moment
                 # noted since, by the pass or by another thread, is kept.
