@@ -17,6 +17,7 @@ import string
 import time
 import unicodedata
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -557,6 +558,9 @@ class Twitch(object):
         "prompt_claim_pass_lock",
         "drop_claim_threads",
         "drop_claim_threads_lock",
+        "drop_claim_reports",
+        "drop_claim_report_lock",
+        "drop_claim_report_writing",
         "drop_claim_stop_event",
         "prompt_claim_last",
         "accepted_drop_claims",
@@ -795,6 +799,12 @@ class Twitch(object):
         self.drop_claim_threads = set()
         self.drop_claim_threads_lock = RLock()
         self.drop_claim_stop_event = Event()
+        # The report rows of quest claims Twitch accepted, written in order
+        # after the claim pass moves on, and whether a writer is draining them
+        # (see __defer_claim_report).
+        self.drop_claim_reports = deque()
+        self.drop_claim_report_lock = Lock()
+        self.drop_claim_report_writing = False
         # drop_instance_id -> monotonic time Twitch accepted its claim, or of
         # the last retry since then.
         self.accepted_drop_claims = {}
@@ -13969,6 +13979,10 @@ class Twitch(object):
             category_name_override=categories[0].get("displayName") or "Unknown",
             campaign_id_override=campaign.get("id"),
             reward_group=True,
+            # The next waiting reward's claim is not held up by this one's
+            # report rows: a write stalled on disk could use up its time
+            # (#377).
+            defer_report=True,
         )
 
     @staticmethod
@@ -14074,11 +14088,12 @@ class Twitch(object):
         The thread takes the watch-reward lock to read these moments. A row
         of the report is decided and recorded under that lock and written
         under the report-order lock (see __save_drop_snapshot_if_new), so a
-        write stalled on disk does not hold up reading them. Sending the
-        claim still waits for the claim lock, which an accepted claim holds
-        while its rows are written, and for the claim pass lock, when a
-        claim pass sent that claim (see
-        __claim_waiting_watch_rewards_by_deadline; #377)."""
+        write stalled on disk does not hold up reading them. Nor does it hold
+        up sending the claim: the rows of a quest claim Twitch accepted are
+        written after the claim pass moves on, holding neither the claim
+        lock nor the claim pass lock (see __defer_claim_report; #377). An
+        accepted claim of a game's Drop still holds the claim lock while its
+        rows are written."""
         if self.__note_reward_claim_retry(campaign_id) is True:
             self.__start_reward_claim_thread()
 
@@ -15589,7 +15604,78 @@ class Twitch(object):
                     game: rows for game, rows in remaining.items() if rows
                 }
 
-    def __mark_drop_accepted(self, drop):
+    def __defer_claim_report(self, work):
+        """Have `work`, the report part of a quest claim Twitch accepted (see
+        __mark_drop_accepted), done after the claim pass moves on: a write
+        stalled on disk would otherwise hold up the next waiting reward's
+        claim, which can run out of time meanwhile (#377).
+
+        Done in the order queued, one at a time, under the report-order lock
+        (see __write_claim_reports), by a claim thread that shutdown waits
+        for. Done here instead when none can be started: the miner is
+        stopping, or no thread could be. Never takes the claim lock or the
+        claim pass lock, which the caller may hold."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        with lock:
+            reports = getattr(self, "drop_claim_reports", None)
+            if reports is None:
+                reports = self.drop_claim_reports = deque()
+            reports.append(work)
+            if getattr(self, "drop_claim_report_writing", False) is True:
+                # The writer drains it after the ones before it.
+                return
+            self.drop_claim_report_writing = True
+        # Outside the leaf lock: starting a thread takes the claim threads'.
+        if not self.__start_drop_claim_thread(
+            self.__write_claim_reports, "Drop claim report"
+        ):
+            self.__write_claim_reports()
+
+    def __write_claim_reports(self):
+        """Do the queued report work of accepted quest claims until none is
+        left (see __defer_claim_report). Not stopped by a stop of the miner:
+        draining is the shutdown's flush of them.
+
+        Only the writer marked active runs this. It is marked inactive only
+        once it finds nothing queued after the last item finished, so no
+        writer active means every queued write is done, and two never run at
+        once or out of order."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        try:
+            while True:
+                with lock:
+                    reports = getattr(self, "drop_claim_reports", None)
+                    if not reports:
+                        self.drop_claim_report_writing = False
+                        return
+                    work = reports.popleft()
+                try:
+                    # Behind every row decided before the claim was
+                    # accepted, which holds this lock until written (see
+                    # __mark_drop_accepted).
+                    with _drop_report_order_lock(self):
+                        work()
+                except Exception:
+                    logger.debug(
+                        "Unable to write an accepted claim's rows to the Drops data",
+                        exc_info=True,
+                    )
+        except BaseException:
+            # A later deferral starts a writer for whatever is left. None
+            # comes once the miner is stopping, so the rows still queued are
+            # never written: log how many.
+            with lock:
+                self.drop_claim_report_writing = False
+                left = len(getattr(self, "drop_claim_reports", None) or ())
+            if left:
+                logger.debug(
+                    "Drop claim report writer stopped with %d accepted claim(s)"
+                    " still queued; their rows wait for the next accepted claim",
+                    left,
+                )
+            raise
+
+    def __mark_drop_accepted(self, drop, defer_report=False):
         # Twitch accepted the claim (even one it will not deliver until the
         # game account is linked), so the drop has nothing left to watch
         # while the inventory keeps listing it unclaimed. Called under the
@@ -15619,17 +15705,27 @@ class Twitch(object):
             # sends the claim again in the meantime; a listing that still
             # reports it claimable brings the ID back.
             claimed_in = []
-            # Under the report-order lock as well: this can note rewards as
-            # earned, like a listing (see __remember_watch_reward_campaign).
-            # The claim lock is held here, as it is for the rows the caller
-            # writes next, and so is the claim pass lock when a claim pass
-            # sent this claim (see __claim_waiting_watch_rewards_by_deadline):
-            # a write stalled on disk holds up whatever takes either
-            # meanwhile. That is every other claim, a due one the claim
-            # thread sends again included, and the inventory sync in
-            # __reconcile_unlinked_claims (#377). The main loop's checks of
-            # what is due take neither.
-            with _drop_report_order_lock(self), _watch_reward_lock(self):
+            # This can note rewards as earned, like a listing (see
+            # __remember_watch_reward_campaign), so a row decided before it
+            # must be written before what follows from it in the report.
+            #
+            # Inline (an ordinary claim), that is done by waiting for the
+            # report-order lock here, under the claim lock, which the caller
+            # also holds while it writes the claim's rows.
+            #
+            # Deferred (the quest claim pass, #377), the claim pass does not
+            # wait for a write: the stored record is changed under the
+            # watch-reward lock alone, and the rows (below and the caller's)
+            # are queued for the claim report writer, which takes the
+            # report-order lock for each. Every row is decided under the
+            # watch-reward lock and holds the report-order lock from its
+            # decision through its write (see __save_drop_snapshot_if_new),
+            # so a row decided before this change is still written before
+            # the claim's rows, and one decided after it sees the claim
+            # accepted.
+            with (
+                nullcontext() if defer_report else _drop_report_order_lock(self)
+            ), _watch_reward_lock(self):
                 for campaign in list(
                     (getattr(self, "watch_reward_campaigns", None) or {}).values()
                 ):
@@ -15639,19 +15735,26 @@ class Twitch(object):
                         stored_drop["self"]["dropInstanceID"] = None
                         claimed_in.append(campaign)
                         self.__note_accepted_reward_claim(campaign, stored_drop)
+
             # Outside those locks: a row is decided and recorded under the
             # watch-reward lock and written under the report-order lock alone
             # (see __save_drop_snapshot_if_new). The claim is accepted
             # whatever the Drops data does: its caller still records and
             # reports it.
-            for campaign in claimed_in:
-                try:
-                    self.__finish_earned_reward_rows(campaign, {})
-                except Exception:
-                    logger.debug(
-                        "Unable to update a quest's rows in the Drops data",
-                        exc_info=True,
-                    )
+            def finish_earned_rows():
+                for campaign in claimed_in:
+                    try:
+                        self.__finish_earned_reward_rows(campaign, {})
+                    except Exception:
+                        logger.debug(
+                            "Unable to update a quest's rows in the Drops data",
+                            exc_info=True,
+                        )
+
+            if defer_report and claimed_in:
+                self.__defer_claim_report(finish_earned_rows)
+            else:
+                finish_earned_rows()
         self.__forget_inventory_minutes(drop)
 
     def __note_accepted_reward_claim(self, campaign, drop):
@@ -17025,9 +17128,13 @@ class Twitch(object):
         campaign_link=None,
         campaign_id_override=None,
         reward_group=False,
+        defer_report=False,
     ):
         # Held across the request so a concurrent pass sees the accepted claim
-        # instead of claiming and notifying a second time.
+        # instead of claiming and notifying a second time. With defer_report
+        # (the quest claim pass), an accepted claim's report rows are written
+        # after this returns, by the claim report writer (see
+        # __defer_claim_report); otherwise before, under this lock.
         with self.__claim_lock():
             result = self.__claim_drop(
                 drop,
@@ -17038,6 +17145,7 @@ class Twitch(object):
                 campaign_link=campaign_link,
                 campaign_id_override=campaign_id_override,
                 reward_group=reward_group,
+                defer_report=defer_report,
             )
             if getattr(drop, "id", None):
                 self.__update_pending_drop_claim(
@@ -17055,6 +17163,7 @@ class Twitch(object):
         campaign_link=None,
         campaign_id_override=None,
         reward_group=False,
+        defer_report=False,
     ):
         # A reward group of a reward campaign (a quest): sent by
         # __claim_watch_reward_drop (reward_group=True), or by a sync of a
@@ -17121,7 +17230,7 @@ class Twitch(object):
                         **self.unlinked_drop_claims,
                         instance_id: {**unlinked, "url": link_url},
                     }
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 return False
             else:
                 # Stamp the retry before sending it, as for accepted claims.
@@ -17191,7 +17300,7 @@ class Twitch(object):
                     "it and the inventory has not caught up yet",
                     level=logging.DEBUG,
                 )
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 return True
             # Stamp the retry before sending it, so a failed retry also waits
             # a full interval instead of repeating on every pass.
@@ -17287,7 +17396,7 @@ class Twitch(object):
                     },
                     drop.drop_instance_id: str(drop.id),
                 }
-                self.__mark_drop_accepted(drop)
+                self.__mark_drop_accepted(drop, defer_report=defer_report)
                 if accepted_at is not None:
                     return True
                 if status == "DROP_INSTANCE_ALREADY_CLAIMED":
@@ -17339,26 +17448,36 @@ class Twitch(object):
                             "waiting for inventory completion confirmation"
                         )
                 variants = journal_claim(status == "DROP_INSTANCE_ALREADY_CLAIMED")
-                # Twitch accepted the claim: the Drops data entries can't make
-                # this report it as failed, and one reward that fails to save
-                # doesn't stop the others.
-                for variant in variants:
-                    try:
-                        self.__save_drop_claim_analytics(
-                            drop,
-                            campaign=campaign,
-                            streamer_username=streamer_username,
-                            campaign_name_override=campaign_name_override,
-                            category_name_override=category_name_override,
-                            item_name_override=variant.get("name"),
-                            benefit_override=variant.get("benefit"),
-                            item_art_url_override=variant.get("item_art_url"),
-                        )
-                    except Exception:
-                        logger.debug(
-                            "Unable to save a claimed drop to the Drops data",
-                            exc_info=True,
-                        )
+
+                def save_claim_rows():
+                    # Twitch accepted the claim: the Drops data entries can't
+                    # make this report it as failed, and one reward that fails
+                    # to save doesn't stop the others.
+                    for variant in variants:
+                        try:
+                            self.__save_drop_claim_analytics(
+                                drop,
+                                campaign=campaign,
+                                streamer_username=streamer_username,
+                                campaign_name_override=campaign_name_override,
+                                category_name_override=category_name_override,
+                                item_name_override=variant.get("name"),
+                                benefit_override=variant.get("benefit"),
+                                item_art_url_override=variant.get("item_art_url"),
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Unable to save a claimed drop to the Drops data",
+                                exc_info=True,
+                            )
+
+                if defer_report:
+                    if variants:
+                        # After the rows __mark_drop_accepted queued: written
+                        # in that order (see __defer_claim_report).
+                        self.__defer_claim_report(save_claim_rows)
+                else:
+                    save_claim_rows()
                 return True
             logger.error(f"Unable to claim {drop}: unexpected status {response.status}")
             return False
