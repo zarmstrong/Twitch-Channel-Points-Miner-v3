@@ -11019,6 +11019,185 @@ def test_claim_thread_ends_when_another_gets_the_claim_it_waited_to_send_again(
     assert real_claim_thread.started == [thread]
 
 
+def test_sooner_claim_moment_noted_ends_the_wait_of_the_claim_thread(
+    monkeypatch, real_claim_thread
+):
+    # Noted on its own, with nothing asking the thread to start or wake
+    # (#382): the thread waiting for a later moment sends it when it is due.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    gql, sent = refusing_gql()
+    twitch = bare_twitch(gql)
+    real_claim_thread.twitches.append(twitch)
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1))
+    )
+    waits = []
+    waiting = threading.Event()
+
+    def wait_seen(self, retry_at, wake):
+        waits.append(retry_at)
+        waiting.set()
+        return REAL_CLAIM_RETRY_WAIT(self, retry_at, wake)
+
+    monkeypatch.setattr(Twitch, "_Twitch__wait_for_reward_claim_retry", wait_seen)
+    later = utc_now() + timedelta(seconds=10 * WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    with twitch_module._watch_reward_lock(twitch):
+        twitch._Twitch__reward_claim_retries()["quest-1"] = later
+    twitch._Twitch__start_reward_claim_thread()
+    [thread] = real_claim_thread.started
+    assert waiting.wait(5)
+    assert waits == [later]
+
+    assert twitch._Twitch__note_reward_claim_retry("quest-1") is True
+    sooner = claim_retries(twitch)["quest-1"]
+    assert sooner < later
+
+    real_claim_thread.ahead = timedelta(
+        seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1
+    )
+    assert eventually(lambda: len(sent) == 1)
+    assert sent == ["viewer-1#quest-1#group-watch"]
+    assert real_claim_thread.started == [thread]
+
+
+def failing_claim_pass(monkeypatch, before_failing=None):
+    """Have the next claim pass fail with a RuntimeError, after it has
+    called `before_failing`, if given. Passes after it run as usual."""
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+    failed = []
+
+    def fail_once(self, tried=None):
+        if failed:
+            return claim_pass(self, tried)
+        failed.append(True)
+        if before_failing is not None:
+            before_failing(self)
+        raise RuntimeError("claim pass failed")
+
+    monkeypatch.setattr(
+        Twitch, "_Twitch__claim_waiting_watch_rewards_by_deadline", fail_once
+    )
+
+
+def claim_thread_fails_on_its_pass(twitch):
+    """Run the claim thread, started for a claim due again, through a pass
+    that fails (see failing_claim_pass)."""
+    twitch.watch_reward_claim_thread = HeldThread(target=None)
+    with pytest.raises(RuntimeError, match="claim pass failed"):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+    assert twitch.watch_reward_claim_thread is None
+
+
+def test_claim_due_again_is_put_off_when_the_claim_pass_fails(monkeypatch):
+    # The thread took the moment off the list for its pass (#383). Lost
+    # with it, nothing would send the claim again; put back due, the main
+    # loop would start a thread for it at once, and again on each failure.
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    gql.claim_drop_rewards = gql.accept
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    failing_claim_pass(monkeypatch)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert gql.claims == []
+    [retry_at] = claim_retries(twitch).values()
+    assert (retry_at - utc_now()).total_seconds() == pytest.approx(
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS, abs=5
+    )
+    started = list(InlineThread.started)
+    twitch.start_unattended_watch_reward_claims()
+    assert InlineThread.started == started
+
+    # When it is due, the main loop has a thread started that sends it.
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    twitch.start_unattended_watch_reward_claims()
+
+    assert len(InlineThread.started) == len(started) + 1
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert claim_retries(twitch) == {}
+    assert twitch.watch_reward_claim_thread is None
+
+
+def test_claim_refused_during_a_failing_pass_keeps_the_moment_noted_then(
+    monkeypatch,
+):
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    clock = SimpleNamespace(ahead=timedelta(0), noted=[])
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: utc_now() + clock.ahead)
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+
+    def refused_then_fail(self):
+        claim_pass(self)
+        clock.noted.append(claim_retries(self).get("quest-1"))
+        # Put off from here, the moment would be a minute later.
+        clock.ahead = timedelta(seconds=60)
+
+    failing_claim_pass(monkeypatch, refused_then_fail)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    [noted] = clock.noted
+    assert noted is not None
+    assert claim_retries(twitch) == {"quest-1": noted}
+
+
+def test_claim_taken_for_a_failing_pass_with_nothing_left_to_claim_is_dropped(
+    monkeypatch,
+):
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    gql.claim_drop_rewards = gql.accept
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    claim_pass = Twitch._Twitch__claim_waiting_watch_rewards_by_deadline
+    failing_claim_pass(monkeypatch, lambda self: claim_pass(self))
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert claim_retries(twitch) == {}
+
+
+def test_claim_noted_by_another_while_a_failed_pass_puts_it_back_is_kept(
+    monkeypatch,
+):
+    # Noted by another thread after the failed thread let go of the lock and
+    # before it put the moment back: that moment stands, not one put off.
+    twitch, gql = refused_claim_twitch(
+        monkeypatch,
+        convert(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
+    )
+    twitch.watch_reward_claim_retries["quest-1"] = utc_now() - timedelta(seconds=1)
+    failing_claim_pass(monkeypatch)
+    noted_by_another = utc_now() + timedelta(seconds=5)
+    note = Twitch._Twitch__note_reward_claim_retry
+    calls = []
+
+    def noted_meanwhile(self, campaign_id, **kwargs):
+        if not calls:
+            with twitch_module._watch_reward_lock(self):
+                self._Twitch__reward_claim_retries()[campaign_id] = noted_by_another
+        calls.append(campaign_id)
+        return note(self, campaign_id, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__note_reward_claim_retry", noted_meanwhile)
+
+    claim_thread_fails_on_its_pass(twitch)
+
+    assert calls == ["quest-1"]
+    assert claim_retries(twitch) == {"quest-1": noted_by_another}
+
+
 def test_claim_to_send_again_is_not_dropped_for_a_record_replaced_meanwhile(
     monkeypatch,
 ):
