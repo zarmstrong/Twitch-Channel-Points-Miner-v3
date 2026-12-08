@@ -275,8 +275,12 @@ function createConfigRequests(options) {
                 }, function (error) {
                     resolve({ ok: false, error: error });
                     var waitFor = requestId && configOutcomeUnknown(error) ? requestId : null;
+                    // Reported even if the reload throws (edits.saved(),
+                    // say): a caller may be waiting for it.
                     return reload(waitFor, point).then(function (result) {
                         if (report) report(result);
+                    }, function (error) {
+                        if (report) report({ ok: false, error: error });
                     });
                 });
             }).catch(function (error) {

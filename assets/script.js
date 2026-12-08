@@ -2088,8 +2088,13 @@ function updateWebConfig(payload, successMessage, button, section, options) {
     }).get() : [];
     var saveOptions = {
         reloaded: function (reload) {
-            reportConfigLoad(reload, { quiet: quiet });
-            if (options && options.reloaded) options.reloaded(reload);
+            // The caller hears of it even if reporting it fails: the
+            // Configure dialog stays busy until it does.
+            try {
+                reportConfigLoad(reload, { quiet: quiet });
+            } finally {
+                if (options && options.reloaded) options.reloaded(reload);
+            }
         }
     };
     return configRequests.save(payload, keys, saveOptions).then(function (result) {
@@ -2517,62 +2522,79 @@ function saveStreamerSettingsDialog(event) {
     showStreamerSettingsError(null);
     showStreamerSettingsBusy(true);
     var username = dialog.username;
-    // The dialog shows a failure itself, so no toast repeats it.
+    // A save that got no answer may still be written. The dialog stays busy
+    // until the reload after it says what became of it, so nothing in it
+    // changes meanwhile and a retry is read against what config.py holds
+    // then. The save's result and that reload's report may come in either
+    // order: whichever comes second acts on both.
+    var answered = false;
+    var lost = false;
+    var outcome = null;
     updateWebConfig(
         { action: 'update_streamer', username: username, settings: changes.settings },
         `${username} settings were saved. Restart the miner to apply them.`,
         null, null, {
+            // The dialog shows a failure itself, so no toast repeats it.
             quietErrors: true,
-            // After a save that got no answer: what became of it. The
-            // dialog's fields were enabled again when the save timed out, so
-            // the user may have changed them while the reload waited.
+            // After any failed save; only a lost one waits for it.
             reloaded: function (reload) {
-                var message = reload.ok ? configWriteOutcomeMessage(reload.request) : null;
-                if (!message) return;
-                var open = streamerSettingsDialog === dialog && !dialog.saving;
-                if (reload.request.status === 'applied') {
-                    var drafts = open ? readStreamerSettingsForm() : null;
-                    var edited = drafts !== null && Object.keys(drafts).some(function (name) {
-                        return drafts[name] !== raw[name];
-                    });
-                    if (edited) {
-                        // config.py now holds what the save sent: newer
-                        // changes are read against that, so a field set back
-                        // to its value from before the save is sent too.
-                        dialog.initial = raw;
-                        dialog.initialUnknown = dialog.initialUnknown.filter(function (key) {
-                            return changedKeys.indexOf(key) === -1;
-                        });
-                        showStreamerSettingsError({ message: 'The earlier save reached the miner after all and was saved. Your newer changes are not saved yet: save again to apply them.' });
-                        return;
-                    }
-                    if (open) closeStreamerSettings();
-                    showConfigMessage(`The miner's answer was lost, but the ${username} settings were saved after all. Restart the miner to apply them.`, false);
-                } else if (open) {
-                    showStreamerSettingsError({ message: message.text });
-                } else {
-                    // Closed, or saving again: a toast says it.
-                    showConfigMessage(message.text, message.isError);
+                if (!answered) {
+                    outcome = reload;
+                } else if (lost) {
+                    reportLostStreamerSettingsSave(dialog, username, reload);
                 }
             }
         }
     ).then(function (result) {
+        answered = true;
+        var xhr = result && result.error;
+        lost = Boolean(result && !result.ok && configOutcomeUnknown(xhr));
+        if (lost) {
+            if (outcome) {
+                reportLostStreamerSettingsSave(dialog, username, outcome);
+            } else if (streamerSettingsDialog === dialog) {
+                showStreamerSettingsError({ message: 'The miner did not answer. Checking whether the settings were saved...' });
+            }
+            return;
+        }
         if (streamerSettingsDialog !== dialog) return;
         showStreamerSettingsBusy(false);
         if (result && result.ok) {
             closeStreamerSettings();
             return;
         }
-        var xhr = result && result.error;
         var message = 'The settings were not saved. Check them and try again.';
-        if (configOutcomeUnknown(xhr)) {
-            message = 'The miner did not answer, so the settings may or may not have been saved. Close the dialog and check them before trying again.';
-        } else if (xhr && xhr.responseJSON && xhr.responseJSON.error) {
-            message = xhr.responseJSON.error;
-        }
+        if (xhr && xhr.responseJSON && xhr.responseJSON.error) message = xhr.responseJSON.error;
         showStreamerSettingsError({ message: message });
         $('#streamer-settings-save').focus();
     });
+}
+
+// What became of a Configure dialog save that got no answer, as the reload
+// after it reported it (configWriteOutcomeMessage()). The dialog was kept
+// busy until now: applied, it closes; otherwise it shows why and keeps what
+// the user entered, so Save sends it again.
+function reportLostStreamerSettingsSave(dialog, username, reload) {
+    var message = reload.ok ? configWriteOutcomeMessage(reload.request) : null;
+    var applied = Boolean(message) && reload.request.status === 'applied';
+    var savedText = `The miner's answer was lost, but the ${username} settings were saved after all. Restart the miner to apply them.`;
+    if (streamerSettingsDialog !== dialog) {
+        // It can't close while busy; should it be gone, a toast says it.
+        if (applied) showConfigMessage(savedText, false);
+        else if (message) showConfigMessage(message.text, message.isError);
+        return;
+    }
+    showStreamerSettingsBusy(false);
+    if (applied) {
+        closeStreamerSettings();
+        showConfigMessage(savedText, false);
+        return;
+    }
+    showStreamerSettingsError({
+        message: message ? message.text
+            : 'The miner did not answer, so the settings may or may not have been saved. Close the dialog and check them before trying again.'
+    });
+    $('#streamer-settings-save').focus();
 }
 
 function saveCategorySettings(event) {

@@ -703,6 +703,24 @@ test('an outcome for another request id is not taken as this save\'s', async () 
   assert.equal(edits.isEdited('console-log-level'), true);
 });
 
+test('a reload that throws after a lost save is still reported, as a failure', async () => {
+  const { edits, server, reloads, requests } = setupWithIds();
+  const broken = new Error('cannot mark saved');
+  edits.saved = () => {
+    throw broken;
+  };
+  const saving = requests.save({ action: 'update_logging' }, []);
+  await settle();
+  server.sent[0].refuse({ status: 0 });
+  assert.equal((await saving).ok, false);
+  await settle();
+  server.sent[1].answer({ version: 2, request: { id: 'request-1', status: 'applied', error: null } });
+  await settle();
+  // The Configure dialog waits for this report: it must come.
+  assert.deepEqual(reloads, [{ ok: false, error: broken }]);
+  assert.equal(requests.pending(), false);
+});
+
 test('a save reports its reload to its own reloaded() when given one', async () => {
   const { server, reloads, requests } = setupWithIds();
   const own = [];

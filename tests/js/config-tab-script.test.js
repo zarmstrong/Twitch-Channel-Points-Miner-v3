@@ -640,6 +640,7 @@ const TAB_FUNCTIONS = [
   'showStreamerSettingsBusy',
   'keepStreamerSettingsFocus',
   'saveStreamerSettingsDialog',
+  'reportLostStreamerSettingsSave',
   'saveNotificationSettings',
   'saveSourceSettings',
   'saveUpdateSettings',
@@ -1200,23 +1201,19 @@ test('a refused dialog save keeps the dialog open with what the user entered', a
   assert.equal(dialogOpen(tab), false);
 });
 
-test('a dialog save with no answer says it may have been saved', async () => {
-  const tab = await dialogTab();
-  tab.click(`${ALICE_ROW} .configure-streamer`);
-  setDialogField(tab, 'follow_raid', false);
-  submitDialog(tab);
-  await tab.settle();
-  tab.timers[tab.timers.length - 1].callback();
-  await tab.settle();
-  assert.equal(dialogOpen(tab), true);
-  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
-});
+// The dialog is busy: no field, Save or Close can be used.
+function assertDialogBusy(tab) {
+  ['follow_raid', 'points_limit', 'favorite'].forEach((name) => assert.equal(dialogField(tab, name).props.disabled, true, name));
+  ['#streamer-settings-save', '#streamer-settings-close', '#streamer-settings-cancel']
+    .forEach((selector) => assert.equal(tab.field(selector).props.disabled, true, selector));
+}
 
-// A dialog save that got no answer, then the reload naming it.
-async function lostDialogSave() {
+// A dialog save that got no answer, then the reload naming it. changes are
+// the dialog fields the save sends.
+async function lostDialogSave(changes = { follow_raid: false }) {
   const tab = await dialogTab();
   tab.click(`${ALICE_ROW} .configure-streamer`);
-  setDialogField(tab, 'follow_raid', false);
+  Object.entries(changes).forEach(([name, value]) => setDialogField(tab, name, value));
   submitDialog(tab);
   await tab.settle();
   tab.timers[tab.timers.length - 1].callback();
@@ -1224,6 +1221,44 @@ async function lostDialogSave() {
   const requestId = await expectOutcomeReload(tab);
   return { tab, requestId };
 }
+
+test('a dialog save with no answer keeps the dialog busy until the reload says what became of it', async () => {
+  const { tab } = await lostDialogSave();
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent,
+    /The miner did not answer\. Checking whether the settings were saved\.\.\./);
+  assertDialogBusy(tab);
+  // Neither Close nor Save does anything meanwhile.
+  const sent = tab.sent.length;
+  tab.click('#streamer-settings-close');
+  tab.click('#streamer-settings-cancel');
+  assert.equal(confirmOpen(tab), false);
+  assert.equal(dialogOpen(tab), true);
+  submitDialog(tab);
+  await tab.settle();
+  assert.equal(tab.sent.length, sent);
+
+  // The miner can't tell: the dialog says it may have been saved, and can
+  // be used again.
+  await tab.answer(aliceReply());
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-close').props.disabled, false);
+  assert.equal(tab.context.document.activeElement, tab.field('#streamer-settings-save'));
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+});
+
+test('a dialog save whose reload fails too can be used again', async () => {
+  const { tab } = await lostDialogSave();
+  await tab.fail({ status: 0, statusText: 'error' });
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+});
 
 test('a dialog save the reload reports applied closes the dialog and says it was saved', async () => {
   const { tab, requestId } = await lostDialogSave();
@@ -1239,57 +1274,74 @@ test('a dialog save the reload reports applied closes the dialog and says it was
   assert.equal(tab.messages.filter((item) => /saved after all/.test(item.message)).length, 1);
 });
 
-test('a dialog save the reload reports applied closes the dialog when nothing changed since', async () => {
+test('a dialog can\'t be edited or saved again until a lost save\'s outcome is known', async () => {
+  // A retry made while the reload waited was read against what the dialog
+  // opened with, so a setting set back to that was dropped.
   const { tab, requestId } = await lostDialogSave();
-  // Changed and changed back while the reload waits: nothing new.
-  setDialogField(tab, 'points_limit', '300');
-  setDialogField(tab, 'points_limit', '100');
-  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
-  assert.equal(dialogOpen(tab), false);
-  assert.match(tab.messages[tab.messages.length - 1].message, /alice settings were saved after all/);
-});
-
-test('a dialog save the reload reports applied keeps the changes made while it waited', async () => {
-  const { tab, requestId } = await lostDialogSave();
-  // The timeout enabled the fields again.
-  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
-  setDialogField(tab, 'points_limit', '300');
-  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
-
-  assert.equal(dialogOpen(tab), true);
-  assert.equal(dialogField(tab, 'points_limit').value, '300');
-  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
-  assert.match(tab.field('#streamer-settings-error').textContent,
-    /earlier save reached the miner after all and was saved\. Your newer changes are not saved yet: save again to apply them\./);
-  assert.deepEqual(tab.messages.filter((item) => /saved after all/.test(item.message)), []);
-
-  // Saving again sends only what changed since the save that was applied.
+  assertDialogBusy(tab);
+  const sent = tab.sent.length;
   submitDialog(tab);
   await tab.settle();
-  const last = tab.sent[tab.sent.length - 1];
-  assert.deepEqual(last.payload, { action: 'update_streamer', username: 'alice', settings: { points_limit: 300 } });
+  assert.equal(tab.sent.length, sent);
+  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
+  assert.equal(dialogOpen(tab), false);
+  assert.equal(tab.sent.length, sent);
+
+  // Opened again, the dialog reads its changes against config.py now.
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  setDialogField(tab, 'follow_raid', true);
+  setDialogField(tab, 'points_limit', '300');
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { follow_raid: true, points_limit: 300 } });
+});
+
+test('a lost dialog save the reload reports cancelled keeps what the user entered, and Save sends it again', async () => {
+  const { tab, requestId } = await lostDialogSave({ follow_raid: false, points_limit: '300' });
+  assertDialogBusy(tab);
+  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'cancelled', error: null } }));
+  assert.equal(dialogOpen(tab), true);
+  assert.match(tab.field('#streamer-settings-error').textContent, /did not receive the change in time, so it was not saved/);
+  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+  assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+  assert.equal(dialogField(tab, 'points_limit').value, '300');
+  assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+
+  // config.py still has follow_raid=True and points_limit=100: both are sent.
+  submitDialog(tab);
+  await tab.settle();
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { follow_raid: false, points_limit: 300 } });
   await tab.answer(aliceReply({ follow_raid: false, points_limit: 300 }));
   assert.equal(dialogOpen(tab), false);
 });
 
-test('a field set back while the reload waited is sent once that save is applied', async () => {
-  const { tab, requestId } = await lostDialogSave();
-  // The user undoes the change the lost save sent.
+test('a setting set back after a cancelled lost save is not sent', async () => {
+  const { tab, requestId } = await lostDialogSave({ follow_raid: false, points_limit: '300' });
+  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'cancelled', error: null } }));
+  // config.py kept follow_raid=True: setting it back is no change.
   setDialogField(tab, 'follow_raid', true);
-  await tab.answer(aliceReply({ follow_raid: false }, {}, { request: { id: requestId, status: 'applied', error: null } }));
-  assert.equal(dialogOpen(tab), true);
-  assert.equal(dialogField(tab, 'follow_raid').props.checked, true);
-
   submitDialog(tab);
   await tab.settle();
-  const last = tab.sent[tab.sent.length - 1];
-  assert.deepEqual(last.payload, { action: 'update_streamer', username: 'alice', settings: { follow_raid: true } });
-  // Closing without saving asks first: follow_raid isn't what config.py has.
-  await tab.answer(aliceReply());
-  assert.equal(dialogOpen(tab), false);
+  assert.deepEqual(tab.sent[tab.sent.length - 1].payload,
+    { action: 'update_streamer', username: 'alice', settings: { points_limit: 300 } });
 });
 
-test('a setting the lost save filled in is read as known once that save is applied', async () => {
+for (const status of ['refused', 'failed']) {
+  test(`a lost dialog save the reload reports ${status} shows why in the dialog`, async () => {
+    const { tab, requestId } = await lostDialogSave();
+    await tab.answer(aliceReply({}, {}, { request: { id: requestId, status, error: 'alice is listed more than once.' } }));
+    assert.equal(dialogOpen(tab), true);
+    assert.equal(tab.field('#streamer-settings-error').textContent, 'alice is listed more than once.');
+    assert.deepEqual(tab.messages.filter((item) => item.isError), []);
+    assert.equal(dialogField(tab, 'follow_raid').props.checked, false);
+    assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+  });
+}
+
+test('a setting the lost save filled in opens as known once that save is applied', async () => {
   const tab = await dialogTab(aliceReply({}, {}, {
     streamers: [{ username: 'alice', settings: aliceSettings(), unknown: ['bet.filter_condition'], locked: [] }],
   }));
@@ -1306,35 +1358,94 @@ test('a setting the lost save filled in is read as known once that save is appli
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
   const requestId = await expectOutcomeReload(tab);
-  setDialogField(tab, 'filter_value', '2');
+  assertDialogBusy(tab);
   const filter = { by: 'ODDS', where: 'GTE', value: 1.5 };
   await tab.answer(configReply({
     streamers: [{ username: 'alice', settings: aliceSettings({}, { filter_condition: filter }), unknown: [], locked: [] }],
     request: { id: requestId, status: 'applied', error: null },
   }));
-  assert.equal(dialogOpen(tab), true);
+  assert.equal(dialogOpen(tab), false);
 
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  assert.equal(dialogField(tab, 'filter_enabled').props.indeterminate, false);
+  assert.equal(dialogField(tab, 'filter_enabled').props.checked, true);
+  setDialogField(tab, 'filter_value', '2');
   submitDialog(tab);
   await tab.settle();
   // config.py holds the saved filter now: only the part changed since is sent.
   assert.deepEqual(tab.sent[tab.sent.length - 1].payload.settings, { bet: { filter_condition: { value: 2 } } });
 });
 
-test('a dialog save the reload reports cancelled says so in the dialog', async () => {
-  const { tab, requestId } = await lostDialogSave();
-  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'cancelled', error: null } }));
-  assert.equal(dialogOpen(tab), true);
-  assert.match(tab.field('#streamer-settings-error').textContent, /did not receive the change in time, so it was not saved/);
-  assert.deepEqual(tab.messages.filter((item) => item.isError), []);
-});
+// The tab's requests, replaced by one save the test answers itself: the
+// lost save's result and the reload's report then come in the order the
+// test picks.
+function heldDialogSave(tab) {
+  const held = {};
+  tab.context.configRequests = {
+    save(payload, keys, options) {
+      held.payload = payload;
+      held.reloaded = options.reloaded;
+      return new Promise((resolve) => { held.resolve = resolve; });
+    },
+  };
+  return held;
+}
 
-test('a dialog closed before the reload reports the outcome in a toast', async () => {
-  const { tab, requestId } = await lostDialogSave();
-  tab.click('#streamer-settings-close');
-  tab.click('#confirm-modal-confirm');
-  assert.equal(dialogOpen(tab), false);
-  await tab.answer(aliceReply({}, {}, { request: { id: requestId, status: 'refused', error: 'alice is listed more than once.' } }));
-  assert.deepEqual(tab.messages.map((item) => [item.message, item.isError]), [['alice is listed more than once.', true]]);
+const LOST = { status: 0, statusText: 'timeout' };
+
+for (const [order, status, closes] of [
+  ['before', 'applied', true],
+  ['before', 'cancelled', false],
+  ['before', null, false],
+  ['after', 'applied', true],
+  ['after', 'cancelled', false],
+  ['after', null, false],
+]) {
+  test(`a lost dialog save whose reload reports ${status || 'nothing'} ${order} the save's result never stays busy`, async () => {
+    const tab = await dialogTab();
+    tab.click(`${ALICE_ROW} .configure-streamer`);
+    setDialogField(tab, 'follow_raid', false);
+    const held = heldDialogSave(tab);
+    submitDialog(tab);
+    assertDialogBusy(tab);
+    const reload = status
+      ? { ok: true, config: {}, request: { id: 'abcdefgh', status, error: null } }
+      : { ok: false, error: LOST };
+    if (order === 'before') {
+      held.reloaded(reload);
+      assertDialogBusy(tab);
+      held.resolve({ ok: false, error: LOST });
+      await tab.settle();
+    } else {
+      held.resolve({ ok: false, error: LOST });
+      await tab.settle();
+      assertDialogBusy(tab);
+      held.reloaded(reload);
+    }
+    assert.equal(dialogOpen(tab), !closes);
+    if (closes) {
+      assert.match(tab.messages[tab.messages.length - 1].message, /alice settings were saved after all/);
+    } else {
+      assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
+      assert.equal(dialogField(tab, 'points_limit').props.disabled, false);
+      assert.doesNotMatch(tab.field('#streamer-settings-error').textContent, /Checking/);
+    }
+  });
+}
+
+test('the reload after a refused dialog save leaves the dialog as the refusal left it', async () => {
+  const tab = await dialogTab();
+  tab.click(`${ALICE_ROW} .configure-streamer`);
+  setDialogField(tab, 'follow_raid', false);
+  const held = heldDialogSave(tab);
+  submitDialog(tab);
+  held.resolve({ ok: false, error: { status: 400, responseJSON: { error: 'Refused.' } } });
+  await tab.settle();
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+  held.reloaded({ ok: true, config: {} });
+  assert.equal(dialogOpen(tab), true);
+  assert.equal(tab.field('#streamer-settings-error').textContent, 'Refused.');
+  assert.equal(tab.field('#streamer-settings-save').props.disabled, false);
 });
 
 test('each save is sent with a new request id, and a load with none', async () => {
@@ -2182,14 +2293,15 @@ test('a refused dialog save shows its reason in the dialog only', async () => {
   await tab.settle();
   tab.timers[tab.timers.length - 1].callback();
   await tab.settle();
+  await expectOutcomeReload(tab);
+  await tab.answer(aliceReply());
   assert.match(tab.field('#streamer-settings-error').textContent, /may or may not have been saved/);
   assert.deepEqual(tab.messages.filter((item) => item.isError), []);
 
   // The other sections still report their failures.
   tab.click('#streamer-settings-cancel');
   tab.click('#confirm-modal-confirm');
-  await expectOutcomeReload(tab);
-  await tab.answer(aliceReply());
+  assert.equal(dialogOpen(tab), false);
   tab.submit('category-settings-form', 'saveCategorySettings');
   await tab.fail({ status: 400, responseJSON: { error: 'Refused.' } });
   assert.deepEqual(tab.messages.filter((item) => item.isError), [{ message: 'Refused.', isError: true }]);
