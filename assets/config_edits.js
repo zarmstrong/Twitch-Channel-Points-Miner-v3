@@ -131,17 +131,20 @@ function elementFields(elements) {
 // were made, so the replies are drawn in the order config.py was written: a
 // slow reply never draws an older config.py over a newer one.
 //
-// options.send(payload) starts a request and returns a promise (a jqXHR) of
-// config.py's settings: a GET for a null payload, else a POST of the action.
+// options.send(payload, requestId) starts a request and returns a promise (a
+// jqXHR) of config.py's settings: a GET for a null payload, else a POST of
+// the action. requestId names the save: each POST gets a new one, and the
+// GET after a save that got no answer passes that save's (see save()).
 // A payload may be a function instead: it is called when the request is
 // sent, once the requests before it are answered and drawn.
 // options.render(config) draws them. options.edits is createConfigEdits()'s
 // tracker. A request that hasn't answered after options.timeoutMs is aborted
 // (when it has abort()) and fails, so it can't hold up the ones after it;
 // options.setTimeout and options.clearTimeout default to the global ones.
-// options.reloaded(result) is told how the reload after a failed action went,
-// and options.reloadDelayMs(error) says how long to wait before it (see
-// save()).
+// options.reloaded(result, error) is told how the reload after a failed
+// action went; error is that action's own error (see save()).
+// options.requestId() makes the request ids (newConfigRequestId() if left
+// out).
 function createConfigRequests(options) {
     var edits = options.edits;
     var tail = Promise.resolve();
@@ -149,9 +152,10 @@ function createConfigRequests(options) {
     var queued = 0;
     var startTimer = options.setTimeout || function (callback, ms) { return setTimeout(callback, ms); };
     var stopTimer = options.clearTimeout || function (timer) { clearTimeout(timer); };
+    var newRequestId = options.requestId || newConfigRequestId;
 
-    function sendWithTimeout(payload) {
-        var request = options.send(payload);
+    function sendWithTimeout(payload, requestId) {
+        var request = options.send(payload, requestId);
         if (!options.timeoutMs) return request;
         return new Promise(function (resolve, reject) {
             var timer = startTimer(function () {
@@ -184,9 +188,9 @@ function createConfigRequests(options) {
 
     // A payload function or options.send that throws fails the request
     // like a refused one, instead of leaving it unanswered.
-    function request(payload) {
+    function request(payload, requestId) {
         try {
-            return sendWithTimeout(typeof payload === 'function' ? payload() : payload);
+            return sendWithTimeout(typeof payload === 'function' ? payload() : payload, requestId);
         } catch (error) {
             return Promise.reject(error);
         }
@@ -203,24 +207,27 @@ function createConfigRequests(options) {
         return { ok: true, config: config };
     }
 
-    function reload() {
-        return request(null).then(drawn, function (error) {
+    // Reloads the tab from config.py. With the request id of a save that got
+    // no answer, the miner first waits for that save, or makes sure it is
+    // never applied, and reports which (config_requests.py): the result
+    // gets that outcome as result.request, { id, status, error }. A save it
+    // says was applied counts as succeeded, so the fields in its save point
+    // show config.py's values again, as after an answered save.
+    function reload(requestId, point) {
+        return request(null, requestId).then(function (config) {
+            var outcome = null;
+            if (requestId && config && typeof config === 'object' && config.request
+                && config.request.id === requestId) {
+                outcome = config.request;
+                config = Object.assign({}, config);
+                delete config.request;
+                if (outcome.status === 'applied') edits.saved(point);
+            }
+            var result = drawn(config);
+            if (outcome) result.request = outcome;
+            return result;
+        }, function (error) {
             return { ok: false, error: error };
-        });
-    }
-
-    // Resolves after options.reloadDelayMs(error) milliseconds, or right away
-    // when it gives none (or throws, so the reload still happens).
-    function waitBeforeReload(error) {
-        var ms = 0;
-        try {
-            ms = options.reloadDelayMs ? options.reloadDelayMs(error) : 0;
-        } catch (ignored) {
-            ms = 0;
-        }
-        if (!ms) return Promise.resolve();
-        return new Promise(function (resolve) {
-            startTimer(resolve, ms);
         });
     }
 
@@ -228,7 +235,9 @@ function createConfigRequests(options) {
     // { ok: true, config }, plus renderError when the tab couldn't be drawn,
     // or { ok: false, error }.
     function load() {
-        return enqueue(reload);
+        return enqueue(function () {
+            return reload(null, null);
+        });
     }
 
     // Sends one Config tab action. keys are the fields whose values it
@@ -240,25 +249,42 @@ function createConfigRequests(options) {
     // A failed action may still have been applied (it got no answer), or
     // have moved rows on the page (a refused drag), so the tab is reloaded
     // from config.py before the next request is sent: requests built when
-    // they are sent build on what config.py holds. options.reloaded(result)
-    // gets that reload's result, like load()'s.
+    // they are sent build on what config.py holds. That reload's result,
+    // like load()'s, goes to saveOptions.reloaded(result, error) if given,
+    // else to options.reloaded(result, error), where error is the failed
+    // action's own error: whichever of the action's result and that report
+    // comes first, the caller can tell from it whether the action got no
+    // answer (configOutcomeUnknown(error)).
     //
-    // options.reloadDelayMs(error) is how long to wait before that reload,
-    // in milliseconds (0 or none: right away). An action that got no answer
-    // may still be waiting on the server, and a reload sent right away could
-    // be answered before it is written. The next request waits for the delay
-    // too.
-    function save(payload, keys) {
+    // Each save is sent with a new request id. When it got no answer
+    // (configOutcomeUnknown()), the reload names that id, so the miner
+    // answers it only once that save is written or can no longer be, and
+    // says which (see reload()). A retry is a new save, with a new id.
+    function save(payload, keys, saveOptions) {
         var point = edits.savePoint(keys);
+        var report = (saveOptions && saveOptions.reloaded) || options.reloaded;
         return new Promise(function (resolve) {
             enqueue(function () {
-                return request(payload).then(function (config) {
+                var requestId = null;
+                try {
+                    requestId = newRequestId();
+                } catch (ignored) {
+                    // Sent without one, as before request ids: a lost
+                    // answer then reloads without learning the outcome.
+                    requestId = null;
+                }
+                return request(payload, requestId).then(function (config) {
                     edits.saved(point);
                     resolve(drawn(config));
                 }, function (error) {
                     resolve({ ok: false, error: error });
-                    return waitBeforeReload(error).then(reload).then(function (result) {
-                        if (options.reloaded) options.reloaded(result);
+                    var waitFor = requestId && configOutcomeUnknown(error) ? requestId : null;
+                    // Reported even if the reload throws (edits.saved(),
+                    // say): a caller may be waiting for it.
+                    return reload(waitFor, point).then(function (result) {
+                        if (report) report(result, error);
+                    }, function (reloadError) {
+                        if (report) report({ ok: false, error: reloadError }, error);
                     });
                 });
             }).catch(function (error) {
@@ -278,12 +304,28 @@ function createConfigRequests(options) {
 
     // True while a load, save or after() job is running or waiting its turn,
     // so a job queued now would not run straight away. A failed save counts
-    // until its reload (and the delay before it) is done.
+    // until its reload is done.
     function pending() {
         return queued > 0;
     }
 
     return { load: load, save: save, after: after, pending: pending };
+}
+
+// A new id for a /config save (createConfigRequests()): 8 to 64 letters,
+// digits, '-' or '_', as the miner accepts (config_requests.py). It only has
+// to be unlikely to repeat, so Math.random() does when the page has no
+// crypto (an old browser).
+function newConfigRequestId() {
+    var source = typeof crypto === 'object' && crypto ? crypto : null;
+    if (source && typeof source.randomUUID === 'function') return source.randomUUID();
+    if (source && typeof source.getRandomValues === 'function') {
+        return Array.prototype.map.call(source.getRandomValues(new Uint8Array(16)), function (byte) {
+            return ('0' + byte.toString(16)).slice(-2);
+        }).join('');
+    }
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+        + Math.random().toString(36).slice(2);
 }
 
 // True when a /config request got no answer from the miner, so the miner may
@@ -400,6 +442,7 @@ if (typeof module === 'object' && module.exports) {
         elementFields: elementFields,
         fieldDrafts: fieldDrafts,
         mergeEditedOrder: mergeEditedOrder,
+        newConfigRequestId: newConfigRequestId,
         putBackElement: putBackElement,
         rebuildRows: rebuildRows,
         restoreFieldDrafts: restoreFieldDrafts
