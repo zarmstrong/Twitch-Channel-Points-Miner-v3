@@ -1,0 +1,353 @@
+"""History records the rewards Twitch awards without a claim (the inventory's
+gameEventDrops) when the awarded drops reconcile marks their rows captured
+(#414)."""
+
+import json
+import math
+import os
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pytest
+
+from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.history import journal as journal_module
+from TwitchChannelPointsMiner.history.importer import JournalImporter
+from TwitchChannelPointsMiner.history.journal import Journal, list_segments
+from TwitchChannelPointsMiner.history.store import HistoryStore
+
+T0 = 1_800_000_000.0
+AWARDED = "2026-07-03T18:25:20.366Z"
+AWARDED_AT = datetime(2026, 7, 3, 18, 25, 20, 366000, tzinfo=timezone.utc).timestamp()
+IMAGE = "https://static-cdn.jtvnw.net/twitch-quests-assets/REWARD/m16.jpeg"
+
+
+@pytest.fixture
+def twitch(monkeypatch, tmp_path):
+    twitch = object.__new__(Twitch)
+    twitch.analytics_mutex = threading.RLock()
+    # A plain Lock, so a test can see whether it is held.
+    twitch.drops_report_file_lock = threading.Lock()
+    twitch.drop_report_state = {}
+    twitch.track_drop_item_art = False
+    monkeypatch.setattr(twitch_module.Settings, "enable_analytics", True)
+    monkeypatch.setattr(
+        twitch_module.Settings, "analytics_path", str(tmp_path), raising=False
+    )
+    return twitch
+
+
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    writer = Journal(monotonic=lambda: 0.0, clock=lambda: T0)
+    writer.start(str(tmp_path / "journal"))
+    monkeypatch.setattr(journal_module, "JOURNAL", writer)
+    yield writer
+    writer.stop()
+
+
+@pytest.fixture
+def store(tmp_path):
+    instance = HistoryStore(str(tmp_path / "history.sqlite3"))
+    instance.initialize()
+    return instance
+
+
+def written(journal, kind="drop"):
+    found = []
+    for name in list_segments(journal.folder):
+        with open(os.path.join(journal.folder, name), "rb") as handle:
+            found += [json.loads(raw) for raw in handle.read().split(b"\n") if raw]
+    return [record for record in found if record["kind"] == kind]
+
+
+def row(drop_id="d1", item_name="M16A1", status="in_progress", **fields):
+    entry = {
+        "x": 1,
+        "datetime": "2026-07-03 18:00:00",
+        "category": "Example Game",
+        "campaign": "Campaign",
+        "item_name": item_name,
+        "benefit": f"{item_name} skin",
+        "streamer": "watcher",
+        "drop_id": drop_id,
+        "status": status,
+        "current_minutes_watched": 10,
+        "minutes_required": 60,
+        "percentage_progress": 16,
+        "failed_to_achieve": False,
+        "item_art_url": None,
+    }
+    entry.update(fields)
+    return entry
+
+
+def write_rows(tmp_path, *entries):
+    (tmp_path / "drops_by_category.json").write_text(
+        json.dumps({"drops": list(entries)})
+    )
+
+
+def read_rows(tmp_path):
+    data = json.loads((tmp_path / "drops_by_category.json").read_text())
+    return {item["drop_id"]: item for item in data["drops"]}
+
+
+def award(name="M16A1", last_awarded_at=AWARDED, reward_id="r-1", image=IMAGE):
+    reward = {"__typename": "UserDropReward", "name": name}
+    if reward_id is not None:
+        reward["id"] = reward_id
+    if image is not None:
+        reward["imageURL"] = image
+    if last_awarded_at is not None:
+        reward["lastAwardedAt"] = last_awarded_at
+    return reward
+
+
+def inventory(*rewards):
+    return {"gameEventDrops": list(rewards)}
+
+
+def reconcile(twitch, the_inventory):
+    return twitch._Twitch__reconcile_awarded_game_event_drops(the_inventory)
+
+
+def test_a_captured_award_is_recorded_once_with_its_award_time(
+    tmp_path, twitch, journal
+):
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    (record,) = written(journal)
+    assert record["drop_id"] == "d1"
+    assert record["claim_key"] == "game-event|r-1|2026-07-03T18:25:20.366000Z"
+    assert record["name"] == "M16A1"
+    assert record["benefits"] == ["M16A1 skin"]
+    assert record["game"] == "Example Game"
+    assert record["campaign"] == "Campaign"
+    assert record["campaign_id"] is None
+    assert record["minutes_required"] == 60
+    assert record["quest"] is False
+    assert record["already_claimed"] is False
+    assert record["image"] is None
+    assert record["claimed_at"] == AWARDED_AT
+
+
+def test_the_award_name_stands_in_for_a_missing_benefit(tmp_path, twitch, journal):
+    twitch.track_drop_item_art = True
+    write_rows(tmp_path, row(benefit=""))
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    (record,) = written(journal)
+    assert record["benefits"] == ["M16A1"]
+    assert record["image"] == IMAGE
+
+
+def test_an_award_reported_again_counts_once(tmp_path, twitch, journal, store):
+    write_rows(tmp_path, row())
+    assert reconcile(twitch, inventory(award())) == 1
+    # Same inventory again: the row is captured already.
+    assert reconcile(twitch, inventory(award())) == 0
+    # Memory's row overwrote the file, and the award is reported again,
+    # written in another form, after a restart (a fresh journal).
+    write_rows(tmp_path, row())
+    journal.stop()
+    restarted = Journal(monotonic=lambda: 0.0, clock=lambda: T0 + 600)
+    restarted.start(journal.folder)
+    try:
+        with patch.object(journal_module, "JOURNAL", restarted):
+            assert (
+                reconcile(
+                    twitch,
+                    inventory(award(last_awarded_at="2026-07-03T18:25:20.366000Z")),
+                )
+                == 1
+            )
+        records = written(restarted)
+        assert len(records) == 2
+        assert len({record["claim_key"] for record in records}) == 1
+        JournalImporter(store, journal.folder, monotonic=lambda: 0.0).poll()
+    finally:
+        restarted.stop()
+
+    with closing(sqlite3.connect(store.path)) as connection:
+        stored = connection.execute("SELECT drop_id, ts FROM drops").fetchall()
+    assert stored == [("d1", AWARDED_AT)]
+
+
+def test_a_later_award_of_the_same_reward_is_a_new_claim(tmp_path, twitch, journal):
+    write_rows(tmp_path, row())
+    assert reconcile(twitch, inventory(award())) == 1
+    write_rows(tmp_path, row(status="captured"), row(drop_id="d2"))
+
+    later = award(last_awarded_at="2026-07-10T09:00:00Z")
+    assert reconcile(twitch, inventory(later)) == 1
+
+    first, second = written(journal)
+    assert second["drop_id"] == "d2"
+    assert second["claim_key"] == "game-event|r-1|2026-07-10T09:00:00.000000Z"
+    assert second["claim_key"] != first["claim_key"]
+
+
+def test_nothing_is_recorded_while_the_journal_is_stopped(tmp_path, twitch, journal):
+    journal.stop()
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    assert written(journal) == []
+
+
+@pytest.mark.parametrize(
+    "entry, rewards",
+    [
+        # The award time can't be read.
+        (row(), [award(last_awarded_at="yesterday")]),
+        # The row has no drop ID.
+        (row(drop_id=""), [award()]),
+        (row(drop_id=None), [award()]),
+        # Two awards of the reward, and the row doesn't say which.
+        (row(), [award(), award(last_awarded_at="2026-07-10T09:00:00Z")]),
+        (row(), [award(), award(reward_id="r-2", image="https://other")]),
+    ],
+)
+def test_an_award_that_cant_be_told_is_captured_but_not_recorded(
+    tmp_path, twitch, journal, entry, rewards
+):
+    write_rows(tmp_path, entry)
+
+    assert reconcile(twitch, inventory(*rewards)) == 1
+
+    data = json.loads((tmp_path / "drops_by_category.json").read_text())
+    assert data["drops"][0]["status"] == "captured"
+    assert written(journal) == []
+
+
+def test_the_rows_image_picks_the_award(tmp_path, twitch, journal):
+    write_rows(tmp_path, row(item_art_url="https://other"))
+    rewards = [award(), award(reward_id="r-2", image="https://other")]
+
+    assert reconcile(twitch, inventory(*rewards)) == 1
+
+    (record,) = written(journal)
+    assert record["claim_key"].startswith("game-event|r-2|")
+
+
+def test_the_same_award_listed_twice_is_one_award(tmp_path, twitch, journal):
+    write_rows(tmp_path, row())
+    rewards = [award(), award(last_awarded_at="2026-07-03T18:25:20.366+00:00")]
+
+    assert reconcile(twitch, inventory(*rewards)) == 1
+
+    assert len(written(journal)) == 1
+
+
+def test_an_award_without_an_id_is_known_by_its_name_and_image(
+    tmp_path, twitch, journal
+):
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award(reward_id=None))) == 1
+
+    (record,) = written(journal)
+    assert record["claim_key"] == (
+        f"game-event|M16A1|{IMAGE}|2026-07-03T18:25:20.366000Z"
+    )
+
+
+def test_a_failing_journal_doesnt_stop_the_reconcile(
+    tmp_path, twitch, journal, monkeypatch
+):
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(journal, "record_drop", fail)
+    write_rows(tmp_path, row(), row(drop_id="d2"))
+
+    assert reconcile(twitch, inventory(award())) == 2
+
+    assert {item["status"] for item in read_rows(tmp_path).values()} == {"captured"}
+
+
+def test_the_journal_is_written_after_the_file_and_outside_its_lock(
+    tmp_path, twitch, journal, monkeypatch
+):
+    seen = []
+    real_record_drop = journal.record_drop
+
+    def record_drop(*args, **kwargs):
+        seen.append(
+            (
+                twitch.drops_report_file_lock.locked(),
+                twitch_module.DROPS_FILE_MUTEX.locked(),
+                read_rows(tmp_path)["d1"]["status"],
+            )
+        )
+        return real_record_drop(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "record_drop", record_drop)
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert seen == [(False, False, "captured")]
+    assert len(written(journal)) == 1
+
+
+def test_nothing_is_recorded_when_the_file_cant_be_saved(
+    tmp_path, twitch, journal, monkeypatch
+):
+    def fail(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(twitch_module.os, "replace", fail)
+    write_rows(tmp_path, row())
+
+    with pytest.raises(OSError):
+        reconcile(twitch, inventory(award()))
+
+    assert written(journal) == []
+
+
+def test_nothing_is_recorded_while_analytics_is_off(
+    tmp_path, twitch, journal, monkeypatch
+):
+    monkeypatch.setattr(twitch_module.Settings, "enable_analytics", False)
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award())) == 0
+
+    assert written(journal) == []
+
+
+# -- Journal.record_drop's claimed_at ---------------------------------------------
+@pytest.mark.parametrize(
+    "claimed_at, expected",
+    [
+        (T0 - 3600, T0 - 3600),
+        (int(T0 - 60), T0 - 60),
+        # Never later than now.
+        (T0 + 3600, T0),
+        # Not a time: now.
+        (None, T0),
+        (0, T0),
+        (-5, T0),
+        (math.nan, T0),
+        (math.inf, T0),
+        (True, T0),
+        ("1700000000", T0),
+    ],
+)
+def test_record_drop_dates_the_claim_when_given(journal, claimed_at, expected):
+    journal.record_drop("d1", "k1", claimed_at=claimed_at)
+
+    (record,) = written(journal)
+    assert record["claimed_at"] == expected

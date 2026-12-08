@@ -63,6 +63,14 @@ channel and the drops credited to it.
   tried to claim it and Twitch answered that it already was. Twitch doesn't
   say when it was claimed, so it is dated when the miner was told, and can
   land in a later day's counts than the claim.
+- **Game event drops**, which Twitch awards without a claim (they are listed
+  in the inventory as awarded), are recorded when the miner marks the drop's
+  row captured in the Drops data, dated when Twitch awarded them. That needs
+  analytics on and the Drops data file present. An award counts once however
+  often the inventory reports it; a new award of the same reward counts again.
+  When the inventory lists several awards the drop could be (the same reward
+  awarded more than once, with nothing to tell them apart) or doesn't say when
+  it was awarded, the drop is still marked captured but not recorded.
 - **Channel:** a drop is credited to the channel Twitch last named for its
   progress (Twitch counts a drop's progress on one channel at a time, and can
   name a channel other than the one the miner asked about). The miner learns

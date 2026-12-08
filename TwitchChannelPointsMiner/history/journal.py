@@ -409,6 +409,21 @@ def _earned_on(streamer, upstream_at):
     return str(earned_on) if earned_on not in (None, "") else None
 
 
+def _claimed_at(claimed_at, now):
+    """The time a claim is dated: ``claimed_at`` when it is a finite number
+    of epoch seconds > 0, never later than ``now``; else ``now``."""
+
+    now = float(now)
+    if (
+        isinstance(claimed_at, (int, float))
+        and not isinstance(claimed_at, bool)
+        and math.isfinite(claimed_at)
+        and claimed_at > 0
+    ):
+        return min(float(claimed_at), now)
+    return now
+
+
 def _int_or_none(value):
     if isinstance(value, bool):
         return None
@@ -1340,6 +1355,7 @@ class Journal(object):
         minutes_required=None,
         image=None,
         already_claimed=False,
+        claimed_at=None,
     ):
         """A drop (or quest reward) Twitch accepted the claim of.
 
@@ -1347,7 +1363,10 @@ class Journal(object):
         for a reward group that repeats under one instance), so History
         counts a claim once however often it is reported.  ``already_claimed``:
         Twitch said the drop was claimed before (by hand, or by an earlier
-        run); History then counts it only if it has not already."""
+        run); History then counts it only if it has not already.
+        ``claimed_at``: when Twitch awarded it, in epoch seconds, for a
+        reward awarded without a claim (a game event drop); never later than
+        now.  Otherwise the claim is dated now."""
 
         drop_id = str(drop_id or "").strip()
         claim_key = str(claim_key or "").strip()
@@ -1396,7 +1415,7 @@ class Journal(object):
                 "image": text_or_none(image),
                 "already_claimed": already_claimed is True,
                 # When Twitch accepted it, also if it is written later.
-                "claimed_at": float(self.clock()),
+                "claimed_at": _claimed_at(claimed_at, self.clock()),
             }
             self._write_claim(claim_key, record, streamer)
 
