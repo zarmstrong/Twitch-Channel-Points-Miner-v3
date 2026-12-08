@@ -141,24 +141,24 @@ var pendingOrders = createPendingOrders();
 // Sends /config requests one at a time (createConfigRequests() in
 // config_edits.js), so an older reply never draws over a newer one.
 var CONFIG_REQUEST_TIMEOUT_MS = 60 * 1000;
-// How long to wait before reloading the tab after an action that got no
-// answer: the miner may still be about to write it. This narrows the race
-// with that write, it doesn't close it.
-var CONFIG_RELOAD_DELAY_MS = 2000;
+// A save that gets no answer is followed straight away by a reload naming
+// its request id: the miner answers that reload once the save is written, or
+// once it has made sure the save never will be (config_requests.py).
 var configRequests = createConfigRequests({
     edits: configEdits,
     timeoutMs: CONFIG_REQUEST_TIMEOUT_MS,
-    reloadDelayMs: function (error) {
-        return configOutcomeUnknown(error) ? CONFIG_RELOAD_DELAY_MS : 0;
-    },
-    send: function (payload) {
+    send: function (payload, requestId) {
         if (payload === null) {
-            return $.ajax({ url: '/config', dataType: 'json' });
+            return $.ajax({
+                url: requestId ? `/config?request_id=${encodeURIComponent(requestId)}` : '/config',
+                dataType: 'json'
+            });
         }
         return $.ajax({
             url: '/config',
             method: 'POST',
             contentType: 'application/json',
+            headers: requestId ? { 'X-Config-Request-Id': requestId } : {},
             data: JSON.stringify(payload)
         });
     },
@@ -2002,16 +2002,46 @@ function loadWebConfig() {
     return configRequests.load().then(reportConfigLoad);
 }
 
-// Reports how a reload of the tab from config.py went.
-function reportConfigLoad(result) {
+// Reports how a reload of the tab from config.py went, and the outcome of
+// the save it was made after when the miner reported one (result.request).
+// With options.quiet, that outcome isn't shown: the caller shows it itself.
+function reportConfigLoad(result, options) {
     if (result.ok) {
         configLoaded = true;
+        if (result.request) reportConfigWriteOutcome(result.request, Boolean(options && options.quiet));
         reportConfigRenderError(result);
         return;
     }
     var xhr = result.error;
     showConfigMessage(xhr && xhr.responseJSON && xhr.responseJSON.error
         ? xhr.responseJSON.error : 'Unable to load configuration.', true);
+}
+
+// What became of a save that got no answer, as the reload after it reported
+// it: { text, isError }, or null when the miner couldn't tell (it may have
+// restarted since), and the "may or may not have been saved" message stands.
+function configWriteOutcomeMessage(outcome) {
+    if (!outcome) return null;
+    if (outcome.status === 'applied') {
+        return { text: 'The miner\'s answer was lost, but the change was saved after all.', isError: false };
+    }
+    if (outcome.status === 'cancelled') {
+        return { text: 'The miner did not receive the change in time, so it was not saved. You can try again.', isError: true };
+    }
+    if (outcome.status === 'refused' || outcome.status === 'failed') {
+        return { text: outcome.error || 'The change was not saved.', isError: true };
+    }
+    return null;
+}
+
+// Reports the outcome of a save that got no answer. An applied one counts
+// as a save that succeeded (configRequests already treated its fields as
+// saved).
+function reportConfigWriteOutcome(outcome, quiet) {
+    if (outcome.status === 'applied') window.dispatchEvent(new CustomEvent('web-config-updated'));
+    if (quiet) return;
+    var message = configWriteOutcomeMessage(outcome);
+    if (message) showConfigMessage(message.text, message.isError);
 }
 
 function addWebConfigValue(kind, input) {
@@ -2042,8 +2072,10 @@ function addWebConfigValue(kind, input) {
 // row whose enabled fields the save sends: once it succeeds, they show what config.py now holds, while the
 // other sections keep the user's unsaved edits. Resolves with the request's
 // result (createConfigRequests()) once it has been reported. With
-// options.quietErrors, a failure (refused or unanswered) isn't reported:
-// the caller shows it itself.
+// options.quietErrors, a failure (refused or unanswered), and what the
+// reload after an unanswered one learns of it, aren't reported: the caller
+// shows them itself, from options.reloaded(result), which gets that
+// reload's result.
 function updateWebConfig(payload, successMessage, button, section, options) {
     var quiet = Boolean(options && options.quietErrors);
     if (button) button.prop('disabled', true);
@@ -2054,7 +2086,13 @@ function updateWebConfig(payload, successMessage, button, section, options) {
     }).map(function () {
         return editKeyOf(this);
     }).get() : [];
-    return configRequests.save(payload, keys).then(function (result) {
+    var saveOptions = {
+        reloaded: function (reload) {
+            reportConfigLoad(reload, { quiet: quiet });
+            if (options && options.reloaded) options.reloaded(reload);
+        }
+    };
+    return configRequests.save(payload, keys, saveOptions).then(function (result) {
         if (button) button.prop('disabled', false);
         if (result.ok) {
             window.dispatchEvent(new CustomEvent('web-config-updated'));
@@ -2483,7 +2521,24 @@ function saveStreamerSettingsDialog(event) {
     updateWebConfig(
         { action: 'update_streamer', username: username, settings: changes.settings },
         `${username} settings were saved. Restart the miner to apply them.`,
-        null, null, { quietErrors: true }
+        null, null, {
+            quietErrors: true,
+            // After a save that got no answer: what became of it.
+            reloaded: function (reload) {
+                var message = reload.ok ? configWriteOutcomeMessage(reload.request) : null;
+                if (!message) return;
+                var open = streamerSettingsDialog === dialog && !dialog.saving;
+                if (reload.request.status === 'applied') {
+                    if (open) closeStreamerSettings();
+                    showConfigMessage(`The miner's answer was lost, but the ${username} settings were saved after all. Restart the miner to apply them.`, false);
+                } else if (open) {
+                    showStreamerSettingsError({ message: message.text });
+                } else {
+                    // Closed, or saving again: a toast says it.
+                    showConfigMessage(message.text, message.isError);
+                }
+            }
+        }
     ).then(function (result) {
         if (streamerSettingsDialog !== dialog) return;
         showStreamerSettingsBusy(false);

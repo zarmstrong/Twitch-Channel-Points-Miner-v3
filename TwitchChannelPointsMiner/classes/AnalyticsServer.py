@@ -13,13 +13,14 @@ from urllib.parse import unquote, urlsplit
 
 from flask import Flask, Response, cli, g, render_template, request
 
-from TwitchChannelPointsMiner import __version__
+from TwitchChannelPointsMiner import __version__, config_requests
 from TwitchChannelPointsMiner.classes.Settings import (
     ANALYTICS_FILE_MUTEX,
     DROPS_FILE_MUTEX,
     Settings,
 )
 from TwitchChannelPointsMiner.config_editor import (
+    CONFIG_FILE_MUTEX,
     NOTIFICATION_SCHEMAS,
     ConfigEditError,
     read_managed_web_config,
@@ -869,17 +870,95 @@ def delete_streamer_analytics(streamer):
     return Response(status=204)
 
 
+def _config_request_refused(status):
+    """The 409 for a POST whose request id a reload cancelled, or that an
+    earlier POST already used (config_requests.py)."""
+    if status == config_requests.CANCELLED:
+        message = (
+            "The dashboard stopped waiting for this change, so it was not "
+            "applied. Try again."
+        )
+    else:
+        message = "This change was already sent once, so it was not applied again."
+    logger.warning("Refused a dashboard configuration request: %s", message)
+    return Response(
+        json.dumps({"error": message}), status=409, mimetype="application/json"
+    )
+
+
+def _read_web_config_for(config_file, request_id):
+    """config.py's settings, plus the outcome of the write with request_id.
+
+    The reload after a save that got no answer names that save's id. It waits
+    for the write without holding CONFIG_FILE_MUTEX, which the write needs.
+    Then, under the mutex, a write that still hasn't finished is cancelled
+    (the write checks for that under the mutex before applying), and
+    config.py is read in the same hold: an applied write is in what this
+    returns, and any other never will be.
+    """
+    registry = config_requests.CONFIG_REQUESTS
+    registry.wait(request_id, config_requests.OUTCOME_WAIT_SECONDS)
+    with CONFIG_FILE_MUTEX:
+        outcome = registry.settle(request_id)
+        data = read_managed_web_config(config_file)
+    data["request"] = outcome
+    return data
+
+
+def _update_web_config_for(config_file, payload, request_id):
+    """Applies a POST with a request id, recording its outcome before
+    CONFIG_FILE_MUTEX is released. Returns None when a reload cancelled it."""
+    registry = config_requests.CONFIG_REQUESTS
+    with CONFIG_FILE_MUTEX:
+        if registry.cancelled(request_id):
+            return None
+        try:
+            data = update_managed_web_config(config_file, payload)
+        except ConfigEditError as error:
+            registry.finish(request_id, config_requests.REFUSED, str(error))
+            raise
+        registry.finish(request_id, config_requests.APPLIED)
+        return data
+
+
 def web_config():
     config_file = Path(Settings.config_path) / "config.py"
+    # Set by the dashboard on each save, and on the reload after a save that
+    # got no answer. Requests without one (older dashboards) work as before.
+    if request.method == "GET":
+        request_id = request.args.get(config_requests.REQUEST_ID_PARAM)
+    else:
+        request_id = request.headers.get(config_requests.REQUEST_ID_HEADER)
+    if request_id is not None and not config_requests.valid_request_id(request_id):
+        return Response(
+            json.dumps({"error": "Invalid configuration request id."}),
+            status=400,
+            mimetype="application/json",
+        )
+    tracked = request.method == "POST" and request_id is not None
+    if tracked:
+        # Recorded before waiting for CONFIG_FILE_MUTEX, so a reload knows
+        # this write is on its way.
+        earlier = config_requests.CONFIG_REQUESTS.receive(request_id)
+        if earlier is not None:
+            return _config_request_refused(earlier)
     payload = {}
     try:
         if request.method == "GET":
-            data = read_managed_web_config(config_file)
+            if request_id is None:
+                data = read_managed_web_config(config_file)
+            else:
+                data = _read_web_config_for(config_file, request_id)
         else:
             payload = request.get_json(silent=True) or {}
             if "action" not in payload and {"kind", "value"} <= set(payload):
                 payload["action"] = "add"
-            data = update_managed_web_config(config_file, payload)
+            if request_id is None:
+                data = update_managed_web_config(config_file, payload)
+            else:
+                data = _update_web_config_for(config_file, payload, request_id)
+                if data is None:
+                    return _config_request_refused(config_requests.CANCELLED)
     except ConfigEditError as error:
         logger.warning("Unable to update configuration from dashboard: %s", error)
         return Response(
@@ -892,6 +971,15 @@ def web_config():
             status=500,
             mimetype="application/json",
         )
+    finally:
+        if tracked:
+            # Any write that didn't finish above failed. Does nothing to an id
+            # that already has its outcome.
+            config_requests.CONFIG_REQUESTS.finish(
+                request_id,
+                config_requests.FAILED,
+                "Unable to access configuration.",
+            )
     if request.method == "POST":
         logger.info(
             "Applied %s configuration action from dashboard",
