@@ -194,23 +194,172 @@ def test_random_sort_drops_an_incumbent_that_lost_its_eligibility(
     assert twitch.category_campaign_eligibility[(SLUG, "mid")] == (1, 2)
 
 
+def _batch_lookups(calls):
+    return [
+        params["user_login"]
+        for endpoint, params in calls
+        if endpoint == "streams" and "user_login" in params
+    ]
+
+
+def _hide_from_game_pages(monkeypatch, hidden, batch_response=None):
+    """Leave `hidden` out of the Helix pages for the game (as if discovery
+    stopped before their page) and, when given, answer the batched
+    `user_login` lookup with batch_response instead of the fake's."""
+    helix_get = Twitch._Twitch__helix_get
+
+    def get(self, endpoint, params):
+        if endpoint == "streams" and "user_login" in params:
+            response = helix_get(self, endpoint, params)
+            return response if batch_response is None else batch_response
+        response = helix_get(self, endpoint, params)
+        if endpoint == "streams" and "game_id" in params:
+            response = {
+                **response,
+                "data": [
+                    stream
+                    for stream in response.get("data") or []
+                    if stream["user_login"] not in hidden
+                ],
+            }
+        return response
+
+    monkeypatch.setattr(Twitch, "_Twitch__helix_get", get)
+
+
+def test_random_sort_does_not_keep_an_incumbent_from_another_games_directory(
+    monkeypatch, keep_order_shuffle
+):
+    # The directory page belongs to another game and the slug lookup fails,
+    # so its listing is used as it is: it names the incumbent, which Helix
+    # shows streaming that other game.
+    calls = []
+    twitch = _open_game_twitch(
+        monkeypatch,
+        FIVE_LIVE,
+        calls=calls,
+        directory_response={
+            "data": {
+                "game": {
+                    "id": "other-game-id",
+                    "streams": {"edges": [{"node": {"broadcaster": {"login": "inc"}}}]},
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__get_game_directory_slug", lambda self, game_id: None
+    )
+    _hide_from_game_pages(
+        monkeypatch,
+        set(),
+        batch_response={
+            "data": [{"user_login": "inc", "game_id": "other-game-id"}],
+        },
+    )
+
+    usernames = twitch.get_live_streamers_for_category(
+        GAME, drops_enabled=True, limit=2, sort_by="RANDOM", keep_usernames=["inc"]
+    )
+
+    # As before #515: no Helix page for the game lists inc, so nothing is
+    # selected and no eligibility is recorded for the game.
+    assert usernames == []
+    assert twitch.category_campaign_eligibility == {}
+    assert _batch_lookups(calls) == [["inc"]]
+
+
+def test_random_sort_confirms_an_incumbent_missing_from_the_pages_read(
+    monkeypatch, keep_order_shuffle
+):
+    calls = []
+    live = {**FIVE_LIVE, "inc": 50}
+    twitch = _open_game_twitch(
+        monkeypatch,
+        live,
+        calls=calls,
+        directory_logins=list(live),
+    )
+    _hide_from_game_pages(monkeypatch, {"inc"})
+
+    usernames = twitch.get_live_streamers_for_category(
+        GAME,
+        drops_enabled=True,
+        limit=2,
+        sort_by="RANDOM",
+        keep_usernames=["inc", "gone"],
+    )
+
+    # gone is not in the directory, so only inc is looked up, in one request.
+    assert usernames == ["inc", "a"]
+    assert twitch.category_campaign_eligibility[(SLUG, "inc")] == (1, 1)
+    assert _batch_lookups(calls) == [["inc"]]
+
+
+def test_random_sort_confirms_an_incumbent_from_a_page_past_the_window(
+    monkeypatch, keep_order_shuffle
+):
+    # Limit 1: the search window takes a, b and c and stops reading the page
+    # before e, which it still lists live in the game.
+    calls = []
+    twitch = _open_game_twitch(monkeypatch, FIVE_LIVE, calls=calls)
+
+    usernames = twitch.get_live_streamers_for_category(
+        GAME, drops_enabled=True, limit=1, sort_by="RANDOM", keep_usernames=["e"]
+    )
+
+    assert usernames == ["e"]
+    assert _batch_lookups(calls) == []
+
+
+@pytest.mark.parametrize(
+    "batch_response",
+    [{}, {"data": [], "rejected_status": 400}],
+    ids=["failed", "rejected"],
+)
+def test_random_sort_does_not_keep_an_unconfirmed_incumbent(
+    monkeypatch, keep_order_shuffle, batch_response
+):
+    live = {**FIVE_LIVE, "inc": 50}
+    twitch = _open_game_twitch(monkeypatch, live, directory_logins=list(live))
+    _hide_from_game_pages(monkeypatch, {"inc"}, batch_response=batch_response)
+
+    usernames = twitch.get_live_streamers_for_category(
+        GAME, drops_enabled=True, limit=2, sort_by="RANDOM", keep_usernames=["inc"]
+    )
+
+    assert usernames == ["a", "b"]
+    assert (SLUG, "inc") not in twitch.category_campaign_eligibility
+
+
 @pytest.mark.parametrize(
     "sort_by", ["VIEWERS_DESC", "ORDER", "VIEWERS_ASC", "STARTED_AT_DESC"]
 )
 def test_other_sorts_ignore_keep_usernames(monkeypatch, sort_by):
     def lookup(keep_usernames):
-        twitch = _open_game_twitch(monkeypatch, FIVE_LIVE)
-        return twitch.get_live_streamers_for_category(
+        calls = []
+        live = {**FIVE_LIVE, "inc": 50}
+        twitch = _open_game_twitch(
+            monkeypatch, live, calls=calls, directory_logins=list(live)
+        )
+        # A RANDOM sort would look inc up on its own.
+        _hide_from_game_pages(monkeypatch, {"inc"})
+        usernames = twitch.get_live_streamers_for_category(
             GAME,
             drops_enabled=True,
             limit=2,
             sort_by=sort_by,
             keep_usernames=keep_usernames,
         )
+        return usernames, calls
 
-    assert lookup(["e", "d"]) == lookup(None)
+    with_keep, calls_with_keep = lookup(["e", "d", "inc"])
+    without_keep, calls_without_keep = lookup(None)
+    assert with_keep == without_keep
+    assert calls_with_keep == calls_without_keep
+    assert _batch_lookups(calls_with_keep) == []
     if sort_by == "VIEWERS_DESC":
-        assert lookup(["e", "d"]) == ["a", "b"]
+        assert with_keep == ["a", "b"]
 
 
 def test_random_sort_keeps_nothing_without_the_drops_directory(
@@ -244,6 +393,12 @@ def test_random_sort_partial_lookup_prefers_incumbents(monkeypatch, keep_order_s
     def failing_second_page(self, endpoint, params):
         if endpoint == "streams" and "after" in params:
             return {}
+        if endpoint == "streams" and "user_login" in params:
+            # x1 was on the page that failed; its own lookup shows it live
+            # in the game.
+            return {
+                "data": [{"user_login": "x1", "game_id": "gzw-id", "viewer_count": 1}]
+            }
         return helix_get(self, endpoint, params)
 
     monkeypatch.setattr(Twitch, "_Twitch__helix_get", failing_second_page)

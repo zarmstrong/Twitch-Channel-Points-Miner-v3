@@ -7171,15 +7171,29 @@ class Twitch(object):
             if login and login not in usernames_seen
         ]
 
+        # Every login in the Helix streams pages read for game_id this cycle,
+        # admitted as a candidate or not: Helix shows each one live here.
+        helix_game_logins = set()
+        # admissible_incumbents()'s answer, worked out at most once per lookup.
+        incumbents_result = {}
+
         def admissible_incumbents():
             """The tracked channels a RANDOM sort keeps ahead of its draw:
-            those in the Drops-enabled directory read this cycle, which shows
-            them live in the game with Drops, and in a game with allow-listed
-            campaigns only while they can still earn one of its campaigns. A
-            channel is never kept on an earlier cycle's word: without a
-            directory read this cycle (Drops filter off, a reward-only search,
-            no live channel, nothing left to discover) nothing is kept and the
-            draw is the same as before."""
+            those in the Drops-enabled directory read this cycle (in a game
+            with allow-listed campaigns, only while they can still earn one of
+            its campaigns) that Helix also shows live in this game this
+            cycle. The directory alone is not enough: when its slug does not
+            resolve to this game it can list another game's channels. One
+            listed in the Helix pages discovery read is confirmed; the others
+            are looked up together (__logins_live_in_game), and when that
+            lookup fails or Twitch rejects it they are not kept, so they can
+            be retired and drawn again as before #515. A channel is never kept
+            on an earlier cycle's word: without a directory read this cycle
+            (Drops filter off, a reward-only search, no live channel, nothing
+            left to discover) nothing is kept and the draw is the same as
+            before."""
+            if "result" in incumbents_result:
+                return incumbents_result["result"]
             if (
                 sort_key != "RANDOM"
                 or not keep_logins
@@ -7187,8 +7201,9 @@ class Twitch(object):
                 or drops_enabled is not True
                 or drops_enabled_logins is None
             ):
+                incumbents_result["result"] = []
                 return []
-            return [
+            listed = [
                 login
                 for login in keep_logins
                 if login in drops_enabled_logins
@@ -7197,6 +7212,18 @@ class Twitch(object):
                     or self.__campaign_eligibility(login, campaign_login_sets)[0] > 0
                 )
             ]
+            unconfirmed = [login for login in listed if login not in helix_game_logins]
+            confirmed_live = (
+                self.__logins_live_in_game(unconfirmed, game_id, game_name)
+                if unconfirmed
+                else set()
+            )
+            incumbents_result["result"] = [
+                login
+                for login in listed
+                if login in helix_game_logins or login in confirmed_live
+            ]
+            return incumbents_result["result"]
 
         def selection_eligibility(discovered):
             # Twitch's own allow-list vouches for the allow-listed channels;
@@ -7294,6 +7321,9 @@ class Twitch(object):
             streams = streams_response.get("data", []) or []
             if streams == []:
                 break
+            # The loop below can stop part-way through the page; a tracked
+            # channel past that point is still shown live in this game.
+            helix_game_logins.update(candidate_logins(streams))
 
             if drops_enabled is True and drops_enabled_logins is None:
                 drops_enabled_logins = drops_directory(required=True)[0]
@@ -7566,6 +7596,38 @@ class Twitch(object):
         kept_set = set(kept)
         fill = [username for username in usernames if username not in kept_set]
         return kept + fill[: limit - len(kept)]
+
+    def __logins_live_in_game(self, logins, game_id, game_name):
+        """Which of logins Helix shows live in game_id, looked up in batches
+        of 100 (one request for a RANDOM sort's incumbents in practice).
+
+        Only an incumbent the Helix pages for the game did not list is looked
+        up here (see admissible_incumbents in get_live_streamers_for_category).
+        A malformed login cannot be live and would get the whole batch
+        rejected, so it is left out. A failed or rejected batch confirms none
+        of its channels and ends the lookup: those channels are then not kept,
+        as before #515, rather than kept on the directory's word alone."""
+        live = set()
+        queried = [login for login in logins if TWITCH_LOGIN_PATTERN.fullmatch(login)]
+        for login_chunk in create_chunks(queried, 100):
+            response = self.__helix_get(
+                "streams", {"user_login": login_chunk, "first": 100}
+            )
+            if self.__helix_request_failed(response) or "rejected_status" in response:
+                self.__log_category(
+                    f"Live check for channels tracked from '{game_name}' failed; "
+                    "drawing their places at random instead",
+                    extra={"emoji": ":warning:"},
+                )
+                break
+            chunk_logins = set(login_chunk)
+            for stream in response.get("data", []) or []:
+                login = (stream.get("user_login") or "").lower().strip()
+                if login in chunk_logins and str(stream.get("game_id") or "") == str(
+                    game_id
+                ):
+                    live.add(login)
+        return live
 
     def __get_live_restricted_campaign_streamers(
         self,
