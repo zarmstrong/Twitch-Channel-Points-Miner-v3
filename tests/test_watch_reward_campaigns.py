@@ -4120,6 +4120,53 @@ def test_channel_check_counts_the_campaign_under_the_streamed_category(monkeypat
     assert twitch.advertised_drop_campaigns["quest-1"]["game"]["id"] == "888"
 
 
+def test_restored_captured_repeat_does_not_finish_the_repeat_listed_under_its_id(
+    monkeypatch,
+):
+    # #483: repeat numbers start over after a restart. The previous session
+    # captured "group-watch#1"; this session's listing has a new repeat #1
+    # at 5 of 60 minutes, which must not count as finished.
+    gql, _ = channel_listing(
+        watch_group(
+            progress(minutes=5, grants=1, window=open_window()),
+            categories=[OTHER_CATEGORY],
+        )
+    )
+    twitch = bare_twitch(gql)
+    twitch.campaign_details_withheld_streak = 0
+    twitch.analytics_mutex = threading.RLock()
+    twitch.drop_report_state = {}
+    twitch.restore_drop_report_state(
+        {
+            "group-watch#1|chest": {
+                "drop_id": "group-watch#1",
+                "status": "captured",
+                "current_minutes_watched": 60,
+                "minutes_required": 60,
+            }
+        }
+    )
+
+    assert "group-watch#1" not in (
+        getattr(twitch, "restored_finished_drop_ids", None) or ()
+    )
+    assert twitch._Twitch__get_campaign_ids_from_streamer(category_streamer()) == [
+        "quest-1"
+    ]
+    assert [
+        drop["id"]
+        for drop in twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+    ] == ["group-watch#1"]
+    assert "group-watch#1" not in twitch._Twitch__finished_drop_ids()
+    assert "group-watch#1" not in (
+        getattr(twitch, "restored_finished_drop_ids", None) or ()
+    )
+    assert twitch.category_campaign_eligibility[("other-game", "quest-channel")] == (
+        1,
+        1,
+    )
+
+
 def test_channel_check_rejects_the_campaign_while_it_waits_for_the_next_window(
     monkeypatch,
 ):
