@@ -182,6 +182,14 @@ FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS = 1
 # then waits for this worker: without a bound, shutdown would wait for it in
 # vain.
 FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS = 5
+# Versions of the held gist-match evidence (see Twitch.finished_drop_evidence_
+# state): from one counter, so no two assignments ever share a version, and a
+# save that marked one saved can't take a later assignment for it.
+_FINISHED_DROP_EVIDENCE_VERSIONS = itertools.count(1)
+# Taken only to create a Twitch's list of evidence added without the record
+# lock, the first time one is added (see __add_unlocked_finished_drop_evidence):
+# Twitch.__init__ doesn't create it. A leaf, never taken by a save.
+_FINISHED_DROP_UNLOCKED_EVIDENCE_CREATE_LOCK = Lock()
 # How much later a recorded finished drop's new expiry must be to count as a
 # change. A drop whose campaign end is unknown is stamped a year from now each
 # time it is seen (every light pass, for one), which would otherwise rewrite
@@ -481,7 +489,8 @@ class Twitch(object):
         "finished_drop_record_saved_version",
         "finished_drop_record_lock",
         "finished_drop_unlocked_updates",
-        "finished_drop_evidence",
+        "finished_drop_evidence_state",
+        "finished_drop_unlocked_evidence",
         "finished_drops_listener",
         "accepted_drop_ids",
         "reward_group_finished_ids",
@@ -15599,8 +15608,7 @@ class Twitch(object):
         ):
             return False
         try:
-            # Before the version: a save that reads the new version reads it.
-            self.__merge_finished_drop_evidence(evidence or (), adds_count=False)
+            self.__merge_finished_drop_evidence(evidence or (), from_file=True)
             self.__update_finished_drop_state(
                 entries, adds_count=False, changed=changed
             )
@@ -15678,17 +15686,30 @@ class Twitch(object):
             )
 
     def finished_drops_to_save(self, now=None, with_evidence=False):
-        """(entries, version) when the record changed since it was last
-        saved, without the expired entries; None otherwise. With
-        with_evidence, (entries, version, evidence): also the gist-match
-        evidence still needed, for save_finished_drops.
+        """(entries, token) when the record or the gist-match evidence
+        changed since it was last saved, without the expired entries; None
+        otherwise. With with_evidence, (entries, token, evidence): also the
+        evidence still needed, for save_finished_drops. The token is for
+        finished_drops_saved.
+
+        The token covers the record's version and the evidence's (its
+        version and the evidence added without the record lock), so a save
+        holding an older token never marks newer evidence saved. It is the
+        record's version alone until there is evidence to save, as before
+        #479.
 
         Takes no lock, nor does finished_drops_saved: end() saves as a signal
         handler, possibly on a thread interrupted while holding the record
         lock, and the saver must not wait on that thread either."""
         now = time.time() if now is None else now
+        held, evidence_version, pending = self.__finished_drop_evidence_parts()
         record, version = self.__finished_drop_entries()
-        if version == getattr(self, "finished_drop_record_saved_version", 0):
+        token = (
+            version
+            if not evidence_version and not pending
+            else (version, evidence_version, pending)
+        )
+        if token == getattr(self, "finished_drop_record_saved_version", 0):
             return None
         entries = {
             drop_id: expires_at
@@ -15696,26 +15717,42 @@ class Twitch(object):
             if expires_at > now
         }
         if not with_evidence:
-            return entries, version
-        # Read after the version: evidence is assigned before the version
-        # that saves it (see __merge_finished_drop_evidence).
-        evidence = normalize_finished_drop_evidence(
-            self.__finished_drop_evidence(), now
-        )
-        return entries, version, evidence
+            return entries, token
+        evidence = normalize_finished_drop_evidence(held.union(*pending), now)
+        return entries, token, evidence
 
-    def finished_drops_saved(self, version):
-        """The file now holds this version. Not the newest version saved: a
-        save interrupted by a signal handler's own can finish last, putting
-        an older version back, which the next save must replace."""
-        self.finished_drop_record_saved_version = version
+    def finished_drops_saved(self, token):
+        """The file now holds what finished_drops_to_save returned with this
+        token. Not the newest saved: a save interrupted by a signal handler's
+        own can finish last, putting an older one back, which the next save
+        must replace."""
+        self.finished_drop_record_saved_version = token
+
+    def __finished_drop_evidence_state(self):
+        # (frozenset of (category, campaign, item_name, drop_end_at) tuples,
+        # version), replaced whole with the record lock held, so the evidence
+        # and its version are read together without a lock. Absent before the
+        # first evidence, and in tests that build Twitch with object.__new__.
+        state = getattr(self, "finished_drop_evidence_state", None)
+        return state if isinstance(state, tuple) else (frozenset(), 0)
+
+    def __finished_drop_evidence_parts(self):
+        """(held, version, pending) without a lock: the held evidence, its
+        version, and the evidence added without the record lock, as a tuple
+        of the entry tuples each addition appended.
+
+        Pending is read first: a fold assigns the held evidence before it
+        removes what it took, so read in this order each entry is in one or
+        the other (or both)."""
+        pending = tuple(getattr(self, "finished_drop_unlocked_evidence", None) or ())
+        held, version = self.__finished_drop_evidence_state()
+        return held, version, pending
 
     def __finished_drop_evidence(self):
-        # A frozenset of (category, campaign, item_name, drop_end_at) tuples,
-        # replaced whole, so it is read without a lock. Absent in tests that
-        # build Twitch with object.__new__.
-        evidence = getattr(self, "finished_drop_evidence", None)
-        return evidence if isinstance(evidence, frozenset) else frozenset()
+        """Every evidence entry held, with those added without the record
+        lock: what the gist match reads and the next save writes."""
+        held, _version, pending = self.__finished_drop_evidence_parts()
+        return held.union(*pending)
 
     @staticmethod
     def __finished_drop_evidence_of(rows):
@@ -15753,49 +15790,104 @@ class Twitch(object):
                 entries.add(entry)
         return entries
 
-    def __merge_finished_drop_evidence(self, entries, adds_count=True):
-        """With the record lock held: merge evidence entries into the held
-        evidence, leaving out those no longer needed. Returns whether any was
-        added; with adds_count (not restored from the file) that makes a new
-        version for the saver too. Pruning alone makes none: a save leaves
-        those out anyway."""
+    def __merge_finished_drop_evidence(self, entries, from_file=False):
+        """With the record lock held: merge evidence entries, and fold in
+        those added without the lock, leaving out the ones no longer needed.
+        Returns whether any was added.
+
+        The evidence and its new version are one assignment: a signal
+        handler's save reads either the old pair or the new, never new
+        evidence under a version already saved. The version is new unless
+        nothing was added or folded (pruning alone makes none: a save leaves
+        those out anyway), or the merge restored the file's evidence
+        (from_file) and holds nothing else: that is already in the file."""
+        unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
         while True:
-            before = getattr(self, "finished_drop_evidence", None)
-            current = self.__finished_drop_evidence()
+            before = getattr(self, "finished_drop_evidence_state", None)
+            # Only these: others may be appended meanwhile, and stay for later.
+            taken = list(unlocked or ())
+            current, version = self.__finished_drop_evidence_state()
+            now = time.time()
             merged = frozenset(
-                normalize_finished_drop_evidence(current | frozenset(entries))
+                normalize_finished_drop_evidence(current.union(entries, *taken), now)
             )
-            if merged == current:
-                return False
             added = bool(merged - current)
             # Reentrant lock: a signal handler's save on this thread may have
             # restored the file's evidence meanwhile; start again from it.
-            if getattr(self, "finished_drop_evidence", None) is not before:
+            if getattr(self, "finished_drop_evidence_state", None) is not before:
                 continue
-            # Assigned before the version that saves it: a save reading that
-            # version reads this evidence too (see finished_drops_to_save).
-            self.finished_drop_evidence = merged
-            if added and adds_count:
-                self.__update_finished_drop_state({}, changed=True)
+            if not added and not taken:
+                if merged != current:
+                    self.finished_drop_evidence_state = (merged, version)
+                return False
+            if (
+                from_file
+                and not taken
+                and merged == frozenset(normalize_finished_drop_evidence(entries, now))
+            ):
+                new_version = version
+            else:
+                new_version = next(_FINISHED_DROP_EVIDENCE_VERSIONS)
+            self.finished_drop_evidence_state = (merged, new_version)
+            for pending in taken:
+                # By value, one at a time, after the assignment (see
+                # __finished_drop_evidence_parts): a handler's fold may have
+                # removed it already, and one with the same entries is folded.
+                try:
+                    unlocked.remove(pending)
+                except ValueError:
+                    pass
             return added
+
+    def __add_unlocked_finished_drop_evidence(self, entries):
+        """Without the record lock, held by a thread end() interrupted: keep
+        the new evidence entries where every save reads them (see
+        finished_drops_to_save), like the record's unlocked updates, for the
+        next merge made with the lock to fold in. Returns whether any was
+        new.
+
+        Appended, never replaced, so two additions can't overwrite each
+        other or a fold. An addition whose entries no save would write any
+        more (ended past the grace) is dropped here, to keep the list
+        bounded, with one list.remove, which an append or a fold's own
+        removal can't interleave with."""
+        unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
+        if unlocked is None:
+            with _FINISHED_DROP_UNLOCKED_EVIDENCE_CREATE_LOCK:
+                unlocked = getattr(self, "finished_drop_unlocked_evidence", None)
+                if unlocked is None:
+                    unlocked = self.finished_drop_unlocked_evidence = []
+        now = time.time()
+        for pending in tuple(unlocked):
+            if not normalize_finished_drop_evidence(pending, now):
+                try:
+                    unlocked.remove(pending)
+                except ValueError:
+                    pass
+        new = frozenset(entries) - self.__finished_drop_evidence()
+        if not new:
+            return False
+        unlocked.append(tuple(sorted(new)))
+        return True
 
     def __add_finished_drop_evidence(self, entries, wait=False):
         """Merge evidence entries, saving the new ones. Idempotent: entries
         already held take no lock and make no version. Without wait the
-        record lock is waited for only as long as a change waits for it, and
-        nothing is merged when it isn't taken (the next pass tries again)."""
+        record lock is waited for only as long as a change waits for it;
+        when it isn't taken, the new entries are added without it (see
+        __add_unlocked_finished_drop_evidence), so a save made after that,
+        end()'s included, still writes them."""
         entries = frozenset(normalize_finished_drop_evidence(entries))
         if not entries or entries <= self.__finished_drop_evidence():
             return False
         lock = self.__finished_drop_record_lock()
-        if not lock.acquire(
-            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
-        ):
-            return False
-        try:
-            added = self.__merge_finished_drop_evidence(entries)
-        finally:
-            lock.release()
+        if lock.acquire(timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS):
+            try:
+                added = self.__merge_finished_drop_evidence(entries)
+            finally:
+                lock.release()
+        else:
+            added = self.__add_unlocked_finished_drop_evidence(entries)
         # Outside the record lock, like __record_finished_drops.
         listener = getattr(self, "finished_drops_listener", None)
         if added and listener is not None:
@@ -15822,8 +15914,9 @@ class Twitch(object):
 
         Takes analytics_mutex, waiting at most timeout seconds when given
         (False, nothing taken, when it wasn't had), then, after releasing it,
-        the record lock with a timeout: not for end(), nor with either lock
-        held."""
+        the record lock with a timeout; the evidence is kept for the saves
+        without it when that times out (a thread end() interrupted holds it).
+        Not for end(), nor with either lock held."""
         mutex = getattr(self, "analytics_mutex", None)
         if mutex is None or timeout is None:
             with mutex if mutex is not None else nullcontext():

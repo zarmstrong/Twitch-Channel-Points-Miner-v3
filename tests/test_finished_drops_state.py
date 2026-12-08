@@ -1897,10 +1897,9 @@ def test_steady_state_evidence_sync_makes_no_new_version(tmp_path):
     assert len(evidence) == 2
 
 
-def test_evidence_sync_without_the_record_lock_retries_on_the_next_pass():
-    end = time.time() + 5 * 86400
-    twitch = _report_twitch()
-    _capture(twitch, "drop-1", end)
+def _holding_the_record_lock(twitch):
+    """Start a thread holding the record lock, as a thread end() interrupted
+    would; returns the function that releases it."""
     lock = twitch._Twitch__finished_drop_record_lock()
     holding = threading.Event()
     release = threading.Event()
@@ -1908,25 +1907,214 @@ def test_evidence_sync_without_the_record_lock_retries_on_the_next_pass():
     def hold():
         with lock:
             holding.set()
-            release.wait(timeout=5)
+            release.wait(timeout=10)
 
     holder = threading.Thread(target=hold, daemon=True)
     holder.start()
-    try:
-        assert holding.wait(timeout=5)
-        with patch(
-            "TwitchChannelPointsMiner.classes.Twitch."
-            "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS",
-            0.01,
-        ):
-            assert twitch.sync_finished_drop_evidence() is False
-    finally:
+    assert holding.wait(timeout=5)
+
+    def stop():
         release.set()
         holder.join(timeout=5)
-    assert not holder.is_alive()
-    assert twitch.finished_drops_to_save() is None
+        assert not holder.is_alive()
+
+    return stop
+
+
+def _short_record_lock_wait():
+    return patch(
+        "TwitchChannelPointsMiner.classes.Twitch."
+        "FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS",
+        0.01,
+    )
+
+
+def test_evidence_added_without_the_record_lock_is_saved_and_folded_later(tmp_path):
+    end = time.time() + 5 * 86400
+    twitch = _report_twitch()
+    miner = _miner(tmp_path, twitch)
+    _capture(twitch, "drop-1", end)
+    miner.save_finished_drops()
+    path = miner.finished_drops_state_path
+    assert read_finished_drops(path).evidence == ()
+    release = _holding_the_record_lock(twitch)
+    try:
+        with _short_record_lock_wait():
+            assert twitch.sync_finished_drop_evidence() is True
+            # Already kept: nothing new, nothing appended again.
+            assert twitch.sync_finished_drop_evidence() is False
+        assert twitch.finished_drop_unlocked_evidence == [(_evidence(end),)]
+        # The gist match reads it already, and a save made meanwhile (end()'s
+        # own) writes it without the lock.
+        assert _gist_campaign_is_captured(twitch, end)
+        miner.save_finished_drops()
+        assert read_finished_drops(path).evidence == (_evidence(end),)
+        assert twitch.finished_drops_to_save() is None
+    finally:
+        release()
+
+    # The next merge made with the lock folds it in, and the save after it
+    # writes both.
+    _capture(twitch, "drop-2", end, item="Second")
     assert twitch.sync_finished_drop_evidence() is True
-    assert twitch.finished_drops_to_save() is not None
+    assert twitch.finished_drop_unlocked_evidence == []
+    miner.save_finished_drops()
+    assert set(read_finished_drops(path).evidence) == {
+        _evidence(end),
+        _evidence(end, item="Second"),
+    }
+    assert twitch.finished_drops_to_save() is None
+    assert twitch.sync_finished_drop_evidence() is False
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_a_fold_alone_is_saved_again_but_changes_no_evidence(tmp_path):
+    end = time.time() + 5 * 86400
+    twitch = _twitch()
+    miner = _miner(tmp_path, twitch)
+    release = _holding_the_record_lock(twitch)
+    try:
+        with _short_record_lock_wait():
+            assert twitch._Twitch__add_finished_drop_evidence([_evidence(end)])
+    finally:
+        release()
+    miner.save_finished_drops()
+    assert twitch.finished_drops_to_save() is None
+
+    # A restore folds it in: the token changes, the evidence doesn't.
+    assert twitch.restore_finished_drops({})
+    assert twitch.finished_drop_unlocked_evidence == []
+    _entries, _token, evidence = twitch.finished_drops_to_save(with_evidence=True)
+    assert evidence == (_evidence(end),)
+    miner.save_finished_drops()
+    assert twitch.finished_drops_to_save() is None
+    assert read_finished_drops(miner.finished_drops_state_path).evidence == (
+        _evidence(end),
+    )
+
+
+def test_fully_ended_unlocked_evidence_is_pruned_without_the_lock():
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        FINISHED_DROPS_EVIDENCE_GRACE_SECONDS,
+    )
+
+    clock = [time.time()]
+    twitch = _twitch()
+    end = clock[0] + 3600
+    release = _holding_the_record_lock(twitch)
+    try:
+        with (
+            _short_record_lock_wait(),
+            patch(
+                "TwitchChannelPointsMiner.classes.Twitch.time.time", lambda: clock[0]
+            ),
+            patch(
+                "TwitchChannelPointsMiner.FinishedDropsState.time.time",
+                lambda: clock[0],
+            ),
+        ):
+            assert twitch._Twitch__add_finished_drop_evidence([_evidence(end)])
+            clock[0] = end + FINISHED_DROPS_EVIDENCE_GRACE_SECONDS + 60
+            later = _evidence(clock[0] + 3600, item="Later")
+            assert twitch._Twitch__add_finished_drop_evidence([later])
+            assert twitch.finished_drop_unlocked_evidence == [(later,)]
+    finally:
+        release()
+
+
+def test_a_save_holding_an_older_token_leaves_newer_evidence_to_save():
+    end = time.time() + 5 * 86400
+    old = _evidence(end, item="Old")
+    new = _evidence(end, item="New")
+    unlocked = _evidence(end, item="Unlocked")
+    twitch = _twitch()
+    assert twitch._Twitch__add_finished_drop_evidence([old], wait=True)
+    _entries, token, evidence = twitch.finished_drops_to_save(with_evidence=True)
+    assert evidence == (old,)
+
+    # Evidence added while a save writes what it read.
+    assert twitch._Twitch__add_finished_drop_evidence([new], wait=True)
+    twitch.finished_drops_saved(token)
+    _entries, newer, evidence = twitch.finished_drops_to_save(with_evidence=True)
+    assert newer != token
+    assert evidence == tuple(sorted([old, new]))
+
+    # The same with evidence added without the record lock.
+    release = _holding_the_record_lock(twitch)
+    try:
+        with _short_record_lock_wait():
+            assert twitch._Twitch__add_finished_drop_evidence([unlocked])
+    finally:
+        release()
+    twitch.finished_drops_saved(newer)
+    _entries, newest, evidence = twitch.finished_drops_to_save(with_evidence=True)
+    assert newest != newer
+    assert evidence == tuple(sorted([old, new, unlocked]))
+    twitch.finished_drops_saved(newest)
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_a_signal_save_anywhere_in_an_evidence_merge_keeps_what_it_published(
+    tmp_path,
+):
+    # end() saves as a signal handler on the thread it interrupts, and the
+    # process exits after it: whatever evidence the gist match reads when
+    # that save runs must be in the file it writes, at every step of a merge.
+    import sys
+
+    end = time.time() + 5 * 86400
+    old = _evidence(end, item="Old")
+    new = _evidence(end, item="New")
+    merge = Twitch._Twitch__merge_finished_drop_evidence.__code__
+
+    class Exited(Exception):
+        pass
+
+    previous = sys.gettrace()
+    point = 0
+    while True:
+        twitch = _twitch()
+        assert twitch._Twitch__add_finished_drop_evidence([old], wait=True)
+        miner = _miner(tmp_path / str(point), twitch)
+        miner.save_finished_drops()
+        assert twitch.finished_drops_to_save() is None
+        lines = [0]
+        checks = []
+
+        def local(frame, event, arg):
+            if event == "line":
+                if lines[0] == point:
+                    published = twitch._Twitch__finished_drop_evidence()
+                    miner.save_finished_drops()
+                    saved = read_finished_drops(miner.finished_drops_state_path)
+                    checks.append((published, set(saved.evidence)))
+                    raise Exited
+                lines[0] += 1
+            return local
+
+        def tracer(frame, event, arg):
+            return local if frame.f_code is merge else None
+
+        sys.settrace(tracer)
+        try:
+            twitch._Twitch__add_finished_drop_evidence([new], wait=True)
+        except Exited:
+            pass
+        finally:
+            sys.settrace(previous)
+        if not checks:
+            break
+        ((published, saved),) = checks
+        assert published <= saved, f"line {point} of the merge"
+        point += 1
+    # Every line of the merge was interrupted once.
+    assert point > 5
+    # Uninterrupted, the merge's evidence is saved.
+    miner.save_finished_drops()
+    assert set(read_finished_drops(miner.finished_drops_state_path).evidence) == {
+        old,
+        new,
+    }
 
 
 def test_miner_restart_restores_evidence_and_migrates_report_rows(
@@ -2179,6 +2367,51 @@ def test_a_claim_finished_during_shutdown_keeps_its_evidence(tmp_path, monkeypat
     # Only the claim thread synced, with a bounded wait.
     assert syncs == [(True, _twitch_module().FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS)]
     assert _restarted_gist_match(miner.finished_drops_state_path, end)
+
+
+def test_a_claim_finished_during_shutdown_keeps_its_evidence_without_the_record_lock(
+    tmp_path, monkeypatch
+):
+    # end() interrupted the main thread holding the record lock, and holds it
+    # until the process exits: the claim thread it waits for can't take it.
+    monkeypatch.setattr(Settings, "enable_analytics", False)
+    end = time.time() + 5 * 86400
+    twitch = _report_twitch()
+    twitch.running = True
+    twitch.drop_claim_stop_event = threading.Event()
+    miner = _shutdown_miner(tmp_path, twitch)
+    miner.sync_finished_drop_evidence()
+    miner.save_finished_drops()
+    answering = threading.Event()
+
+    def claim():
+        answering.set()
+        assert twitch.drop_claim_stop_event.wait(5)
+        _capture(twitch, "drop-1", end)
+
+    release = _holding_the_record_lock(twitch)
+    try:
+        with (
+            _short_record_lock_wait(),
+            patch.object(
+                TwitchChannelPointsMiner,
+                "_TwitchChannelPointsMiner__stop_history_journal",
+            ),
+            patch.object(
+                TwitchChannelPointsMiner,
+                "_TwitchChannelPointsMiner__save_daily_report_state_safely",
+            ),
+        ):
+            assert twitch._Twitch__start_drop_claim_thread(claim, "Drop claim (PubSub)")
+            assert answering.wait(5)
+            miner._TwitchChannelPointsMiner__stop_workers_now()
+        assert twitch.drop_claim_threads == set()
+        # Read with the lock still held, as the restarted miner reads it.
+        loaded = read_finished_drops(miner.finished_drops_state_path)
+        assert loaded.evidence == (_evidence(end),)
+        assert _restarted_gist_match(miner.finished_drops_state_path, end)
+    finally:
+        release()
 
 
 def test_the_campaign_sync_thread_takes_its_last_passs_evidence(tmp_path, monkeypatch):
