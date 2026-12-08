@@ -388,26 +388,91 @@ def test_watcher_row_stored_after_the_claim_does_not_replace_it_when_written_fir
     assert read_rows(tmp_path)["d"] == row
 
 
-def test_captured_row_restored_from_an_earlier_session_is_replaced_by_progress(
-    tmp_path, twitch
-):
-    # Repeat numbers start over after a restart: a repeat claimed as "#1"
-    # last session can come under the same key as a new repeat's progress.
-    save_claim(twitch, drop("d", minutes=60))
-    snapshot = twitch.drop_report_snapshot()
-
+def restarted_from(snapshot):
     restarted = object.__new__(Twitch)
     restarted.analytics_mutex = threading.RLock()
     restarted.drops_report_file_lock = threading.RLock()
     restarted.drop_report_state = {}
     restarted.track_drop_item_art = False
     restarted.restore_drop_report_state(snapshot)
-    save_progress(restarted, drop("d", minutes=5), streamer="new repeat")
+    return restarted
 
-    row = memory_row(restarted, "d")
+
+def test_captured_repeat_restored_from_an_earlier_session_is_replaced_by_progress(
+    tmp_path, twitch
+):
+    # Repeat numbers start over after a restart: a repeat claimed as "#1"
+    # last session can come under the same key as a new repeat's progress.
+    save_claim(twitch, drop("group#1", minutes=60))
+
+    restarted = restarted_from(twitch.drop_report_snapshot())
+    save_progress(restarted, drop("group#1", minutes=5), streamer="new repeat")
+
+    row = memory_row(restarted, "group#1")
     assert (row["status"], row["streamer"]) == ("in_progress", "new repeat")
     assert row["current_minutes_watched"] == 5
+    assert read_rows(tmp_path)["group#1"] == row
+    assert "group#1" not in (
+        getattr(restarted, "restored_finished_drop_ids", None) or ()
+    )
+
+
+def test_captured_row_restored_from_an_earlier_session_is_kept_over_progress(
+    tmp_path, twitch
+):
+    # #483: an ordinary drop's ID is not reused. A stale startup inventory
+    # showing it short of its minutes must not withdraw the capture, or the
+    # next restart would forget the drop is finished.
+    save_claim(twitch, drop("d", minutes=60))
+
+    restarted = restarted_from(twitch.drop_report_snapshot())
+    save_progress(restarted, drop("d", minutes=5), streamer="stale inventory")
+    save_snapshot(restarted, drop("d", minutes=5), "failed")
+
+    row = memory_row(restarted, "d")
+    assert (row["status"], row["streamer"]) == ("captured", "claim")
     assert read_rows(tmp_path)["d"] == row
+
+    again = restarted_from(restarted.drop_report_snapshot())
+    assert "d" in again.restored_finished_drop_ids
+
+
+def test_restored_captured_row_still_awaiting_its_claim_is_replaced_by_progress(
+    tmp_path, twitch
+):
+    # Finished for the session it is restored in only (see
+    # restore_captured_drops): nothing showed its claim go through.
+    save_claim(twitch, drop("group-once", minutes=60))
+    snapshot = twitch.drop_report_snapshot()
+    for row in snapshot.values():
+        row["awaiting_claim"] = True
+
+    restarted = restarted_from(snapshot)
+    save_progress(restarted, drop("group-once", minutes=5), streamer="again")
+
+    row = memory_row(restarted, "group-once")
+    assert (row["status"], row["streamer"]) == ("in_progress", "again")
+    assert read_rows(tmp_path)["group-once"] == row
+
+
+def test_restored_captured_row_does_not_replace_or_protect_this_sessions_row(
+    tmp_path, twitch
+):
+    earlier = restarted_from({})
+    save_claim(earlier, drop("d", minutes=60))
+    snapshot = earlier.drop_report_snapshot()
+
+    # This session already holds the drop's row when the snapshot is
+    # restored: its row stays, and is replaced as any row of this session.
+    save_progress(twitch, drop("d", minutes=30), streamer="this session")
+    twitch.restore_drop_report_state(snapshot)
+
+    row = memory_row(twitch, "d")
+    assert (row["status"], row["streamer"]) == ("in_progress", "this session")
+    assert twitch.drop_report_captured_keys == set()
+
+    save_progress(twitch, drop("d", minutes=40), streamer="later")
+    assert memory_row(twitch, "d")["streamer"] == "later"
 
 
 def test_row_finished_as_earned_is_not_put_back_in_progress_by_a_later_write(
