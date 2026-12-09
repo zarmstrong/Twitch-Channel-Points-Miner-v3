@@ -11572,14 +11572,17 @@ class Twitch(object):
         neither the lane's groups nor the categories they count in."""
         if not tracks:
             return
-        woken = [
-            stored
-            for stored in self.__open_stored_quests()
-            if Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
-        ]
-        if not woken:
-            return
         with _watch_reward_lock(self):
+            # Read under the lock a listing stores a record under: one
+            # stored just before, converted with the lanes before this
+            # read's, is woken too.
+            woken = [
+                stored
+                for stored in self.__open_stored_quests()
+                if Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
+            ]
+            if not woken:
+                return
             for stored in woken:
                 if Twitch.__stored_quest_lane_tracks(stored) & set(picked):
                     self.__order_lane_reads(str(stored["id"]))
@@ -11596,8 +11599,9 @@ class Twitch(object):
         category left to read its progress from.
 
         The entry (of watch_reward_lane_reads) stays until each read has
-        answered, requested after it: "lookup" until a lookup does (see
-        __lane_lookup_answered), and the entry itself until a listing stores
+        answered, requested after it: "lookup" until a lookup whose groups
+        all came back does (see __lane_lookup_done), and the entry itself
+        until a listing stores
         the record with progress (see __remember_watch_reward_campaign).
         One that does not answer is made again
         WATCH_REWARD_PROGRESS_REFRESH_SECONDS later (see __retry_lane_read).
@@ -11656,6 +11660,20 @@ class Twitch(object):
         else:
             del reads[campaign_id]
 
+    def __lane_lookup_done(self, campaign_id, request_order, incomplete):
+        """A reward-group lookup requested as request_order came back, with
+        incomplete as __request_watch_reward_groups says it: the lookup a
+        lane read ordered before it is made only when every group answered
+        (incomplete False; see __lane_lookup_answered). One whose groups
+        partly failed may have lost the lane's, and one that found no answer
+        brought none: either is made again soon (see __retry_lane_read),
+        though what it did convert is used as before. Called with
+        watch_reward_lock held."""
+        if incomplete is False:
+            self.__lane_lookup_answered(campaign_id, request_order)
+        else:
+            self.__retry_lane_read(campaign_id, request_order, "lookup")
+
     def __retry_lane_read(self, campaign_id, request_order, part):
         """A read requested as request_order, the part ("lookup" or
         "progress") of the lane read ordered before it, found no answer:
@@ -11677,18 +11695,39 @@ class Twitch(object):
             {utc_now() + timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS)}
         )
 
-    def __forget_lane_reads(self, campaign_ids):
-        """Forget the lane reads of quests not among campaign_ids: no
-        stored record or waiting lookup of theirs is followed any more."""
+    def __forget_lane_reads(self):
+        """Forget the lane reads of quests no longer followed (see
+        __followed_quest_lanes): closed or ended before their reads
+        answered.
+
+        Which quests are followed is read under the lock that every record
+        stored, waiting lookup noted and lane read ordered takes: read
+        before it, a lane read ordered meanwhile for a quest a channel
+        listing just stored would be taken for a closed quest's, and the
+        reads it orders never made."""
         with _watch_reward_lock(self):
             reads = getattr(self, "watch_reward_lane_reads", None)
-            if reads:
-                for campaign_id in [
-                    campaign_id
-                    for campaign_id in reads
-                    if campaign_id not in campaign_ids
-                ]:
-                    del reads[campaign_id]
+            if not reads:
+                return
+            _, followed = self.__followed_quest_lanes()
+            for campaign_id in [
+                campaign_id for campaign_id in reads if campaign_id not in followed
+            ]:
+                del reads[campaign_id]
+
+    def __followed_quest_lanes(self):
+        """(the tracks, the quest IDs) of the open stored quests (see
+        __open_stored_quests, __stored_quest_lane_tracks) and the quests
+        waiting for a lane (see __waiting_lane_lookups). Takes no lock."""
+        tracks = set()
+        followed = set()
+        for stored in self.__open_stored_quests():
+            tracks |= Twitch.__stored_quest_lane_tracks(stored)
+            followed.add(str(stored["id"]))
+        for campaign_id, said in self.__waiting_lane_lookups().items():
+            tracks |= set(said["lane_tracks"])
+            followed.add(campaign_id)
+        return tracks, followed
 
     @staticmethod
     def __stored_quest_lane_tracks(stored) -> set:
@@ -11813,16 +11852,9 @@ class Twitch(object):
         selections = getattr(self, "reward_track_selections", None)
         if selections is None:
             return
-        tracks = set()
-        followed = set()
-        for stored in self.__open_stored_quests():
-            tracks |= Twitch.__stored_quest_lane_tracks(stored)
-            followed.add(str(stored["id"]))
-        for campaign_id, said in self.__waiting_lane_lookups().items():
-            tracks |= set(said["lane_tracks"])
-            followed.add(campaign_id)
+        tracks, _ = self.__followed_quest_lanes()
         # A quest that closed or ended before its lane reads answered.
-        self.__forget_lane_reads(followed)
+        self.__forget_lane_reads()
         selections.note_tracks(tracks)
         self.__refresh_track_selections()
         self.__wake_waiting_lane_lookups()
@@ -13365,10 +13397,7 @@ class Twitch(object):
         with _watch_reward_lock(self):
             current = self.__watch_reward_campaigns().get(campaign_id)
             if lane_read is not None:
-                if incomplete is None:
-                    self.__retry_lane_read(campaign_id, request_order, "lookup")
-                else:
-                    self.__lane_lookup_answered(campaign_id, request_order)
+                self.__lane_lookup_done(campaign_id, request_order, incomplete)
             if incomplete is not None:
                 _, groups_incomplete = self.__note_groups_word(
                     campaign_id, request_order, incomplete
@@ -13496,6 +13525,12 @@ class Twitch(object):
             with _watch_reward_lock(self):
                 self.__note_watch_time_listing(campaign_id, listing_order)
             return None, None
+        if lane_read is not None and lane_read["lookup"]:
+            with _watch_reward_lock(self):
+                # Made now: should only part of the answer come, the record
+                # it stores is not looked up again before the retry is due
+                # (see __recheck_watch_reward_categories).
+                self.__note_lane_read_tried(campaign_id, lane_read, "lookup")
         request_order = next(_WATCH_REWARD_REQUEST_ORDER)
         if listing_order is None:
             listing_order = request_order
@@ -13529,10 +13564,7 @@ class Twitch(object):
                 wakes = getattr(self, "watch_reward_lane_wakes", None) or {}
                 if request_order > wakes.get(campaign_id, 0):
                     failures[campaign_id] = time.time()
-                if incomplete is None:
-                    self.__retry_lane_read(campaign_id, request_order, "lookup")
-                else:
-                    self.__lane_lookup_answered(campaign_id, request_order)
+                self.__lane_lookup_done(campaign_id, request_order, incomplete)
                 # A channel listing on another thread may have stored the
                 # campaign meanwhile; its record is the newer word.
                 known = self.__watch_reward_campaigns().get(campaign_id)
@@ -13555,6 +13587,20 @@ class Twitch(object):
                     # The newest no-watch-time marker's order stays with
                     # what replaces it, for a lookup still on its way.
                     said["floor"] = (current or {}).get("floor") or 0
+                    if (
+                        incomplete is True
+                        and "lane_tracks" not in said
+                        and (current or {}).get("lane_tracks")
+                    ):
+                        # Some groups failed: the lane's may be among them,
+                        # so the quest still waits on the lanes it did. It
+                        # stays followed (see __follow_quest_lanes), and so
+                        # does the lookup a lane picked ordered, retried
+                        # soon (see __lane_lookup_done).
+                        said["lane_tracks"] = {
+                            **current["lane_tracks"],
+                            **lane_waits,
+                        }
                     if (
                         current is not None
                         and current.get("asks_for_no_watch_time") is not True
@@ -13617,7 +13663,7 @@ class Twitch(object):
         )
         with _watch_reward_lock(self):
             # Its progress is read next (see __refresh_watch_reward_progress).
-            self.__lane_lookup_answered(campaign_id, request_order)
+            self.__lane_lookup_done(campaign_id, request_order, incomplete)
         return record, None
 
     def __note_watch_time_listing(self, campaign_id, listing_order):

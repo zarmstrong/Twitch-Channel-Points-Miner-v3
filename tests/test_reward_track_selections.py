@@ -7,6 +7,8 @@ lane itself.
 
 import copy
 import logging
+import threading
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -564,6 +566,21 @@ class Reads:
         return dict(answer)
 
 
+# A lookup answer (see listing_twitch) in which the first group, lane-1's
+# in lane_choice, lost its criteria.
+PARTIAL = "partial"
+
+
+def partial_answer(structure):
+    """A RewardCampaignDetails answer of the campaign structure whose first
+    reward group lost its criteria."""
+    structure["rewardGroups"][0]["progressCriteria"] = None
+    return {
+        "data": {"dropsCampaign": structure},
+        "errors": [group_error(0, "progressCriteria")],
+    }
+
+
 def listing_twitch(groups, reads, clock, **campaign):
     """A Twitch whose channel listing holds a quest with groups (read at
     each listing, so a test can change them) and campaign's other fields,
@@ -597,6 +614,8 @@ def listing_twitch(groups, reads, clock, **campaign):
         structure = reward_campaign(*copy.deepcopy(groups)) | campaign
         for group in structure["rewardGroups"]:
             group.pop("self", None)
+        if answer == PARTIAL:
+            return partial_answer(structure)
         return {"data": {"dropsCampaign": structure}}
 
     gql = SimpleNamespace(
@@ -2156,10 +2175,13 @@ def test_lane_picked_has_the_quest_looked_up_and_read_at_once(
     [
         # Without the lookup, no configured category to read it from.
         ("lookup", category_left_then_picked, (1, 3), (2, 4)),
+        # The lookup answers, but the lane's group fails: no more known of
+        # its category than without an answer.
+        (PARTIAL, category_left_then_picked, (1, 3), (2, 4)),
         # Without the read, nothing of the lane's group is known.
         ("progress", finished_quest_picked, (1, 2), (1, 3)),
     ],
-    ids=["lookup", "progress"],
+    ids=["lookup", "lookup with the lane's group failed", "progress"],
 )
 def test_lane_read_that_finds_no_answer_is_made_again_soon(
     failing, picked, sent_after_failure, sent_after_retry, monkeypatch
@@ -2167,6 +2189,9 @@ def test_lane_read_that_finds_no_answer_is_made_again_soon(
     twitch = picked(monkeypatch, Clock())
     if failing == "lookup":
         twitch.gql.lookup_answers = [RetryError("RewardCampaignDetails", [])]
+    elif failing == PARTIAL:
+        twitch.gql.lookup_answers = [PARTIAL]
+        failing = "lookup"
     else:
         twitch.gql.silent_listings = 1
 
@@ -2175,6 +2200,8 @@ def test_lane_read_that_finds_no_answer_is_made_again_soon(
     assert deadlines == {}
     assert requests_sent(twitch) == sent_after_failure
     # Still due, and the categories are refreshed again when it is.
+    lane_read = lane_reads(twitch)["quest-1"]
+    assert lane_read["lookup"] is (failing == "lookup")
     assert retry_noted(twitch)
     # Not before then.
     reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
@@ -2293,4 +2320,178 @@ def test_waiting_lookup_a_lane_wake_ordered_is_retried_soon(monkeypatch):
     deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
 
     assert len(lookups) == 2
+    assert list(deadlines) == ["example-game"]
+
+
+@pytest.mark.parametrize(
+    "added", [False, True], ids=["still waiting", "stored with what loaded"]
+)
+def test_waiting_lookup_a_lane_wake_ordered_answering_in_part_is_retried_soon(
+    added, monkeypatch
+):
+    # Never stored: its lookup found every group waiting for a lane. The
+    # lookup the pick calls for answers, but lane-1's group fails. With a
+    # group added since in a category that isn't configured, the quest is
+    # stored with that group alone, and nothing is read from it.
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    twitch.watch_reward_lookup_failures.pop("quest-1")
+    reads.answers = [{"track-1": "lane-1"}] * 2
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    groups = other_and_choice() if added else lane_choice()
+    lookups = []
+
+    def lookup(operation_name, payload):
+        lookups.append(operation_name)
+        structure = reward_campaign(*copy.deepcopy(groups))
+        for group in structure["rewardGroups"]:
+            group.pop("self", None)
+        if len(lookups) == 1:
+            return partial_answer(structure)
+        return {"data": {"dropsCampaign": structure}}
+
+    def progress_query(channel_id):
+        return SimpleNamespace(
+            campaigns=[
+                campaign_from_channel_progress(
+                    reward_campaign(*groups),
+                    track_selections=twitch.reward_track_selections,
+                )
+            ],
+            campaigns_available=True,
+        )
+
+    twitch.gql.post_gql_request_raw = lookup
+    twitch.gql.get_channel_drop_campaigns_progress = progress_query
+
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert deadlines == {}
+    assert len(lookups) == 1
+    assert ("quest-1" in twitch.watch_reward_campaigns) is added
+    # Not taken for an answer: still due, soon.
+    assert lane_reads(twitch)["quest-1"]["lookup"] is True
+    assert retry_noted(twitch)
+    # Not before then.
+    reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert len(lookups) == 1
+    # The sync's next pass still follows it.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert "quest-1" in lane_reads(twitch)
+
+    retry = twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+    if not added:
+        twitch.watch_reward_lookup_failures["quest-1"] -= retry
+    age_lane_read(twitch, "lookup", retry)
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert len(lookups) == 2
+    assert list(deadlines) == ["example-game"]
+    assert lane_reads(twitch) == {}
+
+
+# --- A quest stored while the sync looks at the quests -------------------------
+
+
+def test_lane_read_ordered_while_the_sync_takes_the_quests_is_kept(monkeypatch):
+    # The sync takes the quests it follows: none yet. Before it forgets the
+    # lane reads of quests it doesn't follow, a channel's first listing
+    # stores the quest with only its finished group, and the read that
+    # listing calls for finds lane-1 picked, which orders the quest's reads.
+    clock = Clock()
+    twitch = listing_twitch(finished_and_choice(), Reads({"track-1": "lane-1"}), clock)
+    twitch.watch_reward_pending_starts = set()
+    waiting_lane_lookups = Twitch._Twitch__waiting_lane_lookups
+    landed = []
+
+    def listing_lands(self):
+        found = waiting_lane_lookups(self)
+        if not landed:
+            landed.append(True)
+            assert listed(self) == ["group-watch"]
+            assert "quest-1" in lane_reads(self)
+        return found
+
+    monkeypatch.setattr(Twitch, "_Twitch__waiting_lane_lookups", listing_lands)
+    twitch._Twitch__follow_quest_lanes()
+    monkeypatch.setattr(Twitch, "_Twitch__waiting_lane_lookups", waiting_lane_lookups)
+
+    assert landed == [True]
+    assert "quest-1" in lane_reads(twitch)
+    assert twitch.take_opened_watch_reward_start() is True
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    # The lookup and the read it ordered, at the evaluation the wake makes.
+    assert requests_sent(twitch) == (1, 2)
+    assert list(deadlines) == ["example-game"]
+    assert POKEMON in stored_drop_ids(twitch)
+
+
+class LockWithHook:
+    """A lock that calls before_acquire before each acquire."""
+
+    def __init__(self, before_acquire):
+        self.lock = threading.Lock()
+        self.before_acquire = before_acquire
+
+    def __enter__(self):
+        self.before_acquire()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.lock.release()
+
+
+def test_quest_stored_while_a_lane_read_wakes_the_quests_is_woken(monkeypatch):
+    # A channel listing converted while no lane was picked on track-1 is
+    # stored once the sync's read of track-1 has found lane-1 picked, before
+    # the wake that read calls for looks at the stored quests.
+    clock = Clock()
+    reads = Reads()
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    store = twitch.reward_track_selections
+    store.note_groups([{"track": "track-1", "lane": "any"}])
+    assert store.begin_read() == ["track-1"]
+    store.finish_read(["track-1"], {})
+    requested = (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+    response = twitch.gql.get_channel_drop_campaigns_progress("1")
+    assert [
+        drop["id"]
+        for campaign in response.campaigns
+        for drop in campaign["timeBasedDrops"]
+    ] == ["group-watch"]
+    landing = []
+
+    def listing_lands():
+        # Once, right after the read: at the wake's lock or its look at the
+        # stored quests, whichever comes first.
+        if landing == ["read"]:
+            landing.append("stored")
+            twitch._Twitch__store_listed_watch_rewards(response.campaigns, requested)
+
+    open_stored_quests = Twitch._Twitch__open_stored_quests
+
+    def open_stored_then_land(self):
+        found = open_stored_quests(self)
+        listing_lands()
+        return found
+
+    reads.answers = [{"track-1": "lane-1"}]
+    reads.during = lambda: landing.append("read")
+    twitch.watch_reward_lock = LockWithHook(listing_lands)
+    monkeypatch.setattr(Twitch, "_Twitch__open_stored_quests", open_stored_then_land)
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    monkeypatch.setattr(Twitch, "_Twitch__open_stored_quests", open_stored_quests)
+
+    assert landing == ["read", "stored"]
+    assert "quest-1" in lane_reads(twitch)
+    assert twitch.take_opened_watch_reward_start() is True
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert requests_sent(twitch) == (1, 2)
     assert list(deadlines) == ["example-game"]
