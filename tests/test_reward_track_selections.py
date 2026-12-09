@@ -1307,31 +1307,44 @@ LANE_STORES = {
 
 @pytest.mark.parametrize("store", list(LANE_STORES), ids=list(LANE_STORES))
 @pytest.mark.parametrize(
-    "groups",
+    "groups,converted_under",
     [
-        lane_choice(),
-        [lane_group()],
-        [lane_group() | {"track": None}],
-        [lane_group() | {"lane": {"name": "no ID"}}],
+        (lane_choice(), "lane-1 picked"),
+        ([lane_group()], "lane-1 picked"),
+        # Never the selected lane once one is read (see
+        # test_lane_without_an_id_is_never_the_selected_one): converted
+        # only with none read.
+        ([lane_group() | {"lane": {"name": "no ID"}}], "not read"),
     ],
-    ids=["choice lane", "only lane", "lane on no track", "lane without an ID"],
+    ids=["choice lane", "only lane", "lane without an ID"],
 )
-def test_stored_drop_is_judged_by_the_rule_it_was_converted_under(groups, store):
-    # Converted while its lane was the one selected (when that can be),
-    # then judged later against each selection.
+def test_stored_drop_is_judged_by_the_rule_it_was_converted_under(
+    groups, converted_under, store
+):
+    # Converted under a selection that keeps it, then judged later against
+    # each selection.
     stored = convert(
-        *copy.deepcopy(groups), track_selections=known({"track-1": "lane-1"})
+        *copy.deepcopy(groups), track_selections=LANE_STORES[converted_under]
     )
-    first = [
+    [first] = [
         drop
-        for drop in (stored or {}).get("timeBasedDrops") or []
+        for drop in stored["timeBasedDrops"]
         if drop["_reward_group"]["id"] == "group-Pick a Pokemon"
     ]
+    assert first["_reward_group"]["lane"] is not None
     now = convert(*copy.deepcopy(groups), track_selections=LANE_STORES[store])
     converted_now = POKEMON in (drop_ids(now) if now is not None else [])
 
-    for drop in first:
-        assert lane_drop_selected(drop, LANE_STORES[store]) is converted_now
+    assert lane_drop_selected(first, LANE_STORES[store]) is converted_now
+
+
+@pytest.mark.parametrize("store", list(LANE_STORES), ids=list(LANE_STORES))
+def test_lane_on_no_track_is_never_converted(store):
+    # No drop of it is ever stored, so there is nothing to judge later.
+    assert (
+        convert(lane_group() | {"track": None}, track_selections=LANE_STORES[store])
+        is None
+    )
 
 
 def test_drop_on_no_lane_or_stored_without_one_is_always_watchable():
@@ -1830,3 +1843,172 @@ def test_cached_eligibility_for_a_reward_to_claim_on_a_lane_left_is_no_reason():
     twitch._Twitch__follow_quest_lanes()
 
     assert twitch._Twitch__drops_condition(streamer) is False
+
+
+def test_cached_eligibility_stays_off_after_a_listing_drops_the_lane():
+    # The quest's lane drop counts in the channel's category; a drop on no
+    # lane counts only in another. Once the lane is un-picked, a listing
+    # leaves the lane drop out and keeps the other one: that is no reason
+    # to watch a channel of this category.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {}, {"track-1": "lane-1"})
+    other = watch_group(progress(), categories=[reward_tests.OTHER_CATEGORY])
+    twitch = listing_twitch([*lane_choice(), other], reads, clock)
+    assert listed(twitch) == ["group-watch#0"]
+    assert sorted(listed(twitch)) == sorted([POKEMON, "group-watch#0"])
+    twitch.watch_reward_pending_starts = set()
+    eligible_through(twitch, 1)
+    streamer = discovered_streamer(["quest-1"])
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+    assert listed(twitch) == ["group-watch#0"]
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+    # Picked again: the categories are refreshed, and a listing that has
+    # the drop back counts the channel again.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    assert sorted(listed(twitch)) == sorted([POKEMON, "group-watch#0"])
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+
+def test_cached_eligibility_through_a_quest_waiting_for_a_lane_is_no_reason():
+    # Never stored: its lookup found every group waiting for a lane.
+    twitch, _ = waiting_lookup(Clock())
+    eligible_through(twitch, 1)
+
+    assert twitch._Twitch__drops_condition(discovered_streamer(["quest-1"])) is False
+    # A Drop campaign counted with it keeps the channel eligible.
+    assert (
+        twitch._Twitch__drops_condition(discovered_streamer(["quest-1", "drop-1"]))
+        is True
+    )
+
+
+# --- A lane wake and a lookup on its way ---------------------------------------
+
+
+def no_answer(operation_name, payload):
+    raise RetryError(operation_name, [])
+
+
+def test_lookup_overtaken_by_a_lane_wake_sets_no_new_wait():
+    # A lookup is on its way when the sync reads the lane picked and ends
+    # the quest's wait; Twitch then doesn't answer the lookup. Its failure
+    # must not bring the wait back: nothing would end it again.
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    # The wait has run out.
+    twitch.watch_reward_lookup_failures.pop("quest-1")
+    reads.answers = [{"track-1": "lane-1"}]
+    answer = {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
+
+    def lane_picked_meanwhile(operation_name, payload):
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        twitch._Twitch__follow_quest_lanes()
+        assert twitch.take_opened_watch_reward_start() is True
+        return no_answer(operation_name, payload)
+
+    twitch.gql.post_gql_request_raw = lane_picked_meanwhile
+    record, _ = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+
+    assert record is None
+    assert reads.calls == [["track-1"]]
+    assert "quest-1" not in twitch.watch_reward_lookup_failures
+    # The next pass looks it up again, with the lane read.
+    twitch.gql.post_gql_request_raw = lambda name, payload: copy.deepcopy(answer)
+    record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+    assert said is None
+    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+
+
+def test_lookup_sent_after_a_lane_wake_still_sets_its_wait():
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    twitch.watch_reward_lookup_failures.pop("quest-1")
+    reads.answers = [{"track-1": "lane-1"}]
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+
+    twitch.gql.post_gql_request_raw = no_answer
+    twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+
+    assert "quest-1" in twitch.watch_reward_lookup_failures
+
+
+# --- Stored quests follow every track they name --------------------------------
+
+
+def finished_and_choice():
+    """A finished group on no lane and the two lanes of a choice."""
+    finished = watch_group(progress(status="CLAIMED", minutes=60, grants=1), times=1)
+    return [finished, *lane_choice()]
+
+
+def test_record_names_the_tracks_of_groups_left_out():
+    stored = convert(
+        *finished_and_choice(), track_selections=known(no_pick=["track-1"])
+    )
+
+    assert drop_ids(stored) == ["group-watch"]
+    assert stored["_watch_reward"]["lane_tracks"] == ["track-1"]
+
+
+def test_lane_picked_on_a_stored_quest_with_no_lane_drop_is_followed():
+    # Stored with only its finished group: no drop is on a lane, but the
+    # quest has two lanes to pick from. No listing names it again.
+    clock = Clock()
+    reads = Reads({}, {}, {}, {"track-1": "lane-1"})
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    assert listed(twitch) == ["group-watch"]
+    assert stored_drop_ids(twitch) == ["group-watch"]
+    # Its first read found the track: no lane picked.
+    twitch.take_opened_watch_reward_start()
+
+    # Longer than an unnamed track is kept: the sync still reads it.
+    clock.now += TRACK_SELECTION_FORGET_SECONDS - 60
+    twitch._Twitch__follow_quest_lanes()
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is False
+    # Picked on Twitch: the categories are refreshed for it.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+
+    assert reads.calls == [["track-1"]] * 4
+    assert twitch.take_opened_watch_reward_start() is True
+
+
+def test_record_stored_before_lane_tracks_follows_its_drops():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {"track-1": "lane-2"})
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    del twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]["lane_tracks"]
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+
+    assert reads.calls == [["track-1"]] * 2
+    assert twitch.take_opened_watch_reward_start() is True
+
+
+def test_newer_record_keeps_following_the_tracks_of_the_one_it_replaces():
+    clock = Clock()
+    groups = finished_and_choice()
+    twitch = listing_twitch(groups, Reads({}), clock)
+    listed(twitch)
+    # A later listing without the choice groups (they failed to load, say).
+    del groups[1:]
+    listed(twitch)
+
+    record = twitch.watch_reward_campaigns["quest-1"]
+    assert record["_watch_reward"]["request_order"] > 0
+    assert record["_watch_reward"]["lane_tracks"] == ["track-1"]

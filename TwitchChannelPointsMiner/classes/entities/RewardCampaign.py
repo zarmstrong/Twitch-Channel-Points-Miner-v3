@@ -1316,6 +1316,10 @@ def campaign_from_reward_groups(
             "categories": categories,
             "progress_known": progress_known,
             "locked_groups": locked,
+            # Every track its groups name with a lane, those left out for
+            # their lane included: what the miner follows the selection on
+            # for a stored quest, whose drops may be on none of them.
+            "lane_tracks": sorted(laned_tracks(groups)),
         },
     }
 

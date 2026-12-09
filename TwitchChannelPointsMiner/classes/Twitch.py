@@ -585,6 +585,7 @@ class Twitch(object):
         "drops_report_file_lock",
         "now_watching_file_lock",
         "watch_reward_lookup_failures",
+        "watch_reward_lane_wakes",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
         "watch_reward_listing_word",
@@ -876,6 +877,10 @@ class Twitch(object):
         # When the reward-group lookup of a campaign last failed, so it is
         # not repeated on every refresh.
         self.watch_reward_lookup_failures = {}
+        # The request order taken when a lane picked ended a quest's lookup
+        # wait, by campaign ID (see __wake_waiting_lane_lookups): a lookup
+        # sent before then sets no new wait when it fails.
+        self.watch_reward_lane_wakes = {}
         # What the reward-group lookup last said of a campaign that asks for
         # watch time, when it found nothing to store, by campaign ID:
         # {"order": the lookup's request order, "listing": that of the
@@ -6349,7 +6354,9 @@ class Twitch(object):
                     request_refresh = getattr(stream, "request_refresh", None)
                     if callable(request_refresh):
                         request_refresh()
-                if self.__eligibility_waits_for_lanes(campaign_ids, eligibility_slug):
+                if self.__eligibility_waits_for_lanes(
+                    campaign_ids, eligibility_slug, streamer.stream
+                ):
                     # Counted only for quests whose lane is no longer the
                     # one selected (see __eligibility_waits_for_lanes).
                     return False
@@ -6386,7 +6393,9 @@ class Twitch(object):
             if not (
                 isinstance(campaign, dict)
                 and campaign.get("id") not in [None, ""]
-                and self.__eligibility_waits_for_lanes([campaign["id"]], game_slug)
+                and self.__eligibility_waits_for_lanes(
+                    [campaign["id"]], game_slug, streamer.stream
+                )
             )
         ]
         # A catalog record whose channels are unknown vouches for nobody
@@ -6403,23 +6412,28 @@ class Twitch(object):
 
         return False
 
-    def __eligibility_waits_for_lanes(self, campaign_ids, game_slug) -> bool:
+    def __eligibility_waits_for_lanes(self, campaign_ids, game_slug, stream) -> bool:
         """Whether a channel's cached positive eligibility in a category
-        rests only on stored quests that have nothing left to watch for on
-        a lane selected now (see __quest_waits_for_lane), so that it is no
-        reason to watch the channel.
+        rests only on quests that have nothing to watch for on a lane
+        selected now in the channel's category (see __quest_waits_for_lane),
+        so that it is no reason to watch the channel.
 
         The campaigns it rests on are campaign_ids, those the channel's last
         check counted, or, before any check, the last evaluation's campaigns
-        for the category, which discovery counted. One completed, or a quest
-        a listing has named as closed, counts for nothing (as above); any
-        other campaign (a Drop campaign, a quest with no stored record, one
-        with a drop on a lane selected or on none) keeps the count.
+        for game_slug, which discovery counted. One completed, or a quest a
+        listing has named as closed, counts for nothing (as above), and so
+        does a quest with no stored record whose reward-group lookup found
+        every group waiting for a lane (see __waiting_lane_lookups). Any
+        other campaign (a Drop campaign, a quest with no stored record or
+        none with progress, one on no lane, one with a drop to watch for in
+        the category) keeps the count. stream is the channel's: its
+        category is the one a quest's drops are matched with.
 
         Decided from the lanes known now, each time the channel is judged:
         the count is only replaced by the next check or discovery pass, and
         a lane un-picked meanwhile must not leave the channel watched for
-        it. A lane picked again counts again at once, the same way."""
+        it. A lane picked again counts again once a listing has the drop
+        back (__wake_for_lane_changes has the categories refreshed)."""
         if campaign_ids:
             counted = {str(campaign_id) for campaign_id in campaign_ids}
         else:
@@ -6435,52 +6449,72 @@ class Twitch(object):
             return False
         completed = getattr(self, "completed_drop_campaigns", None) or set()
         records = getattr(self, "watch_reward_campaigns", None) or {}
+        waiting_lookups = None
         selections = getattr(self, "reward_track_selections", None)
         lanes = None if selections is None else selections.snapshot()
+        game = getattr(stream, "game", None)
+        game = game if isinstance(game, dict) else {}
+        category_id = game.get("id")
+        category_id = None if category_id in [None, ""] else str(category_id)
+        category_slug = self.__slugify(
+            game.get("displayName") or game.get("name") or ""
+        )
         waiting = False
         for campaign_id in counted:
             if campaign_id in completed or self.__quest_named_closed(campaign_id):
                 continue
             record = records.get(campaign_id)
-            if not isinstance(record, dict) or not self.__quest_waits_for_lane(
-                record, game_slug, lanes
-            ):
-                return False
+            if isinstance(record, dict):
+                if not self.__quest_waits_for_lane(
+                    record, category_id, category_slug, lanes
+                ):
+                    return False
+            else:
+                if waiting_lookups is None:
+                    waiting_lookups = self.__waiting_lane_lookups()
+                if campaign_id not in waiting_lookups:
+                    return False
             waiting = True
         return waiting
 
-    def __quest_waits_for_lane(self, record, game_slug, lanes) -> bool:
-        """Whether a stored quest record has a drop on a lane not selected
-        now (see RewardCampaign.lane_drop_selected; lanes are a snapshot of
-        the selections) and no drop still to earn (not waiting for its
-        claim, not finished) on a lane that is, or on none. Its drops that
-        count in the category are judged, or all of its drops when none
-        does by name. A quest with no drop on a lane is never waiting for
-        one. Read without a lock: a stored record is replaced, not changed
-        in place."""
-        all_drops = [
-            drop
-            for drop in list(record.get("timeBasedDrops") or [])
-            if isinstance(drop, dict)
-        ]
+    def __quest_waits_for_lane(self, record, category_id, category_slug, lanes):
+        """Whether a stored quest record, one with a lane (see
+        __stored_quest_lane_tracks), has no unfinished drop that counts in
+        the category (by its ID, category_id, or its slugified name,
+        category_slug) on a lane selected now or on none (see
+        RewardCampaign.lane_drop_selected; lanes are a snapshot of the
+        selections). A reward waiting to be claimed counts, on such a lane:
+        a repeat may follow its claim. A drop in another category,
+        or one a listing has left out (earlier_drops), is no reason to watch
+        a channel of this one. A quest on no lane is never waiting for one,
+        and neither is a record without progress (from the reward-group
+        lookup alone, with no drops): it says nothing of what is left. Read
+        without a lock: a stored record is replaced, not changed in place."""
+        details = record.get("_watch_reward") or {}
+        if details.get("progress_known") is not True:
+            return False
+        if not Twitch.__stored_quest_lane_tracks(record):
+            return False
 
         def counts_here(drop):
             for category in (drop.get("_reward_group") or {}).get("categories") or []:
+                if not isinstance(category, dict):
+                    continue
+                if category_id is not None and str(category.get("id")) == category_id:
+                    return True
                 name = (
-                    (category.get("displayName") or category.get("name") or "")
-                    if isinstance(category, dict)
-                    else ""
+                    category.get("displayName") or category.get("name") or ""
                 ).strip()
-                if name and self.__slugify(name) == game_slug:
+                if name and category_slug and self.__slugify(name) == category_slug:
                     return True
             return False
 
-        drops = [drop for drop in all_drops if counts_here(drop)] or all_drops
-        return any(not lane_drop_selected(drop, lanes) for drop in drops) and not any(
-            lane_drop_selected(drop, lanes)
-            for drop in drops
-            if (drop.get("_reward_group") or {}).get("claimable") is not True
+        return not any(
+            isinstance(drop, dict)
             and (drop.get("_reward_group") or {}).get("finished") is not True
+            and counts_here(drop)
+            and lane_drop_selected(drop, lanes)
+            for drop in list(record.get("timeBasedDrops") or [])
         )
 
     def __closed_quests_counting_in(self, game_slug) -> frozenset:
@@ -11473,8 +11507,9 @@ class Twitch(object):
 
     def __wake_for_lane_changes(self, tracks):
         """Have the categories refreshed now when the lane selected on one
-        of tracks changed and a stored quest that still runs has a drop on
-        that track: one picked again is watchable from now on, and one
+        of tracks changed and a stored quest that still runs names that
+        track (see __stored_quest_lane_tracks), whether or not it has a
+        drop on it: one picked again is watchable from now on, and one
         un-picked or switched is not.
 
         Without this nothing would look at the category again before the
@@ -11483,12 +11518,26 @@ class Twitch(object):
         evaluation the refresh makes judges the stored drops by the lanes
         read (see __active_incomplete_drop_deadline)."""
         if not tracks or not any(
-            lane_drop_tracks(stored.get("timeBasedDrops")) & set(tracks)
+            Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
             for stored in self.__open_stored_quests()
         ):
             return
         with _watch_reward_lock(self):
             self.__note_watch_reward_starts({utc_now()})
+
+    @staticmethod
+    def __stored_quest_lane_tracks(stored) -> set:
+        """Every track a stored quest record names with a lane: those of all
+        its groups, left out or not (see campaign_from_reward_groups), and
+        those its drops, kept or kept aside (earlier_drops), are on, for a
+        record stored before it said which. A quest whose drops are all on
+        no lane can still have a group waiting for a lane to be picked."""
+        details = stored.get("_watch_reward") or {}
+        return (
+            {str(track) for track in details.get("lane_tracks") or ()}
+            | lane_drop_tracks(stored.get("timeBasedDrops"))
+            | lane_drop_tracks((details.get("earlier_drops") or {}).values())
+        )
 
     def __waiting_lane_lookups(self) -> dict:
         """The quests with no stored record whose reward-group lookup found
@@ -11562,13 +11611,21 @@ class Twitch(object):
                     failures = getattr(self, "watch_reward_lookup_failures", None)
                     if failures is not None:
                         failures.pop(campaign_id, None)
+                    # A lookup on its way, sent before this, was converted
+                    # with the lanes before: its failure sets no new wait
+                    # (see __load_watch_reward_campaign).
+                    wakes = getattr(self, "watch_reward_lane_wakes", None)
+                    if wakes is None:
+                        wakes = self.watch_reward_lane_wakes = {}
+                    wakes[campaign_id] = next(_WATCH_REWARD_REQUEST_ORDER)
                     woken = True
             if woken:
                 self.__note_watch_reward_starts({utc_now()})
 
     def __follow_quest_lanes(self):
         """On every pass of the campaign sync: keep the tracks the stored
-        quests have drops on, and those quests waiting for a lane wait on
+        quests name (see __stored_quest_lane_tracks), and those quests
+        waiting for a lane wait on
         (see __waiting_lane_lookups), among those read
         (TrackSelections.note_tracks), read the lanes selected on them when
         a read is due (see __refresh_track_selections), and end the lookup
@@ -11591,7 +11648,7 @@ class Twitch(object):
             return
         tracks = set()
         for stored in self.__open_stored_quests():
-            tracks |= lane_drop_tracks(stored.get("timeBasedDrops"))
+            tracks |= Twitch.__stored_quest_lane_tracks(stored)
         for said in self.__waiting_lane_lookups().values():
             tracks |= set(said["lane_tracks"])
         selections.note_tracks(tracks)
@@ -12171,6 +12228,8 @@ class Twitch(object):
             if previous is not None:
                 self.__keep_earned_repeats_listed_as_waiting(previous, stored)
                 previous_details = previous["_watch_reward"]
+                # A track the record before followed stays followed.
+                self.__take_lane_tracks(previous_details, stored["_watch_reward"])
                 if (previous_details.get("groups_order") or 0) > request_order:
                     # An answer requested after this one (a recheck, or
                     # another lookup) said what the groups are: it stays.
@@ -13138,6 +13197,7 @@ class Twitch(object):
                     details["categories"] = (
                         list(details.get("categories") or []) + added
                     )
+                self.__take_lane_tracks(campaign["_watch_reward"], details)
             # Whether every group answered this time, whatever was left to
             # watch for: a group may have been added since that failed now,
             # and one that failed before may have answered. A newer recheck
@@ -13184,6 +13244,22 @@ class Twitch(object):
         ]
         details["groups_incomplete"] = source_details.get("groups_incomplete") is True
         details["groups_order"] = source_details.get("groups_order") or 0
+        Twitch.__take_lane_tracks(source_details, details)
+
+    @staticmethod
+    def __take_lane_tracks(source_details, details):
+        """Add the laned tracks one answer about a quest found (its
+        "_watch_reward" "lane_tracks", see campaign_from_reward_groups) to
+        those of the record whose details are `details`, replacing the value:
+        following a track the quest no longer names only reads it in vain,
+        while missing one would leave a lane picked on it unnoticed."""
+        added = set(source_details.get("lane_tracks") or ()) - set(
+            details.get("lane_tracks") or ()
+        )
+        if added:
+            details["lane_tracks"] = sorted(
+                set(details.get("lane_tracks") or ()) | added
+            )
 
     def __load_watch_reward_campaign(self, listing, listing_order=None):
         """The stored record of a reward campaign the dashboard lists as
@@ -13225,7 +13301,6 @@ class Twitch(object):
         if unwatchable_by_id is None:
             unwatchable_by_id = self.watch_reward_unwatchable = {}
         if campaign is None:
-            failures[campaign_id] = time.time()
             said = {
                 "order": request_order,
                 "listing": listing_order,
@@ -13241,6 +13316,13 @@ class Twitch(object):
                 # its request, unlike an answer that didn't come.
                 said["answered"] = True
             with _watch_reward_lock(self):
+                # Wait before looking it up again, unless a lane was picked
+                # since this lookup was sent (see __wake_waiting_lane_lookups):
+                # that ended the wait for the next one, which this lookup,
+                # converted with the lanes before, mustn't bring back.
+                wakes = getattr(self, "watch_reward_lane_wakes", None) or {}
+                if request_order > wakes.get(campaign_id, 0):
+                    failures[campaign_id] = time.time()
                 # A channel listing on another thread may have stored the
                 # campaign meanwhile; its record is the newer word.
                 known = self.__watch_reward_campaigns().get(campaign_id)
