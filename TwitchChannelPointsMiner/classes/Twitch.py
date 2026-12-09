@@ -11621,6 +11621,69 @@ class Twitch(object):
         }
         return order
 
+    @staticmethod
+    def __lanes_picked_since_conversion(stored, lanes) -> bool:
+        """Whether lanes (a snapshot of the selections) has a lane picked on
+        a track the stored record's conversion read otherwise ("converted_lanes",
+        see campaign_from_reward_groups): un-picked, another lane, or not
+        known yet. Such a record may hold neither the lane's groups nor the
+        categories they count in.
+
+        A record converted with no selection at all, or stored before records
+        said which lanes they were converted with, is never taken for one:
+        nothing says what it read, and a guess would order reads at every
+        pass. The wake of the read that found the lane covers it (see
+        __wake_for_lane_changes)."""
+        converted = (stored.get("_watch_reward") or {}).get("converted_lanes")
+        if not isinstance(converted, dict) or lanes is None:
+            return False
+        for track, before in converted.items():
+            known, lane = lanes.lane_of(track)
+            if lane is not None and [known, lane] != list(before or ()):
+                return True
+        return False
+
+    def __order_stale_lane_reads(self, stored, lanes) -> bool:
+        """Order a stored quest's reward-group lookup and progress read (see
+        __order_lane_reads) and have the categories refreshed now when its
+        record was converted before a lane picked in lanes (a snapshot; see
+        __lanes_picked_since_conversion) and no lane read is ordered for it
+        yet. Returns whether it ordered them.
+
+        It compares what is known now with what the record was converted
+        with, rather than reacting to a read's changes, so no order of a
+        listing's storage and a read's wake can lose it: the record stored
+        after the wake looked is caught when it is stored, and at the sync's
+        next pass (see __follow_quest_lanes). One already ordered is left as
+        it is, its waits and request order included; a listing converted
+        with the lane read clears it (see __remember_watch_reward_campaign),
+        and one still converted before it orders it again. Called with
+        watch_reward_lock held."""
+        campaign_id = str(stored["id"])
+        if (
+            self.__lane_read(campaign_id) is not None
+            or self.__is_open_drop_campaign(stored) is not True
+            or not Twitch.__lanes_picked_since_conversion(stored, lanes)
+        ):
+            return False
+        self.__order_lane_reads(campaign_id)
+        self.__note_watch_reward_starts({utc_now()})
+        return True
+
+    def __order_reads_for_stale_quests(self):
+        """On every pass of the campaign sync: order the reads of each open
+        stored quest converted before a lane picked now (see
+        __order_stale_lane_reads)."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        with _watch_reward_lock(self):
+            # The records and the lanes read together under the lock every
+            # record is stored under.
+            lanes = selections.snapshot()
+            for stored in self.__open_stored_quests():
+                self.__order_stale_lane_reads(stored, lanes)
+
     def __lane_read(self, campaign_id):
         """The reads a lane picked still orders for a quest (an entry of
         watch_reward_lane_reads, see __order_lane_reads), or None."""
@@ -11834,9 +11897,10 @@ class Twitch(object):
         waiting for a lane wait on
         (see __waiting_lane_lookups), among those read
         (TrackSelections.note_tracks), read the lanes selected on them when
-        a read is due (see __refresh_track_selections), and end the lookup
-        wait of a quest whose lane was picked (see
-        __wake_waiting_lane_lookups).
+        a read is due (see __refresh_track_selections), order the reads of a
+        stored quest converted before a lane picked now (see
+        __order_reads_for_stale_quests), and end the lookup wait of a quest
+        whose lane was picked (see __wake_waiting_lane_lookups).
 
         Channel listings read them too, but only when a channel is checked:
         once nothing is left to watch for in a quest (its lane un-picked,
@@ -11857,6 +11921,9 @@ class Twitch(object):
         self.__forget_lane_reads()
         selections.note_tracks(tracks)
         self.__refresh_track_selections()
+        # A record stored after the wake of a read looked at the stored
+        # quests, converted with the lanes before it.
+        self.__order_reads_for_stale_quests()
         self.__wake_waiting_lane_lookups()
 
     def __with_stored_watch_rewards(self, campaigns) -> list:
@@ -12511,6 +12578,13 @@ class Twitch(object):
                 # A listing sent after the lane was picked: converted with it,
                 # it brings the groups, their categories and progress.
                 del lane_reads[campaign_id]
+            # Converted before a lane was picked that is read now: the wake
+            # that read called for may have looked at the stored quests
+            # before this record was among them. Read under this lock, so a
+            # read that lands after it is seen by that wake instead.
+            selections = getattr(self, "reward_track_selections", None)
+            if selections is not None and not self.__quest_named_closed(campaign_id):
+                self.__order_stale_lane_reads(stored, selections.snapshot())
         # Outside every lock, like __record_finished_drops: the miner's
         # listener only wakes its saver.
         listener = getattr(self, "finished_drops_listener", None)

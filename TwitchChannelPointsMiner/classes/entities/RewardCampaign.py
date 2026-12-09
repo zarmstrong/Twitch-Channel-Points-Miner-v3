@@ -1320,6 +1320,18 @@ def campaign_from_reward_groups(
             # their lane included: what the miner follows the selection on
             # for a stored quest, whose drops may be on none of them.
             "lane_tracks": sorted(laned_tracks(groups)),
+            # The lanes this conversion read on each of them, as
+            # [known, lane] (see SelectedLanes.lane_of); None when it read
+            # no selection at all. A stored record whose lanes were picked
+            # since has its reads ordered (see Twitch.__order_stale_lane_reads).
+            "converted_lanes": (
+                None
+                if selections is None
+                else {
+                    track: list(selections.lane_of(track))
+                    for track in sorted(laned_tracks(groups))
+                }
+            ),
         },
     }
 

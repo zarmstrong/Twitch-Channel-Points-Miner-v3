@@ -404,11 +404,49 @@ class CountingSelections(TrackSelections):
         return super().snapshot()
 
 
+def lookup_answer(details):
+    """A RewardCampaignDetails answer of the campaign details: like the real
+    query's, its groups carry no progress ("self")."""
+    details = copy.deepcopy(details)
+    for group in details.get("rewardGroups") or []:
+        if isinstance(group, dict):
+            group.pop("self", None)
+    return {"data": {"dropsCampaign": details}}
+
+
+def channel_progress(twitch, *groups):
+    """Have twitch's channel progress query (DropChannelCampaignsProgress)
+    list the quest with groups, converted with the Twitch's own selections
+    as the real Parser does. Returns the channels it is asked for."""
+    calls = []
+
+    def progress_query(channel_id, before_send=None):
+        if before_send is not None:
+            before_send()
+        calls.append(channel_id)
+        converted = campaign_from_channel_progress(
+            reward_campaign(*copy.deepcopy(groups)),
+            track_selections=twitch.reward_track_selections,
+        )
+        return SimpleNamespace(
+            campaigns=[] if converted is None else [converted],
+            campaigns_available=True,
+        )
+
+    twitch.gql.get_channel_drop_campaigns_progress = progress_query
+    return calls
+
+
+def converted_with_lane_one(record):
+    """Whether the record was converted with lane-1 read on track-1."""
+    return record["_watch_reward"]["converted_lanes"] == {"track-1": [True, "lane-1"]}
+
+
 def lookup_twitch(details, store):
     twitch = reward_tests.bare_twitch()
     twitch.reward_track_selections = store
-    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
-        {"data": {"dropsCampaign": details}}
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: lookup_answer(
+        details
     )
     twitch.gql.get_reward_track_selections = lambda tracks: pytest.fail(
         "no read is due"
@@ -1639,7 +1677,10 @@ def test_cold_start_lookup_follows_the_lane_its_own_read_finds():
 
     assert reads.calls == [["track-1"]]
     assert said is None
-    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+    # Stored for its categories, without progress (the lookup has none),
+    # converted with the lane read.
+    assert record["_watch_reward"]["progress_known"] is False
+    assert converted_with_lane_one(record)
     assert twitch.watch_reward_campaigns["quest-1"] is record
     # Not held back for an hour.
     assert "quest-1" not in twitch.watch_reward_lookup_failures
@@ -1648,11 +1689,18 @@ def test_cold_start_lookup_follows_the_lane_its_own_read_finds():
 def test_cold_start_lookup_evaluates_to_a_deadline(monkeypatch):
     store = TrackSelections(clock=Clock())
     twitch, reads = lookup_with_reads(store, {"track-1": "lane-1"})
+    listings = channel_progress(twitch, *lane_choice())
 
     deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
 
+    # The lookup brings the category, a channel there lane-1's progress.
     assert list(deadlines) == ["example-game"]
+    assert listings == ["4242"]
+    assert stored_drop_ids(twitch) == [POKEMON]
     assert reads.calls == [["track-1"]]
+    # Converted with the lane its own read found: no reads are ordered.
+    assert converted_with_lane_one(twitch.watch_reward_campaigns["quest-1"])
+    assert lane_reads(twitch) == {}
 
 
 def test_lookup_is_converted_again_only_when_its_read_changes_a_lane(monkeypatch):
@@ -1718,7 +1766,7 @@ def test_lane_picked_after_a_waiting_lookup_ends_its_wait():
     # The evaluation the refresh makes looks it up again, with the lane.
     record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
     assert said is None
-    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+    assert converted_with_lane_one(record)
 
 
 def test_tracks_of_a_waiting_lookup_are_kept_read_by_the_sync():
@@ -1947,7 +1995,7 @@ def test_lookup_overtaken_by_a_lane_wake_sets_no_new_wait():
     # The wait has run out.
     twitch.watch_reward_lookup_failures.pop("quest-1")
     reads.answers = [{"track-1": "lane-1"}]
-    answer = {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
+    answer = lookup_answer(reward_campaign(*lane_choice()))
 
     def lane_picked_meanwhile(operation_name, payload):
         clock.now += TRACK_SELECTION_REFRESH_SECONDS
@@ -1965,7 +2013,7 @@ def test_lookup_overtaken_by_a_lane_wake_sets_no_new_wait():
     twitch.gql.post_gql_request_raw = lambda name, payload: copy.deepcopy(answer)
     record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
     assert said is None
-    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+    assert converted_with_lane_one(record)
 
 
 def test_lookup_sent_after_a_lane_wake_still_sets_its_wait():
@@ -2288,7 +2336,7 @@ def test_waiting_lookup_a_lane_wake_ordered_is_retried_soon(monkeypatch):
     clock.now += TRACK_SELECTION_REFRESH_SECONDS
     twitch._Twitch__follow_quest_lanes()
     assert twitch.take_opened_watch_reward_start() is True
-    answer = {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
+    answer = lookup_answer(reward_campaign(*lane_choice()))
     lookups = []
 
     def lookup(operation_name, payload):
@@ -2297,18 +2345,13 @@ def test_waiting_lookup_a_lane_wake_ordered_is_retried_soon(monkeypatch):
             return no_answer(operation_name, payload)
         return copy.deepcopy(answer)
 
-    def progress_query(channel_id):
-        return SimpleNamespace(
-            campaigns=[campaign_from_channel_progress(reward_campaign(*lane_choice()))],
-            campaigns_available=True,
-        )
-
     twitch.gql.post_gql_request_raw = lookup
-    twitch.gql.get_channel_drop_campaigns_progress = progress_query
+    listings = channel_progress(twitch, *lane_choice())
 
     deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
     assert deadlines == {}
     assert len(lookups) == 1
+    assert listings == []
     assert retry_noted(twitch)
     # Not before then.
     reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
@@ -2317,10 +2360,16 @@ def test_waiting_lookup_a_lane_wake_ordered_is_retried_soon(monkeypatch):
     twitch.watch_reward_lookup_failures[
         "quest-1"
     ] -= twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+    assert "quest-1" in lane_reads(twitch)
     deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
 
+    # The lookup brings the category, a channel there lane-1's progress;
+    # both answered, the reads the wake ordered are done.
     assert len(lookups) == 2
     assert list(deadlines) == ["example-game"]
+    assert listings == ["4242"]
+    assert stored_drop_ids(twitch) == [POKEMON]
+    assert lane_reads(twitch) == {}
 
 
 @pytest.mark.parametrize(
@@ -2495,3 +2544,137 @@ def test_quest_stored_while_a_lane_read_wakes_the_quests_is_woken(monkeypatch):
 
     assert requests_sent(twitch) == (1, 2)
     assert list(deadlines) == ["example-game"]
+
+
+def listing_converted_before_the_read(twitch):
+    """A channel listing of the quest converted while no lane of track-1 is
+    known (never read), and the request order of its send; not stored."""
+    requested = (time.time(), next(twitch_module._WATCH_REWARD_REQUEST_ORDER))
+    response = twitch.gql.get_channel_drop_campaigns_progress("1")
+    [campaign] = response.campaigns
+    assert [drop["id"] for drop in campaign["timeBasedDrops"]] == ["group-watch"]
+    assert campaign["_watch_reward"]["converted_lanes"] == {"track-1": [False, None]}
+    return response.campaigns, requested
+
+
+@pytest.mark.parametrize("lands", ["after the wake", "after the pass"])
+def test_quest_stored_after_a_lane_read_woke_the_quests_is_still_read(
+    lands, monkeypatch
+):
+    # A channel listing converted while no lane of track-1 was known is
+    # stored only once the sync's read found lane-1 picked and the wake that
+    # read calls for has looked at the stored quests (none) and released its
+    # lock. Its record holds only the finished group: nothing to watch for,
+    # nothing read again for an hour, unless its storage orders the reads.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"})
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    campaigns, requested = listing_converted_before_the_read(twitch)
+    wake_for_lane_changes = Twitch._Twitch__wake_for_lane_changes
+    woken = []
+
+    def wake_then_land(self, tracks, picked=()):
+        wake_for_lane_changes(self, tracks, picked)
+        woken.append(set(picked))
+        assert lane_reads(self) == {}
+        if lands == "after the wake":
+            self._Twitch__store_listed_watch_rewards(campaigns, requested)
+
+    monkeypatch.setattr(Twitch, "_Twitch__wake_for_lane_changes", wake_then_land)
+    twitch._Twitch__follow_quest_lanes()
+    monkeypatch.setattr(Twitch, "_Twitch__wake_for_lane_changes", wake_for_lane_changes)
+    assert woken == [{"track-1"}]
+    if lands == "after the pass":
+        assert "quest-1" not in twitch.watch_reward_campaigns
+        twitch._Twitch__store_listed_watch_rewards(campaigns, requested)
+
+    assert reads.calls == [["track-1"]]
+    assert stored_drop_ids(twitch) == ["group-watch"]
+    assert "quest-1" in lane_reads(twitch)
+    assert twitch.take_opened_watch_reward_start() is True
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    # The lookup and the progress read, at the evaluation the order makes.
+    assert requests_sent(twitch) == (1, 2)
+    assert list(deadlines) == ["example-game"]
+    assert POKEMON in stored_drop_ids(twitch)
+    assert lane_reads(twitch) == {}
+    # Converted with the lane read now: the next passes order nothing.
+    record = twitch.watch_reward_campaigns["quest-1"]
+    assert record["_watch_reward"]["converted_lanes"] == {"track-1": [True, "lane-1"]}
+    for _ in range(2):
+        twitch._Twitch__follow_quest_lanes()
+        assert lane_reads(twitch) == {}
+    reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert requests_sent(twitch) == (1, 2)
+
+
+def test_sync_orders_the_reads_of_a_quest_converted_before_its_lane(monkeypatch):
+    # The record converted before lane-1 was read has no lane read ordered
+    # (forgotten, say): the sync's next pass orders it, with no read of the
+    # lanes due and none changed.
+    clock = Clock()
+    reads = Reads()
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    campaigns, requested = listing_converted_before_the_read(twitch)
+    store = twitch.reward_track_selections
+    store.finish_read(store.begin_read(), {"track-1": "lane-1"})
+    twitch._Twitch__store_listed_watch_rewards(campaigns, requested)
+    lane_reads(twitch).pop("quest-1", None)
+    twitch.watch_reward_pending_starts = set()
+
+    twitch._Twitch__follow_quest_lanes()
+
+    assert reads.calls == []
+    assert "quest-1" in lane_reads(twitch)
+    assert twitch.take_opened_watch_reward_start() is True
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert requests_sent(twitch) == (1, 2)
+    assert list(deadlines) == ["example-game"]
+    assert lane_reads(twitch) == {}
+
+
+@pytest.mark.parametrize(
+    "first,later",
+    [
+        # Converted before any read; the read finds no lane picked.
+        (None, {}),
+        # Converted with lane-1, which stays picked.
+        ({"track-1": "lane-1"}, {"track-1": "lane-1"}),
+        # Converted with lane-1, un-picked since.
+        ({"track-1": "lane-1"}, {}),
+    ],
+    ids=["unknown then none picked", "steady", "un-picked"],
+)
+def test_record_converted_with_no_lane_picked_since_orders_no_reads(
+    first, later, monkeypatch
+):
+    clock = Clock()
+    reads = Reads(*([first] if first is not None else []), later)
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    if first is not None:
+        store = twitch.reward_track_selections
+        store.note_groups(lane_choice())
+        twitch._Twitch__refresh_track_selections()
+    listed(twitch)
+    record = twitch.watch_reward_campaigns["quest-1"]
+    assert record["_watch_reward"]["converted_lanes"] == {
+        "track-1": [False, None] if first is None else [True, "lane-1"]
+    }
+    assert lane_reads(twitch) == {}
+    sent = requests_sent(twitch)
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+
+    for _ in range(2):
+        twitch._Twitch__follow_quest_lanes()
+        assert lane_reads(twitch) == {}
+    reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert len(reads.calls) == 2
+    assert twitch.reward_track_selections.snapshot().lane_of("track-1") == (
+        True,
+        later.get("track-1"),
+    )
+    assert requests_sent(twitch) == sent
