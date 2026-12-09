@@ -586,6 +586,7 @@ class Twitch(object):
         "now_watching_file_lock",
         "watch_reward_lookup_failures",
         "watch_reward_lane_wakes",
+        "watch_reward_lane_reads",
         "watch_reward_unwatchable",
         "watch_reward_groups_word",
         "watch_reward_listing_word",
@@ -881,6 +882,10 @@ class Twitch(object):
         # wait, by campaign ID (see __wake_waiting_lane_lookups): a lookup
         # sent before then sets no new wait when it fails.
         self.watch_reward_lane_wakes = {}
+        # The reads a lane picked on a quest calls for, by campaign ID (see
+        # __order_lane_reads): its reward-group lookup and its progress,
+        # due whatever their usual waits until one answers.
+        self.watch_reward_lane_reads = {}
         # What the reward-group lookup last said of a campaign that asks for
         # watch time, when it found nothing to store, by campaign ID:
         # {"order": the lookup's request order, "listing": that of the
@@ -11513,7 +11518,10 @@ class Twitch(object):
             # answer from Twitch, and left out, it would hold every later
             # read back for good. After finish_read or fail_read, nothing.
             selections.end_read(tracks)
-        self.__wake_for_lane_changes({change[0] for change in changes})
+        self.__wake_for_lane_changes(
+            {change[0] for change in changes},
+            {change[0] for change in changes if change[3] is not None},
+        )
         if changes:
             self.__wake_waiting_lane_lookups()
         for track, known, before, lane in changes:
@@ -11545,7 +11553,7 @@ class Twitch(object):
             and not self.__quest_named_closed(campaign_id)
         ]
 
-    def __wake_for_lane_changes(self, tracks):
+    def __wake_for_lane_changes(self, tracks, picked=()):
         """Have the categories refreshed now when the lane selected on one
         of tracks changed and a stored quest that still runs names that
         track (see __stored_quest_lane_tracks), whether or not it has a
@@ -11556,14 +11564,131 @@ class Twitch(object):
         ordinary refresh, hours off: once nothing was left to watch for in
         it, the miner left it, and no channel of it is checked. The
         evaluation the refresh makes judges the stored drops by the lanes
-        read (see __active_incomplete_drop_deadline)."""
-        if not tracks or not any(
-            Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
+        read (see __active_incomplete_drop_deadline).
+
+        A quest naming one of picked, the tracks now read with a lane
+        selected, also has its reward-group lookup and its progress read
+        ordered (see __order_lane_reads): its record, read before, may hold
+        neither the lane's groups nor the categories they count in."""
+        if not tracks:
+            return
+        woken = [
+            stored
             for stored in self.__open_stored_quests()
-        ):
+            if Twitch.__stored_quest_lane_tracks(stored) & set(tracks)
+        ]
+        if not woken:
             return
         with _watch_reward_lock(self):
+            for stored in woken:
+                if Twitch.__stored_quest_lane_tracks(stored) & set(picked):
+                    self.__order_lane_reads(str(stored["id"]))
             self.__note_watch_reward_starts({utc_now()})
+
+    def __order_lane_reads(self, campaign_id) -> int:
+        """Have a quest's reward-group lookup and its progress read made at
+        the next evaluation, whatever their usual waits (see
+        __recheck_watch_reward_categories, __refresh_watch_reward_progress,
+        __load_watch_reward_campaign): a lane was picked on a track it
+        names. The record read before may have nothing left to watch for,
+        whose progress is read again only after an hour, and its categories
+        may not hold the one the lane's groups count in, with no configured
+        category left to read its progress from.
+
+        The entry (of watch_reward_lane_reads) stays until each read has
+        answered, requested after it: "lookup" until a lookup does (see
+        __lane_lookup_answered), and the entry itself until a listing stores
+        the record with progress (see __remember_watch_reward_campaign).
+        One that does not answer is made again
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS later (see __retry_lane_read).
+        Returns the entry's request order. Called with watch_reward_lock
+        held; entries are replaced whole, never changed in place."""
+        reads = getattr(self, "watch_reward_lane_reads", None)
+        if reads is None:
+            reads = self.watch_reward_lane_reads = {}
+        order = next(_WATCH_REWARD_REQUEST_ORDER)
+        reads[campaign_id] = {
+            "order": order,
+            "lookup": True,
+            "lookup_tried_at": None,
+            "progress_tried_at": None,
+            "lookup_retries": 0,
+            "progress_retries": 0,
+        }
+        return order
+
+    def __lane_read(self, campaign_id):
+        """The reads a lane picked still orders for a quest (an entry of
+        watch_reward_lane_reads, see __order_lane_reads), or None."""
+        return (getattr(self, "watch_reward_lane_reads", None) or {}).get(campaign_id)
+
+    @staticmethod
+    def __lane_read_due(lane_read, part) -> bool:
+        """Whether a lane read's part ("lookup" or "progress") is to be
+        made now: never tried since it was ordered, or tried
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS ago without an answer."""
+        tried_at = lane_read[f"{part}_tried_at"]
+        return (
+            tried_at is None
+            or (time.time() - tried_at) >= WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        )
+
+    def __note_lane_read_tried(self, campaign_id, lane_read, part):
+        """Note that the part ("lookup" or "progress") of lane_read is being
+        made now, unless a newer lane read replaced it. Called with
+        watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        if reads.get(campaign_id) is lane_read:
+            reads[campaign_id] = {**lane_read, f"{part}_tried_at": time.time()}
+
+    def __lane_lookup_answered(self, campaign_id, request_order):
+        """A reward-group lookup requested as request_order answered: the
+        lookup a lane read ordered before it is made. The progress read is
+        still due for a stored record; with none, nothing is left to read.
+        Called with watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        lane_read = reads.get(campaign_id)
+        if lane_read is None or lane_read["order"] > request_order:
+            return
+        if campaign_id in self.__watch_reward_campaigns():
+            if lane_read["lookup"]:
+                reads[campaign_id] = {**lane_read, "lookup": False}
+        else:
+            del reads[campaign_id]
+
+    def __retry_lane_read(self, campaign_id, request_order, part):
+        """A read requested as request_order, the part ("lookup" or
+        "progress") of the lane read ordered before it, found no answer:
+        have the categories refreshed again when it is next due,
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS from now, up to
+        WATCH_REWARD_UNREAD_RETRIES times in a row. Past that it is still
+        due at every evaluation, which the ordinary refresh makes. A newer
+        lane read has the refresh made already. Called with
+        watch_reward_lock held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        lane_read = reads.get(campaign_id)
+        if lane_read is None or lane_read["order"] > request_order:
+            return
+        retries = lane_read[f"{part}_retries"]
+        if retries >= WATCH_REWARD_UNREAD_RETRIES:
+            return
+        reads[campaign_id] = {**lane_read, f"{part}_retries": retries + 1}
+        self.__note_watch_reward_starts(
+            {utc_now() + timedelta(seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS)}
+        )
+
+    def __forget_lane_reads(self, campaign_ids):
+        """Forget the lane reads of quests not among campaign_ids: no
+        stored record or waiting lookup of theirs is followed any more."""
+        with _watch_reward_lock(self):
+            reads = getattr(self, "watch_reward_lane_reads", None)
+            if reads:
+                for campaign_id in [
+                    campaign_id
+                    for campaign_id in reads
+                    if campaign_id not in campaign_ids
+                ]:
+                    del reads[campaign_id]
 
     @staticmethod
     def __stored_quest_lane_tracks(stored) -> set:
@@ -11657,7 +11782,9 @@ class Twitch(object):
                     wakes = getattr(self, "watch_reward_lane_wakes", None)
                     if wakes is None:
                         wakes = self.watch_reward_lane_wakes = {}
-                    wakes[campaign_id] = next(_WATCH_REWARD_REQUEST_ORDER)
+                    # The lookup it calls for is retried soon when Twitch
+                    # doesn't answer it (see __order_lane_reads).
+                    wakes[campaign_id] = self.__order_lane_reads(campaign_id)
                     woken = True
             if woken:
                 self.__note_watch_reward_starts({utc_now()})
@@ -11687,10 +11814,15 @@ class Twitch(object):
         if selections is None:
             return
         tracks = set()
+        followed = set()
         for stored in self.__open_stored_quests():
             tracks |= Twitch.__stored_quest_lane_tracks(stored)
-        for said in self.__waiting_lane_lookups().values():
+            followed.add(str(stored["id"]))
+        for campaign_id, said in self.__waiting_lane_lookups().items():
             tracks |= set(said["lane_tracks"])
+            followed.add(campaign_id)
+        # A quest that closed or ended before its lane reads answered.
+        self.__forget_lane_reads(followed)
         selections.note_tracks(tracks)
         self.__refresh_track_selections()
         self.__wake_waiting_lane_lookups()
@@ -12337,6 +12469,16 @@ class Twitch(object):
             self.__note_read_for_locked_reward_group(stored, read_at)
             counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
+            lane_reads = getattr(self, "watch_reward_lane_reads", None) or {}
+            lane_read = lane_reads.get(campaign_id)
+            if (
+                lane_read is not None
+                and stored["_watch_reward"].get("progress_known") is True
+                and request_order > lane_read["order"]
+            ):
+                # A listing sent after the lane was picked: converted with it,
+                # it brings the groups, their categories and progress.
+                del lane_reads[campaign_id]
         # Outside every lock, like __record_finished_drops: the miner's
         # listener only wakes its saver.
         listener = getattr(self, "finished_drops_listener", None)
@@ -13177,7 +13319,8 @@ class Twitch(object):
     def __recheck_watch_reward_categories(self, stored):
         """Add to a stored reward campaign the categories Twitch has given
         its groups since it was stored, asking at most once every
-        WATCH_REWARD_LOOKUP_RETRY_SECONDS.
+        WATCH_REWARD_LOOKUP_RETRY_SECONDS, or as soon as a lane picked
+        orders it (see __order_lane_reads).
 
         For a campaign no channel has reported in that time: none of its
         categories is configured, or none has a live channel, so nothing
@@ -13197,16 +13340,35 @@ class Twitch(object):
             if stored is None:
                 return None
             details = stored["_watch_reward"]
+            lane_read = self.__lane_read(campaign_id)
+            if lane_read is not None and not lane_read["lookup"]:
+                lane_read = None
             # Taken here, so that two evaluations don't both ask and the
             # older answer can't land after the newer one.
-            checked_at = details.get("categories_checked_at") or details.get("read_at")
-            if (time.time() - (checked_at or 0)) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
-                return stored
+            if lane_read is not None:
+                # The groups of the lane picked may count in a category the
+                # record doesn't have.
+                if not Twitch.__lane_read_due(lane_read, "lookup"):
+                    return stored
+                self.__note_lane_read_tried(campaign_id, lane_read, "lookup")
+            else:
+                checked_at = details.get("categories_checked_at") or details.get(
+                    "read_at"
+                )
+                if (
+                    time.time() - (checked_at or 0)
+                ) < WATCH_REWARD_LOOKUP_RETRY_SECONDS:
+                    return stored
             details["categories_checked_at"] = time.time()
             request_order = next(_WATCH_REWARD_REQUEST_ORDER)
         campaign, _, incomplete = self.__request_watch_reward_groups(campaign_id)
         with _watch_reward_lock(self):
             current = self.__watch_reward_campaigns().get(campaign_id)
+            if lane_read is not None:
+                if incomplete is None:
+                    self.__retry_lane_read(campaign_id, request_order, "lookup")
+                else:
+                    self.__lane_lookup_answered(campaign_id, request_order)
             if incomplete is not None:
                 _, groups_incomplete = self.__note_groups_word(
                     campaign_id, request_order, incomplete
@@ -13321,9 +13483,13 @@ class Twitch(object):
         if failures is None:
             failures = self.watch_reward_lookup_failures = {}
         failed_at = failures.get(campaign_id)
-        if (
-            failed_at is not None
-            and (time.time() - failed_at) < WATCH_REWARD_LOOKUP_RETRY_SECONDS
+        lane_read = self.__lane_read(campaign_id)
+        if failed_at is not None and (time.time() - failed_at) < (
+            # A lookup a lane picked ordered is tried again sooner when
+            # Twitch didn't answer it (see __order_lane_reads).
+            WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+            if lane_read is not None and lane_read["lookup"]
+            else WATCH_REWARD_LOOKUP_RETRY_SECONDS
         ):
             if listing_order is None:
                 listing_order = next(_WATCH_REWARD_REQUEST_ORDER)
@@ -13363,6 +13529,10 @@ class Twitch(object):
                 wakes = getattr(self, "watch_reward_lane_wakes", None) or {}
                 if request_order > wakes.get(campaign_id, 0):
                     failures[campaign_id] = time.time()
+                if incomplete is None:
+                    self.__retry_lane_read(campaign_id, request_order, "lookup")
+                else:
+                    self.__lane_lookup_answered(campaign_id, request_order)
                 # A channel listing on another thread may have stored the
                 # campaign meanwhile; its record is the newer word.
                 known = self.__watch_reward_campaigns().get(campaign_id)
@@ -13442,12 +13612,13 @@ class Twitch(object):
         failures.pop(campaign_id, None)
         # As of when it was requested: an older answer that comes back late
         # doesn't undo what a newer one said of the groups.
-        return (
-            self.__remember_watch_reward_campaign(
-                campaign, (time.time(), request_order)
-            ),
-            None,
+        record = self.__remember_watch_reward_campaign(
+            campaign, (time.time(), request_order)
         )
+        with _watch_reward_lock(self):
+            # Its progress is read next (see __refresh_watch_reward_progress).
+            self.__lane_lookup_answered(campaign_id, request_order)
+        return record, None
 
     def __note_watch_time_listing(self, campaign_id, listing_order):
         """A listing requested as listing_order says the campaign asks for
@@ -13646,7 +13817,10 @@ class Twitch(object):
         channel whose listing fails or omits the campaign is followed by
         another, up to WATCH_REWARD_REFRESH_CHANNEL_LIMIT. When none answers
         the record is returned as it is, and the read is not tried again for
-        WATCH_REWARD_PROGRESS_REFRESH_SECONDS."""
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS. A read a lane picked ordered
+        (see __order_lane_reads) is made whatever the record's age and the
+        last attempt's, and then every WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        until a listing answers."""
         details = campaign["_watch_reward"]
         # A campaign whose groups are all finished is still read, less often:
         # a group Twitch reported no progress on (one unlocked by earning the
@@ -13664,7 +13838,18 @@ class Twitch(object):
             read_after = WATCH_REWARD_FINISHED_REFRESH_SECONDS
         else:
             read_after = WATCH_REWARD_PROGRESS_REFRESH_SECONDS
-        if (
+        campaign_id = campaign["id"]
+        # A lane picked orders a read (see __order_lane_reads), however
+        # recent the record or the last attempt: read before, it holds
+        # nothing of the lane's groups.
+        lane_read = self.__lane_read(str(campaign_id))
+        if lane_read is not None:
+            if not Twitch.__lane_read_due(lane_read, "progress"):
+                self.__retry_read_for_opened_window(campaign)
+                return campaign
+            with _watch_reward_lock(self):
+                self.__note_lane_read_tried(str(campaign_id), lane_read, "progress")
+        elif (
             details.get("progress_known") is True
             and (time.time() - (details.get("read_at") or 0)) < read_after
             # However recent, a record that still shows a repeat waiting to
@@ -13677,13 +13862,15 @@ class Twitch(object):
         # can run every few minutes: the category may simply have no live
         # channel, and each attempt costs a directory request per category.
         attempted_at = details.get("refresh_attempted_at") or 0
-        if (time.time() - attempted_at) < WATCH_REWARD_PROGRESS_REFRESH_SECONDS:
+        if (
+            lane_read is None
+            and (time.time() - attempted_at) < WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        ):
             # The refresh a window's opening called for can find the read
             # still backing off.
             self.__retry_read_for_opened_window(campaign)
             return campaign
         details["refresh_attempted_at"] = time.time()
-        campaign_id = campaign["id"]
         known = self.__watch_reward_campaigns()
         categories = sorted(
             details.get("categories") or [],
@@ -13802,6 +13989,11 @@ class Twitch(object):
                         ).replace(tzinfo=None)
                     }
                 )
+            if lane_read is not None and (queried or lookup_failed):
+                # The read a lane picked ordered found no answer, though
+                # channels are live there or could not be looked up: tried
+                # again soon. With none live, the next evaluation makes it.
+                self.__retry_lane_read(str(campaign_id), lane_read["order"], "progress")
         return current
 
     def __note_read_for_locked_reward_group(self, campaign, since):

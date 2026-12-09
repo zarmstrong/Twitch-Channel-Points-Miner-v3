@@ -575,20 +575,42 @@ def listing_twitch(groups, reads, clock, **campaign):
     def progress_query(channel_id, before_send=None):
         if before_send is not None:
             before_send()
+        gql.listings.append(channel_id)
+        silent = gql.silent_listings > 0
+        gql.silent_listings -= silent
         return parser.parse_drop_channel_campaigns_progress(
             {
                 "data": {
-                    "channelDropCampaignsProgress": [
-                        reward_campaign(*groups) | campaign
-                    ]
+                    "channelDropCampaignsProgress": (
+                        [] if silent else [reward_campaign(*groups) | campaign]
+                    )
                 }
             }
         )
+
+    def lookup(operation_name, payload):
+        # The reward-group lookup: the same groups, without progress.
+        gql.lookups.append(payload["variables"]["id"])
+        answer = gql.lookup_answers.pop(0) if gql.lookup_answers else None
+        if isinstance(answer, Exception):
+            raise answer
+        structure = reward_campaign(*copy.deepcopy(groups)) | campaign
+        for group in structure["rewardGroups"]:
+            group.pop("self", None)
+        return {"data": {"dropsCampaign": structure}}
 
     gql = SimpleNamespace(
         parser=parser,
         get_channel_drop_campaigns_progress=progress_query,
         get_reward_track_selections=reads,
+        post_gql_request_raw=lookup,
+        # The channels listed, the lookups sent, the answers of the next
+        # lookups (an exception is raised), and how many of the next
+        # listings leave the quest out.
+        listings=[],
+        lookups=[],
+        lookup_answers=[],
+        silent_listings=0,
     )
     twitch = reward_tests.bare_twitch(gql)
     twitch.reward_track_selections = store
@@ -2012,3 +2034,263 @@ def test_newer_record_keeps_following_the_tracks_of_the_one_it_replaces():
     record = twitch.watch_reward_campaigns["quest-1"]
     assert record["_watch_reward"]["request_order"] > 0
     assert record["_watch_reward"]["lane_tracks"] == ["track-1"]
+
+
+# --- A lane picked has the quest's lookup and progress read -------------------
+
+
+def other_and_choice():
+    """The two lanes of a choice in the configured category, and a group on
+    no lane in another one."""
+    other = watch_group(progress(), categories=[reward_tests.OTHER_CATEGORY])
+    return [*lane_choice(), other]
+
+
+def requests_sent(twitch):
+    """The lookups and channel listings sent so far."""
+    return len(twitch.gql.lookups), len(twitch.gql.listings)
+
+
+def lane_reads(twitch):
+    """The lane reads still ordered (see __order_lane_reads)."""
+    return getattr(twitch, "watch_reward_lane_reads", None) or {}
+
+
+def age_lane_read(twitch, part, seconds):
+    """Move the last try of a lane read's part (see __order_lane_reads)
+    seconds back, as if that long had passed."""
+    reads = twitch.watch_reward_lane_reads
+    lane_read = reads["quest-1"]
+    reads["quest-1"] = {
+        **lane_read,
+        f"{part}_tried_at": lane_read[f"{part}_tried_at"] - seconds,
+    }
+
+
+def retry_noted(twitch):
+    """Whether the categories are to be refreshed again about
+    WATCH_REWARD_PROGRESS_REFRESH_SECONDS from now."""
+    due = twitch_module.utc_now() + timedelta(
+        seconds=twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+    )
+    return any(
+        abs((moment - due).total_seconds()) < 5
+        for moment in twitch.watch_reward_pending_starts
+    )
+
+
+def finished_quest_picked(monkeypatch, clock):
+    """A stored quest with only its finished group, on no lane, while no
+    lane is picked on its choice; then lane-1 is picked, and read by the
+    sync."""
+    reads = Reads({}, {"track-1": "lane-1"})
+    twitch = listing_twitch(finished_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    assert listed(twitch) == ["group-watch"]
+    # Nothing to watch for in it: no deadline, nothing read again.
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert deadlines == {}
+    assert requests_sent(twitch) == (0, 1)
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    return twitch
+
+
+def category_left_then_picked(monkeypatch, clock):
+    """A stored quest whose lane-1 was un-picked, after which a listing
+    stored it with only its other group's category, none configured; then
+    lane-1 is picked again, and read by the sync."""
+    reads = Reads({"track-1": "lane-1"}, {}, {"track-1": "lane-1"})
+    twitch = listing_twitch(other_and_choice(), reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    listed(twitch)
+    assert sorted(listed(twitch)) == sorted([POKEMON, "group-watch#0"])
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert listed(twitch) == ["group-watch#0"]
+    record = twitch.watch_reward_campaigns["quest-1"]
+    assert [category["id"] for category in record["_watch_reward"]["categories"]] == [
+        reward_tests.OTHER_CATEGORY["id"]
+    ]
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert deadlines == {}
+    assert requests_sent(twitch) == (0, 3)
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    return twitch
+
+
+@pytest.mark.parametrize(
+    "picked,listed_before",
+    [(finished_quest_picked, 1), (category_left_then_picked, 3)],
+    ids=["finished group only", "configured category left"],
+)
+def test_lane_picked_has_the_quest_looked_up_and_read_at_once(
+    picked, listed_before, monkeypatch
+):
+    twitch = picked(monkeypatch, Clock())
+
+    # The evaluation the wake makes, not an hour later: the lookup brings
+    # the lane's category, a channel there the lane's group and progress.
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert requests_sent(twitch) == (1, listed_before + 1)
+    assert list(deadlines) == ["example-game"]
+    assert POKEMON in stored_drop_ids(twitch)
+    # Both reads answered: the evaluations after it send nothing more.
+    assert lane_reads(twitch) == {}
+    for _ in range(3):
+        deadlines, _ = reward_tests.evaluate(
+            monkeypatch, twitch, [reward_tests.listing()]
+        )
+        assert list(deadlines) == ["example-game"]
+    assert requests_sent(twitch) == (1, listed_before + 1)
+
+
+@pytest.mark.parametrize(
+    "failing,picked,sent_after_failure,sent_after_retry",
+    [
+        # Without the lookup, no configured category to read it from.
+        ("lookup", category_left_then_picked, (1, 3), (2, 4)),
+        # Without the read, nothing of the lane's group is known.
+        ("progress", finished_quest_picked, (1, 2), (1, 3)),
+    ],
+    ids=["lookup", "progress"],
+)
+def test_lane_read_that_finds_no_answer_is_made_again_soon(
+    failing, picked, sent_after_failure, sent_after_retry, monkeypatch
+):
+    twitch = picked(monkeypatch, Clock())
+    if failing == "lookup":
+        twitch.gql.lookup_answers = [RetryError("RewardCampaignDetails", [])]
+    else:
+        twitch.gql.silent_listings = 1
+
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert deadlines == {}
+    assert requests_sent(twitch) == sent_after_failure
+    # Still due, and the categories are refreshed again when it is.
+    assert retry_noted(twitch)
+    # Not before then.
+    reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert requests_sent(twitch) == sent_after_failure
+
+    age_lane_read(twitch, failing, twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert list(deadlines) == ["example-game"]
+    assert requests_sent(twitch) == sent_after_retry
+    assert lane_reads(twitch) == {}
+
+
+def test_lane_read_finding_no_answer_is_retried_a_few_times_then_left_due(
+    monkeypatch,
+):
+    twitch = category_left_then_picked(monkeypatch, Clock())
+    retries = twitch_module.WATCH_REWARD_UNREAD_RETRIES
+    twitch.gql.lookup_answers = [RetryError("RewardCampaignDetails", [])] * (
+        retries + 1
+    )
+    for attempt in range(retries + 1):
+        if attempt:
+            age_lane_read(
+                twitch, "lookup", twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+            )
+        twitch.watch_reward_pending_starts = set()
+        reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+        assert len(twitch.gql.lookups) == attempt + 1
+        # A refresh is noted for each retry but the last.
+        assert retry_noted(twitch) is (attempt < retries)
+
+    # Still due for the evaluation that comes next.
+    age_lane_read(twitch, "lookup", twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert list(deadlines) == ["example-game"]
+
+
+def test_lane_steady_on_a_stored_quest_orders_no_reads(monkeypatch):
+    clock = Clock()
+    reads = Reads(*[{"track-1": "lane-1"}] * 5)
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    # The first read found the lane; the listing after it answered.
+    assert lane_reads(twitch) == {}
+    sent = requests_sent(twitch)
+
+    for _ in range(4):
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        twitch._Twitch__follow_quest_lanes()
+        deadlines, _ = reward_tests.evaluate(
+            monkeypatch, twitch, [reward_tests.listing()]
+        )
+        assert list(deadlines) == ["example-game"]
+
+    assert len(reads.calls) == 5
+    assert requests_sent(twitch) == sent
+    assert lane_reads(twitch) == {}
+
+
+def test_lane_un_picked_orders_no_reads(monkeypatch):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    sent = requests_sent(twitch)
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert deadlines == {}
+    assert requests_sent(twitch) == sent
+
+
+def test_waiting_lookup_a_lane_wake_ordered_is_retried_soon(monkeypatch):
+    # Never stored: its lookup found every group waiting for a lane. The
+    # lookup the pick calls for finds no answer.
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    twitch.watch_reward_lookup_failures.pop("quest-1")
+    reads.answers = [{"track-1": "lane-1"}]
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is True
+    answer = {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
+    lookups = []
+
+    def lookup(operation_name, payload):
+        lookups.append(operation_name)
+        if len(lookups) == 1:
+            return no_answer(operation_name, payload)
+        return copy.deepcopy(answer)
+
+    def progress_query(channel_id):
+        return SimpleNamespace(
+            campaigns=[campaign_from_channel_progress(reward_campaign(*lane_choice()))],
+            campaigns_available=True,
+        )
+
+    twitch.gql.post_gql_request_raw = lookup
+    twitch.gql.get_channel_drop_campaigns_progress = progress_query
+
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert deadlines == {}
+    assert len(lookups) == 1
+    assert retry_noted(twitch)
+    # Not before then.
+    reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert len(lookups) == 1
+
+    twitch.watch_reward_lookup_failures[
+        "quest-1"
+    ] -= twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert len(lookups) == 2
+    assert list(deadlines) == ["example-game"]
