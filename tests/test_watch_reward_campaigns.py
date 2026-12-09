@@ -5586,6 +5586,498 @@ def test_repeat_after_one_never_counted_gets_a_number_of_its_own():
     ]
 
 
+def save_repeat_state(twitch, path):
+    """Write what the finished Drops save would (see
+    TwitchChannelPointsMiner.save_finished_drops), when anything changed."""
+    from TwitchChannelPointsMiner.FinishedDropsState import save_finished_drops
+
+    pending = twitch.finished_drops_to_save(with_evidence=True, with_repeats=True)
+    if pending is None:
+        return False
+    entries, token, evidence, repeats = pending
+    assert save_finished_drops(path, entries, evidence=evidence, repeats=repeats)
+    twitch.finished_drops_saved(token)
+    return True
+
+
+def restarted_twitch(path, now=None):
+    """A miner started anew, with the finished Drops state read back as the
+    miner reads it at startup."""
+    from TwitchChannelPointsMiner.FinishedDropsState import read_finished_drops
+
+    twitch = bare_twitch()
+    loaded = read_finished_drops(path, now=now)
+    twitch.restore_finished_drops(
+        loaded.drops,
+        changed=loaded.stale,
+        evidence=loaded.evidence,
+        repeats=loaded.repeats,
+    )
+    return twitch
+
+
+def listed_repeat_id(twitch, group_self, times=3):
+    [drop] = twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(group_self, times=times))
+    )["timeBasedDrops"]
+    return drop["id"]
+
+
+def repeat_ids_restarting(listings, path, restarts):
+    """repeat_ids, with the miner restarted before each listing whose index
+    is in restarts, the finished Drops state saved after every listing and
+    read back on each restart."""
+    twitch = bare_twitch()
+    ids = []
+    for index, group_self in enumerate(listings):
+        if index in restarts:
+            twitch = restarted_twitch(path)
+        ids.append(listed_repeat_id(twitch, group_self))
+        save_repeat_state(twitch, path)
+    return ids
+
+
+def minutes_counted():
+    # Twitch counts each repeat once its minutes are in.
+    return [
+        watched_repeat(0),
+        claimable_repeat(1),
+        watched_repeat(1),
+        watched_repeat(1, minutes=0),
+        claimable_repeat(2),
+        watched_repeat(2),
+        claimable_repeat(3),
+        progress(status="CLAIMED", grants=3),
+    ]
+
+
+def claim_counted():
+    # Twitch counts each repeat once it is claimed.
+    return [
+        watched_repeat(0),
+        claimable_repeat(0),
+        watched_repeat(1),
+        claimable_repeat(1),
+        watched_repeat(2),
+        claimable_repeat(2),
+        progress(status="CLAIMED", grants=3),
+    ]
+
+
+def lost_claim():
+    # Counted when claimed, and the first claim was never made.
+    return [
+        watched_repeat(0),
+        claimable_repeat(0),
+        watched_repeat(0),
+        claimable_repeat(0),
+        watched_repeat(1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "listings,numbers",
+    [
+        (minutes_counted, (0, 0, 1, 1, 1, 2, 2, 2)),
+        (claim_counted, (0, 0, 1, 1, 2, 2, 2)),
+        (lost_claim, (0, 0, 1, 1, 2)),
+    ],
+    ids=["minutes-counted", "claim-counted", "lost-claim"],
+)
+def test_restart_with_saved_state_keeps_one_id_per_repeat(tmp_path, listings, numbers):
+    # #353: whichever way Twitch counts, a miner restarted at any point (or
+    # before every listing) numbers each repeat as the running miner does.
+    listings = listings()
+    running = repeat_ids(listings)
+    assert running == [f"group-watch#{number}" for number in numbers]
+    for restart_at in range(1, len(listings)):
+        path = tmp_path / f"restart-{restart_at}.json"
+        assert (
+            repeat_ids_restarting(listings, path, {restart_at}) == running
+        ), f"restarted before listing {restart_at}"
+    path = tmp_path / "every.json"
+    assert (
+        repeat_ids_restarting(listings, path, set(range(1, len(listings)))) == running
+    )
+
+
+def test_restart_keeps_the_offset_when_repeats_were_claimed_while_down(tmp_path):
+    # Counted on the claim: saved as #0 waiting to be claimed with the count
+    # 0. While the miner was down the first two repeats were claimed, so
+    # the last one is waiting with the count 2: #2, and still #2 once
+    # claimed (count 3).
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    assert listed_repeat_id(running, watched_repeat(0)) == "group-watch#0"
+    assert listed_repeat_id(running, claimable_repeat(0)) == "group-watch#0"
+    assert save_repeat_state(running, path)
+
+    restarted = restarted_twitch(path)
+
+    assert listed_repeat_id(restarted, claimable_repeat(2)) == "group-watch#2"
+    assert (
+        listed_repeat_id(restarted, progress(status="CLAIMED", grants=3))
+        == "group-watch#2"
+    )
+
+
+def watched_as(number, _model):
+    """The listing of repeat #number being watched. Either way Twitch counts,
+    the count is the number of repeats before it."""
+    return watched_repeat(number)
+
+
+def claimable_as(number, model):
+    """The listing of repeat #number waiting to be claimed: counted once its
+    minutes are in, or only once it is claimed."""
+    return claimable_repeat(number + 1 if model == "minutes" else number)
+
+
+def every_repeat(model, times=8):
+    """Each repeat of a group of `times` watched, then waiting to be
+    claimed, but the last: [(state, number, listing)]."""
+    return [
+        (state, number, listing(number, model))
+        for number in range(times - 1)
+        for state, listing in (("watched", watched_as), ("claimable", claimable_as))
+    ]
+
+
+def ids_listed(twitch, listings, times=8):
+    return [listed_repeat_id(twitch, listing, times=times) for listing in listings]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "restarted"])
+@pytest.mark.parametrize("model", ["minutes", "claim"])
+@pytest.mark.parametrize(
+    "seen_last,listed_next",
+    [
+        ("claimable", "claimable"),
+        ("watched", "watched"),
+        ("claimable", "watched"),
+        ("watched", "claimable"),
+    ],
+)
+def test_listings_missed_move_the_number_by_the_repeats_counted(
+    tmp_path, restart, model, seen_last, listed_next
+):
+    # Repeats 0 and 1 seen; then nothing listed until repeat 5 (the miner
+    # down, or the group left out of the listings). The number moves on by
+    # as many repeats as the count, not by one.
+    path = tmp_path / "finished_drops.viewer.json"
+    listings = every_repeat(model)
+    assert ids_listed(bare_twitch(), [listing for *_, listing in listings]) == [
+        f"group-watch#{number}" for _state, number, _listing in listings
+    ]
+    last = next(
+        index
+        for index, (state, number, _listing) in enumerate(listings)
+        if (state, number) == (seen_last, 1)
+    )
+    twitch = bare_twitch()
+    ids_listed(twitch, [listing for *_, listing in listings[: last + 1]])
+    if restart:
+        assert save_repeat_state(twitch, path)
+        twitch = restarted_twitch(path)
+
+    later = (watched_as if listed_next == "watched" else claimable_as)(5, model)
+    number = listed_repeat_id(twitch, later, times=8)
+
+    if (seen_last, listed_next, model) == ("watched", "claimable", "claim"):
+        # Ambiguous: watched #1 with the count 1, then waiting to be claimed
+        # with the count 5 reads, counted on the minutes, as #4 earned with
+        # #1-#3 earned and claimed meanwhile; counted on the claim, as #5
+        # with #1-#4 claimed. No listing tells them apart, and the minutes
+        # reading (how _reward_group_drop reads the count) is taken.
+        assert number == "group-watch#4"
+    else:
+        assert number == "group-watch#5"
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["running", "restarted"])
+@pytest.mark.parametrize(
+    "seen_last",
+    [
+        # #1 watched with the count 0 (#0's claim never counted), then #2
+        # and #3 claimed while not listed: #4 watched with the count 3.
+        "watched",
+        # #1 waiting to be claimed with the count 0, then #1-#3 claimed
+        # while not listed: #4 watched with the count 3.
+        "claimable",
+    ],
+)
+def test_listings_missed_keep_a_lost_claims_offset(tmp_path, restart, seen_last):
+    # Counted on the claim, a repeat whose claim never counted puts the
+    # numbers one above the count. Repeats counted while nothing was listed
+    # move the number by the count, keeping that offset: the count alone
+    # would give #3, the ID of a repeat claimed while it was not listed.
+    path = tmp_path / "finished_drops.viewer.json"
+    seen = [watched_repeat(0), claimable_repeat(0), watched_repeat(0)]
+    if seen_last == "claimable":
+        seen.append(claimable_repeat(0))
+    twitch = bare_twitch()
+    assert ids_listed(twitch, seen, times=8)[-1] == "group-watch#1"
+    if restart:
+        assert save_repeat_state(twitch, path)
+        twitch = restarted_twitch(path)
+
+    assert listed_repeat_id(twitch, watched_repeat(3), times=8) == "group-watch#4"
+
+
+def lost_claims_past_the_last_repeat():
+    # Counted when claimed, and no claim was ever made: each repeat watched
+    # after one waiting to be claimed is a new one, with the count still 0.
+    return [watched_repeat(0), claimable_repeat(0)] * 3 + [watched_repeat(0)]
+
+
+def test_lost_claims_number_repeats_past_the_number_of_repeats():
+    assert ids_listed(bare_twitch(), lost_claims_past_the_last_repeat(), times=3) == [
+        f"group-watch#{number}" for number in (0, 0, 1, 1, 2, 2, 3)
+    ]
+
+
+def test_restart_keeps_a_repeat_number_past_the_number_of_repeats(tmp_path):
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    ids_listed(running, lost_claims_past_the_last_repeat(), times=3)
+    assert save_repeat_state(running, path)
+
+    restarted = restarted_twitch(path)
+
+    assert listed_repeat_id(restarted, watched_repeat(0)) == "group-watch#3"
+    # The name still says the last of 3.
+    [drop] = restarted._Twitch__watch_reward_campaigns()["quest-1"]["timeBasedDrops"]
+    assert drop["name"].endswith("(repeat 3 of 3)")
+
+
+def test_repeat_waiting_to_be_claimed_keeps_its_id_after_a_restart(tmp_path):
+    # The issue: counted on the claim, the first repeat was claimed and the
+    # second watched as #1. A restart while it waits to be claimed (count
+    # still 1) numbered it #0 from the count, the first repeat's ID.
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    assert listed_repeat_id(running, watched_repeat(1)) == "group-watch#1"
+    assert listed_repeat_id(running, claimable_repeat(1)) == "group-watch#1"
+    assert save_repeat_state(running, path)
+
+    restarted = restarted_twitch(path)
+
+    assert listed_repeat_id(restarted, claimable_repeat(1)) == "group-watch#1"
+    # Only the numbers come from the file: it is no drop of the record.
+    stored = restarted._Twitch__watch_reward_campaigns()["quest-1"]
+    assert stored["_watch_reward"]["earlier_drops"] == {}
+
+
+def test_saved_repeat_numbers_a_listing_after_a_progressless_record(tmp_path):
+    # After a restart the reward-group lookup can store the campaign, without
+    # progress, before the first channel listing.
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    listed_repeat_id(running, watched_repeat(1))
+    listed_repeat_id(running, claimable_repeat(1))
+    save_repeat_state(running, path)
+
+    restarted = restarted_twitch(path)
+    restarted._Twitch__remember_watch_reward_campaign(convert(watch_group(times=3)))
+
+    assert listed_repeat_id(restarted, claimable_repeat(1)) == "group-watch#1"
+
+
+def test_restart_without_saved_state_numbers_repeats_from_the_count(tmp_path):
+    restarted = restarted_twitch(tmp_path / "missing.json")
+
+    assert listed_repeat_id(restarted, claimable_repeat(1)) == "group-watch#0"
+
+
+@pytest.mark.parametrize(
+    "times,grants",
+    [
+        # Another number of repeats: not the group saved.
+        (4, 1),
+        # A count below the saved one: the group started over.
+        (3, 0),
+    ],
+    ids=["other-times", "lower-count"],
+)
+def test_saved_repeat_that_does_not_fit_is_not_used(tmp_path, times, grants):
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    listed_repeat_id(running, watched_repeat(1))
+    listed_repeat_id(running, watched_repeat(2))
+    save_repeat_state(running, path)
+
+    restarted = restarted_twitch(path)
+
+    # From the count alone, as with nothing saved.
+    later = claimable_repeat(grants)
+    assert listed_repeat_id(restarted, later, times=times) == "group-watch#0"
+    assert listed_repeat_id(bare_twitch(), later, times=times) == "group-watch#0"
+
+
+def test_saved_repeat_of_an_ended_campaign_is_pruned(tmp_path):
+    from TwitchChannelPointsMiner.FinishedDropsState import (
+        FINISHED_DROPS_REPEATS_GRACE_SECONDS,
+    )
+
+    path = tmp_path / "finished_drops.viewer.json"
+    running = bare_twitch()
+    listed_repeat_id(running, watched_repeat(1))
+    listed_repeat_id(running, claimable_repeat(1))
+    save_repeat_state(running, path)
+    ended = (
+        datetime.strptime(END_AT, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
+
+    within_grace = restarted_twitch(path, now=ended + 60)
+    past_grace = restarted_twitch(
+        path, now=ended + FINISHED_DROPS_REPEATS_GRACE_SECONDS + 60
+    )
+
+    assert listed_repeat_id(within_grace, claimable_repeat(1)) == "group-watch#1"
+    assert listed_repeat_id(past_grace, claimable_repeat(1)) == "group-watch#0"
+
+
+def test_unchanged_repeat_numbers_make_no_new_save(tmp_path):
+    path = tmp_path / "finished_drops.viewer.json"
+    twitch = bare_twitch()
+    assert twitch.finished_drops_to_save() is None
+
+    listed_repeat_id(twitch, watched_repeat(1))
+    assert save_repeat_state(twitch, path)
+    # Listed again as stored: nothing to save.
+    listed_repeat_id(twitch, watched_repeat(1, minutes=30))
+    assert twitch.finished_drops_to_save() is None
+    # Restored alone, and listed as saved: nothing to save either.
+    restarted = restarted_twitch(path)
+    assert restarted.finished_drops_to_save() is None
+    listed_repeat_id(restarted, watched_repeat(1, minutes=40))
+    assert restarted.finished_drops_to_save() is None
+    # A progress-less record changes nothing saved.
+    restarted._Twitch__remember_watch_reward_campaign(convert(watch_group(times=3)))
+    assert restarted.finished_drops_to_save() is None
+    # Claimable now: saved.
+    listed_repeat_id(restarted, claimable_repeat(2))
+    assert save_repeat_state(restarted, path)
+
+
+def test_group_a_listing_leaves_out_keeps_its_saved_repeat(tmp_path):
+    other = watch_group(watched_repeat(0), times=3)
+    other["id"] = "group-other"
+    twitch = bare_twitch()
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(watched_repeat(1), times=3), other)
+    )
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(claimable_repeat(1), times=3))
+    )
+
+    _entries, _token, _evidence, repeats = twitch.finished_drops_to_save(
+        with_evidence=True, with_repeats=True
+    )
+    assert {key: entry.repeat for key, entry in repeats.items()} == {
+        ("quest-1", "group-other"): 0,
+        ("quest-1", "group-watch"): 1,
+    }
+    assert repeats[("quest-1", "group-watch")].claimable is True
+
+
+def test_saved_repeat_never_overrides_one_this_session_recorded(tmp_path):
+    from TwitchChannelPointsMiner.FinishedDropsState import read_finished_drops
+
+    path = tmp_path / "finished_drops.viewer.json"
+    earlier = bare_twitch()
+    listed_repeat_id(earlier, watched_repeat(0))
+    save_repeat_state(earlier, path)
+    twitch = bare_twitch()
+    listed_repeat_id(twitch, watched_repeat(2))
+    _entries, token = twitch.finished_drops_to_save()
+
+    loaded = read_finished_drops(path)
+    assert twitch.restore_finished_drops(
+        loaded.drops, wait=False, repeats=loaded.repeats
+    )
+
+    _entries, _token, _evidence, repeats = twitch.finished_drops_to_save(
+        with_evidence=True, with_repeats=True
+    )
+    assert repeats[("quest-1", "group-watch")].repeat == 2
+    # Still this session's, unsaved: the same token.
+    assert _token == token
+
+
+def saving_miner(twitch, path):
+    miner = miner_module.TwitchChannelPointsMiner.__new__(
+        miner_module.TwitchChannelPointsMiner
+    )
+    miner.twitch = twitch
+    miner.finished_drops_state_path = path
+    miner.finished_drops_save_failing = False
+    return miner
+
+
+def saved_repeats(path):
+    from TwitchChannelPointsMiner.FinishedDropsState import read_finished_drops
+
+    return {
+        key: (entry.repeat, entry.grants, entry.claimable)
+        for key, entry in read_finished_drops(path).repeats.items()
+    }
+
+
+def test_miner_saves_the_repeat_numbers_a_listing_changes(tmp_path):
+    path = tmp_path / "finished_drops.viewer.json"
+    twitch = bare_twitch()
+    woken = []
+    twitch.finished_drops_listener = lambda: woken.append(True)
+    miner = saving_miner(twitch, path)
+
+    listed_repeat_id(twitch, watched_repeat(1))
+    assert woken == [True]
+    miner.save_finished_drops()
+    assert saved_repeats(path) == {("quest-1", "group-watch"): (1, 1, False)}
+    assert twitch.finished_drops_to_save() is None
+
+    # The same numbers: no new save, and the saver isn't woken.
+    listed_repeat_id(twitch, watched_repeat(1, minutes=30))
+    assert twitch.finished_drops_to_save() is None
+    assert woken == [True]
+
+    listed_repeat_id(twitch, claimable_repeat(1))
+    assert woken == [True, True]
+    assert twitch.finished_drops_to_save() is not None
+    miner.save_finished_drops()
+    assert saved_repeats(path) == {("quest-1", "group-watch"): (1, 1, True)}
+    assert twitch.finished_drops_to_save() is None
+
+
+def test_miner_save_merges_the_repeats_of_a_file_it_could_not_read(tmp_path):
+    # A file locked at startup is read again before the first save: its
+    # repeat numbers are merged in, this session's own kept over them.
+    path = tmp_path / "finished_drops.viewer.json"
+    earlier = bare_twitch()
+    other = watch_group(watched_repeat(0), times=3)
+    other["id"] = "group-other"
+    earlier._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(watched_repeat(0), times=3), other)
+    )
+    save_repeat_state(earlier, path)
+    twitch = bare_twitch()
+    miner = saving_miner(twitch, path)
+    miner.finished_drops_save_blocked = True
+    listed_repeat_id(twitch, watched_repeat(2))
+
+    miner.save_finished_drops()
+
+    assert miner.finished_drops_save_blocked is False
+    assert saved_repeats(path) == {
+        ("quest-1", "group-other"): (0, 0, False),
+        ("quest-1", "group-watch"): (2, 2, False),
+    }
+    assert twitch.finished_drops_to_save() is None
+
+
 def test_repeat_is_named_for_its_number_not_for_the_count():
     # Announced when it is claimed, by which time Twitch may have counted
     # it: the first repeat earned is not "0 earned", nor the second.
@@ -6109,7 +6601,9 @@ def test_finished_repeat_of_a_reward_is_not_kept_across_a_restart():
     twitch._Twitch__cache_drop_inventory_progress({})
 
     assert twitch.drop_inventory_finished_ids == {"group-watch#0"}
-    assert twitch.finished_drops_to_save() is None
+    # Only its repeat number is saved (#353), not the repeat as finished.
+    entries, _token = twitch.finished_drops_to_save()
+    assert entries == {}
 
 
 def test_finished_group_is_its_last_repeat_not_one_more():

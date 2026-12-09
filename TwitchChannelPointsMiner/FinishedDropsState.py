@@ -23,10 +23,25 @@ campaign matches it only with the same end), so it is kept
 FINISHED_DROPS_EVIDENCE_GRACE_SECONDS past that, and at most
 FINISHED_DROPS_EVIDENCE_LIMIT of them (the latest ending).
 
+A repeating reward group (a quest) is mined as one drop per repeat, its ID
+"<group id>#<repeat number>", and Twitch's count of the repeats granted
+doesn't say for sure which repeat a group is on: it may count a repeat that
+waits to be claimed only once it is claimed (#353). The running miner
+numbers each repeat after the group's last listing (see
+Twitch.__keep_repeat_drop_ids), so the optional "repeats" list keeps, per
+reward group, what that needs after a restart: {"campaign", "group",
+"repeat", "grants", "claimable", "finished", "times", "campaign_end"}, the
+campaign and group IDs, the number the repeat was stored under, the count,
+claimable and finished flags and number of repeats it was listed with, and
+the campaign's end as Twitch gives it. An entry is needed only while its
+campaign runs, so it is kept FINISHED_DROPS_REPEATS_GRACE_SECONDS past that
+end, and at most FINISHED_DROPS_REPEATS_LIMIT of them (the latest ending).
+Without one, a repeat is numbered from Twitch's count alone, as before.
+
 The file stays version 1: an older miner reads only "drops" and keeps
-working with a file that has evidence, and a file without the key loads as
-before. A malformed evidence entry is left out (and the file rewritten
-without it) without touching the drops.
+working with a file that has evidence or repeats, and a file without either
+key loads as before. A malformed evidence or repeats entry is left out (and
+the file rewritten without it) without touching the drops or the other key.
 """
 
 import json
@@ -38,7 +53,8 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple, Optional
+from types import MappingProxyType
+from typing import Mapping, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +65,21 @@ FINISHED_DROPS_EVIDENCE_GRACE_SECONDS = 24 * 60 * 60
 # A safety net: a busy account captures a few hundred drops a year.
 FINISHED_DROPS_EVIDENCE_LIMIT = 2000
 EVIDENCE_FIELDS = ("category", "campaign", "item_name", "drop_end_at")
+# Past its campaign's end a reward group has no repeat left to number; the
+# grace only absorbs clock differences.
+FINISHED_DROPS_REPEATS_GRACE_SECONDS = 24 * 60 * 60
+# A safety net: an account sees a handful of repeating groups at a time.
+FINISHED_DROPS_REPEATS_LIMIT = 500
+REPEAT_FIELDS = (
+    "campaign",
+    "group",
+    "repeat",
+    "grants",
+    "claimable",
+    "finished",
+    "times",
+    "campaign_end",
+)
 # What datetime.strptime accepts for the four formats Twitch's
 # __parse_twitch_datetime reads ("%Y-%m-%dT%H:%M:%S[.%f]Z" and the same with
 # "+00:00"): a four-digit year, one or two digits for the other fields, one
@@ -159,6 +190,104 @@ def _read_evidence(payload, now):
     return kept, stale or len(kept) != len(entries)
 
 
+class FinishedDropRepeat(NamedTuple):
+    """What a repeating reward group was last stored with (see the module
+    docstring), keyed by its (campaign ID, group ID)."""
+
+    repeat: int
+    grants: int
+    claimable: bool
+    finished: bool
+    times: int
+    campaign_end: str
+
+
+def _count(value, least):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
+def finished_drop_repeat_entry(item):
+    """((campaign ID, group ID), FinishedDropRepeat) of a saved "repeats"
+    entry, or of a dict with the same fields; None when a field is missing
+    or of the wrong kind, or campaign_end doesn't parse (it could never be
+    pruned)."""
+    if not isinstance(item, dict):
+        return None
+    campaign, group = item.get("campaign"), item.get("group")
+    if not all(isinstance(value, str) and value.strip() for value in (campaign, group)):
+        return None
+    entry = FinishedDropRepeat(
+        *(item.get(field) for field in FinishedDropRepeat._fields)
+    )
+    if (
+        not _count(entry.repeat, 0)
+        or not _count(entry.grants, 0)
+        # A group earned once has no repeat number.
+        or not _count(entry.times, 2)
+        or not isinstance(entry.claimable, bool)
+        or not isinstance(entry.finished, bool)
+        or _evidence_end(entry.campaign_end) is None
+    ):
+        return None
+    return (campaign, group), entry
+
+
+def normalize_finished_drop_repeats(entries, now=None):
+    """The repeats entries to keep, {(campaign ID, group ID):
+    FinishedDropRepeat} in key order: valid, not past their campaign's end
+    by more than FINISHED_DROPS_REPEATS_GRACE_SECONDS, and the
+    FINISHED_DROPS_REPEATS_LIMIT latest ending of those. entries is such a
+    mapping, or None."""
+    now = time.time() if now is None else now
+    kept = {}
+    for key, entry in (entries or {}).items():
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 2
+            or not isinstance(entry, tuple)
+            or len(entry) != len(FinishedDropRepeat._fields)
+        ):
+            continue
+        parsed = finished_drop_repeat_entry(
+            {
+                "campaign": key[0],
+                "group": key[1],
+                **dict(zip(FinishedDropRepeat._fields, entry)),
+            }
+        )
+        if parsed is None:
+            continue
+        ends_at = _evidence_end(parsed[1].campaign_end)
+        if ends_at + FINISHED_DROPS_REPEATS_GRACE_SECONDS > now:
+            kept[parsed[0]] = (parsed[1], ends_at)
+    if len(kept) > FINISHED_DROPS_REPEATS_LIMIT:
+        latest = sorted(kept, key=lambda key: (kept[key][1], key), reverse=True)
+        kept = {key: kept[key] for key in latest[:FINISHED_DROPS_REPEATS_LIMIT]}
+    return {key: kept[key][0] for key in sorted(kept)}
+
+
+def _read_repeats(payload, now):
+    """(entries, stale) from the file's optional "repeats" list."""
+    if "repeats" not in payload:
+        return {}, False
+    listed = payload["repeats"]
+    if not isinstance(listed, list):
+        return {}, True
+    entries = {}
+    stale = False
+    for item in listed:
+        parsed = finished_drop_repeat_entry(item)
+        if parsed is None or parsed[0] in entries:
+            # Malformed, or a group listed twice: which one is right is
+            # unknown, so the first is kept and the file rewritten.
+            stale = True
+            continue
+        entries[parsed[0]] = parsed[1]
+    kept = normalize_finished_drop_repeats(entries, now)
+    # Ended or over the limit: rewritten without them.
+    return kept, stale or len(kept) != len(entries)
+
+
 class FinishedDropsLoad(NamedTuple):
     """What read_finished_drops found.
 
@@ -168,13 +297,15 @@ class FinishedDropsLoad(NamedTuple):
     succeeds. stale is True when it held expired or malformed entries, for
     the next write to leave out. warning is the message for the caller to
     log, if any. evidence holds the gist-match entries, as tuples (see
-    finished_drop_evidence_entry)."""
+    finished_drop_evidence_entry), and repeats the reward groups' repeat
+    numbers, {(campaign ID, group ID): FinishedDropRepeat}."""
 
     drops: dict
     writable: bool = True
     stale: bool = False
     warning: Optional[str] = None
     evidence: tuple = ()
+    repeats: Mapping = MappingProxyType({})
 
 
 def read_finished_drops(path, now=None, warn=True) -> FinishedDropsLoad:
@@ -222,7 +353,13 @@ def _read_finished_drops(path, now):
             continue
         drops[str(drop_id)] = expires_at
     evidence, evidence_stale = _read_evidence(payload, now)
-    return FinishedDropsLoad(drops, stale=stale or evidence_stale, evidence=evidence)
+    repeats, repeats_stale = _read_repeats(payload, now)
+    return FinishedDropsLoad(
+        drops,
+        stale=stale or evidence_stale or repeats_stale,
+        evidence=evidence,
+        repeats=MappingProxyType(repeats),
+    )
 
 
 def _move_aside(path):
@@ -258,10 +395,14 @@ def load_finished_drops(path, now=None):
     return read_finished_drops(path, now).drops
 
 
-def save_finished_drops(path, drops, warn=True, errors=None, evidence=None):
-    """Replace the state file with these entries, and the evidence entries
-    (tuples, see finished_drop_evidence_entry) still needed; False when it
-    could not. Without evidence the file has no "evidence" key, as before.
+def save_finished_drops(
+    path, drops, warn=True, errors=None, evidence=None, repeats=None
+):
+    """Replace the state file with these entries, the evidence entries
+    (tuples, see finished_drop_evidence_entry) and the repeats entries
+    ({(campaign ID, group ID): FinishedDropRepeat}) still needed; False when
+    it could not. Without evidence or repeats the file has no "evidence" or
+    "repeats" key, as before.
 
     With warn False nothing is logged; the error is appended to errors, if
     given, for the caller to log once it holds no lock."""
@@ -270,6 +411,12 @@ def save_finished_drops(path, drops, warn=True, errors=None, evidence=None):
     evidence = normalize_finished_drop_evidence(evidence)
     if evidence:
         payload["evidence"] = [dict(zip(EVIDENCE_FIELDS, entry)) for entry in evidence]
+    repeats = normalize_finished_drop_repeats(repeats)
+    if repeats:
+        payload["repeats"] = [
+            {"campaign": campaign, "group": group, **entry._asdict()}
+            for (campaign, group), entry in repeats.items()
+        ]
     temporary = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -8,8 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from TwitchChannelPointsMiner import FinishedDropsState as finished_drops_state
 from TwitchChannelPointsMiner.FinishedDropsState import (
+    FINISHED_DROPS_REPEATS_GRACE_SECONDS,
     FINISHED_DROPS_STATE_VERSION,
+    finished_drop_repeat_entry,
     load_finished_drops,
     read_finished_drops,
     save_finished_drops,
@@ -613,12 +616,14 @@ def test_save_interrupted_by_a_newer_save_is_written_again(tmp_path):
     real_save = save_finished_drops
     calls = []
 
-    def save(path, entries, warn=True, errors=None, evidence=None):
+    def save(path, entries, warn=True, errors=None, evidence=None, repeats=None):
         calls.append(set(entries))
         if len(calls) == 1:
             twitch._Twitch__record_finished_drops({"second": expires})
             miner.save_finished_drops()
-        return real_save(path, entries, warn=warn, errors=errors, evidence=evidence)
+        return real_save(
+            path, entries, warn=warn, errors=errors, evidence=evidence, repeats=repeats
+        )
 
     with patch(
         "TwitchChannelPointsMiner.TwitchChannelPointsMiner.save_finished_drops", save
@@ -641,11 +646,13 @@ def test_concurrent_saves_never_leave_an_older_snapshot(tmp_path):
     first_writing = threading.Event()
     release_first = threading.Event()
 
-    def save(path, entries, warn=True, errors=None, evidence=None):
+    def save(path, entries, warn=True, errors=None, evidence=None, repeats=None):
         if set(entries) == {"first"} and not first_writing.is_set():
             first_writing.set()
             release_first.wait(timeout=5)
-        return real_save(path, entries, warn=warn, errors=errors, evidence=evidence)
+        return real_save(
+            path, entries, warn=warn, errors=errors, evidence=evidence, repeats=repeats
+        )
 
     twitch._Twitch__record_finished_drops({"first": expires})
     with patch(
@@ -2612,3 +2619,201 @@ def test_the_saver_takes_the_evidence_before_it_saves(tmp_path, monkeypatch):
             miner.finished_drops_saver.join(timeout=5)
 
     assert loaded.evidence == (_evidence(end),)
+
+
+def _repeat_row(campaign_end, group="group-1", repeat=1, **overrides):
+    return {
+        "campaign": "quest-1",
+        "group": group,
+        "repeat": repeat,
+        "grants": 1,
+        "claimable": True,
+        "finished": False,
+        "times": 3,
+        "campaign_end": campaign_end,
+        **overrides,
+    }
+
+
+def _repeats(*rows):
+    return dict(finished_drop_repeat_entry(row) for row in rows)
+
+
+def test_repeats_round_trip_and_an_older_reader_keeps_its_drops(tmp_path):
+    # #353: the reward groups' repeat numbers, kept across a restart.
+    path = tmp_path / "finished_drops.someone.json"
+    now = time.time()
+    expires = now + 3600
+    evidence = (_evidence(now + 86400),)
+    repeats = _repeats(
+        _repeat_row(_iso(now + 86400)),
+        _repeat_row(_iso(now + 2 * 86400), group="group-2", repeat=0, claimable=False),
+    )
+
+    assert save_finished_drops(
+        path, {"drop": expires}, evidence=evidence, repeats=repeats
+    )
+
+    loaded = read_finished_drops(path)
+    assert loaded.drops == {"drop": expires}
+    assert loaded.evidence == evidence
+    assert dict(loaded.repeats) == repeats
+    assert loaded.stale is False
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    # Still version 1, with drops as before: an older miner reads only those.
+    assert payload["version"] == FINISHED_DROPS_STATE_VERSION == 1
+    assert payload["drops"] == {"drop": expires}
+    assert payload["repeats"][0] == _repeat_row(_iso(now + 86400))
+
+
+def test_repeat_number_at_or_past_the_number_of_repeats_round_trips(tmp_path):
+    # Each repeat whose claim never counted takes a number of its own, so a
+    # group of 3 repeats can be on #3 or later: not malformed.
+    path = tmp_path / "finished_drops.someone.json"
+    end = _iso(time.time() + 86400)
+    repeats = _repeats(
+        _repeat_row(end, repeat=3, grants=0, claimable=False),
+        _repeat_row(end, group="group-2", repeat=7, grants=2),
+    )
+
+    assert save_finished_drops(path, {}, repeats=repeats)
+
+    loaded = read_finished_drops(path)
+    assert dict(loaded.repeats) == repeats
+    assert loaded.stale is False
+    assert [row["repeat"] for row in json.loads(path.read_text())["repeats"]] == [
+        3,
+        7,
+    ]
+
+
+def test_state_without_repeats_loads_and_saves_without_the_key(tmp_path):
+    path = tmp_path / "finished_drops.someone.json"
+    expires = time.time() + 3600
+    content = json.dumps(
+        {"version": FINISHED_DROPS_STATE_VERSION, "drops": {"drop": expires}}
+    )
+    path.write_text(content, encoding="utf-8")
+
+    loaded = read_finished_drops(path)
+
+    assert dict(loaded.repeats) == {}
+    assert loaded.stale is False
+    assert path.read_text(encoding="utf-8") == content
+    assert save_finished_drops(path, loaded.drops, repeats=loaded.repeats)
+    assert "repeats" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not an entry",
+        {"campaign": "quest-1"},
+        "empty campaign",
+        "bool repeat",
+        "negative grants",
+        "earned once",
+        "claimable not bool",
+        "unreadable end",
+        "same group again",
+    ],
+)
+def test_malformed_repeats_entry_is_left_out_without_touching_the_rest(
+    tmp_path, caplog, bad
+):
+    path = tmp_path / "finished_drops.someone.json"
+    now = time.time()
+    end = _iso(now + 86400)
+    expires = now + 3600
+    good = _repeat_row(end)
+    malformed = {
+        "empty campaign": _repeat_row(end, group="g", campaign=""),
+        "bool repeat": _repeat_row(end, group="g", repeat=True),
+        "negative grants": _repeat_row(end, group="g", grants=-1),
+        "earned once": _repeat_row(end, group="g", times=1),
+        "claimable not bool": _repeat_row(end, group="g", claimable=1),
+        "unreadable end": _repeat_row("tomorrow", group="g"),
+        "same group again": _repeat_row(end, repeat=2),
+    }
+    bad = malformed.get(bad, bad) if isinstance(bad, str) else bad
+    path.write_text(
+        json.dumps(
+            {
+                "version": FINISHED_DROPS_STATE_VERSION,
+                "drops": {"drop": expires},
+                "evidence": [_evidence_row(_evidence(now + 86400))],
+                "repeats": [good, bad],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("WARNING"):
+        loaded = read_finished_drops(path)
+
+    assert loaded.drops == {"drop": expires}
+    assert loaded.evidence == (_evidence(now + 86400),)
+    assert dict(loaded.repeats) == _repeats(good)
+    # Rewritten without it on the next save; never moved aside.
+    assert loaded.stale is True
+    assert loaded.writable is True
+    assert not caplog.records
+    assert not (tmp_path / "finished_drops.someone.json.corrupt").exists()
+
+
+def test_repeats_that_are_not_a_list_are_left_out(tmp_path):
+    path = tmp_path / "finished_drops.someone.json"
+    expires = time.time() + 3600
+    path.write_text(
+        json.dumps(
+            {
+                "version": FINISHED_DROPS_STATE_VERSION,
+                "drops": {"drop": expires},
+                "repeats": {"quest-1": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = read_finished_drops(path)
+
+    assert loaded.drops == {"drop": expires}
+    assert dict(loaded.repeats) == {}
+    assert loaded.stale is True
+
+
+def test_repeats_of_ended_campaigns_are_pruned_on_load_and_save(tmp_path):
+    path = tmp_path / "finished_drops.someone.json"
+    now = time.time()
+    live = _repeat_row(_iso(now + 86400), group="live")
+    graced = _repeat_row(
+        _iso(now - FINISHED_DROPS_REPEATS_GRACE_SECONDS + 3600), group="graced"
+    )
+    ended = _repeat_row(
+        _iso(now - FINISHED_DROPS_REPEATS_GRACE_SECONDS - 3600), group="ended"
+    )
+
+    assert save_finished_drops(path, {}, repeats=_repeats(live, graced, ended))
+    saved = json.loads(path.read_text(encoding="utf-8"))["repeats"]
+    assert [row["group"] for row in saved] == ["graced", "live"]
+    # Ended since it was saved: left out on load, and the file rewritten.
+    loaded = read_finished_drops(path, now=now + 2 * 3600)
+    assert dict(loaded.repeats) == _repeats(live)
+    assert loaded.stale is True
+
+
+def test_repeats_are_capped_keeping_the_latest_ending(tmp_path, monkeypatch):
+    monkeypatch.setattr(finished_drops_state, "FINISHED_DROPS_REPEATS_LIMIT", 2)
+    path = tmp_path / "finished_drops.someone.json"
+    now = time.time()
+    rows = [
+        _repeat_row(_iso(now + days * 86400), group=f"group-{days}")
+        for days in (3, 1, 2)
+    ]
+
+    assert save_finished_drops(path, {}, repeats=_repeats(*rows))
+
+    assert set(read_finished_drops(path).repeats) == {
+        ("quest-1", "group-2"),
+        ("quest-1", "group-3"),
+    }
