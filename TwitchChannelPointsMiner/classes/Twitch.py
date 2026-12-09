@@ -11093,9 +11093,16 @@ class Twitch(object):
                     campaigns = self.__without_quests_named_closed(
                         self.__store_listed_watch_rewards(response.campaigns, requested)
                     )
+                    self.__store_lane_held_rewards(
+                        getattr(response, "lane_held_campaigns", None), requested
+                    )
                     # The conversion noted its quests' tracks.
                     self.__refresh_track_selections()
                     return campaigns, True, True
+                # A null list is an answer too: the tracks earlier listings
+                # noted are read when due all the same, or a channel that
+                # keeps answering so would hold every read back.
+                self.__refresh_track_selections()
             except RetryError as error:
                 if is_persisted_query_not_found(error):
                     self.__retire_channel_progress_query()
@@ -11140,8 +11147,11 @@ class Twitch(object):
         """Read which lane the account selected on each quest track the
         conversions have named, when a read is due (see
         TrackSelections.begin_read): every track in one request, and one
-        read at a time. Called after a listing or a reward-group lookup is
-        converted, it never raises, so a failed read can't break either.
+        read at a time. Called after a listing (one that answered, a null
+        list included) or a reward-group lookup is converted, it raises no
+        Exception, so a failed read can't break either; a BaseException
+        (KeyboardInterrupt, SystemExit) propagates once the read is
+        released (see TrackSelections.end_read).
 
         What it reads takes effect from the next conversion (channel
         listings come every few seconds); the listing isn't asked for
@@ -11156,20 +11166,30 @@ class Twitch(object):
         if not tracks:
             return
         try:
-            lanes = self.gql.get_reward_track_selections(tracks)
-        except Exception as error:
-            failures, delay = selections.fail_read()
-            message = (
-                f"Unable to read the lanes selected on {len(tracks)} reward "
-                f"track{'' if len(tracks) == 1 else 's'}: {error}; trying "
-                f"again in {delay}s"
-            )
-            logger.debug(message)
-            if failures == 1:
-                # Once per run of failures; the lanes last known stand.
-                logger.warning(message, extra={"emoji": ":warning:"})
-            return
-        for track, known, before, lane in selections.finish_read(tracks, lanes):
+            try:
+                lanes = self.gql.get_reward_track_selections(tracks)
+                # Taking the answer can fail too (an answer that is no
+                # mapping): a failed read like any other.
+                changes = selections.finish_read(tracks, lanes)
+            except Exception as error:
+                failures, delay = selections.fail_read()
+                message = (
+                    f"Unable to read the lanes selected on {len(tracks)} reward "
+                    f"track{'' if len(tracks) == 1 else 's'}: {error}; trying "
+                    f"again in {delay}s"
+                )
+                logger.debug(message)
+                if failures == 1:
+                    # Once per run of failures; the lanes last known stand.
+                    logger.warning(message, extra={"emoji": ":warning:"})
+                return
+        finally:
+            # A read cut short otherwise (KeyboardInterrupt, SystemExit) is
+            # released before that propagates, with no backoff: it was no
+            # answer from Twitch, and left out, it would hold every later
+            # read back for good. After finish_read or fail_read, nothing.
+            selections.end_read(tracks)
+        for track, known, before, lane in changes:
             if lane is not None:
                 logger.info(
                     f"Reward track {track}: following the lane selected on "
@@ -11186,6 +11206,30 @@ class Twitch(object):
                 # A track with one lane usually has no selection: the lane
                 # wait log says when a choice waits for one.
                 logger.debug(f"Reward track {track}: no lane selected")
+
+    def __store_lane_held_rewards(self, campaigns, requested=None):
+        """Replace the stored record of each quest in campaigns, a channel
+        listing's lane-held records (see lane_held_reward_campaign), with
+        it: on that listing's word, every group watching could earn is on a
+        lane that isn't the one selected now. A record stored while a lane
+        was selected would otherwise keep that lane's drop, and the miner
+        would go on watching for it after the account un-picked or switched
+        the lane. Its last drop is kept aside as for any group a listing
+        leaves out (earlier_drops, see __keep_repeat_drop_ids).
+
+        A quest with no stored record is left as it is: unconverted, it is
+        still evaluated as waiting for a lane to be picked. Records are
+        never taken out of watch_reward_campaigns, so one found here is
+        still there when this one replaces it, under the usual checks of
+        __remember_watch_reward_campaign (an older listing replaces
+        nothing)."""
+        for campaign in campaigns or []:
+            if not isinstance(campaign, dict):
+                continue
+            if str(campaign.get("id") or "") not in self.__watch_reward_campaigns():
+                continue
+            # No drop: nothing to claim, as a listing's other records have.
+            self.__remember_watch_reward_campaign(campaign, requested)
 
     def __with_stored_watch_rewards(self, campaigns) -> list:
         """`campaigns` followed by the stored reward campaigns that are

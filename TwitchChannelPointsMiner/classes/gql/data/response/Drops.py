@@ -128,10 +128,16 @@ class DropsHighlightServiceAvailableDropsResponse:
         ids: list[str],
         campaigns: list[dict] | None = None,
         campaigns_available: bool = False,
+        lane_held_campaigns: list[dict] | None = None,
     ):
         self.ids = ids
         self.campaigns = campaigns or []
         self.campaigns_available = campaigns_available
+        # Quests of a DropChannelCampaignsProgress answer that converted to
+        # nothing only because their groups are on lanes not selected, as
+        # empty records (see RewardCampaign.lane_held_reward_campaign). Not
+        # among campaigns or ids: they only replace records stored before.
+        self.lane_held_campaigns = lane_held_campaigns or []
 
     def __repr__(self):
         return f"DropsHighlightServiceAvailableDropsResponse({self.__dict__})"

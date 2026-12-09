@@ -511,9 +511,10 @@ class TrackSelections:
     choice lanes are left out.
 
     It also says when a read is due (begin_read) and takes its outcome
-    (finish_read, fail_read). Every field is read and changed under the
-    lock, and only one read is out at a time, so an older answer can't
-    overwrite a newer one. clock is a monotonic clock in seconds."""
+    (finish_read, fail_read), or releases a read that ended without one
+    (end_read). Every field is read and changed under the lock, and only
+    one read is out at a time, so an older answer can't overwrite a newer
+    one. clock is a monotonic clock in seconds."""
 
     __slots__ = (
         "_lock",
@@ -538,7 +539,9 @@ class TrackSelections:
         # Failed reads in a row, and when the next may be sent after them.
         self._failures = 0
         self._retry_at: Optional[float] = None
-        self._reading = False
+        # The list begin_read gave the read that is out (compared by
+        # identity, see end_read), or None when none is.
+        self._reading: Optional[list] = None
 
     def snapshot(self) -> SelectedLanes:
         with self._lock:
@@ -564,7 +567,7 @@ class TrackSelections:
         good read is TRACK_SELECTION_REFRESH_SECONDS old. Tracks not seen
         for TRACK_SELECTION_FORGET_SECONDS are forgotten first."""
         with self._lock:
-            if self._reading:
+            if self._reading is not None:
                 return None
             now = self._clock()
             for track, seen in list(self._seen.items()):
@@ -583,30 +586,37 @@ class TrackSelections:
                 )
             if not due:
                 return None
-            self._reading = True
-            return sorted(self._seen)
+            self._reading = sorted(self._seen)
+            return self._reading
 
     def finish_read(self, tracks, lanes) -> list:
         """Take a good read of tracks (as begin_read gave them): each gets
         its lane in lanes ({track: lane}), or none selected when left out.
         Ends the backoff. Returns the changes as (track, known before, lane
-        before, lane now)."""
-        changes = []
+        before, lane now).
+
+        Should taking it raise (lanes not a mapping, say), nothing changes
+        and the read is still out: the caller fails it (fail_read) or
+        releases it (end_read)."""
         with self._lock:
-            self._reading = False
+            # All that can raise comes before the first change.
+            read_at = self._clock()
+            read = {
+                # A track forgotten while the read was out stays forgotten.
+                track: lanes.get(track)
+                for track in tracks
+                if track in self._seen
+            }
+            changes = [
+                (track, track in self._lanes, self._lanes.get(track), lane)
+                for track, lane in read.items()
+                if track not in self._lanes or self._lanes[track] != lane
+            ]
+            self._lanes.update(read)
             self._failures = 0
             self._retry_at = None
-            self._read_at = self._clock()
-            for track in tracks:
-                if track not in self._seen:
-                    # Forgotten while the read was out.
-                    continue
-                lane = lanes.get(track)
-                known = track in self._lanes
-                before = self._lanes.get(track)
-                self._lanes[track] = lane
-                if not known or before != lane:
-                    changes.append((track, known, before, lane))
+            self._read_at = read_at
+            self._reading = None
         return changes
 
     def fail_read(self) -> tuple:
@@ -615,7 +625,7 @@ class TrackSelections:
         row up to TRACK_SELECTION_RETRY_MAX_SECONDS. Returns (failures in a
         row, seconds until the next read)."""
         with self._lock:
-            self._reading = False
+            self._reading = None
             self._failures += 1
             delay = min(
                 TRACK_SELECTION_RETRY_SECONDS * 2 ** min(self._failures - 1, 16),
@@ -623,6 +633,18 @@ class TrackSelections:
             )
             self._retry_at = self._clock() + delay
             return self._failures, delay
+
+    def end_read(self, tracks) -> None:
+        """Release the read of tracks (the list begin_read gave it) if it is
+        still out, taking no outcome: for a read that ended in neither an
+        answer nor a failure, such as one a KeyboardInterrupt or SystemExit
+        cut short. Nothing known changes and no backoff starts, so the next
+        read is due as if this one had never been sent. Safe to call after
+        finish_read or fail_read took the read, and never releases a read
+        begun since."""
+        with self._lock:
+            if self._reading is tracks:
+                self._reading = None
 
 
 def _snapshot_of(track_selections) -> Optional[SelectedLanes]:
@@ -1096,8 +1118,9 @@ def campaign_from_reward_groups(
     (see _lane_left_out); the conversion reads them once. The campaign's
     laned tracks are noted in them whether or not it converts to anything,
     so that the account's selection on them is read: a quest whose groups
-    are all on lanes converts to None until it is. Without any, no
-    selection is known.
+    are all on lanes converts to None until it is (a channel listing's
+    lane_held_reward_campaign then says so to a record stored before).
+    Without any, no selection is known.
 
     Returns None when the campaign is malformed or has no group watching a
     category could earn."""
@@ -1161,6 +1184,13 @@ def campaign_from_reward_groups(
         and _watch_group_categories(group, choice_tracks, selections)
         for group in groups
     )
+    return _reward_campaign_record(base, categories, drops, progress_known, locked)
+
+
+def _reward_campaign_record(base, categories, drops, progress_known, locked) -> dict:
+    """The converted campaign: base (its id, name and dates), the categories
+    watching can count in (the first names the game), its drops, and its
+    _watch_reward details."""
     return {
         **base,
         "status": "ACTIVE",
@@ -1175,6 +1205,74 @@ def campaign_from_reward_groups(
             "locked_groups": locked,
         },
     }
+
+
+def _lane_held_categories(group, choice_tracks, selections) -> list:
+    """The categories of a reward group that only the lane rule leaves out
+    (see _lane_left_out): watching them would earn it were its lane the one
+    selected. Empty for any other group, a lane on no track included: no
+    selection ever makes that one earn."""
+    if _watch_group_exclusion(group, choice_tracks, selections) != "lane":
+        return []
+    if _selection_key(group.get("track")) is None:
+        return []
+    criteria = _group_criteria(group)
+    if any(
+        applies(group, criteria, choice_tracks, selections)
+        for reason, _field, applies in _GROUP_EXCLUSION_RULES
+        if reason != "lane"
+    ):
+        return []
+    return _group_categories(criteria)
+
+
+def lane_held_reward_campaign(campaign, track_selections=None) -> Optional[dict]:
+    """The empty record (no drops) of a reward campaign that a channel
+    listing reports with progress, when campaign_from_reward_groups converts
+    it to nothing only because every group watching could earn is on a lane
+    that isn't the one selected (see _lane_left_out): on the word of that
+    listing, nothing can be watched for in it right now. Its categories are
+    those groups'. None for any other campaign: one that converts, one
+    without progress (the reward-group lookup's), or one left out for
+    another reason too.
+
+    Only for replacing a record stored while a lane was selected, which
+    would otherwise keep that lane's drop after the account un-picked or
+    switched it (see Twitch.__store_lane_held_rewards). A quest never stored
+    stays unconverted, so it is still evaluated as waiting for a lane to be
+    picked. Pass the track_selections (snapshot) the conversion used; this
+    logs nothing, the conversion has."""
+    if not isinstance(campaign, dict):
+        return None
+    campaign_id = campaign.get("id")
+    start_at = campaign.get("startAt")
+    end_at = campaign.get("endAt")
+    if not campaign_id or not _parse_datetime(start_at) or not _parse_datetime(end_at):
+        return None
+    raw_groups = campaign.get("rewardGroups")
+    selections = _snapshot_of(track_selections)
+    choice_tracks = lane_choice_tracks(raw_groups)
+    groups = [group for group in raw_groups or [] if isinstance(group, dict)]
+    if not any(isinstance(group.get("self"), dict) for group in groups):
+        return None
+    if any(
+        _watch_group_categories(group, choice_tracks, selections) for group in groups
+    ):
+        # Converts (see campaign_from_reward_groups).
+        return None
+    categories = {}
+    for group in groups:
+        for category in _lane_held_categories(group, choice_tracks, selections):
+            categories.setdefault(category["id"], category)
+    if not categories:
+        return None
+    base = {
+        "id": str(campaign_id),
+        "name": campaign.get("name") or str(campaign_id),
+        "startAt": start_at,
+        "endAt": end_at,
+    }
+    return _reward_campaign_record(base, list(categories.values()), [], True, False)
 
 
 def in_reward_category(campaign, category) -> dict:

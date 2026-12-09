@@ -117,8 +117,9 @@ category for an hour on each of six days. The miner then:
   logs `Reward track ...: following the lane selected on the account (...)`)
   but never picks or changes a lane itself. Until you pick one, the quest's
   rewards on that track are left out, and the miner logs once that they are
-  waiting for a lane to be picked. A lane you change on Twitch is followed
-  within about 10 minutes. If reading your pick fails, the miner keeps the
+  waiting for a lane to be picked. A lane you change or un-pick on Twitch is
+  followed within about 10 minutes, and the miner stops watching for the
+  lane you left. If reading your pick fails, the miner keeps the
   lane it last read and tries again after 30 seconds, waiting twice as long
   after each failure in a row, up to 5 minutes. When it has never read a
   pick for a track, that track's lanes stay left out. A reward on a track

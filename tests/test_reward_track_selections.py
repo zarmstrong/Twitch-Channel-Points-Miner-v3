@@ -804,6 +804,302 @@ def test_no_selection_on_a_new_track_is_not_logged_as_a_change(caplog):
     assert selection_logs(caplog) == []
 
 
+class Interrupted(BaseException):
+    """Something that is no Exception ending a read, as KeyboardInterrupt
+    or SystemExit do."""
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [KeyboardInterrupt(), SystemExit(1), Interrupted()],
+    ids=["KeyboardInterrupt", "SystemExit", "other"],
+)
+def test_interrupted_read_is_released_and_propagates(interruption, caplog):
+    clock = Clock()
+    reads = Reads(interruption, {"track-1": "lane-2"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        with pytest.raises(type(interruption)):
+            listed(twitch)
+        # Released, with no backoff: the next listing reads right away.
+        assert listed(twitch) == []
+
+    assert reads.calls == [["track-1"], ["track-1"]]
+    assert listed(twitch) == [DIGIMON]
+    # No failed read was taken: nothing logged as one.
+    assert selection_logs(caplog, logging.WARNING) == []
+
+
+class FinishFailing(TrackSelections):
+    """A store whose next finish_read raises failure first."""
+
+    __slots__ = ("failure",)
+
+    def __init__(self, failure, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failure = failure
+
+    def finish_read(self, tracks, lanes):
+        if self.failure is not None:
+            failure, self.failure = self.failure, None
+            raise failure
+        return super().finish_read(tracks, lanes)
+
+
+def test_read_interrupted_while_taken_is_released():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {"track-1": "lane-2"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    store = FinishFailing(Interrupted(), clock=clock)
+    twitch.reward_track_selections = store
+    twitch.gql.parser.track_selections = store
+
+    with pytest.raises(Interrupted):
+        listed(twitch)
+    assert store.snapshot().lanes() == {}
+
+    assert listed(twitch) == []
+    assert len(reads.calls) == 2
+    assert listed(twitch) == [DIGIMON]
+
+
+def test_answer_that_cannot_be_taken_is_a_failed_read(caplog):
+    clock = Clock()
+    answers = [["lane-1"], {"track-1": "lane-1"}]
+    calls = []
+
+    def reads(tracks):
+        calls.append(list(tracks))
+        return answers.pop(0)
+
+    twitch = listing_twitch(lane_choice(), reads, clock)
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        assert listed(twitch) == []
+        # Backing off, not stuck: read again once the retry time comes.
+        clock.now += 29
+        assert listed(twitch) == []
+        assert len(calls) == 1
+        clock.now += 1
+        listed(twitch)
+
+    assert len(calls) == 2
+    assert listed(twitch) == [POKEMON]
+    [warning] = selection_logs(caplog, logging.WARNING)
+    assert warning.endswith("; trying again in 30s")
+
+
+def test_releasing_a_read_never_releases_a_newer_one():
+    clock = Clock()
+    store = TrackSelections(clock=clock)
+    store.note_groups(lane_choice())
+    first = store.begin_read()
+    store.fail_read()
+    # Released already: nothing more.
+    store.end_read(first)
+    clock.now += 30
+    second = store.begin_read()
+    assert second == first and second is not first
+
+    store.end_read(first)
+    assert store.begin_read() is None
+
+    store.end_read(second)
+    assert store.begin_read() == ["track-1"]
+
+
+def test_failed_take_of_an_answer_changes_nothing():
+    clock = Clock()
+    store = known({"track-1": "lane-1"}, clock=clock)
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    tracks = store.begin_read()
+
+    with pytest.raises(AttributeError):
+        store.finish_read(tracks, ["lane-2"])
+
+    # Still out, and as it was.
+    assert store.begin_read() is None
+    assert store.snapshot().lanes() == {"track-1": "lane-1"}
+    store.end_read(tracks)
+    assert store.begin_read() == ["track-1"]
+
+
+def null_answering(twitch, answers):
+    """Have twitch's progress query answer from answers in order: a list of
+    reward groups (a quest with them), None (a null list), or an exception
+    to raise. The channel's drops listing (the fallback) lists nothing."""
+    parser = twitch.gql.parser
+
+    def progress_query(channel_id):
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        campaigns = None if answer is None else [reward_campaign(*answer)]
+        return parser.parse_drop_channel_campaigns_progress(
+            {"data": {"channelDropCampaignsProgress": campaigns}}
+        )
+
+    twitch.gql.get_channel_drop_campaigns_progress = progress_query
+    twitch.gql.get_available_drops = lambda channel_id: SimpleNamespace(
+        campaigns=[], campaigns_available=True
+    )
+
+
+def test_null_progress_answer_still_reads_the_selections_when_due():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {"track-1": "lane-2"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    listed(twitch)
+    assert len(reads.calls) == 1
+    failure = RetryError("DropChannelCampaignsProgress", [])
+    null_answering(twitch, [failure, None, lane_choice()])
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+
+    # A request that failed is no answer: nothing read.
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert len(reads.calls) == 1
+    # A null list is one.
+    campaigns, available, answered = twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert (available, answered) == (True, True)
+    assert len(reads.calls) == 2
+    assert drop_ids(twitch._Twitch__get_campaigns_from_channel_id("1")[0][0]) == [
+        DIGIMON
+    ]
+
+
+# --- A stored quest follows the lane selected ----------------------------------
+
+
+def stored_drop_ids(twitch):
+    return [
+        drop["id"]
+        for drop in twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+    ]
+
+
+def offered_drop_ids(twitch):
+    """The quest drops the miner would watch for: what a channel listing
+    returns, what the stored fallback adds when the progress query fails,
+    and what the drop sync reads (and its refresh builds campaigns from)."""
+    listing = listed(twitch)
+    fallback = [
+        drop["id"]
+        for campaign in twitch._Twitch__with_stored_watch_rewards([])
+        for drop in campaign["timeBasedDrops"]
+    ]
+    sync = [
+        drop["id"]
+        for entry in twitch._Twitch__watch_reward_progress_entries()
+        for drop in entry["timeBasedDrops"]
+    ]
+    return listing, fallback, sync
+
+
+@pytest.mark.parametrize(
+    "later,offered",
+    [
+        ({}, []),
+        ({"track-1": "lane-3"}, []),
+        ({"track-1": "lane-2"}, [DIGIMON]),
+    ],
+    ids=["un-picked", "switched to a lane not listed", "switched to the other lane"],
+)
+def test_stored_quest_stops_offering_a_lane_no_longer_selected(
+    later, offered, monkeypatch
+):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, later)
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    listed(twitch)
+    assert offered_drop_ids(twitch) == ([POKEMON],) * 3
+    assert stored_drop_ids(twitch) == [POKEMON]
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    # Converted before the read: the next listing follows it.
+    assert listed(twitch) == [POKEMON]
+    assert len(reads.calls) == 2
+
+    listing, fallback, sync = offered_drop_ids(twitch)
+    assert stored_drop_ids(twitch) == offered
+    assert fallback == offered
+    assert sync == offered
+    # A quest the listing no longer converts isn't listed; the other lane is.
+    assert listing == offered
+    # The account-wide evaluation, from the stored record, watches for
+    # nothing in it unless a lane listed is selected.
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert bool(deadlines) is bool(offered)
+
+
+def test_lane_dropped_from_a_stored_quest_is_kept_aside_as_a_group_left_out():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    listed(twitch)
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    listed(twitch)
+
+    listed(twitch)
+
+    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
+    assert details["progress_known"] is True
+    assert details["locked_groups"] is False
+    # Its categories stay known, for a lane picked again.
+    assert [category["id"] for category in details["categories"]] == ["777"]
+    assert [drop["id"] for drop in details["earlier_drops"].values()] == [POKEMON]
+
+
+def test_quest_never_stored_stays_unstored_while_waiting_for_a_lane():
+    # #526: evaluated as waiting for a lane to be picked, from the
+    # reward-group lookup, as long as no record is stored.
+    clock = Clock()
+    twitch = listing_twitch(lane_choice(), Reads({}), clock)
+
+    assert listed(twitch) == []
+    assert listed(twitch) == []
+
+    assert "quest-1" not in (getattr(twitch, "watch_reward_campaigns", None) or {})
+
+
+def test_listing_parses_lane_held_quests_apart():
+    parser = Parser()
+    parser.track_selections = known(no_pick=["track-1"])
+    others = [
+        # Left out for another reason too, or converted: none held.
+        [lane_group() | {"track": None}],
+        [watch_group(progress()), *lane_choice()],
+        # No progress: the reward-group lookup's.
+        [group | {"self": None} for group in lane_choice()],
+    ]
+
+    response = parser.parse_drop_channel_campaigns_progress(
+        {
+            "data": {
+                "channelDropCampaignsProgress": [
+                    reward_campaign(*lane_choice()),
+                    *(
+                        reward_campaign(*groups) | {"id": f"quest-{index}"}
+                        for index, groups in enumerate(others, start=2)
+                    ),
+                ]
+            }
+        }
+    )
+
+    assert [campaign["id"] for campaign in response.campaigns] == ["quest-3"]
+    assert response.ids == ["quest-3"]
+    [held] = response.lane_held_campaigns
+    assert held["id"] == "quest-1"
+    assert held["timeBasedDrops"] == []
+    assert held["game"]["id"] == "777"
+    assert held["_watch_reward"] == {
+        "categories": [held["game"]],
+        "progress_known": True,
+        "locked_groups": False,
+    }
+
+
 # --- Waiting for a lane to be picked -------------------------------------------
 
 
