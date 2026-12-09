@@ -362,7 +362,9 @@ def lane_choice_tracks(groups) -> Optional[frozenset]:
     """The tracks (as str) on which the account has to pick a lane: those
     two or more of a campaign's reward groups (all of its rewardGroups, as
     one listing or answer sends them) name with distinct lanes. A group on
-    any other track earns like one on no track.
+    any other track earns like one on no track. This trusts groups to list
+    every lane of a track: a lane Twitch leaves out of them makes a track
+    with two lanes look like it has one, and its listed lane is mined.
 
     None when that can't be told: groups is no list, or one of its entries
     is no group (one that failed to load may be another lane of a track).

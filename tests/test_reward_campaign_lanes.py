@@ -115,6 +115,22 @@ def test_two_groups_on_the_same_single_lane_are_both_watched():
     ]
 
 
+def test_a_lane_left_out_of_the_listing_makes_its_track_look_single_lane():
+    # Lanes are counted from the groups listed: with the second lane of
+    # lane_choice() left out, the track looks single-lane and is mined.
+    both = reward_campaign(*lane_choice())
+    assert lane_choice_tracks(both["rewardGroups"]) == frozenset(["track-1"])
+    assert campaign_from_reward_groups(both, now=NOW) is None
+
+    listed, _left_out = lane_choice()
+    campaign = reward_campaign(listed)
+
+    assert lane_choice_tracks(campaign["rewardGroups"]) == frozenset()
+    assert drop_ids(campaign_from_reward_groups(campaign, now=NOW)) == [
+        "group-Pick a Pokemon#0"
+    ]
+
+
 def test_group_without_a_lane_on_a_track_is_watched_beside_a_lane_choice():
     open_group = watch_group(progress(minutes=5)) | {"track": "track-1"}
 
