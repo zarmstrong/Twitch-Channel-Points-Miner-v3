@@ -68,11 +68,13 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     is_repeat_drop_id,
     is_watch_reward_campaign,
     is_watch_reward_listing,
+    lane_choice_tracks,
     repeat_drop_id,
     repeat_drop_name,
     reward_category_views,
     reward_group_errors_matter,
     unwatchable_reward_groups,
+    waits_for_lane_selection,
     watch_reward_categories,
     with_claim_instance_ids,
     with_reward_category,
@@ -4461,7 +4463,13 @@ class Twitch(object):
                     "skip_reason": (
                         "reward_groups_not_loaded"
                         if unwatchable is None
-                        else "reward_campaign_not_watchable"
+                        # Every group left out is on a lane the account
+                        # has to pick.
+                        else (
+                            "waiting_for_lane_selection"
+                            if waits_for_lane_selection(unwatchable)
+                            else "reward_campaign_not_watchable"
+                        )
                     ),
                 }
                 if unwatchable is not None:
@@ -12539,11 +12547,17 @@ class Twitch(object):
                 path[3:] if isinstance(groups[index], dict) else []
             )
         # All of a group's failed fields at once: two of them can each look
-        # like what leaves the group out while the other is ignored.
+        # like what leaves the group out while the other is ignored. Whether
+        # a lane leaves a group out depends on the other groups' lanes; a
+        # failed track or lane fails its own group whatever else does.
+        choice_tracks = lane_choice_tracks(groups)
         return {
             index
             for index, paths in failed_fields.items()
-            if [] in paths or reward_group_errors_matter(groups[index], paths)
+            if [] in paths
+            or reward_group_errors_matter(
+                groups[index], paths, choice_tracks=choice_tracks
+            )
         }
 
     def __recheck_watch_reward_categories(self, stored):
@@ -12766,6 +12780,15 @@ class Twitch(object):
                 f"{reason} ({len(groups)})" if groups else reason
                 for reason, groups in unwatchable.items()
             )
+            if waits_for_lane_selection(unwatchable):
+                self.__log_drop_check(
+                    f"reward campaign '{name}' asks for watch time, but every "
+                    "reward group in it is on a lane of a track where the "
+                    f"account picks one ({reasons}); waiting for a lane to be "
+                    "picked, skipping it",
+                    level=logging.DEBUG,
+                )
+                return None, said
             self.__log_drop_check(
                 f"reward campaign '{name}' asks for watch time, but Twitch "
                 "reported no reward group that watching a category can "

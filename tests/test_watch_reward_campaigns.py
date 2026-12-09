@@ -296,8 +296,13 @@ CRITERIA = "progressCriteria"
         (watch_group(channels=["1"]), [[CRITERIA, "categories"]], False),
         (watch_group(channels=["1"]), [[CRITERIA, "requirements"]], False),
         (watch_group(channels=["1"]), [[CRITERIA, "channels"]], True),
+        # A failed track or lane can hide another group's lane, so it
+        # decides whatever leaves the group out.
+        (sub_group(), [["lane"]], True),
+        (sub_group(), [["track"]], True),
+        (sub_group(), [["track", "id"]], True),
+        (watch_group(), [["track"]], True),
         # A subscription group's type and its minutes each leave it out.
-        (sub_group(), [["lane"]], False),
         (sub_group(), [[CRITERIA, "channels"]], False),
         (sub_group(), [[CRITERIA, "requirementType"]], False),
         (sub_group(), [[CRITERIA, "requirements", "subs"]], False),
@@ -327,7 +332,8 @@ CRITERIA = "progressCriteria"
         (watch_group(), [["name"]], False),
         (watch_group(), [["rewards", 0, "thumbnailURL"]], False),
         (watch_group(categories=[]), [[CRITERIA, "isRepeatable"]], False),
-        (watch_group() | {"id": None}, [["lane"]], False),
+        (watch_group() | {"id": None}, [["lane"]], True),
+        (watch_group() | {"id": None}, [[CRITERIA, "channels"]], False),
         # A failed field that nulled its parent took the parent with it.
         (
             watch_group() | {CRITERIA: None},
@@ -411,7 +417,11 @@ def test_exclusion_and_its_error_rule_agree(reason, field):
     # decides; a failure elsewhere doesn't, since that rule still applies.
     assert reward_group_errors_matter(group, [list(field)]) is True
     for other in ONE_RULE_GROUPS:
-        if not reward_campaign_module._paths_overlap(other, field):
+        if other == ("lane",):
+            # A failed lane can change another group's lane: it always
+            # decides.
+            assert reward_group_errors_matter(group, [list(other)]) is True
+        elif not reward_campaign_module._paths_overlap(other, field):
             assert reward_group_errors_matter(group, [list(other)]) is False, other
 
 
@@ -613,7 +623,9 @@ def test_groups_without_progress_read_as_not_started_when_none_has_any():
 @pytest.mark.parametrize(
     "group",
     [
-        watch_group(progress()) | {"track": "track-1", "lane": "lane-1"},
+        # A lane whose track isn't named (a lane that is its track's only
+        # one is mined: see test_reward_campaign_lanes.py).
+        watch_group(progress()) | {"lane": "lane-1"},
         watch_group(progress(), channels=[{"id": "1"}]),
         watch_group(progress(), categories=[]),
         watch_group(progress(), requirements={"minutesWatched": 0, "subs": None}),
@@ -1273,17 +1285,34 @@ COMPLETED_QUEST = {
 SUB_ONLY = {"subsGoal": 1, "minuteWatchedGoal": 0}
 
 
-def lane_group(name="Pick a Pokemon"):
-    group = watch_group(progress()) | {"track": "track-1", "lane": "lane-1"}
+def lane_group(name="Pick a Pokemon", lane="lane-1"):
+    group = watch_group(progress()) | {"track": "track-1", "lane": lane}
     group["id"] = f"group-{name}"
     group["name"] = name
     return group
 
 
+# The names of the groups of lane_choice().
+LANE_CHOICE_NAMES = ["Pick a Pokemon", "Pick a Digimon"]
+
+
+def lane_choice():
+    """Two groups on the two lanes of one track: the account picks one, and
+    the miner, which doesn't read which, leaves both out."""
+    return [lane_group(), lane_group(LANE_CHOICE_NAMES[1], lane="lane-2")]
+
+
+def fire_or_water():
+    return [lane_group("Fire"), lane_group("Water", lane="lane-2")]
+
+
 @pytest.mark.parametrize(
     "groups,expected",
     [
-        ([lane_group("Fire"), lane_group("Water")], {"lane": ["Fire", "Water"]}),
+        (
+            [lane_group("Fire"), lane_group("Water", lane="lane-2")],
+            {"lane": ["Fire", "Water"]},
+        ),
         (
             [
                 watch_group(channels=[{"id": "1"}]),
@@ -1315,7 +1344,7 @@ def test_unwatchable_reward_groups_names_the_rule_that_left_each_out(groups, exp
 
 
 def test_unwatchable_reward_groups_of_a_malformed_campaign():
-    campaign = reward_campaign(lane_group())
+    campaign = reward_campaign(*lane_choice())
     del campaign["startAt"]
 
     assert unwatchable_reward_groups(campaign) == {"malformed_campaign": []}
@@ -1350,7 +1379,9 @@ def test_evaluation_says_why_a_watch_quest_cannot_be_watched_for(
     monkeypatch, caplog, inventory
 ):
     twitch, lookups, listing_calls = evaluation_twitch(
-        structure=reward_campaign(lane_group("Fire"), lane_group("Water"), sub_group())
+        structure=reward_campaign(
+            lane_group("Fire"), lane_group("Water", lane="lane-2"), sub_group()
+        )
     )
     twitch.log_drop_checks = True
 
@@ -1367,6 +1398,7 @@ def test_evaluation_says_why_a_watch_quest_cannot_be_watched_for(
         "matches_configured_category": False,
         "drops": [],
         "active_incomplete": None,
+        # Not every group left out waits for a lane.
         "skip_reason": "reward_campaign_not_watchable",
         "excluded_reward_groups": {
             "lane": ["Fire", "Water"],
@@ -1440,7 +1472,7 @@ def test_evaluation_says_when_a_watch_quests_groups_were_not_loaded(
 
 def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
     answers = [
-        {"data": {"dropsCampaign": reward_campaign(lane_group("Fire"))}},
+        {"data": {"dropsCampaign": reward_campaign(*fire_or_water())}},
         RetryError("RewardCampaignDetails", []),
         {"data": {"dropsCampaign": reward_campaign(watch_group())}},
     ]
@@ -1459,12 +1491,12 @@ def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
             twitch.watch_reward_lookup_failures[campaign_id] -= 7 * 86400
 
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire"]}
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire", "Water"]}
 
     after_the_retry_window()
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
-    assert entries[0]["skip_reason"] == "reward_campaign_not_watchable"
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire"]}
+    assert entries[0]["skip_reason"] == "waiting_for_lane_selection"
+    assert entries[0]["excluded_reward_groups"] == {"lane": ["Fire", "Water"]}
 
     # Once a group can be watched for, the campaign is evaluated as such.
     after_the_retry_window()
@@ -1477,7 +1509,7 @@ def test_failed_lookup_keeps_the_reason_an_earlier_answer_gave(monkeypatch):
 @pytest.mark.parametrize(
     "answer",
     [
-        {"data": {"dropsCampaign": reward_campaign(lane_group())}},
+        {"data": {"dropsCampaign": reward_campaign(*lane_choice())}},
         RetryError("RewardCampaignDetails", []),
     ],
 )
@@ -1527,17 +1559,15 @@ COMPLETED_QUEST_WITH_GAME = {
 def test_reason_stands_when_a_later_listing_leaves_out_the_requirements(
     monkeypatch, inventory
 ):
-    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
 
     _, entries = evaluation_entries(
         monkeypatch, twitch, [listing(unlockRequirements=None)], inventory
     )
 
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
+    assert entries[0]["excluded_reward_groups"] == {"lane": LANE_CHOICE_NAMES}
     assert len(lookups) == 1
     assert "quest-1" not in twitch.campaign_game_slugs
 
@@ -1573,7 +1603,7 @@ def test_failed_lookup_stands_when_a_later_listing_leaves_out_the_requirements(
 def test_listing_that_now_asks_for_no_watch_time_outranks_the_lookup(
     monkeypatch, inventory, expected
 ):
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
 
     _, entries = evaluation_entries(
@@ -1598,7 +1628,7 @@ def test_lookup_sent_before_a_no_watch_time_listing_does_not_undo_it(monkeypatch
     def post_gql_request_raw(operation_name, payload):
         calls.append(operation_name)
         evaluation_entries(monkeypatch, twitch, [listing(unlockRequirements=SUB_ONLY)])
-        return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+        return {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
 
     twitch.gql.post_gql_request_raw = post_gql_request_raw
 
@@ -1613,12 +1643,10 @@ def test_lookup_sent_before_a_no_watch_time_listing_does_not_undo_it(monkeypatch
     # A lookup sent once a listing asks for watch time again does count.
     twitch.watch_reward_lookup_failures.clear()
     twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
-        "data": {"dropsCampaign": reward_campaign(lane_group())}
+        "data": {"dropsCampaign": reward_campaign(*lane_choice())}
     }
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
 
 
 def test_completed_record_stands_in_for_an_unlisted_quest_the_lookup_knows(
@@ -1626,7 +1654,7 @@ def test_completed_record_stands_in_for_an_unlisted_quest_the_lookup_knows(
 ):
     # Neither listing source names the quest this pass; the inventory carries
     # its completed record, filed under "Special Events".
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
 
     for _ in range(2):
@@ -1635,14 +1663,14 @@ def test_completed_record_stands_in_for_an_unlisted_quest_the_lookup_knows(
         )
 
         assert [entry["skip_reason"] for entry in entries] == [
-            "reward_campaign_not_watchable"
+            "waiting_for_lane_selection"
         ]
-        assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+        assert entries[0]["excluded_reward_groups"] == {"lane": LANE_CHOICE_NAMES}
         assert "special-events" not in twitch_games
 
 
 def test_completed_record_of_an_ended_quest_is_reported_completed(monkeypatch):
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     inventory = copy.deepcopy(COMPLETED_QUEST_WITH_GAME)
     inventory["completedRewardCampaigns"][0]["endAt"] = "2020-02-01T00:00:00Z"
@@ -1706,7 +1734,7 @@ def test_completed_record_does_not_stand_in_for_a_quest_named_closed(
     # The lookup found every group on a lane. Twitch then closes the quest:
     # a listing names it as closed, and the inventory has its completed
     # record, filed under "Special Events".
-    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     raw_query = [closed] if source == "listing query" else []
     dashboard = listing_sources(
@@ -1741,7 +1769,7 @@ def test_quest_the_dashboard_names_closed_among_drop_campaigns_is_still_a_quest(
     # Known from the lookup, not stored. The dashboard returns it in a field
     # it tags as a Drop campaign's, as ended; its completed record has a
     # date to come.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     inventory = copy.deepcopy(COMPLETED_QUEST_WITH_GAME)
     inventory["completedRewardCampaigns"][0]["endAt"] = END_AT
@@ -1828,7 +1856,7 @@ def test_bare_completed_id_of_a_quest_named_closed_is_logged_without_details(
 ):
     # As above, with an inventory that gives only the quest's ID. Its
     # details, were they looked up, would be filed under "Special Events".
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     resolved = []
 
@@ -1880,7 +1908,7 @@ def test_quest_the_listing_query_names_closed_after_the_dashboard_is_not_looked_
 ):
     # Never looked up: the dashboard names it as open, the listing query,
     # requested after it, as closed.
-    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, lookups, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     dashboard = listing_sources(monkeypatch, [listing()], [CLOSED_LISTINGS[0]])
 
     (_, twitch_games), entries = evaluation_entries(
@@ -2746,15 +2774,13 @@ def test_stand_in_for_an_unlisted_quest_does_not_exclude_it_from_channels(
     # A channel listing on another thread stores the quest (and drops it
     # from the reward-campaign exclusions) while this evaluation holds the
     # completed record standing in for it.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     twitch.reward_campaign_ids.discard("quest-1")
 
     _, entries = evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
 
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
     assert "quest-1" not in twitch.reward_campaign_ids
 
 
@@ -2762,8 +2788,8 @@ def test_stand_in_for_an_unlisted_quest_does_not_exclude_it_from_channels(
     "answer,expected",
     [
         (
-            {"data": {"dropsCampaign": reward_campaign(lane_group())}},
-            "reward_campaign_not_watchable",
+            {"data": {"dropsCampaign": reward_campaign(*lane_choice())}},
+            "waiting_for_lane_selection",
         ),
         (RetryError("RewardCampaignDetails", []), "reward_groups_not_loaded"),
     ],
@@ -2801,24 +2827,24 @@ def test_no_watch_time_listing_elsewhere_does_not_change_this_pass(
 @pytest.mark.parametrize(
     "path,expected",
     [
-        (["dropsCampaign", "game"], "reward_campaign_not_watchable"),
-        (["dropsCampaign", "game", "displayName"], "reward_campaign_not_watchable"),
+        (["dropsCampaign", "game"], "waiting_for_lane_selection"),
+        (["dropsCampaign", "game", "displayName"], "waiting_for_lane_selection"),
         # A reward's own image says nothing of whether watching earns it.
         (
             ["dropsCampaign", "rewardGroups", 0, "rewards", 0, "thumbnailURL"],
-            "reward_campaign_not_watchable",
+            "waiting_for_lane_selection",
         ),
         # The group's lane leaves it out whatever its criteria say.
         (
             ["dropsCampaign", "rewardGroups", 0, "progressCriteria", "channels"],
-            "reward_campaign_not_watchable",
+            "waiting_for_lane_selection",
         ),
         (
             ["dropsCampaign", "rewardGroups", 0, "progressCriteria"],
-            "reward_campaign_not_watchable",
+            "waiting_for_lane_selection",
         ),
         (["dropsCampaign", "rewardGroups", 0, "lane"], "reward_groups_not_loaded"),
-        (["dropsCampaign", "rewardGroups", 0, "id"], "reward_campaign_not_watchable"),
+        (["dropsCampaign", "rewardGroups", 0, "id"], "waiting_for_lane_selection"),
         (["dropsCampaign", "rewardGroups", 0], "reward_groups_not_loaded"),
         # Converting the campaign reads its dates.
         (["dropsCampaign", "startAt"], "reward_groups_not_loaded"),
@@ -2835,7 +2861,7 @@ def test_error_elsewhere_in_the_answer_does_not_hide_the_groups(
         error["path"] = path
     twitch, _, _ = evaluation_twitch()
     twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
-        "data": {"dropsCampaign": reward_campaign(lane_group())},
+        "data": {"dropsCampaign": reward_campaign(*lane_choice())},
         "errors": [error],
     }
 
@@ -2848,7 +2874,7 @@ def test_error_that_took_its_group_with_it_leaves_the_groups_unknown(monkeypatch
     # A group's field that cannot be null failed, and Twitch nulled the
     # group in its place.
     twitch, _, _ = evaluation_twitch()
-    structure = reward_campaign(lane_group())
+    structure = reward_campaign(*lane_choice())
     structure["rewardGroups"] = [None]
     twitch.gql.post_gql_request_raw = lambda operation_name, payload: {
         "data": {"dropsCampaign": structure},
@@ -3014,7 +3040,7 @@ def test_recheck_with_every_group_answered_clears_the_flag_without_a_group_to_wa
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
     assert [entry["skip_reason"] for entry in entries] == ["reward_groups_not_loaded"]
 
-    answers[0] = {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+    answers[0] = {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
     details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
     details["categories_checked_at"] = 0
     details["read_at"] = 0
@@ -3279,11 +3305,9 @@ def test_older_lookup_does_not_undo_a_newer_ones_word_on_the_groups(monkeypatch)
 def test_partly_failed_answer_replaces_an_earlier_reason(monkeypatch):
     # The first answer had only a lane group; the next adds a group that
     # watching could earn, whose criteria failed.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
     twitch.watch_reward_lookup_failures.clear()
     twitch.gql.post_gql_request_raw = (
         lambda operation_name, payload: partly_failed_answer(lane_group())
@@ -3323,14 +3347,14 @@ def test_older_unwatchable_answer_does_not_undo_a_newer_partly_failed_one(
 ):
     # Neither answer converts: the newer one (a lane group and a group that
     # failed) is in first, then the older one (the lane group only).
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     calls = []
 
     def post_gql_request_raw(operation_name, payload):
         calls.append(operation_name)
         if len(calls) == 1:
             twitch._Twitch__load_watch_reward_campaign(listing())
-            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+            return {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
         return partly_failed_answer(lane_group())
 
     twitch.gql.post_gql_request_raw = post_gql_request_raw
@@ -3348,7 +3372,7 @@ def test_lookup_without_an_answer_keeps_a_partly_failed_answers_word(monkeypatch
     # Lookups A, B and C are requested in that order. B answers first (a
     # lane group and a group that failed), then C gets no answer, then A
     # comes in with the lane group only.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     calls = []
 
     def post_gql_request_raw(operation_name, payload):
@@ -3358,7 +3382,7 @@ def test_lookup_without_an_answer_keeps_a_partly_failed_answers_word(monkeypatch
             # C was sent before B's answer was in.
             twitch.watch_reward_lookup_failures.clear()
             twitch._Twitch__load_watch_reward_campaign(listing())
-            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+            return {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
         if len(calls) == 2:
             return partly_failed_answer(lane_group())
         return {}
@@ -3652,13 +3676,13 @@ def test_watch_time_listing_during_the_lookup_cooldown_outranks_an_older_one(
     # that says the quest asks for no watch time; before it answers,
     # evaluation B reads a newer one that says it asks for watch time, while
     # the lookup waits out its retry delay.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
 
     def dashboard(self):
         _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
         assert [entry["skip_reason"] for entry in entries] == [
-            "reward_campaign_not_watchable"
+            "waiting_for_lane_selection"
         ]
         return [listing(unlockRequirements=SUB_ONLY)]
 
@@ -3678,10 +3702,8 @@ def test_watch_time_listing_during_the_lookup_cooldown_outranks_an_older_one(
     _, entries = evaluation_entries(
         monkeypatch, twitch, [listing(unlockRequirements=None)]
     )
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
+    assert entries[0]["excluded_reward_groups"] == {"lane": LANE_CHOICE_NAMES}
 
 
 def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
@@ -3706,7 +3728,7 @@ def test_lookup_sent_before_a_no_watch_time_listing_stays_out_after_a_failure(
                     "floor": twitch.watch_reward_unwatchable["quest-1"]["floor"],
                 },
             )
-            return {"data": {"dropsCampaign": reward_campaign(lane_group())}}
+            return {"data": {"dropsCampaign": reward_campaign(*lane_choice())}}
         raise RetryError("RewardCampaignDetails", [])
 
     twitch.gql.post_gql_request_raw = post_gql_request_raw
@@ -3776,7 +3798,7 @@ def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
     # Neither listing source names the quest this pass, and the inventory
     # gives only its ID: its details are looked up, filed under "Special
     # Events".
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     resolved = []
 
@@ -3802,9 +3824,7 @@ def test_resolved_details_stand_in_for_an_unlisted_quest_the_lookup_knows(
     )
 
     assert resolved == ["quest-1"]
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
     assert "special-events" not in twitch_games
 
     # Resolved once, as a completed Drop campaign's details are.
@@ -3821,7 +3841,7 @@ def test_quest_filed_under_a_category_before_its_lookup_is_not_counted_there(
     # A pass before any lookup files the quest's completed record under
     # "Special Events". Its lookup then finds every group on a lane; later
     # the inventory gives only its ID and no listing names it.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [], COMPLETED_QUEST_WITH_GAME)
     assert twitch.campaign_game_slugs.get("quest-1") == "special-events"
     evaluation_entries(monkeypatch, twitch, [listing()])
@@ -3846,7 +3866,7 @@ def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     # This evaluation's listing, requested first, says the quest asks for no
     # watch time; another evaluation's reward-group lookup, sent after it was
     # requested, answers before it is read.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
 
     def raw_query(self):
         assert self._Twitch__load_watch_reward_campaign(listing())[0] is None
@@ -3869,9 +3889,7 @@ def test_no_watch_time_listing_requested_before_a_lookup_does_not_undo_it(
     _, entries = evaluation_entries(
         monkeypatch, twitch, [listing(unlockRequirements=None)], raw_query_patched=True
     )
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
@@ -3940,7 +3958,7 @@ def test_failed_lookup_after_a_known_reason_outranks_an_older_no_watch_listing(
     # A lookup found every group on a lane. Later, while this evaluation's
     # listing (which says the quest asks for no watch time) is on its way,
     # another evaluation's lookup is sent and fails.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     twitch.watch_reward_lookup_failures.clear()
 
@@ -3958,10 +3976,8 @@ def test_failed_lookup_after_a_known_reason_outranks_an_older_no_watch_listing(
     _, entries = evaluation_entries(
         monkeypatch, twitch, [listing(unlockRequirements=None)]
     )
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
+    assert entries[0]["excluded_reward_groups"] == {"lane": LANE_CHOICE_NAMES}
 
 
 def test_newer_failed_lookup_outranks_a_no_watch_time_listing_sent_before_it(
@@ -3995,7 +4011,7 @@ def test_raw_listing_requested_after_a_lookup_outranks_it(monkeypatch):
     # While the dashboard request (which leaves out the requirements) is on
     # its way, another evaluation's lookup answers; the listing query, sent
     # after that, says the quest asks for no watch time.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
 
     def dashboard(self):
         assert self._Twitch__load_watch_reward_campaign(listing())[0] is None
@@ -4033,20 +4049,20 @@ def channel_limited_group():
     [
         # The slower, older answer does not replace the newer one.
         (
-            reward_campaign(lane_group("Fire")),
+            reward_campaign(*fire_or_water()),
             reward_campaign(channel_limited_group()),
             {"channel_limited": ["Channel Chest"]},
         ),
         # An answer that says nothing keeps what one that did said.
         (
             RetryError("RewardCampaignDetails", []),
-            reward_campaign(lane_group("Fire")),
-            {"lane": ["Fire"]},
+            reward_campaign(*fire_or_water()),
+            {"lane": ["Fire", "Water"]},
         ),
         (
-            reward_campaign(lane_group("Fire")),
+            reward_campaign(*fire_or_water()),
             RetryError("RewardCampaignDetails", []),
-            {"lane": ["Fire"]},
+            {"lane": ["Fire", "Water"]},
         ),
     ],
 )
@@ -4079,10 +4095,10 @@ def test_lookups_answered_out_of_order_keep_the_newer_word(older, newer, expecte
 @pytest.mark.parametrize("requirements", [listing()["unlockRequirements"], None])
 def test_listing_stored_later_outranks_what_the_lookup_found(monkeypatch, requirements):
     twitch, _, _ = evaluation_twitch(
-        watch_group(progress(minutes=5)), structure=reward_campaign(lane_group())
+        watch_group(progress(minutes=5)), structure=reward_campaign(*lane_choice())
     )
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
-    assert entries[0]["skip_reason"] == "reward_campaign_not_watchable"
+    assert entries[0]["skip_reason"] == "waiting_for_lane_selection"
 
     twitch._Twitch__remember_watch_reward_campaign(
         campaign_from_channel_progress(
@@ -4103,7 +4119,7 @@ def test_listing_stored_during_the_evaluation_keeps_the_reason_it_skipped(
     # Another thread stores the campaign after this evaluation found nothing
     # to watch for in it, before the evaluation logs it.
     twitch, _, _ = evaluation_twitch(
-        watch_group(progress(minutes=5)), structure=reward_campaign(lane_group())
+        watch_group(progress(minutes=5)), structure=reward_campaign(*lane_choice())
     )
     real = Twitch._Twitch__completed_drop_ids_from_inventory
 
@@ -4121,10 +4137,8 @@ def test_listing_stored_during_the_evaluation_keeps_the_reason_it_skipped(
 
     _, entries = evaluation_entries(monkeypatch, twitch, [listing()])
 
-    assert [entry["skip_reason"] for entry in entries] == [
-        "reward_campaign_not_watchable"
-    ]
-    assert entries[0]["excluded_reward_groups"] == {"lane": ["Pick a Pokemon"]}
+    assert [entry["skip_reason"] for entry in entries] == ["waiting_for_lane_selection"]
+    assert entries[0]["excluded_reward_groups"] == {"lane": LANE_CHOICE_NAMES}
     assert "quest-1" in twitch.watch_reward_campaigns
     # Stored, so channel discovery may pick it.
     assert "quest-1" not in twitch.reward_campaign_ids
@@ -4136,7 +4150,7 @@ def test_quest_stored_during_an_evaluation_without_requirements_stays_eligible(
     # A lookup found every group on a lane. This evaluation's listing leaves
     # out the requirements, and the inventory has the completed record; a
     # channel listing on another thread stores the quest after conversion.
-    twitch, _, _ = evaluation_twitch(structure=reward_campaign(lane_group()))
+    twitch, _, _ = evaluation_twitch(structure=reward_campaign(*lane_choice()))
     evaluation_entries(monkeypatch, twitch, [listing()])
     twitch.reward_campaign_ids.discard("quest-1")
     real = Twitch._Twitch__completed_drop_ids_from_inventory

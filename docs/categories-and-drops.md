@@ -112,7 +112,17 @@ category for an hour on each of six days. The miner then:
 - watches a channel in the category until the current repeat's minutes are
   in, claims the reward, and returns when the next window opens;
 - leaves out the rewards that need a subscription, and any reward on a track
-  where your account has to pick a lane;
+  with two or more lanes, where your account has to pick one. The miner does
+  not read which lane you picked, so it logs once that the quest is waiting
+  for a lane to be picked. A reward on a track with a single lane is mined like
+  any other. The miner counts a track's lanes from the rewards Twitch lists
+  for the quest, so if Twitch ever left a lane out (a locked one, say), a
+  track with two lanes would look like it has one and its listed lane would
+  be mined, perhaps one your account didn't pick. That costs watch time, not
+  a wrong claim;
+- logs when a repeating reward's open repeats can't all be earned before the
+  campaign ends (each repeat needs its own window, a day for a daily reward),
+  and how many still can;
 - shows each repeat as its own drop, for example `Daily Chest (repeat 3 of 6)`.
 - logs the minutes when they start and at each quarter of the way, for
   example `Launch Celebration - Daily Chest (repeat 3 of 6): 31/60 minutes

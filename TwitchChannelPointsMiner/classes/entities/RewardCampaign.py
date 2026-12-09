@@ -16,7 +16,7 @@ of the miner reads, with one time-based drop per watchable reward group.
 
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
@@ -138,38 +138,54 @@ def _group_minutes_watched(criteria) -> int:
     )
 
 
+def _lane_is_a_choice(group, choice_tracks) -> bool:
+    """Whether a reward group is on a lane the account has to pick among
+    others. Without choice_tracks (see lane_choice_tracks) every lane is
+    taken for one, as is a lane whose track isn't named."""
+    if group.get("lane") is None:
+        return False
+    track = group.get("track")
+    return choice_tracks is None or track is None or str(track) in choice_tracks
+
+
 # The rules that leave a reward group out of watching, in the order they are
 # checked: the reason the campaign evaluation log uses, the field of the
 # group (as a path within it) the rule reads, and whether it applies, given
-# the group and its progressCriteria ({} when that isn't a dict). Both
-# _watch_group_exclusion and reward_group_errors_matter read this table, so
-# a rule added here is known to both.
+# the group, its progressCriteria ({} when that isn't a dict) and the
+# campaign's choice tracks (see lane_choice_tracks; None when not known).
+# Both _watch_group_exclusion and reward_group_errors_matter read this
+# table, so a rule added here is known to both.
 _GROUP_EXCLUSION_RULES = (
-    ("malformed_group", ("id",), lambda group, criteria: not group.get("id")),
+    ("malformed_group", ("id",), lambda group, criteria, tracks: not group.get("id")),
     # Only the lane the account selected on a track earns progress, and the
     # miner does not read selections. A group on a track without a lane is
-    # not a choice, and earns like any other.
-    ("lane", ("lane",), lambda group, criteria: group.get("lane") is not None),
+    # not a choice, and earns like any other; so does a lane that is the
+    # only one on its track.
+    (
+        "lane",
+        ("lane",),
+        lambda group, criteria, tracks: _lane_is_a_choice(group, tracks),
+    ),
     (
         "no_watch_requirement",
         ("progressCriteria", "requirementType"),
-        lambda group, criteria: criteria.get("requirementType") != "WATCH",
+        lambda group, criteria, tracks: criteria.get("requirementType") != "WATCH",
     ),
     (
         "no_watch_requirement",
         ("progressCriteria", "requirements", "minutesWatched"),
-        lambda group, criteria: _group_minutes_watched(criteria) <= 0,
+        lambda group, criteria, tracks: _group_minutes_watched(criteria) <= 0,
     ),
     # A group limited to channels by ID cannot be matched to a category.
     (
         "channel_limited",
         ("progressCriteria", "channels"),
-        lambda group, criteria: bool(criteria.get("channels")),
+        lambda group, criteria, tracks: bool(criteria.get("channels")),
     ),
     (
         "no_category",
         ("progressCriteria", "categories"),
-        lambda group, criteria: not _group_categories(criteria),
+        lambda group, criteria, tracks: not _group_categories(criteria),
     ),
 )
 
@@ -179,20 +195,21 @@ def _group_criteria(group) -> dict:
     return criteria if isinstance(criteria, dict) else {}
 
 
-def _watch_group_exclusion(group) -> Optional[str]:
+def _watch_group_exclusion(group, choice_tracks=None) -> Optional[str]:
     """Why watching a category cannot earn a reward group, whatever its
     progress, or None when it can. The reasons are the names the campaign
-    evaluation log uses."""
+    evaluation log uses. choice_tracks are the campaign's (see
+    lane_choice_tracks); without them any lane leaves the group out."""
     if not isinstance(group, dict):
         return "malformed_group"
     criteria = _group_criteria(group)
     for reason, _field, applies in _GROUP_EXCLUSION_RULES:
-        if applies(group, criteria):
+        if applies(group, criteria, choice_tracks):
             return reason
     return None
 
 
-def _group_exclusion_fields(group) -> list:
+def _group_exclusion_fields(group, choice_tracks=None) -> list:
     """The fields of a reward group (as paths within it) read by each rule
     of _GROUP_EXCLUSION_RULES that leaves the group out. Each of those rules
     alone is enough to leave it out."""
@@ -200,15 +217,18 @@ def _group_exclusion_fields(group) -> list:
     return [
         field
         for _reason, field, applies in _GROUP_EXCLUSION_RULES
-        if applies(group, criteria)
+        if applies(group, criteria, choice_tracks)
     ]
 
 
 # The fields of a reward group (as paths within it) that converting it
 # reads. A reward's own fields (its image, say) and a group's name are left
-# out: they don't change what is watched for or how often.
+# out: they don't change what is watched for or how often. Nor is a
+# repeating group's resetIntervalSeconds, which only a log reads (see
+# open_repeats_reachable).
 _GROUP_FIELDS_READ = (
     ("id",),
+    ("track",),
     ("lane",),
     ("progressCriteria", "requirementType"),
     ("progressCriteria", "requirements"),
@@ -250,15 +270,25 @@ def _failed_field(group, path) -> tuple:
     return path
 
 
-def reward_group_errors_matter(group, paths) -> bool:
+# The fields that say which lanes a campaign's tracks have. One that failed
+# on any group can hide a track's second lane, or make its only one look
+# like two, whatever leaves that group out.
+_LANE_FIELDS = (("track",), ("lane",))
+
+
+def reward_group_errors_matter(group, paths, choice_tracks=None) -> bool:
     """Whether fields of a reward group that failed to load (paths within
     it, such as ["lane"] or ["progressCriteria", "channels"]) can change
-    what converting it gives: at least one is a field it reads, and no rule
-    of _GROUP_EXCLUSION_RULES that reads none of them leaves the group out
-    anyway."""
+    what converting it, or its campaign, gives: one is its track or lane
+    (see _LANE_FIELDS), or at least one is a field it reads and no rule of
+    _GROUP_EXCLUSION_RULES that reads none of them leaves the group out
+    anyway. choice_tracks are the campaign's (see lane_choice_tracks);
+    without them any lane leaves the group out."""
     if not isinstance(group, dict):
         return True
     paths = [_failed_field(group, tuple(path)) for path in paths if path]
+    if any(_paths_overlap(path, field) for path in paths for field in _LANE_FIELDS):
+        return True
     failed = [
         path
         for path in paths
@@ -272,7 +302,7 @@ def reward_group_errors_matter(group, paths) -> bool:
         return False
     return not any(
         not any(_paths_overlap(path, fields) for path in failed)
-        for fields in _group_exclusion_fields(group)
+        for fields in _group_exclusion_fields(group, choice_tracks)
     )
 
 
@@ -288,11 +318,11 @@ def _group_categories(criteria) -> list:
     ]
 
 
-def _watch_group_categories(group) -> list:
+def _watch_group_categories(group, choice_tracks=None) -> list:
     """The categories ({"id", "displayName", "name"}) a reward group counts
     in when watching one of them can earn it, whatever its progress; empty
     when watching a category cannot earn it."""
-    if _watch_group_exclusion(group) is not None:
+    if _watch_group_exclusion(group, choice_tracks) is not None:
         return []
     return _group_categories(group["progressCriteria"])
 
@@ -315,9 +345,10 @@ def unwatchable_reward_groups(campaign) -> dict:
     groups = campaign.get("rewardGroups")
     if not isinstance(groups, list) or not groups:
         return {"no_reward_groups": []}
+    choice_tracks = lane_choice_tracks(groups)
     excluded = {}
     for group in groups:
-        reason = _watch_group_exclusion(group)
+        reason = _watch_group_exclusion(group, choice_tracks)
         if reason is None:
             return {}
         name = (
@@ -325,6 +356,229 @@ def unwatchable_reward_groups(campaign) -> dict:
         )
         excluded.setdefault(reason, []).append(str(name or ""))
     return excluded
+
+
+def lane_choice_tracks(groups) -> Optional[frozenset]:
+    """The tracks (as str) on which the account has to pick a lane: those
+    two or more of a campaign's reward groups (all of its rewardGroups, as
+    one listing or answer sends them) name with distinct lanes. A group on
+    any other track earns like one on no track. This trusts groups to list
+    every lane of a track: a lane Twitch leaves out of them makes a track
+    with two lanes look like it has one, and its listed lane is mined.
+
+    None when that can't be told: groups is no list, or one of its entries
+    is no group (one that failed to load may be another lane of a track).
+    Readers then take every lane for a choice."""
+    if not isinstance(groups, list) or not all(
+        isinstance(group, dict) for group in groups
+    ):
+        return None
+    lanes: dict = {}
+    for group in groups:
+        track = group.get("track")
+        lane = group.get("lane")
+        if track is not None and lane is not None:
+            lanes.setdefault(str(track), set()).add(str(lane))
+    return frozenset(track for track, named in lanes.items() if len(named) > 1)
+
+
+def waits_for_lane_selection(unwatchable) -> bool:
+    """Whether every group unwatchable_reward_groups names was left out for
+    its lane: the campaign waits for a lane to be picked."""
+    return isinstance(unwatchable, dict) and set(unwatchable) == {"lane"}
+
+
+# The (campaign ID, track) pairs whose wait for a lane to be picked has been
+# logged in this process, read and changed under its lock like
+# _logged_unknown_statuses. Never cleared, so each is logged once.
+_logged_lane_waits = set()
+_logged_lane_waits_lock = threading.Lock()
+
+
+def _log_lane_waits(groups, campaign, choice_tracks) -> None:
+    """Log, once per (campaign, track) in this process, that the groups on
+    a track with several lanes are left out until a lane is picked."""
+    if not choice_tracks:
+        return
+    waiting: dict = {}
+    for group in groups:
+        if (
+            isinstance(group, dict)
+            and group.get("track") is not None
+            and str(group["track"]) in choice_tracks
+            and _watch_group_exclusion(group, choice_tracks) == "lane"
+        ):
+            waiting.setdefault(str(group["track"]), []).append(group)
+    for track, on_track in waiting.items():
+        key = (str(campaign.get("id")), track)
+        with _logged_lane_waits_lock:
+            if key in _logged_lane_waits:
+                continue
+            _logged_lane_waits.add(key)
+        lanes = len(
+            {
+                str(group["lane"])
+                for group in groups
+                if isinstance(group, dict)
+                and group.get("lane") is not None
+                and str(group.get("track")) == track
+            }
+        )
+        logger.info(
+            f'Reward campaign "{campaign.get("name")}" ({campaign.get("id")}): '
+            f"{len(on_track)} reward group{'' if len(on_track) == 1 else 's'} "
+            f"on track {track}, which has {lanes} lanes; waiting for a lane "
+            "to be picked - the miner does not read which lane the account "
+            "selected, so it leaves them out",
+            extra={"emoji": ":mag:"},
+        )
+
+
+def _interval_text(seconds) -> str:
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}min"
+    return f"{seconds}s"
+
+
+def open_repeats_reachable(group, campaign_end, now) -> Optional[tuple]:
+    """(open, reachable) for a repeating reward group with known progress:
+    how many of its repeats are still to be earned, and how many of those
+    can be before campaign_end. None when there is nothing to tell or it
+    can't be told: the group earns once, is finished, reports a status the
+    miner does not know, or a field this reads is missing or invalid.
+
+    An estimate, for a log. Each repeat is earned in its own window of
+    resetIntervalSeconds, which Twitch opens at the account's first
+    counted minute (currentWindow.startedAt; its expiresAt is that plus
+    the interval), and a window earns at most one repeat. So:
+
+    - open is repeatableTimes less grantCount (the repeats whose minutes
+      are in, the claimable one among them).
+    - A window open now (expiresAt after now) whose minutes are not all in
+      earns its repeat when now plus the minutes left is no later than
+      both expiresAt and campaign_end. The next window can open at
+      expiresAt.
+    - A window open now whose minutes are in (or a CLAIMABLE or earned
+      status) is done: the next opens at nextEligibleAt when Twitch names
+      it, else at expiresAt.
+    - Without an open window, the next opens at nextEligibleAt when that
+      is still to come, else now.
+    - From there each window opens one interval after the one before, and
+      earns a repeat when it opens at least minutesWatched before
+      campaign_end and the interval is at least minutesWatched long.
+
+    grantCount, and currentMinutesWatched while a window is open and not
+    yet earned, must be counts: without them this returns None.
+
+    Every repeat is taken to be watched as soon as its window can open,
+    so the reachable count is the most that can still be earned."""
+    if not isinstance(group, dict) or not isinstance(campaign_end, datetime):
+        return None
+    group_self = group.get("self")
+    if not isinstance(group_self, dict):
+        return None
+    criteria = _group_criteria(group)
+    repeat = criteria.get("repeatableConfig")
+    if not isinstance(repeat, dict):
+        return None
+    times = _count(repeat.get("repeatableTimes"))
+    interval = repeat.get("resetIntervalSeconds")
+    required = _group_minutes_watched(criteria)
+    if (
+        times <= 1
+        or isinstance(interval, bool)
+        or not isinstance(interval, int)
+        or interval <= 0
+        or required <= 0
+        or campaign_end <= now
+    ):
+        return None
+    status = group_self.get("status")
+    if status not in KNOWN_GROUP_STATUSES or status == "EXPIRED":
+        return None
+    grants = group_self.get("grantCount")
+    if isinstance(grants, bool) or not isinstance(grants, int) or grants < 0:
+        # Without the count, how many repeats are open is a guess.
+        return None
+    open_repeats = times - grants
+    next_window = _parse_datetime(group_self.get("nextEligibleAt"))
+    complete_all = repeat.get("shouldCompleteAllRepeatsToEarn") is True
+    if open_repeats <= 0 or (
+        # Earned for good, as _reward_group_drop reads it.
+        status in EARNED_GROUP_STATUSES
+        and (complete_all or next_window is None)
+    ):
+        return None
+    window = group_self.get("currentWindow")
+    window_expires = _parse_datetime(
+        window.get("expiresAt") if isinstance(window, dict) else None
+    )
+    needed = timedelta(minutes=required)
+    step = timedelta(seconds=interval)
+    reachable = 0
+    if window_expires is not None and window_expires > now:
+        done = status in EARNED_GROUP_STATUSES or status == "CLAIMABLE"
+        watched = group_self.get("currentMinutesWatched")
+        if done:
+            watched = required
+        elif isinstance(watched, bool) or not isinstance(watched, int) or watched < 0:
+            # The minutes left in the open window are unknown.
+            return None
+        if watched < required:
+            if now + needed - timedelta(minutes=watched) <= min(
+                window_expires, campaign_end
+            ):
+                reachable = 1
+            start = window_expires
+        else:
+            start = max(next_window or window_expires, now)
+    elif next_window is not None and next_window > now:
+        start = next_window
+    else:
+        start = now
+    # A window shorter than the minutes a repeat asks for earns nothing.
+    while (
+        needed <= step and reachable < open_repeats and start + needed <= campaign_end
+    ):
+        reachable += 1
+        start += step
+    return open_repeats, reachable
+
+
+# The last (open, reachable) logged for each (campaign ID, group ID) whose
+# open repeats can't all be earned (see _log_unreachable_repeats), read and
+# changed under its lock. One entry per repeating group seen short of time.
+_logged_unreachable_repeats: dict = {}
+_logged_unreachable_repeats_lock = threading.Lock()
+
+
+def _log_unreachable_repeats(group, campaign, now) -> None:
+    """Log when a repeating group's open repeats can't all be earned before
+    the campaign ends (see open_repeats_reachable): once, and again only
+    when the counts change."""
+    campaign_end = _parse_datetime(campaign.get("endAt"))
+    counts = open_repeats_reachable(group, campaign_end, now)
+    if counts is None or counts[1] >= counts[0]:
+        return
+    key = (str(campaign.get("id")), str(group.get("id")))
+    with _logged_unreachable_repeats_lock:
+        if _logged_unreachable_repeats.get(key) == counts:
+            return
+        _logged_unreachable_repeats[key] = counts
+    open_repeats, reachable = counts
+    interval = group["progressCriteria"]["repeatableConfig"]["resetIntervalSeconds"]
+    logger.info(
+        f'Reward campaign "{campaign.get("name")}" ({campaign.get("id")}) - '
+        f'"{group.get("name") or group.get("id")}": {open_repeats} '
+        f"repeat{'' if open_repeats == 1 else 's'} still open, but "
+        + (f"only {reachable}" if reachable else "none")
+        + " can be earned before the campaign ends on "
+        f"{campaign.get('endAt')} (each needs its own "
+        f"{_interval_text(interval)} window)",
+        extra={"emoji": ":hourglass:"},
+    )
 
 
 def repeat_drop_id(group_id, repeat_number) -> str:
@@ -345,14 +599,17 @@ def repeat_drop_name(group_name, repeat_number, times) -> str:
     return f"{group_name} (repeat {min(repeat_number + 1, times)} of {times})"
 
 
-def _reward_group_drop(group, campaign, progress_known, now) -> Optional[dict]:
+def _reward_group_drop(
+    group, campaign, progress_known, now, choice_tracks=None
+) -> Optional[dict]:
     """One reward group as a time-based drop, or None when watching cannot
-    earn it or its state is unknown.
+    earn it or its state is unknown. choice_tracks are the campaign's (see
+    lane_choice_tracks).
 
     A repeating group becomes the drop for its current repeat, with the
     number of repeats granted so far in its ID, so each repeat is its own
     drop to the rest of the miner."""
-    categories = _watch_group_categories(group)
+    categories = _watch_group_categories(group, choice_tracks)
     if not categories:
         return None
     criteria = group["progressCriteria"]
@@ -558,6 +815,8 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
         return None
     now = now or utc_now()
     groups = campaign.get("rewardGroups")
+    # Read from every entry: one that is no group leaves the lanes unknown.
+    choice_tracks = lane_choice_tracks(groups)
     groups = [group for group in groups or [] if isinstance(group, dict)]
     progress_known = any(isinstance(group.get("self"), dict) for group in groups)
     base = {
@@ -566,19 +825,21 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
         "startAt": start_at,
         "endAt": end_at,
     }
-    drops = [
-        drop
-        for drop in (
-            _reward_group_drop(group, base, progress_known, now) for group in groups
-        )
-        if drop is not None
-    ]
+    _log_lane_waits(groups, base, choice_tracks)
+    drops = []
+    for group in groups:
+        drop = _reward_group_drop(group, base, progress_known, now, choice_tracks)
+        if drop is None:
+            continue
+        drops.append(drop)
+        if progress_known:
+            _log_unreachable_repeats(group, base, now)
     # Every category watching can count in, including those of the groups
     # left out for now: a group Twitch reports no progress on can unlock
     # later, and its category is where that will show.
     categories = {}
     for group in groups:
-        for category in _watch_group_categories(group):
+        for category in _watch_group_categories(group, choice_tracks):
             categories.setdefault(category["id"], category)
     if not categories:
         return None
@@ -596,7 +857,8 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
     # A group watching could earn that Twitch reports no progress on, while
     # it does on others: one left out above until something unlocks it.
     locked = progress_known and any(
-        not isinstance(group.get("self"), dict) and _watch_group_categories(group)
+        not isinstance(group.get("self"), dict)
+        and _watch_group_categories(group, choice_tracks)
         for group in groups
     )
     return {
