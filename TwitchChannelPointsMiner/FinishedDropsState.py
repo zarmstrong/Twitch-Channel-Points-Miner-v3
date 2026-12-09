@@ -216,8 +216,10 @@ def finished_drop_repeat_entry(item):
     campaign, group = item.get("campaign"), item.get("group")
     if not all(isinstance(value, str) and value.strip() for value in (campaign, group)):
         return None
+    # The fields are unchecked saved values; the checks below reject the
+    # entry when one is of the wrong kind.
     entry = FinishedDropRepeat(
-        *(item.get(field) for field in FinishedDropRepeat._fields)
+        *(item.get(field) for field in FinishedDropRepeat._fields)  # type: ignore[arg-type]
     )
     if (
         not _count(entry.repeat, 0)

@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, cast
 
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.utils import percentage
@@ -169,7 +169,10 @@ class Drop(object):
     def needs_subscription(self) -> bool:
         """Whether the drop still needs a subscription the account has not
         made; False when Twitch did not say it needs one."""
-        return bool(self.subs_required) and self.current_subs < self.subs_required
+        # bool() is True only for a non-zero int, never for None.
+        return bool(self.subs_required) and self.current_subs < cast(
+            int, self.subs_required
+        )
 
     def __repr__(self):
         return f"Drop(id={self.id}, name={self.name}, benefit={self.benefit}, minutes_required={self.minutes_required}, subs_required={self.subs_required}, has_preconditions_met={self.has_preconditions_met}, current_minutes_watched={self.current_minutes_watched}, percentage_progress={self.percentage_progress}%, drop_instance_id={self.drop_instance_id}, is_claimed={self.is_claimed})"
@@ -180,9 +183,10 @@ class Drop(object):
             if self.needs_subscription()
             else ""
         )
+        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"{self.name} ({self.benefit}) {self.current_minutes_watched}/{self.minutes_required} ({self.percentage_progress}%){requirement}"
-            if Settings.logger.less
+            if Settings.logger.less  # type: ignore[misc]
             else self.__repr__()
         )
 

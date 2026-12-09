@@ -1,6 +1,10 @@
 from enum import Enum, auto
 from threading import Lock
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    # logger.py imports this module.
+    from TwitchChannelPointsMiner.logger import LoggerSettings
 
 ANALYTICS_FILE_MUTEX = Lock()
 # Held while drops_by_category.json is replaced, and while it is read by code
@@ -68,7 +72,13 @@ class Settings(object):
         "track_category_streamer_points",
     ]
     # Set on the class by the runner and the miner; read by other modules.
+    # Declared without a value, so they stay unset until then.
     config_path: ClassVar[str]
+    # Also in __slots__, so mypy reports each Settings.logger read
+    # ([misc] "conflicts with class variable access").
+    logger: ClassVar["LoggerSettings"]
+    # Set only when analytics are on.
+    analytics_path: ClassVar[str]
 
 
 class Events(Enum):
