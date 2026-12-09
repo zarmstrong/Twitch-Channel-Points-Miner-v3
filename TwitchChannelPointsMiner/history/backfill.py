@@ -479,7 +479,7 @@ class AnalyticsBackfill(object):
                 )
             raise _Retry(io_error=True) from error
         self._folder_error_logged = False
-        files = {}
+        files: dict[str, str] = {}
         for name in sorted(names):
             if not name.endswith(".json"):
                 continue
