@@ -539,6 +539,73 @@ def test_open_repeats_reachable_is_none_when_it_cannot_tell(group, campaign_end)
     assert open_repeats_reachable(group, campaign_end, NOW) is None
 
 
+def without_self_field(field, value="missing", **fields):
+    group = repeating(**fields)
+    if value == "missing":
+        del group["self"][field]
+    else:
+        group["self"][field] = value
+    return group
+
+
+OPEN_HOUR = window(NOW - timedelta(hours=23), NOW + timedelta(hours=1))
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        # How many repeats are open is unknown.
+        without_self_field("grantCount", grants=2),
+        without_self_field("grantCount", None, grants=2),
+        without_self_field("grantCount", True, grants=2),
+        without_self_field("grantCount", -1, grants=2),
+        # The minutes left in the window open now are unknown.
+        without_self_field("currentMinutesWatched", currentWindow=OPEN_HOUR),
+        without_self_field("currentMinutesWatched", None, currentWindow=OPEN_HOUR),
+        without_self_field("currentMinutesWatched", "30", currentWindow=OPEN_HOUR),
+    ],
+)
+def test_open_repeats_reachable_is_none_without_progress_counts(group):
+    assert open_repeats_reachable(group, NOW + timedelta(hours=1), NOW) is None
+
+
+def test_open_repeats_reachable_needs_no_minutes_without_an_open_window():
+    # A fresh window starts at zero minutes, whatever the field says.
+    group = without_self_field("currentMinutesWatched", None, grants=2)
+    assert open_repeats_reachable(group, NOW + timedelta(days=30), NOW) == (4, 4)
+
+
+@pytest.mark.parametrize(
+    "interval,minutes,window_open,expected",
+    [
+        # A 30-minute window can't hold 60 minutes: no fresh repeat counts.
+        (1800, 0, False, (4, 0)),
+        # A window exactly as long as the minutes asked for can.
+        (3600, 0, False, (4, 3)),
+        # The repeat of the window open now still counts.
+        (1800, 30, True, (4, 1)),
+    ],
+)
+def test_open_repeats_reachable_with_short_windows(
+    interval, minutes, window_open, expected
+):
+    group = with_reset_interval(interval)
+    group["self"].update(
+        {"grantCount": 2, "currentMinutesWatched": minutes}
+        | (
+            {
+                "currentWindow": window(
+                    NOW - timedelta(minutes=10), NOW + timedelta(hours=1)
+                )
+            }
+            if window_open
+            else {}
+        )
+    )
+    end = NOW + timedelta(hours=3)
+    assert open_repeats_reachable(group, end, NOW) == expected
+
+
 def test_unreachable_repeats_are_logged_once_per_change(caplog):
     end_at = stamp(NOW + timedelta(days=2, minutes=30))
 

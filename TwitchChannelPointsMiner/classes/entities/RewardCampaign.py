@@ -465,7 +465,10 @@ def open_repeats_reachable(group, campaign_end, now) -> Optional[tuple]:
       is still to come, else now.
     - From there each window opens one interval after the one before, and
       earns a repeat when it opens at least minutesWatched before
-      campaign_end.
+      campaign_end and the interval is at least minutesWatched long.
+
+    grantCount, and currentMinutesWatched while a window is open and not
+    yet earned, must be counts: without them this returns None.
 
     Every repeat is taken to be watched as soon as its window can open,
     so the reachable count is the most that can still be earned."""
@@ -493,7 +496,10 @@ def open_repeats_reachable(group, campaign_end, now) -> Optional[tuple]:
     status = group_self.get("status")
     if status not in KNOWN_GROUP_STATUSES or status == "EXPIRED":
         return None
-    grants = _count(group_self.get("grantCount"))
+    grants = group_self.get("grantCount")
+    if isinstance(grants, bool) or not isinstance(grants, int) or grants < 0:
+        # Without the count, how many repeats are open is a guess.
+        return None
     open_repeats = times - grants
     next_window = _parse_datetime(group_self.get("nextEligibleAt"))
     complete_all = repeat.get("shouldCompleteAllRepeatsToEarn") is True
@@ -507,16 +513,18 @@ def open_repeats_reachable(group, campaign_end, now) -> Optional[tuple]:
     window_expires = _parse_datetime(
         window.get("expiresAt") if isinstance(window, dict) else None
     )
-    watched = _count(group_self.get("currentMinutesWatched"))
     needed = timedelta(minutes=required)
+    step = timedelta(seconds=interval)
     reachable = 0
     if window_expires is not None and window_expires > now:
-        minutes_in = (
-            watched >= required
-            or status in EARNED_GROUP_STATUSES
-            or status == "CLAIMABLE"
-        )
-        if not minutes_in:
+        done = status in EARNED_GROUP_STATUSES or status == "CLAIMABLE"
+        watched = group_self.get("currentMinutesWatched")
+        if done:
+            watched = required
+        elif isinstance(watched, bool) or not isinstance(watched, int) or watched < 0:
+            # The minutes left in the open window are unknown.
+            return None
+        if watched < required:
             if now + needed - timedelta(minutes=watched) <= min(
                 window_expires, campaign_end
             ):
@@ -528,8 +536,10 @@ def open_repeats_reachable(group, campaign_end, now) -> Optional[tuple]:
         start = next_window
     else:
         start = now
-    step = timedelta(seconds=interval)
-    while reachable < open_repeats and start + needed <= campaign_end:
+    # A window shorter than the minutes a repeat asks for earns nothing.
+    while (
+        needed <= step and reachable < open_repeats and start + needed <= campaign_end
+    ):
         reachable += 1
         start += step
     return open_repeats, reachable
