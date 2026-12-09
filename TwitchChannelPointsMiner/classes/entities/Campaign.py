@@ -314,7 +314,6 @@ class Campaign(object):
         "reward_categories",
         "reward_drop_category_ids",
         "reward_drop_report_categories",
-        "reward_drop_lanes",
     ]
 
     def __init__(self, dict):
@@ -356,14 +355,6 @@ class Campaign(object):
             )
             for drop in (dict["timeBasedDrops"] if self.reward_categories else [])
             if (drop.get(REWARD_GROUP_KEY) or {}).get("categories")
-        }
-        # The lane each drop is on (see RewardCampaign._drop_lane), for
-        # without_unselected_lanes; a drop on none isn't in it.
-        self.reward_drop_lanes = {
-            drop["id"]: drop[REWARD_GROUP_KEY]["lane"]
-            for drop in (dict["timeBasedDrops"] if self.reward_categories else [])
-            # ("dict" is the argument here.) A lane is None or a mapping.
-            if (drop.get(REWARD_GROUP_KEY) or {}).get("lane") is not None
         }
 
     def __repr__(self):
@@ -417,15 +408,19 @@ class Campaign(object):
         TrackSelections or a snapshot of one; None when not read).
 
         Never changes this campaign: the sync keeps every drop its record
-        has, so a lane picked again is watched for from the next view."""
-        lanes = getattr(self, "reward_drop_lanes", None) or {}
-        if not lanes:
+        has, so a lane picked again is watched for from the next view.
+
+        Each drop's lane is the one the drop carries (Drop.reward_lane), not
+        a map of the campaign's: a drop added to a campaign later (a repeat
+        opened between refreshes, say) is judged by its own lane, with
+        nothing to copy along with it."""
+        if not any(getattr(drop, "reward_lane", None) for drop in self.drops):
             return self
         selections = None if track_selections is None else track_selections.snapshot()
         kept = [
             drop
             for drop in self.drops
-            if lane_is_selected(lanes.get(drop.id), selections)
+            if lane_is_selected(getattr(drop, "reward_lane", None), selections)
         ]
         if len(kept) == len(self.drops):
             return self

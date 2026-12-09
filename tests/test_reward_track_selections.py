@@ -32,6 +32,7 @@ from TwitchChannelPointsMiner.classes.entities import (
     RewardCampaign as reward_campaign_module,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    Campaign,
     campaign_from_channel_progress,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
@@ -425,7 +426,10 @@ def test_reward_group_lookup_follows_one_read_of_the_selection():
 
     assert drop_ids(campaign) == [DIGIMON]
     assert (unwatchable, incomplete) == ({}, False)
-    assert store.snapshots == 1
+    # One for the error check and the conversion, and one to see whether a
+    # read after them changed the selection (it didn't: no second
+    # conversion).
+    assert store.snapshots == 2
 
 
 def test_reward_group_lookup_says_it_waits_for_a_lane_without_one():
@@ -1455,3 +1459,374 @@ def test_lane_wait_is_not_logged_with_a_lane_selected(caplog):
 
     assert lane_logs(caplog) == []
     assert lane_logs(caplog, logging.DEBUG) == []
+
+
+# --- A repeat opened between refreshes keeps its lane ----------------------------
+
+
+def laned_repeat(group_self):
+    """A repeatable group on the only lane (lane-1) of track-1."""
+    return watch_group(group_self) | {"track": "track-1", "lane": "lane-1"}
+
+
+def weekly_chest():
+    """A group on no lane, which the lanes never leave out."""
+    return watch_group(progress(minutes=12, window=reward_tests.open_window())) | {
+        "id": "group-two",
+        "name": "Weekly Chest",
+    }
+
+
+@pytest.mark.parametrize(
+    "later", [{}, {"track-1": "lane-2"}], ids=["un-picked", "switched"]
+)
+def test_repeat_opened_between_refreshes_follows_its_lane(later, monkeypatch):
+    # The refresh built the campaign while the first repeat was watched for.
+    # The next one opens before the next refresh and is added to the
+    # campaign the sync holds; once its lane is un-picked or switched, it is
+    # no longer watched for, like the drops the refresh built.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    gql, _ = reward_tests.channel_listing()
+    twitch = reward_tests.bare_twitch(gql)
+    clock = Clock()
+    store = known({"track-1": "lane-1"}, clock=clock)
+    twitch.reward_track_selections = store
+
+    def store_listing(first_repeat_self):
+        twitch._Twitch__store_listed_watch_rewards(
+            [
+                campaign_from_reward_groups(
+                    reward_campaign(
+                        laned_repeat(first_repeat_self),
+                        # The other lane of the track: a choice.
+                        lane_group("Pick a Digimon", lane="lane-2"),
+                        weekly_chest(),
+                    ),
+                    now=reward_tests.NOW,
+                    track_selections=store,
+                )
+            ]
+        )
+
+    store_listing(progress(minutes=12, window=reward_tests.open_window()))
+    reward_tests.list_on_a_channel(twitch)
+    loop = reward_tests.CampaignSyncLoop(monkeypatch, twitch)
+
+    def next_repeat_opens():
+        # The first repeat earned and claimed: the next one counts from now.
+        store_listing(progress(grants=1, window=reward_tests.open_window()))
+
+    def lane_changes():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        store.finish_read(store.begin_read(), later)
+
+    loop.before_pass[1] = next_repeat_opens
+    loop.before_pass[2] = lane_changes
+    loop.run(4)
+
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [
+        ["group-watch#0", "group-two#0"],
+        ["group-watch#1", "group-two#0"],
+        ["group-two#0"],
+        ["group-two#0"],
+    ]
+    # Added to the campaign the refresh built, not by another refresh.
+    assert [what for _, what in loop.asked if what == "dashboard"] == ["dashboard"]
+    # The record keeps it, for the lane picked again.
+    assert [
+        drop["id"]
+        for drop in twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+    ] == ["group-watch#1", "group-two#0"]
+
+
+def test_drop_carries_its_lane_into_any_campaign_that_holds_it():
+    store = known({"track-1": "lane-1"})
+    record = campaign_from_reward_groups(
+        reward_campaign(laned_repeat(progress()), weekly_chest()),
+        now=reward_tests.NOW,
+        track_selections=store,
+    )
+    built = Campaign(record)
+    laned, chest = built.drops
+    assert laned.reward_lane == {"track": "track-1", "lane": "lane-1", "choice": False}
+    assert chest.reward_lane is None
+    # A campaign built without that drop, given it later.
+    other = Campaign({**record, "timeBasedDrops": record["timeBasedDrops"][1:]})
+    other.drops = [laned, *other.drops]
+
+    switched = known({"track-1": "lane-2"})
+    assert [drop.id for drop in other.without_unselected_lanes(switched).drops] == [
+        chest.id
+    ]
+    assert other.without_unselected_lanes(store) is other
+
+
+# --- A lookup follows the lanes read after it ----------------------------------
+
+
+def lookup_with_reads(store, *answers):
+    """lookup_twitch for the lane choice, whose selection reads are answered
+    with answers in order."""
+    twitch = lookup_twitch(reward_campaign(*lane_choice()), store)
+    reads = Reads(*answers)
+    twitch.gql.get_reward_track_selections = reads
+    return twitch, reads
+
+
+def test_cold_start_lookup_follows_the_lane_its_own_read_finds():
+    # Nothing read yet: the lookup's conversion notes the track, the read
+    # that follows finds lane-1, and the answer is converted again with it.
+    store = TrackSelections(clock=Clock())
+    twitch, reads = lookup_with_reads(store, {"track-1": "lane-1"})
+
+    record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+
+    assert reads.calls == [["track-1"]]
+    assert said is None
+    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+    assert twitch.watch_reward_campaigns["quest-1"] is record
+    # Not held back for an hour.
+    assert "quest-1" not in twitch.watch_reward_lookup_failures
+
+
+def test_cold_start_lookup_evaluates_to_a_deadline(monkeypatch):
+    store = TrackSelections(clock=Clock())
+    twitch, reads = lookup_with_reads(store, {"track-1": "lane-1"})
+
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+
+    assert list(deadlines) == ["example-game"]
+    assert reads.calls == [["track-1"]]
+
+
+def test_lookup_is_converted_again_only_when_its_read_changes_a_lane(monkeypatch):
+    converted = []
+    real = twitch_module.campaign_from_reward_groups
+
+    def counting(*args, **kwargs):
+        converted.append(kwargs["track_selections"].lanes())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(twitch_module, "campaign_from_reward_groups", counting)
+    # Known and not due: no read, one conversion.
+    twitch, reads = lookup_with_reads(known(no_pick=["track-1"]))
+    twitch._Twitch__request_watch_reward_groups("quest-1")
+    assert (reads.calls, converted) == ([], [{"track-1": None}])
+
+    # A read that finds what was known: still one.
+    converted.clear()
+    clock = Clock()
+    twitch, reads = lookup_with_reads(known(no_pick=["track-1"], clock=clock), {})
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__request_watch_reward_groups("quest-1")
+    assert (reads.calls, converted) == ([["track-1"]], [{"track-1": None}])
+
+
+def waiting_lookup(clock):
+    """A Twitch whose lookup of the quest found it waiting for a lane: no
+    lane is selected on track-1, and no record is stored."""
+    store = known(no_pick=["track-1"], clock=clock)
+    twitch, reads = lookup_with_reads(store)
+    twitch.watch_reward_pending_starts = set()
+    record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+    assert record is None
+    assert waits_for_lane_selection(said["groups"])
+    assert said["lane_tracks"] == {"track-1": [True, None]}
+    assert "quest-1" in twitch.watch_reward_lookup_failures
+    return twitch, reads
+
+
+def test_lane_picked_after_a_waiting_lookup_ends_its_wait():
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    reads.answers = [{}, {"track-1": "lane-1"}]
+
+    # Nothing picked at the next read: the wait stands.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert reads.calls == [["track-1"]]
+    assert "quest-1" in twitch.watch_reward_lookup_failures
+    assert twitch.take_opened_watch_reward_start() is False
+
+    # Picked on Twitch: the sync's next read, within one refresh interval,
+    # ends the wait and has the categories refreshed.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert reads.calls == [["track-1"]] * 2
+    assert "quest-1" not in twitch.watch_reward_lookup_failures
+    assert twitch.take_opened_watch_reward_start() is True
+    # Once: the next pass finds nothing new.
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch.take_opened_watch_reward_start() is False
+
+    # The evaluation the refresh makes looks it up again, with the lane.
+    record, said = twitch._Twitch__load_watch_reward_campaign(reward_tests.listing())
+    assert said is None
+    assert [drop["id"] for drop in record["timeBasedDrops"]] == [POKEMON]
+
+
+def test_tracks_of_a_waiting_lookup_are_kept_read_by_the_sync():
+    # No listing or lookup names the track for longer than tracks are
+    # kept: the sync still reads it, for a lane picked later.
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    reads.answers = [{}] * 3
+    clock.now += TRACK_SELECTION_FORGET_SECONDS - 60
+    twitch._Twitch__follow_quest_lanes()
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+
+    assert reads.calls == [["track-1"]] * 2
+
+
+@pytest.mark.parametrize("word", ["named closed", "ended"])
+def test_waiting_lookup_of_a_quest_that_is_over_is_not_followed(word):
+    clock = Clock()
+    twitch, reads = waiting_lookup(clock)
+    ends_at = None if word == "named closed" else (reward_tests.NOW - timedelta(1))
+    twitch.watch_reward_listing_word = {
+        "quest-1": (
+            1,
+            word == "named closed",
+            "Launch Celebration",
+            True,
+            ends_at,
+            None,
+            None,
+        )
+    }
+    reads.answers = [{"track-1": "lane-1"}]
+    # Long enough for the lookup's own note of the track to be forgotten.
+    clock.now += TRACK_SELECTION_FORGET_SECONDS
+
+    twitch._Twitch__follow_quest_lanes()
+
+    assert reads.calls == []
+    assert "quest-1" in twitch.watch_reward_lookup_failures
+
+
+# --- Cached eligibility follows the lanes -------------------------------------
+
+
+def discovered_streamer(campaigns_ids):
+    """A live channel category discovery picked for the quest's category,
+    whose last check counted campaigns_ids."""
+    return SimpleNamespace(
+        username="quest-channel",
+        channel_id="4242",
+        is_online=True,
+        is_watching=False,
+        from_category=True,
+        settings=SimpleNamespace(claim_drops=True),
+        stream=SimpleNamespace(
+            campaigns=[],
+            campaigns_ids=list(campaigns_ids),
+            game=dict(reward_tests.CATEGORY),
+            game_name=lambda: reward_tests.CATEGORY["displayName"],
+        ),
+    )
+
+
+def eligible_through(twitch, count):
+    twitch.category_campaign_eligibility[("example-game", "quest-channel")] = (
+        count,
+        count,
+    )
+
+
+@pytest.mark.parametrize(
+    "counted,evaluated,eligible_after",
+    [
+        # The channel's last check counted the quest alone.
+        (["quest-1"], [], False),
+        # ... or with a Drop campaign, which keeps the channel eligible.
+        (["quest-1", "drop-1"], [], True),
+        # Discovery counted the category's campaigns, with no check since.
+        ([], [{"id": "quest-1"}], False),
+        ([], [{"id": "quest-1"}, {"id": "drop-1"}], True),
+    ],
+    ids=["checked quest", "checked with a drop", "seeded quest", "seeded with a drop"],
+)
+def test_cached_eligibility_follows_the_lane_selected(
+    counted, evaluated, eligible_after
+):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {}, {"track-1": "lane-1"})
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.active_drop_campaigns = {"example-game": evaluated}
+    eligible_through(twitch, max(len(counted), len(evaluated)))
+    streamer = discovered_streamer(counted)
+    drops_condition = twitch._Twitch__drops_condition
+    assert drops_condition(streamer) is True
+
+    # Un-picked, read by the sync: no channel check, no discovery pass.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert len(reads.calls) == 2
+    assert drops_condition(streamer) is eligible_after
+
+    # Picked again: it counts again at once.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert drops_condition(streamer) is True
+
+
+@pytest.mark.parametrize(
+    "evaluated,eligible_after",
+    [(["quest-1"], False), (["quest-1", "drop-1"], True)],
+    ids=["quest alone", "with a drop"],
+)
+def test_last_evaluation_with_no_count_follows_the_lane_selected(
+    evaluated, eligible_after
+):
+    # No count for the channel: the last evaluation's campaigns of its
+    # category stand in, open to every channel.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.active_drop_campaigns = {
+        "example-game": [
+            {"id": campaign_id, "all_channels": True} for campaign_id in evaluated
+        ]
+    }
+    streamer = discovered_streamer([])
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+
+    assert twitch._Twitch__drops_condition(streamer) is eligible_after
+
+
+def test_cached_eligibility_through_a_quest_on_no_lane_is_untouched():
+    clock = Clock()
+    twitch = listing_twitch([watch_group(progress())], Reads(), clock)
+    listed(twitch)
+    assert "quest-1" in twitch.watch_reward_campaigns
+    eligible_through(twitch, 1)
+
+    assert twitch._Twitch__drops_condition(discovered_streamer(["quest-1"])) is True
+
+
+def test_cached_eligibility_for_a_reward_to_claim_on_a_lane_left_is_no_reason():
+    # Only its reward to claim is left, on the lane un-picked: nothing to
+    # watch for.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    groups = lane_choice()
+    twitch = stored_with_lane_one(reads, clock, groups)
+    twitch.gql.claim_drop_rewards = lambda instance_id: SimpleNamespace(
+        status=None, errors=["service unavailable"]
+    )
+    groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
+    listed(twitch)
+    eligible_through(twitch, 1)
+    streamer = discovered_streamer(["quest-1"])
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+
+    assert twitch._Twitch__drops_condition(streamer) is False

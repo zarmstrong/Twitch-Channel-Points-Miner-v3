@@ -20,14 +20,14 @@ import time
 from datetime import datetime, timedelta
 from typing import Optional
 
-from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
+from TwitchChannelPointsMiner.classes.entities.Drop import REWARD_GROUP_KEY, utc_now
 
 logger = logging.getLogger(__name__)
 
 # Marks a converted campaign, and each of its drops, with what the Drop
-# campaign shape cannot carry.
+# campaign shape cannot carry. REWARD_GROUP_KEY, which marks each drop, is
+# defined with the Drop entity, which reads the drop's lane from it.
 WATCH_REWARD_KEY = "_watch_reward"
-REWARD_GROUP_KEY = "_reward_group"
 
 # The reward group statuses Twitch's own Drops tray knows. A group reporting
 # any other is not mined.
@@ -439,7 +439,7 @@ def _selection_key(value) -> Optional[str]:
     return str(value)
 
 
-def _laned_tracks(groups) -> set:
+def laned_tracks(groups) -> set:
     """The tracks (see _selection_key) a campaign's groups name with a lane,
     on a choice track or not: those whose selection the miner reads."""
     tracks = set()
@@ -549,8 +549,8 @@ class TrackSelections:
 
     def note_groups(self, groups) -> None:
         """Note the tracks a campaign's reward groups name with a lane (see
-        _laned_tracks), as seen now."""
-        self.note_tracks(_laned_tracks(groups))
+        laned_tracks), as seen now."""
+        self.note_tracks(laned_tracks(groups))
 
     def note_tracks(self, tracks) -> None:
         """Note tracks (as _selection_key gives them) as seen now, so they
