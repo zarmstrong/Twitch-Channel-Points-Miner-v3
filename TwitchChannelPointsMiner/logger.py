@@ -618,7 +618,7 @@ class LoggingQueueListener(QueueListener):
         if notification_handler.has_providers():
             # Logger settings changes restart the miner, so a notification
             # thread is only needed when a provider is set up at startup.
-            notification_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
+            notification_queue: queue.Queue[logging.LogRecord | None] = queue.Queue(-1)
             self.notification_listener = QueueListener(
                 notification_queue, notification_handler
             )
@@ -702,7 +702,7 @@ def configure_loggers(username, settings):
 
     # Queue handler that will handle the logger queue. The stdlib one is
     # enough unless a JSON handler needs the traceback kept apart.
-    logger_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
+    logger_queue: queue.Queue[logging.LogRecord | None] = queue.Queue(-1)
     writes_json = settings.console_format is LoggingFormat.JSON or (
         settings.save is True and settings.file_format is LoggingFormat.JSON
     )
