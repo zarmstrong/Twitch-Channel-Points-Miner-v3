@@ -313,11 +313,12 @@ def test_lane_wait_is_logged_once_per_campaign_and_track(caplog):
         for _ in range(3):
             assert convert(*lane_choice()) is None
 
+    # Converted without the account's selections (outside Twitch).
     assert lane_logs(caplog) == [
         'Reward campaign "Launch Celebration" (quest-1): 2 reward groups on '
         "track track-1, which has 2 lanes; waiting for a lane to be picked - "
-        "the miner does not read which lane the account selected, so it "
-        "leaves them out"
+        "the lane selected on the account is not known here, so it leaves "
+        "them out"
     ]
     record = next(r for r in caplog.records if "waiting for a lane" in r.getMessage())
     assert record.levelno == logging.INFO

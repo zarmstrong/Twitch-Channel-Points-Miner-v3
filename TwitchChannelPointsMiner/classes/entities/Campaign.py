@@ -147,7 +147,7 @@ def _int_or_zero(value) -> int:
     return 0
 
 
-def campaign_from_channel_progress(campaign) -> Optional[dict]:
+def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[dict]:
     """Convert one item of Twitch's DropChannelCampaignsProgress
     data.channelDropCampaignsProgress list into the DropCampaignDetails /
     listing shape the rest of the miner reads.
@@ -168,11 +168,14 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
     A campaign without a game that watching a category can earn is a sitewide
     reward campaign (a quest), which campaign_from_reward_groups converts
     instead: its repeatable groups are kept, and "self" is its only source of
-    progress."""
+    progress. track_selections, the lanes selected on the account (a
+    RewardCampaign.TrackSelections), are passed on to it."""
     if not isinstance(campaign, dict):
         return None
     if "game" in campaign and not campaign["game"]:
-        reward_campaign = campaign_from_reward_groups(campaign)
+        reward_campaign = campaign_from_reward_groups(
+            campaign, track_selections=track_selections
+        )
         if reward_campaign is not None:
             return reward_campaign
     campaign_id = campaign.get("id")

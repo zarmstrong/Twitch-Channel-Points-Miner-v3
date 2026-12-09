@@ -1,0 +1,860 @@
+"""Following the lane the account selected on each quest track (#332).
+
+The miner reads the selections with Twitch's trackSelections query and mines
+only the reward groups on the selected lane of a track. It never selects a
+lane itself.
+"""
+
+import copy
+import logging
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from tests import test_watch_reward_campaigns as reward_tests
+
+# Its clock and inline claim threads, which its builders rely on.
+from tests.test_watch_reward_campaigns import (  # noqa: F401 (fixtures)
+    claims_run_inline,
+    clock_at_test_start,
+    lane_choice,
+    lane_group,
+    progress,
+    reward_campaign,
+    watch_group,
+)
+from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
+from TwitchChannelPointsMiner.classes.entities import (
+    RewardCampaign as reward_campaign_module,
+)
+from TwitchChannelPointsMiner.classes.entities.Campaign import (
+    campaign_from_channel_progress,
+)
+from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    TRACK_SELECTION_FORGET_SECONDS,
+    TRACK_SELECTION_REFRESH_SECONDS,
+    TrackSelections,
+    campaign_from_reward_groups,
+    reward_group_errors_matter,
+    unwatchable_reward_groups,
+    waits_for_lane_selection,
+)
+from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
+from TwitchChannelPointsMiner.classes.gql.Errors import (
+    InvalidJsonShapeException,
+    RetryError,
+)
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL, GQLFactory
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.constants import GQLOperations
+from TwitchChannelPointsMiner.utils import AttemptStrategy
+
+LOGGER = reward_campaign_module.__name__
+NOW = datetime(2026, 1, 1, 12, 0, 0)
+FAILED_GROUPS = Twitch._Twitch__failed_reward_groups
+
+POKEMON = "group-Pick a Pokemon#0"
+DIGIMON = "group-Pick a Digimon#0"
+
+# What Twitch answered for a real track with a selection and an unknown one.
+LIVE_TRACK = "pokemon#aebee668-75ca-4626-99f5-168d369d217b"
+LIVE_LANE = "5130dfac-b7a5-11f1-93ac-0a58a9feac02"
+UNKNOWN_TRACK = "pokemon#00000000-0000-0000-0000-000000000000"
+LIVE_ANSWER = {
+    "data": {
+        "trackSelections": [{"id": LIVE_TRACK, "track": LIVE_TRACK, "lane": LIVE_LANE}]
+    },
+    "extensions": {"durationMilliseconds": 12, "requestID": "request-1"},
+}
+QUERY = (
+    "query RewardTrackSelections($tracks: [ID!]!) { "
+    "trackSelections(tracks: $tracks) { id track lane } }"
+)
+
+
+@pytest.fixture(autouse=True)
+def fresh_log_records(monkeypatch):
+    """Each test starts with nothing logged yet."""
+    monkeypatch.setattr(reward_campaign_module, "_logged_lane_waits", set())
+    monkeypatch.setattr(reward_campaign_module, "_logged_unreachable_repeats", {})
+
+
+class Clock:
+    """A monotonic clock the test moves."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def known(lanes=None, no_pick=(), clock=None):
+    """A store that read lanes ({track: lane}) and no lane on no_pick."""
+    store = TrackSelections(clock=clock or Clock())
+    tracks = sorted([*(lanes or {}), *no_pick])
+    store.note_groups([{"track": track, "lane": "any"} for track in tracks])
+    assert store.begin_read() == tracks
+    store.finish_read(tracks, dict(lanes or {}))
+    return store
+
+
+def convert(*groups, track_selections=None, **campaign):
+    return campaign_from_reward_groups(
+        reward_campaign(*groups) | campaign,
+        now=NOW,
+        track_selections=track_selections,
+    )
+
+
+def drop_ids(result):
+    return [drop["id"] for drop in result["timeBasedDrops"]]
+
+
+def lane_logs(caplog, level=logging.INFO):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == LOGGER
+        and record.levelno == level
+        and "reward group" in record.getMessage()
+        and "on track" in record.getMessage()
+    ]
+
+
+# --- The GQL request ---------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+        self.status_code = 200
+        self.text = str(payload)
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+def gql_answering(*payloads):
+    """A GQL whose requests are answered with payloads in order (an
+    exception is raised instead), and the requests it sent."""
+    calls = []
+    queue = list(payloads)
+
+    def post(url, json, headers):
+        calls.append(copy.deepcopy(json))
+        payload = queue.pop(0)
+        if isinstance(payload, Exception):
+            raise payload
+        return FakeResponse(payload)
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    session = ClientSession(
+        login=login,
+        user_agent="test-agent",
+        version="test-version",
+        device_id="test-device",
+        session_id="test-session",
+    )
+    return GQL(session, AttemptStrategy(attempts=1), post_request=post), calls
+
+
+def test_request_is_the_read_only_raw_query():
+    gql, calls = gql_answering(LIVE_ANSWER)
+
+    lanes = gql.get_reward_track_selections([LIVE_TRACK, UNKNOWN_TRACK])
+
+    assert calls == [
+        {
+            "operationName": "RewardTrackSelections",
+            "query": QUERY,
+            "variables": {"tracks": [LIVE_TRACK, UNKNOWN_TRACK]},
+        }
+    ]
+    assert GQLOperations.RewardTrackSelections["query"] == QUERY
+    assert "extensions" not in GQLOperations.RewardTrackSelections
+    assert "mutation" not in QUERY.lower()
+    # The track without a selection is left out of the answer.
+    assert lanes == {LIVE_TRACK: LIVE_LANE}
+
+
+def test_entries_for_tracks_not_asked_for_are_ignored():
+    answer = {
+        "data": {
+            "trackSelections": [
+                {"id": "track-1", "track": "track-1", "lane": "lane-1"},
+                {"id": "track-9", "track": "track-9", "lane": "lane-9"},
+                # The same lane twice is no conflict.
+                {"id": "track-1", "track": "track-1", "lane": "lane-1"},
+            ]
+        }
+    }
+    gql, _ = gql_answering(answer)
+
+    assert gql.get_reward_track_selections(["track-1", "track-2"]) == {
+        "track-1": "lane-1"
+    }
+
+
+def entry(**fields):
+    return {"id": "track-1", "track": "track-1", "lane": "lane-1"} | fields
+
+
+def without(field):
+    value = entry()
+    del value[field]
+    return value
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {
+            "data": {"trackSelections": [entry()]},
+            "errors": [{"message": "service error", "path": ["trackSelections"]}],
+        },
+        {"data": None},
+        {"data": {}},
+        {"data": {"trackSelections": None}},
+        {"data": {"trackSelections": {"track-1": "lane-1"}}},
+        {},
+        {"data": {"trackSelections": ["track-1"]}},
+        {"data": {"trackSelections": [None]}},
+        {"data": {"trackSelections": [without("track")]}},
+        {"data": {"trackSelections": [entry(track="")]}},
+        {"data": {"trackSelections": [entry(track=None)]}},
+        {"data": {"trackSelections": [entry(track=7)]}},
+        {"data": {"trackSelections": [without("lane")]}},
+        {"data": {"trackSelections": [entry(lane="")]}},
+        {"data": {"trackSelections": [entry(lane=None)]}},
+        {"data": {"trackSelections": [entry(lane={"id": "lane-1"})]}},
+        {"data": {"trackSelections": [entry(), entry(lane="lane-2")]}},
+    ],
+)
+def test_malformed_answer_is_a_failed_read(answer):
+    gql, _ = gql_answering(answer)
+
+    with pytest.raises(InvalidJsonShapeException):
+        gql.get_reward_track_selections(["track-1"])
+
+
+def test_failed_request_raises_retry_error():
+    gql, _ = gql_answering(requests.ConnectionError("offline"))
+
+    with pytest.raises(RetryError):
+        gql.get_reward_track_selections(["track-1"])
+
+
+# --- The lane rule -----------------------------------------------------------
+
+
+def test_only_the_selected_lane_of_a_track_is_mined():
+    for lane, mined in (("lane-1", POKEMON), ("lane-2", DIGIMON)):
+        store = known({"track-1": lane})
+
+        assert drop_ids(convert(*lane_choice(), track_selections=store)) == [mined]
+        assert unwatchable_reward_groups(reward_campaign(*lane_choice()), store) == {}
+
+
+@pytest.mark.parametrize(
+    "store",
+    [
+        None,
+        TrackSelections(),
+        known(no_pick=["track-1"]),
+        # A selection on another track says nothing of this one.
+        known({"track-2": "lane-1"}),
+        # A lane the groups don't name.
+        known({"track-1": "lane-3"}),
+    ],
+    ids=["no store", "unknown", "no pick", "other track", "unlisted lane"],
+)
+def test_lane_choice_is_left_out_without_its_lane_selected(store):
+    campaign = reward_campaign(*lane_choice())
+
+    assert convert(*lane_choice(), track_selections=store) is None
+    unwatchable = unwatchable_reward_groups(campaign, store)
+    assert unwatchable == {"lane": ["Pick a Pokemon", "Pick a Digimon"]}
+    assert waits_for_lane_selection(unwatchable)
+
+
+@pytest.mark.parametrize(
+    "store,mined",
+    [
+        (None, True),
+        (TrackSelections(), True),
+        (known(no_pick=["track-1"]), True),
+        (known({"track-1": "lane-1"}), True),
+        # Never a lane the account did not pick.
+        (known({"track-1": "lane-2"}), False),
+    ],
+    ids=["no store", "unknown", "no pick", "same lane", "other lane"],
+)
+def test_single_lane_track_is_mined_unless_another_lane_is_selected(store, mined):
+    campaign = reward_campaign(lane_group())
+
+    result = convert(lane_group(), track_selections=store)
+
+    if mined:
+        assert drop_ids(result) == [POKEMON]
+        assert unwatchable_reward_groups(campaign, store) == {}
+    else:
+        assert result is None
+        assert unwatchable_reward_groups(campaign, store) == {
+            "lane": ["Pick a Pokemon"]
+        }
+
+
+def test_lane_without_a_track_is_left_out_whatever_is_selected():
+    store = known({"track-1": "lane-1"})
+
+    assert convert(lane_group() | {"track": None}, track_selections=store) is None
+
+
+@pytest.mark.parametrize(
+    "store",
+    [known(no_pick=["track-1"]), known({"track-1": "lane-2"})],
+    ids=["no pick", "other lane"],
+)
+def test_lane_without_an_id_is_never_the_selected_one(store):
+    groups = [lane_group() | {"lane": {}}, lane_group("Pick a Digimon", "lane-2")]
+
+    result = convert(*groups, track_selections=store)
+
+    assert result is None or POKEMON not in drop_ids(result)
+
+
+def test_selection_decides_when_the_lanes_are_unknown():
+    # A group that failed to load (None) may be another lane of the track,
+    # so every lane is a choice: the selected one is still mined.
+    store = known({"track-1": "lane-1"})
+
+    assert drop_ids(convert(lane_group(), None, track_selections=store)) == [POKEMON]
+    assert drop_ids(convert(*lane_choice(), None, track_selections=store)) == [POKEMON]
+
+
+def test_track_and_lane_objects_are_read_by_their_ids():
+    groups = [
+        group | {"track": {"id": "track-1"}, "lane": {"id": group["lane"]}}
+        for group in lane_choice()
+    ]
+    store = known({"track-1": "lane-2"})
+
+    assert drop_ids(convert(*groups, track_selections=store)) == [DIGIMON]
+
+
+def test_selected_lane_keeps_the_other_rules():
+    limited = lane_group() | {
+        "progressCriteria": watch_group(channels=[{"id": "1"}])["progressCriteria"]
+    }
+    store = known({"track-1": "lane-1"})
+
+    assert convert(limited, track_selections=store) is None
+    assert unwatchable_reward_groups(reward_campaign(limited), store) == {
+        "channel_limited": ["Pick a Pokemon"]
+    }
+
+
+def group_error(index, *path):
+    return {
+        "message": "service error",
+        "path": ["dropsCampaign", "rewardGroups", index, *path],
+    }
+
+
+def test_error_check_agrees_with_the_conversion_for_the_same_selection():
+    details = reward_campaign(*lane_choice())
+    errors = [group_error(0, "progressCriteria", "channels")]
+    paths = [["progressCriteria", "channels"]]
+    selected = known({"track-1": "lane-1"}).snapshot()
+
+    # Without a selection both lanes are left out whatever their channels.
+    assert FAILED_GROUPS(errors, details) == set()
+    assert reward_group_errors_matter(lane_choice()[0], paths) is False
+    # The selected lane is mined, so its channels matter; the other lane's
+    # don't.
+    assert FAILED_GROUPS(errors, details, selected) == {0}
+    assert reward_group_errors_matter(
+        lane_choice()[0], paths, track_selections=selected
+    )
+    assert FAILED_GROUPS([group_error(1, *paths[0])], details, selected) == set()
+
+
+class CountingSelections(TrackSelections):
+    __slots__ = ("snapshots",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.snapshots = 0
+
+    def snapshot(self):
+        self.snapshots += 1
+        return super().snapshot()
+
+
+def lookup_twitch(details, store):
+    twitch = reward_tests.bare_twitch()
+    twitch.reward_track_selections = store
+    twitch.gql.post_gql_request_raw = lambda operation_name, payload: copy.deepcopy(
+        {"data": {"dropsCampaign": details}}
+    )
+    twitch.gql.get_reward_track_selections = lambda tracks: pytest.fail(
+        "no read is due"
+    )
+    return twitch
+
+
+def test_reward_group_lookup_follows_one_read_of_the_selection():
+    store = CountingSelections(clock=Clock())
+    store.note_groups(lane_choice())
+    store.finish_read(store.begin_read(), {"track-1": "lane-2"})
+    twitch = lookup_twitch(reward_campaign(*lane_choice()), store)
+
+    campaign, unwatchable, incomplete = twitch._Twitch__request_watch_reward_groups(
+        "quest-1"
+    )
+
+    assert drop_ids(campaign) == [DIGIMON]
+    assert (unwatchable, incomplete) == ({}, False)
+    assert store.snapshots == 1
+
+
+def test_reward_group_lookup_says_it_waits_for_a_lane_without_one():
+    store = known(no_pick=["track-1"])
+    twitch = lookup_twitch(reward_campaign(*lane_choice()), store)
+
+    campaign, unwatchable, _ = twitch._Twitch__request_watch_reward_groups("quest-1")
+
+    assert campaign is None
+    assert waits_for_lane_selection(unwatchable)
+
+
+# --- The store -----------------------------------------------------------------
+
+
+def test_tracks_are_noted_even_when_the_quest_converts_to_nothing():
+    store = TrackSelections(clock=Clock())
+
+    assert convert(*lane_choice(), track_selections=store) is None
+
+    assert store.begin_read() == ["track-1"]
+
+
+def test_every_laned_track_is_noted_and_nothing_else():
+    store = TrackSelections(clock=Clock())
+    groups = [
+        lane_group() | {"track": "track-b"},
+        lane_group("Gastly") | {"track": {"id": "track-a"}},
+        # No lane: nothing to select.
+        watch_group(progress()) | {"track": "track-c"},
+        lane_group("Nowhere") | {"track": None},
+        None,
+    ]
+
+    convert(*groups, track_selections=store)
+
+    assert store.begin_read() == ["track-a", "track-b"]
+
+
+def test_channel_listing_conversion_notes_its_tracks():
+    store = TrackSelections(clock=Clock())
+    parser = Parser()
+    parser.track_selections = store
+
+    response = parser.parse_drop_channel_campaigns_progress(
+        {"data": {"channelDropCampaignsProgress": [reward_campaign(*lane_choice())]}}
+    )
+
+    assert response.campaigns == []
+    assert store.begin_read() == ["track-1"]
+    store.finish_read(["track-1"], {"track-1": "lane-1"})
+    assert [
+        campaign["id"]
+        for campaign in parser.parse_drop_channel_campaigns_progress(
+            {
+                "data": {
+                    "channelDropCampaignsProgress": [reward_campaign(*lane_choice())]
+                }
+            }
+        ).campaigns
+    ] == ["quest-1"]
+    # Passed through by the Campaign conversion too.
+    assert drop_ids(
+        campaign_from_channel_progress(
+            reward_campaign(*lane_choice()), track_selections=store
+        )
+    ) == [POKEMON]
+
+
+def test_stale_tracks_are_forgotten_with_their_lanes():
+    clock = Clock()
+    store = known({"track-1": "lane-1", "track-2": "lane-2"}, clock=clock)
+    clock.now += TRACK_SELECTION_FORGET_SECONDS - 1
+    store.note_groups([lane_group() | {"track": "track-2"}])
+    clock.now += 1
+
+    # track-1 is forgotten, and no longer asked for; track-2 was seen a
+    # second ago.
+    assert store.begin_read() == ["track-2"]
+    assert store.snapshot().lanes() == {"track-2": "lane-2"}
+    store.fail_read()
+
+    clock.now += TRACK_SELECTION_FORGET_SECONDS
+    assert store.begin_read() is None
+    assert store.snapshot().lanes() == {}
+
+
+def test_snapshot_is_a_copy():
+    clock = Clock()
+    store = known({"track-1": "lane-1"}, clock=clock)
+    snapshot = store.snapshot()
+    lanes = snapshot.lanes()
+    lanes["track-1"] = "lane-9"
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    store.finish_read(store.begin_read(), {"track-1": "lane-2"})
+
+    assert snapshot.lane_of("track-1") == (True, "lane-1")
+    assert store.snapshot().lane_of("track-1") == (True, "lane-2")
+    assert snapshot.lane_of("track-2") == (False, None)
+
+
+def test_a_new_track_makes_a_read_due():
+    clock = Clock()
+    store = known({"track-1": "lane-1"}, clock=clock)
+    assert store.begin_read() is None
+
+    store.note_groups([lane_group() | {"track": "track-2"}])
+
+    assert store.begin_read() == ["track-1", "track-2"]
+
+
+# --- Reading the selections from Twitch ----------------------------------------
+
+
+class Reads:
+    """Answers the selection reads in order (an exception is raised), and
+    records the tracks each asked for."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+        self.during = None
+
+    def __call__(self, tracks):
+        self.calls.append(list(tracks))
+        if self.during is not None:
+            self.during()
+        answer = self.answers.pop(0) if self.answers else {}
+        if isinstance(answer, BaseException):
+            raise answer
+        return dict(answer)
+
+
+def listing_twitch(groups, reads, clock):
+    """A Twitch whose channel listing holds a quest with groups, converted
+    by the real Parser with the Twitch's own selections."""
+    store = TrackSelections(clock=clock)
+    parser = Parser()
+    parser.track_selections = store
+
+    def progress_query(channel_id):
+        return parser.parse_drop_channel_campaigns_progress(
+            {"data": {"channelDropCampaignsProgress": [reward_campaign(*groups)]}}
+        )
+
+    gql = SimpleNamespace(
+        parser=parser,
+        get_channel_drop_campaigns_progress=progress_query,
+        get_reward_track_selections=reads,
+    )
+    twitch = reward_tests.bare_twitch(gql)
+    twitch.reward_track_selections = store
+    return twitch
+
+
+def listed(twitch):
+    campaigns, available, answered = twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert (available, answered) == (True, True)
+    return [drop["id"] for campaign in campaigns for drop in campaign["timeBasedDrops"]]
+
+
+def selection_logs(caplog, level=logging.INFO):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == twitch_module.__name__
+        and record.levelno == level
+        and record.getMessage().startswith(("Reward track", "Unable to read"))
+    ]
+
+
+def test_each_twitch_shares_its_own_selections_with_its_parser(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    factory = GQLFactory(post_request=lambda *args, **kwargs: pytest.fail("sent"))
+
+    first = Twitch("someone", "agent", gql_factory=factory)
+    second = Twitch("someone_else", "agent", gql_factory=factory)
+
+    assert isinstance(first.reward_track_selections, TrackSelections)
+    assert first.gql.parser.track_selections is first.reward_track_selections
+    assert second.gql.parser.track_selections is second.reward_track_selections
+    assert first.reward_track_selections is not second.reward_track_selections
+
+
+def test_next_listing_mines_the_lane_read_after_the_first(caplog):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-2"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+
+    with caplog.at_level(logging.INFO, logger=twitch_module.__name__):
+        assert listed(twitch) == []
+        assert reads.calls == [["track-1"]]
+        assert listed(twitch) == [DIGIMON]
+        # Not due again yet.
+        assert reads.calls == [["track-1"]]
+
+    assert selection_logs(caplog) == [
+        "Reward track track-1: following the lane selected on the account (lane-2)"
+    ]
+
+
+def test_selection_is_read_again_after_the_refresh_interval():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {"track-1": "lane-2"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    listed(twitch)
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS - 1
+    assert listed(twitch) == [POKEMON]
+    assert len(reads.calls) == 1
+
+    clock.now += 1
+    # Read after this listing was converted: the next one follows it.
+    assert listed(twitch) == [POKEMON]
+    assert len(reads.calls) == 2
+    assert listed(twitch) == [DIGIMON]
+
+
+def test_failed_read_keeps_the_lane_last_known(caplog):
+    clock = Clock()
+    failure = RetryError("RewardTrackSelections", [requests.ConnectionError("x")])
+    reads = Reads({"track-1": "lane-1"}, failure, failure)
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    listed(twitch)
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        assert listed(twitch) == [POKEMON]
+        assert listed(twitch) == [POKEMON]
+        clock.now += 30
+        assert listed(twitch) == [POKEMON]
+
+    assert len(reads.calls) == 3
+    # Logged at DEBUG each time, and once (per run of failures) above it.
+    warnings = selection_logs(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(
+        "Unable to read the lanes selected on 1 reward track: "
+    )
+    assert warnings[0].endswith("; trying again in 30s")
+    assert len(selection_logs(caplog, logging.DEBUG)) == 2
+
+
+def test_failed_read_with_nothing_known_leaves_the_lanes_out():
+    clock = Clock()
+    reads = Reads(ValueError("malformed"))
+    twitch = listing_twitch(lane_choice(), reads, clock)
+
+    assert listed(twitch) == []
+    assert listed(twitch) == []
+    assert len(reads.calls) == 1
+    # The single-lane track of another quest is still mined meanwhile.
+    assert drop_ids(
+        convert(lane_group(), track_selections=twitch.reward_track_selections)
+    ) == [POKEMON]
+
+
+def test_failed_reads_back_off_and_a_good_read_resets_it(caplog):
+    clock = Clock()
+    failure = RetryError("RewardTrackSelections", [])
+    reads = Reads(*([failure] * 7), {"track-1": "lane-1"}, failure)
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    refresh = twitch._Twitch__refresh_track_selections
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        listed(twitch)
+        assert len(reads.calls) == 1
+        for delay in (30, 60, 120, 240, 300, 300):
+            clock.now += delay - 1
+            refresh()
+            calls = len(reads.calls)
+            clock.now += 1
+            refresh()
+            assert len(reads.calls) == calls + 1, delay
+        # The seventh failure waits 300 s too; then a good read.
+        clock.now += 300
+        refresh()
+        assert len(reads.calls) == 8
+        assert twitch.reward_track_selections.snapshot().lanes() == {
+            "track-1": "lane-1"
+        }
+        # Next due after the refresh interval, and a failure then waits 30 s
+        # again.
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        refresh()
+        assert len(reads.calls) == 9
+        clock.now += 29
+        refresh()
+        assert len(reads.calls) == 9
+        clock.now += 1
+        refresh()
+        assert len(reads.calls) == 10
+
+    # One warning per run of failures.
+    assert len(selection_logs(caplog, logging.WARNING)) == 2
+
+
+def test_only_one_read_is_out_at_a_time():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"})
+    twitch = listing_twitch(lane_choice(), reads, clock)
+    # Another listing (thread) asks while the read is out.
+    reads.during = twitch._Twitch__refresh_track_selections
+
+    listed(twitch)
+
+    assert len(reads.calls) == 1
+    assert listed(twitch) == [POKEMON]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        KeyError("data"),
+        TypeError("not a dict"),
+        RuntimeError("anything"),
+        InvalidJsonShapeException([], "list expected"),
+    ],
+)
+def test_failed_read_never_breaks_the_listing(failure):
+    clock = Clock()
+    twitch = listing_twitch(
+        [watch_group(progress()), *lane_choice()], Reads(failure), clock
+    )
+
+    assert listed(twitch) == ["group-watch#0"]
+
+
+def test_gql_without_the_read_breaks_nothing():
+    clock = Clock()
+    twitch = listing_twitch(lane_choice(), Reads(), clock)
+    del twitch.gql.get_reward_track_selections
+
+    assert listed(twitch) == []
+
+
+def test_twitch_without_selections_reads_nothing():
+    twitch = reward_tests.bare_twitch(
+        SimpleNamespace(get_reward_track_selections=lambda tracks: pytest.fail())
+    )
+
+    twitch._Twitch__refresh_track_selections()
+
+
+def test_each_change_of_selection_is_logged_once(caplog):
+    clock = Clock()
+    reads = Reads(
+        {"track-1": "lane-1"},
+        {"track-1": "lane-1"},
+        {"track-1": "lane-2"},
+        {},
+        {},
+    )
+    twitch = listing_twitch(lane_choice(), reads, clock)
+
+    with caplog.at_level(logging.INFO, logger=twitch_module.__name__):
+        listed(twitch)
+        for _ in range(4):
+            clock.now += TRACK_SELECTION_REFRESH_SECONDS
+            listed(twitch)
+
+    assert len(reads.calls) == 5
+    assert selection_logs(caplog) == [
+        "Reward track track-1: following the lane selected on the account (lane-1)",
+        "Reward track track-1: following the lane selected on the account (lane-2)",
+        "Reward track track-1: no lane is selected on the account any more",
+    ]
+
+
+def test_no_selection_on_a_new_track_is_not_logged_as_a_change(caplog):
+    clock = Clock()
+    twitch = listing_twitch([lane_group()], Reads({}), clock)
+
+    with caplog.at_level(logging.INFO, logger=twitch_module.__name__):
+        assert listed(twitch) == [POKEMON]
+        assert listed(twitch) == [POKEMON]
+
+    assert selection_logs(caplog) == []
+
+
+# --- Waiting for a lane to be picked -------------------------------------------
+
+
+def test_lane_wait_is_logged_once_no_lane_is_known_to_be_selected(caplog):
+    store = known(no_pick=["track-1"])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        for _ in range(3):
+            assert convert(*lane_choice(), track_selections=store) is None
+        convert(*lane_choice(), track_selections=store, id="quest-2")
+
+    assert lane_logs(caplog) == [
+        'Reward campaign "Launch Celebration" (quest-1): 2 reward groups on '
+        "track track-1, which has 2 lanes; waiting for a lane to be picked on "
+        "Twitch - the miner never picks one itself, so it leaves them out",
+        'Reward campaign "Launch Celebration" (quest-2): 2 reward groups on '
+        "track track-1, which has 2 lanes; waiting for a lane to be picked on "
+        "Twitch - the miner never picks one itself, so it leaves them out",
+    ]
+    record = next(r for r in caplog.records if "waiting for a lane" in r.getMessage())
+    assert record.emoji == ":mag:"
+
+
+def test_lane_wait_is_not_logged_while_the_selection_is_unknown(caplog):
+    clock = Clock()
+    store = TrackSelections(clock=clock)
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        convert(*lane_choice(), track_selections=store)
+        convert(*lane_choice(), track_selections=store)
+        # Reads failing, nothing known.
+        store.begin_read()
+        store.fail_read()
+        convert(*lane_choice(), track_selections=store)
+        assert lane_logs(caplog) == []
+        assert len(lane_logs(caplog, logging.DEBUG)) == 1
+
+        # Read: no lane selected.
+        clock.now += 30
+        store.finish_read(store.begin_read(), {})
+        convert(*lane_choice(), track_selections=store)
+        convert(*lane_choice(), track_selections=store)
+
+    assert len(lane_logs(caplog)) == 1
+
+
+def test_lane_wait_is_not_logged_with_a_lane_selected(caplog):
+    store = known({"track-1": "lane-2"})
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert drop_ids(convert(*lane_choice(), track_selections=store)) == [DIGIMON]
+
+    assert lane_logs(caplog) == []
+    assert lane_logs(caplog, logging.DEBUG) == []

@@ -787,6 +787,59 @@ class GQL:
             before_send=before_send,
         )
 
+    def get_reward_track_selections(self, tracks: list[str]) -> dict[str, str]:
+        """
+        Reads which lane the account selected on each quest track, with the
+        hand-written RewardTrackSelections query. Only reads: the miner never
+        changes the account's selection.
+        :param tracks: The track IDs, as reward groups name them.
+        :return: {track: lane} for the tracks asked for that Twitch listed.
+            A track asked for that a good answer leaves out has no lane
+            selected. Entries for tracks not asked for are ignored.
+        :raises RetryError: If the request failed.
+        :raises InvalidJsonShapeException: If the answer carries errors, has
+            no trackSelections list, or an entry isn't an object with a
+            non-empty track and lane, or names a track twice with two lanes.
+            Any of these makes the whole answer unknown, not "no lane".
+        """
+        json_data = copy.deepcopy(GQLOperations.RewardTrackSelections)
+        json_data["variables"] = {"tracks": list(tracks)}
+        response = self.post_gql_request_raw(
+            GQLOperations.RewardTrackSelections["operationName"], json_data
+        )
+        if response.get("errors"):
+            # Partial data can leave out a track that has a selection.
+            raise InvalidJsonShapeException(
+                ["errors"], f"the answer carries errors: {response['errors']}"
+            )
+        data = response.get("data")
+        entries = data.get("trackSelections") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise InvalidJsonShapeException(
+                ["trackSelections", "data"], "list expected"
+            )
+        asked = set(tracks)
+        lanes: dict[str, str] = {}
+        for index, entry in enumerate(entries):
+            track = entry.get("track") if isinstance(entry, dict) else None
+            lane = entry.get("lane") if isinstance(entry, dict) else None
+            if not isinstance(track, str) or not track:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"], "entry without a track"
+                )
+            if not isinstance(lane, str) or not lane:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"], "entry without a lane"
+                )
+            if track not in asked:
+                continue
+            if lanes.setdefault(track, lane) != lane:
+                raise InvalidJsonShapeException(
+                    [index, "trackSelections", "data"],
+                    f"track {track} is named with two lanes",
+                )
+        return lanes
+
     def get_drop_current_session(self, channel_id: str) -> DropCurrentSessionResponse:
         """Get the account's current drop progress for a watched channel.
 

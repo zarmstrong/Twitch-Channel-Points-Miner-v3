@@ -16,6 +16,7 @@ of the miner reads, with one time-based drop per watchable reward group.
 
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -148,44 +149,74 @@ def _lane_is_a_choice(group, choice_tracks) -> bool:
     return choice_tracks is None or track is None or str(track) in choice_tracks
 
 
+def _lane_left_out(group, choice_tracks, selections) -> bool:
+    """Whether a reward group's lane leaves it out (the "lane" rule).
+
+    Only the lane the account selected on a track earns progress. A lane
+    that is a choice (see _lane_is_a_choice) is mined only when selections
+    (a SelectedLanes, or None) know that lane is the one selected; a lane
+    whose track isn't named never is. A lane that is the only one on its
+    track is mined as any other group, unless selections know another
+    lane is selected there: the miner never mines a lane the account did
+    not pick."""
+    if group.get("lane") is None:
+        return False
+    if group.get("track") is None:
+        return True
+    # A lane with no ID to compare (an object without one) is never the
+    # selected one.
+    lane = _selection_key(group.get("lane"))
+    known, selected = (
+        selections.lane_of(group.get("track"))
+        if selections is not None
+        else (False, None)
+    )
+    if _lane_is_a_choice(group, choice_tracks):
+        return lane is None or not known or selected != lane
+    return known and selected is not None and selected != lane
+
+
 # The rules that leave a reward group out of watching, in the order they are
 # checked: the reason the campaign evaluation log uses, the field of the
 # group (as a path within it) the rule reads, and whether it applies, given
-# the group, its progressCriteria ({} when that isn't a dict) and the
-# campaign's choice tracks (see lane_choice_tracks; None when not known).
+# the group, its progressCriteria ({} when that isn't a dict), the
+# campaign's choice tracks (see lane_choice_tracks; None when not known) and
+# the lanes selected on the account (a SelectedLanes; None when not read).
+# Only the lane rule reads the last two.
 # Both _watch_group_exclusion and reward_group_errors_matter read this
 # table, so a rule added here is known to both.
 _GROUP_EXCLUSION_RULES = (
-    ("malformed_group", ("id",), lambda group, criteria, tracks: not group.get("id")),
-    # Only the lane the account selected on a track earns progress, and the
-    # miner does not read selections. A group on a track without a lane is
-    # not a choice, and earns like any other; so does a lane that is the
-    # only one on its track.
+    ("malformed_group", ("id",), lambda group, criteria, *_: not group.get("id")),
+    # Only the lane the account selected on a track earns progress (see
+    # _lane_left_out). A group on a track without a lane is not a choice,
+    # and earns like any other.
     (
         "lane",
         ("lane",),
-        lambda group, criteria, tracks: _lane_is_a_choice(group, tracks),
+        lambda group, criteria, tracks, selections: _lane_left_out(
+            group, tracks, selections
+        ),
     ),
     (
         "no_watch_requirement",
         ("progressCriteria", "requirementType"),
-        lambda group, criteria, tracks: criteria.get("requirementType") != "WATCH",
+        lambda group, criteria, *_: criteria.get("requirementType") != "WATCH",
     ),
     (
         "no_watch_requirement",
         ("progressCriteria", "requirements", "minutesWatched"),
-        lambda group, criteria, tracks: _group_minutes_watched(criteria) <= 0,
+        lambda group, criteria, *_: _group_minutes_watched(criteria) <= 0,
     ),
     # A group limited to channels by ID cannot be matched to a category.
     (
         "channel_limited",
         ("progressCriteria", "channels"),
-        lambda group, criteria, tracks: bool(criteria.get("channels")),
+        lambda group, criteria, *_: bool(criteria.get("channels")),
     ),
     (
         "no_category",
         ("progressCriteria", "categories"),
-        lambda group, criteria, tracks: not _group_categories(criteria),
+        lambda group, criteria, *_: not _group_categories(criteria),
     ),
 )
 
@@ -195,21 +226,22 @@ def _group_criteria(group) -> dict:
     return criteria if isinstance(criteria, dict) else {}
 
 
-def _watch_group_exclusion(group, choice_tracks=None) -> Optional[str]:
+def _watch_group_exclusion(group, choice_tracks=None, selections=None) -> Optional[str]:
     """Why watching a category cannot earn a reward group, whatever its
     progress, or None when it can. The reasons are the names the campaign
     evaluation log uses. choice_tracks are the campaign's (see
-    lane_choice_tracks); without them any lane leaves the group out."""
+    lane_choice_tracks); without them any lane leaves the group out, unless
+    selections (a SelectedLanes) know it is the lane selected."""
     if not isinstance(group, dict):
         return "malformed_group"
     criteria = _group_criteria(group)
     for reason, _field, applies in _GROUP_EXCLUSION_RULES:
-        if applies(group, criteria, choice_tracks):
+        if applies(group, criteria, choice_tracks, selections):
             return reason
     return None
 
 
-def _group_exclusion_fields(group, choice_tracks=None) -> list:
+def _group_exclusion_fields(group, choice_tracks=None, selections=None) -> list:
     """The fields of a reward group (as paths within it) read by each rule
     of _GROUP_EXCLUSION_RULES that leaves the group out. Each of those rules
     alone is enough to leave it out."""
@@ -217,7 +249,7 @@ def _group_exclusion_fields(group, choice_tracks=None) -> list:
     return [
         field
         for _reason, field, applies in _GROUP_EXCLUSION_RULES
-        if applies(group, criteria, choice_tracks)
+        if applies(group, criteria, choice_tracks, selections)
     ]
 
 
@@ -276,14 +308,18 @@ def _failed_field(group, path) -> tuple:
 _LANE_FIELDS = (("track",), ("lane",))
 
 
-def reward_group_errors_matter(group, paths, choice_tracks=None) -> bool:
+def reward_group_errors_matter(
+    group, paths, choice_tracks=None, track_selections=None
+) -> bool:
     """Whether fields of a reward group that failed to load (paths within
     it, such as ["lane"] or ["progressCriteria", "channels"]) can change
     what converting it, or its campaign, gives: one is its track or lane
     (see _LANE_FIELDS), or at least one is a field it reads and no rule of
     _GROUP_EXCLUSION_RULES that reads none of them leaves the group out
     anyway. choice_tracks are the campaign's (see lane_choice_tracks);
-    without them any lane leaves the group out."""
+    without them any lane leaves the group out. track_selections (a
+    TrackSelections or a snapshot of one) are the lanes selected on the
+    account; pass the snapshot the conversion uses, so both agree."""
     if not isinstance(group, dict):
         return True
     paths = [_failed_field(group, tuple(path)) for path in paths if path]
@@ -302,7 +338,9 @@ def reward_group_errors_matter(group, paths, choice_tracks=None) -> bool:
         return False
     return not any(
         not any(_paths_overlap(path, fields) for path in failed)
-        for fields in _group_exclusion_fields(group, choice_tracks)
+        for fields in _group_exclusion_fields(
+            group, choice_tracks, _snapshot_of(track_selections)
+        )
     )
 
 
@@ -318,19 +356,20 @@ def _group_categories(criteria) -> list:
     ]
 
 
-def _watch_group_categories(group, choice_tracks=None) -> list:
+def _watch_group_categories(group, choice_tracks=None, selections=None) -> list:
     """The categories ({"id", "displayName", "name"}) a reward group counts
     in when watching one of them can earn it, whatever its progress; empty
     when watching a category cannot earn it."""
-    if _watch_group_exclusion(group, choice_tracks) is not None:
+    if _watch_group_exclusion(group, choice_tracks, selections) is not None:
         return []
     return _group_categories(group["progressCriteria"])
 
 
-def unwatchable_reward_groups(campaign) -> dict:
+def unwatchable_reward_groups(campaign, track_selections=None) -> dict:
     """Why campaign_from_reward_groups found nothing to watch for in a
     reward campaign: each reason (see _watch_group_exclusion) with the names
-    of the groups it left out, in Twitch's order.
+    of the groups it left out, in Twitch's order. Pass the track_selections
+    (snapshot) the conversion used.
 
     "malformed_campaign" means the campaign itself could not be read, and
     "no_reward_groups" that Twitch listed no group in it. Empty when the
@@ -346,9 +385,10 @@ def unwatchable_reward_groups(campaign) -> dict:
     if not isinstance(groups, list) or not groups:
         return {"no_reward_groups": []}
     choice_tracks = lane_choice_tracks(groups)
+    selections = _snapshot_of(track_selections)
     excluded = {}
     for group in groups:
-        reason = _watch_group_exclusion(group, choice_tracks)
+        reason = _watch_group_exclusion(group, choice_tracks, selections)
         if reason is None:
             return {}
         name = (
@@ -388,16 +428,237 @@ def waits_for_lane_selection(unwatchable) -> bool:
     return isinstance(unwatchable, dict) and set(unwatchable) == {"lane"}
 
 
+def _selection_key(value) -> Optional[str]:
+    """A track or lane ID as trackSelections names it: the value itself, or
+    the "id" of an object (as DropChannelCampaignsProgress can send them).
+    None when there is none."""
+    if isinstance(value, dict):
+        value = value.get("id")
+    if value is None or value == "":
+        return None
+    return str(value)
+
+
+def _laned_tracks(groups) -> set:
+    """The tracks (see _selection_key) a campaign's groups name with a lane,
+    on a choice track or not: those whose selection the miner reads."""
+    tracks = set()
+    for group in groups if isinstance(groups, list) else []:
+        if not isinstance(group, dict) or _selection_key(group.get("lane")) is None:
+            continue
+        track = _selection_key(group.get("track"))
+        if track is not None:
+            tracks.add(track)
+    return tracks
+
+
+# How often the lanes selected on the account are read again after a good
+# read: a lane changed on Twitch is followed within this.
+TRACK_SELECTION_REFRESH_SECONDS = 10 * 60
+# The wait after a failed read, doubled after each failure in a row up to
+# the maximum.
+TRACK_SELECTION_RETRY_SECONDS = 30
+TRACK_SELECTION_RETRY_MAX_SECONDS = 5 * 60
+# A track no conversion has named for this long (its quest ended, or is no
+# longer listed) is forgotten with its lane, so the request stays small.
+TRACK_SELECTION_FORGET_SECONDS = 6 * 60 * 60
+
+
+class SelectedLanes:
+    """One consistent read of TrackSelections, which a conversion uses
+    throughout, so its rules (and the error check of the same answer) can't
+    see two different selections. A copy: later reads don't change it.
+
+    Like the store, it has snapshot() (itself) and note_groups() (passed to
+    the store it came from), so a conversion can take either."""
+
+    __slots__ = ("_lanes", "_store")
+
+    def __init__(self, lanes, store=None):
+        self._lanes = dict(lanes)
+        self._store = store
+
+    def snapshot(self) -> "SelectedLanes":
+        return self
+
+    def note_groups(self, groups) -> None:
+        if self._store is not None:
+            self._store.note_groups(groups)
+
+    def lane_of(self, track) -> tuple:
+        """(known, lane) for a track: whether a good read covered it, and
+        the lane selected on it (as str), None when none is."""
+        key = _selection_key(track)
+        if key is None or key not in self._lanes:
+            return False, None
+        return True, self._lanes[key]
+
+    def lanes(self) -> dict:
+        """{track: lane, or None when none is selected} for every known
+        track."""
+        return dict(self._lanes)
+
+
+class TrackSelections:
+    """The lane the account selected on each quest (reward campaign) track,
+    as the miner last read it with trackSelections, and the tracks
+    conversions have named, which are the ones read.
+
+    Each Twitch (account) owns one. Per track it holds the lane last read,
+    or that no lane is selected (a good read left the track out), or
+    nothing (never read). A failed read changes none of that: the lanes
+    last known are kept, and a track never read stays unknown, whose
+    choice lanes are left out.
+
+    It also says when a read is due (begin_read) and takes its outcome
+    (finish_read, fail_read). Every field is read and changed under the
+    lock, and only one read is out at a time, so an older answer can't
+    overwrite a newer one. clock is a monotonic clock in seconds."""
+
+    __slots__ = (
+        "_lock",
+        "_clock",
+        "_lanes",
+        "_seen",
+        "_read_at",
+        "_failures",
+        "_retry_at",
+        "_reading",
+    )
+
+    def __init__(self, clock=time.monotonic):
+        self._lock = threading.Lock()
+        self._clock = clock
+        # {track: lane, or None when a good read said none is selected}.
+        self._lanes: dict = {}
+        # {track: when a conversion last named it}.
+        self._seen: dict = {}
+        # When the last good read was answered; None before the first.
+        self._read_at: Optional[float] = None
+        # Failed reads in a row, and when the next may be sent after them.
+        self._failures = 0
+        self._retry_at: Optional[float] = None
+        self._reading = False
+
+    def snapshot(self) -> SelectedLanes:
+        with self._lock:
+            return SelectedLanes(self._lanes, self)
+
+    def note_groups(self, groups) -> None:
+        """Note the tracks a campaign's reward groups name with a lane (see
+        _laned_tracks), as seen now."""
+        tracks = _laned_tracks(groups)
+        if not tracks:
+            return
+        with self._lock:
+            now = self._clock()
+            for track in tracks:
+                self._seen[track] = now
+
+    def begin_read(self) -> Optional[list]:
+        """The tracks to read now (sorted), marking a read as out, or None
+        when none is due or one is already out.
+
+        A read is due when a failed one's retry time has come, or, with no
+        retry waiting, when a track seen has never been read or the last
+        good read is TRACK_SELECTION_REFRESH_SECONDS old. Tracks not seen
+        for TRACK_SELECTION_FORGET_SECONDS are forgotten first."""
+        with self._lock:
+            if self._reading:
+                return None
+            now = self._clock()
+            for track, seen in list(self._seen.items()):
+                if now - seen >= TRACK_SELECTION_FORGET_SECONDS:
+                    del self._seen[track]
+                    self._lanes.pop(track, None)
+            if not self._seen:
+                return None
+            if self._retry_at is not None:
+                due = now >= self._retry_at
+            else:
+                due = (
+                    self._read_at is None
+                    or now - self._read_at >= TRACK_SELECTION_REFRESH_SECONDS
+                    or any(track not in self._lanes for track in self._seen)
+                )
+            if not due:
+                return None
+            self._reading = True
+            return sorted(self._seen)
+
+    def finish_read(self, tracks, lanes) -> list:
+        """Take a good read of tracks (as begin_read gave them): each gets
+        its lane in lanes ({track: lane}), or none selected when left out.
+        Ends the backoff. Returns the changes as (track, known before, lane
+        before, lane now)."""
+        changes = []
+        with self._lock:
+            self._reading = False
+            self._failures = 0
+            self._retry_at = None
+            self._read_at = self._clock()
+            for track in tracks:
+                if track not in self._seen:
+                    # Forgotten while the read was out.
+                    continue
+                lane = lanes.get(track)
+                known = track in self._lanes
+                before = self._lanes.get(track)
+                self._lanes[track] = lane
+                if not known or before != lane:
+                    changes.append((track, known, before, lane))
+        return changes
+
+    def fail_read(self) -> tuple:
+        """Take a failed read: the lanes known are kept, and the next read
+        waits TRACK_SELECTION_RETRY_SECONDS, doubled for each failure in a
+        row up to TRACK_SELECTION_RETRY_MAX_SECONDS. Returns (failures in a
+        row, seconds until the next read)."""
+        with self._lock:
+            self._reading = False
+            self._failures += 1
+            delay = min(
+                TRACK_SELECTION_RETRY_SECONDS * 2 ** min(self._failures - 1, 16),
+                TRACK_SELECTION_RETRY_MAX_SECONDS,
+            )
+            self._retry_at = self._clock() + delay
+            return self._failures, delay
+
+
+def _snapshot_of(track_selections) -> Optional[SelectedLanes]:
+    """One consistent read of track_selections (a TrackSelections or a
+    SelectedLanes), or None without any."""
+    return None if track_selections is None else track_selections.snapshot()
+
+
 # The (campaign ID, track) pairs whose wait for a lane to be picked has been
 # logged in this process, read and changed under its lock like
-# _logged_unknown_statuses. Never cleared, so each is logged once.
+# _logged_unknown_statuses. Never cleared, so each is logged once. A pair
+# logged at DEBUG while the selection was not known yet carries a third
+# item, "unknown", so the INFO line still follows once it is known.
 _logged_lane_waits = set()
 _logged_lane_waits_lock = threading.Lock()
 
 
-def _log_lane_waits(groups, campaign, choice_tracks) -> None:
+def _first_lane_wait_log(key) -> bool:
+    """Whether key (see _logged_lane_waits) is logged for the first time,
+    noting it."""
+    with _logged_lane_waits_lock:
+        if key in _logged_lane_waits:
+            return False
+        _logged_lane_waits.add(key)
+        return True
+
+
+def _log_lane_waits(groups, campaign, choice_tracks, selections=None) -> None:
     """Log, once per (campaign, track) in this process, that the groups on
-    a track with several lanes are left out until a lane is picked."""
+    a track with several lanes are left out until a lane is picked.
+
+    With selections (a SelectedLanes) that is logged only once a good read
+    says no lane is selected on the track. While the selection is not known
+    yet, the next read can show one, so the wait is logged at DEBUG only.
+    Without selections (a conversion outside Twitch) the selection isn't
+    known there, and the line says so."""
     if not choice_tracks:
         return
     waiting: dict = {}
@@ -406,15 +667,18 @@ def _log_lane_waits(groups, campaign, choice_tracks) -> None:
             isinstance(group, dict)
             and group.get("track") is not None
             and str(group["track"]) in choice_tracks
-            and _watch_group_exclusion(group, choice_tracks) == "lane"
+            and _watch_group_exclusion(group, choice_tracks, selections) == "lane"
         ):
             waiting.setdefault(str(group["track"]), []).append(group)
     for track, on_track in waiting.items():
-        key = (str(campaign.get("id")), track)
-        with _logged_lane_waits_lock:
-            if key in _logged_lane_waits:
-                continue
-            _logged_lane_waits.add(key)
+        known, selected = (
+            selections.lane_of(on_track[0]["track"])
+            if selections is not None
+            else (False, None)
+        )
+        if known and selected is not None:
+            # A lane is selected: these groups are on the others.
+            continue
         lanes = len(
             {
                 str(group["lane"])
@@ -424,12 +688,32 @@ def _log_lane_waits(groups, campaign, choice_tracks) -> None:
                 and str(group.get("track")) == track
             }
         )
-        logger.info(
+        text = (
             f'Reward campaign "{campaign.get("name")}" ({campaign.get("id")}): '
             f"{len(on_track)} reward group{'' if len(on_track) == 1 else 's'} "
-            f"on track {track}, which has {lanes} lanes; waiting for a lane "
-            "to be picked - the miner does not read which lane the account "
-            "selected, so it leaves them out",
+            f"on track {track}, which has {lanes} lanes"
+        )
+        key = (str(campaign.get("id")), track)
+        if selections is not None and not known:
+            if _first_lane_wait_log(key + ("unknown",)):
+                logger.debug(
+                    f"{text}; left out until the lane selected on the account "
+                    "is read"
+                )
+            continue
+        if not _first_lane_wait_log(key):
+            continue
+        if selections is not None:
+            reason = (
+                "on Twitch - the miner never picks one itself, so it leaves " "them out"
+            )
+        else:
+            reason = (
+                "- the lane selected on the account is not known here, so it "
+                "leaves them out"
+            )
+        logger.info(
+            f"{text}; waiting for a lane to be picked {reason}",
             extra={"emoji": ":mag:"},
         )
 
@@ -600,16 +884,17 @@ def repeat_drop_name(group_name, repeat_number, times) -> str:
 
 
 def _reward_group_drop(
-    group, campaign, progress_known, now, choice_tracks=None
+    group, campaign, progress_known, now, choice_tracks=None, selections=None
 ) -> Optional[dict]:
     """One reward group as a time-based drop, or None when watching cannot
     earn it or its state is unknown. choice_tracks are the campaign's (see
-    lane_choice_tracks).
+    lane_choice_tracks), and selections the lanes selected on the account
+    (a SelectedLanes, or None).
 
     A repeating group becomes the drop for its current repeat, with the
     number of repeats granted so far in its ID, so each repeat is its own
     drop to the rest of the miner."""
-    categories = _watch_group_categories(group, choice_tracks)
+    categories = _watch_group_categories(group, choice_tracks, selections)
     if not categories:
         return None
     criteria = group["progressCriteria"]
@@ -791,7 +1076,9 @@ def _reward_group_drop(
     }
 
 
-def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
+def campaign_from_reward_groups(
+    campaign, now: Optional[datetime] = None, track_selections=None
+):
     """Convert a sitewide reward campaign, as DropChannelCampaignsProgress or
     the dropsCampaign query sends it, into the Drop campaign shape, keeping
     only the reward groups watching can earn.
@@ -804,6 +1091,14 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
     dropsCampaign query sends none) every group reads as not started, which
     is only good for finding its categories: "progress_known" says which.
 
+    track_selections (a TrackSelections, or a SelectedLanes taken from one)
+    are the lanes selected on the account, which decide the groups on lanes
+    (see _lane_left_out); the conversion reads them once. The campaign's
+    laned tracks are noted in them whether or not it converts to anything,
+    so that the account's selection on them is read: a quest whose groups
+    are all on lanes converts to None until it is. Without any, no
+    selection is known.
+
     Returns None when the campaign is malformed or has no group watching a
     category could earn."""
     if not isinstance(campaign, dict):
@@ -815,6 +1110,9 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
         return None
     now = now or utc_now()
     groups = campaign.get("rewardGroups")
+    selections = _snapshot_of(track_selections)
+    if selections is not None:
+        selections.note_groups(groups)
     # Read from every entry: one that is no group leaves the lanes unknown.
     choice_tracks = lane_choice_tracks(groups)
     groups = [group for group in groups or [] if isinstance(group, dict)]
@@ -825,10 +1123,12 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
         "startAt": start_at,
         "endAt": end_at,
     }
-    _log_lane_waits(groups, base, choice_tracks)
+    _log_lane_waits(groups, base, choice_tracks, selections)
     drops = []
     for group in groups:
-        drop = _reward_group_drop(group, base, progress_known, now, choice_tracks)
+        drop = _reward_group_drop(
+            group, base, progress_known, now, choice_tracks, selections
+        )
         if drop is None:
             continue
         drops.append(drop)
@@ -839,7 +1139,7 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
     # later, and its category is where that will show.
     categories = {}
     for group in groups:
-        for category in _watch_group_categories(group, choice_tracks):
+        for category in _watch_group_categories(group, choice_tracks, selections):
             categories.setdefault(category["id"], category)
     if not categories:
         return None
@@ -858,7 +1158,7 @@ def campaign_from_reward_groups(campaign, now: Optional[datetime] = None):
     # it does on others: one left out above until something unlocks it.
     locked = progress_known and any(
         not isinstance(group.get("self"), dict)
-        and _watch_group_categories(group, choice_tracks)
+        and _watch_group_categories(group, choice_tracks, selections)
         for group in groups
     )
     return {

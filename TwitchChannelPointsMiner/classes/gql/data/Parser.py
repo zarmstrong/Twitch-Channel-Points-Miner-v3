@@ -664,6 +664,11 @@ def goal_contribution_parser(value: Any) -> ChannelPointsContext.GoalContributio
 class Parser:
     """Class that can parse responses from the Twitch GQL API."""
 
+    # The lanes selected on the account (a RewardCampaign.TrackSelections)
+    # that quests in channel listings are converted with. Twitch sets it on
+    # its own GQL's parser; None decides lanes as if no selection were known.
+    track_selections = None
+
     def parse_base_response(
         self, response: Any, expect_no_errors: bool
     ) -> tuple[list[Error], str, dict]:
@@ -935,7 +940,9 @@ class Parser:
             campaigns = []
             if progress_campaigns is not None:
                 for campaign in progress_campaigns:
-                    converted = campaign_from_channel_progress(campaign)
+                    converted = campaign_from_channel_progress(
+                        campaign, track_selections=self.track_selections
+                    )
                     if converted is not None:
                         campaigns.append(converted)
             return DropsHighlightServiceAvailableDropsResponse(

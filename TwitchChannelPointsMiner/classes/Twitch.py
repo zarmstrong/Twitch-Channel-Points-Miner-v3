@@ -63,6 +63,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    TrackSelections,
     asks_for_no_watch_time,
     campaign_from_reward_groups,
     is_repeat_drop_id,
@@ -595,6 +596,7 @@ class Twitch(object):
         "watch_reward_finished_rows",
         "watch_reward_earned_rows",
         "watch_reward_unwritten_rows",
+        "reward_track_selections",
         "accepted_claim_drop_ids",
         "campaign_names",
         "reward_campaign_ids",
@@ -646,6 +648,12 @@ class Twitch(object):
             session_id=self.client_session,
         )
         self.gql = (gql_factory or GQLFactory()).create(gql_client_session)
+        # The lane this account selected on each quest track, which quest
+        # conversions follow (see __refresh_track_selections). The parser
+        # converts channel listings with it; gql stubs may have no parser.
+        self.reward_track_selections = TrackSelections()
+        if getattr(self.gql, "parser", None) is not None:
+            self.gql.parser.track_selections = self.reward_track_selections
         self.gql.on_unauthorized = self.__request_authentication_restart
         # A failed drop claim is not retried once the miner stops.
         self.gql.claims_cancelled = self.__claims_stopping
@@ -11080,17 +11088,14 @@ class Twitch(object):
                     self.__remember_claimed_listed_campaigns(
                         response.campaigns, requested
                     )
-                    return (
-                        # Stored all the same: what it says of progress and
-                        # claims still holds.
-                        self.__without_quests_named_closed(
-                            self.__store_listed_watch_rewards(
-                                response.campaigns, requested
-                            )
-                        ),
-                        True,
-                        True,
+                    # Stored all the same: what it says of progress and
+                    # claims still holds.
+                    campaigns = self.__without_quests_named_closed(
+                        self.__store_listed_watch_rewards(response.campaigns, requested)
                     )
+                    # The conversion noted its quests' tracks.
+                    self.__refresh_track_selections()
+                    return campaigns, True, True
             except RetryError as error:
                 if is_persisted_query_not_found(error):
                     self.__retire_channel_progress_query()
@@ -11130,6 +11135,57 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
             return [], False, False
+
+    def __refresh_track_selections(self):
+        """Read which lane the account selected on each quest track the
+        conversions have named, when a read is due (see
+        TrackSelections.begin_read): every track in one request, and one
+        read at a time. Called after a listing or a reward-group lookup is
+        converted, it never raises, so a failed read can't break either.
+
+        What it reads takes effect from the next conversion (channel
+        listings come every few seconds); the listing isn't asked for
+        again. A failed read keeps every lane last known, and a track never
+        read stays unknown, so its choice lanes stay left out; the next
+        read waits out a backoff (see TrackSelections.fail_read). Only
+        reads: the miner never changes the account's selection."""
+        selections = getattr(self, "reward_track_selections", None)
+        if selections is None:
+            return
+        tracks = selections.begin_read()
+        if not tracks:
+            return
+        try:
+            lanes = self.gql.get_reward_track_selections(tracks)
+        except Exception as error:
+            failures, delay = selections.fail_read()
+            message = (
+                f"Unable to read the lanes selected on {len(tracks)} reward "
+                f"track{'' if len(tracks) == 1 else 's'}: {error}; trying "
+                f"again in {delay}s"
+            )
+            logger.debug(message)
+            if failures == 1:
+                # Once per run of failures; the lanes last known stand.
+                logger.warning(message, extra={"emoji": ":warning:"})
+            return
+        for track, known, before, lane in selections.finish_read(tracks, lanes):
+            if lane is not None:
+                logger.info(
+                    f"Reward track {track}: following the lane selected on "
+                    f"the account ({lane})",
+                    extra={"emoji": ":mag:"},
+                )
+            elif known:
+                logger.info(
+                    f"Reward track {track}: no lane is selected on the "
+                    "account any more",
+                    extra={"emoji": ":mag:"},
+                )
+            else:
+                # A track with one lane usually has no selection: the lane
+                # wait log says when a choice waits for one.
+                logger.debug(f"Reward track {track}: no lane selected")
 
     def __with_stored_watch_rewards(self, campaigns) -> list:
         """`campaigns` followed by the stored reward campaigns that are
@@ -12482,7 +12538,11 @@ class Twitch(object):
         # A field that failed comes back null: a group missing, or its
         # criteria, is no answer about what watching can earn.
         groups = details.get("rewardGroups")
-        failed = self.__failed_reward_groups(response.get("errors"), details)
+        # One read of the selected lanes for the error check and the
+        # conversion, so the two can't disagree about a lane.
+        selections = getattr(self, "reward_track_selections", None)
+        selected = selections.snapshot() if selections is not None else None
+        failed = self.__failed_reward_groups(response.get("errors"), details, selected)
         if failed is None or not isinstance(groups, list):
             return None, None, None
         incomplete = bool(failed)
@@ -12497,7 +12557,9 @@ class Twitch(object):
                     for index, group in enumerate(groups)
                 ],
             }
-        campaign = campaign_from_reward_groups(details)
+        campaign = campaign_from_reward_groups(details, track_selections=selected)
+        # The conversion noted the campaign's tracks.
+        self.__refresh_track_selections()
         if campaign is not None:
             # The groups that loaded are watched for as before. One that
             # failed may count in other categories: the record says so
@@ -12507,10 +12569,10 @@ class Twitch(object):
             return campaign, {}, incomplete
         if incomplete:
             return None, None, True
-        return None, unwatchable_reward_groups(details), False
+        return None, unwatchable_reward_groups(details, selected), False
 
     @staticmethod
-    def __failed_reward_groups(errors, details):
+    def __failed_reward_groups(errors, details, track_selections=None):
         """The indexes of the reward groups whose part of a
         RewardCampaignDetails answer (whose dropsCampaign is details) can
         have lost what converting them reads (see
@@ -12520,7 +12582,8 @@ class Twitch(object):
         field its error names (a field that cannot be null takes the group
         with it). Errors on other fields (its game, a reward's image, a
         field of a group that a rule reading none of the failed fields
-        leaves out anyway) fail nothing."""
+        leaves out anyway) fail nothing. track_selections are the selected
+        lanes (a snapshot) the conversion of the answer uses."""
         groups = details.get("rewardGroups")
         failed_fields = {}
         for error in errors if isinstance(errors, list) else []:
@@ -12556,7 +12619,10 @@ class Twitch(object):
             for index, paths in failed_fields.items()
             if [] in paths
             or reward_group_errors_matter(
-                groups[index], paths, choice_tracks=choice_tracks
+                groups[index],
+                paths,
+                choice_tracks=choice_tracks,
+                track_selections=track_selections,
             )
         }
 

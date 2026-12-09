@@ -219,6 +219,17 @@ class GQLOperations:
             "}"
         ),
     }
+    # The lane the account selected on each quest track (as reward groups
+    # name it in rewardGroups.track). A track without a selection is left out
+    # of the answer. Hand-written, like RewardCampaignDetails. Only read: the
+    # miner never selects a lane.
+    RewardTrackSelections = {
+        "operationName": "RewardTrackSelections",
+        "query": (
+            "query RewardTrackSelections($tracks: [ID!]!) { "
+            "trackSelections(tracks: $tracks) { id track lane } }"
+        ),
+    }
     DropCurrentSessionContext = {
         "operationName": "DropCurrentSessionContext",
         "variables": {"channelID": "", "channelLogin": ""},
