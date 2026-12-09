@@ -131,7 +131,14 @@ Below the list, the Wildcard quests checkbox writes
 categories off, it looks for channels in the categories of quests outside
 your category list once `categories` leaves capacity idle, with the wildcard
 tier and limits. It is off by default, needs `category_drops_enabled`, and
-changes nothing while Wildcard categories is on. See
+changes nothing while Wildcard categories is on. The checkbox is shown
+read-only, and a save leaves the setting as it is, when the switches are, or
+when `config.py` sets it in a way the dashboard can't read: to something
+other than a plain `True` or `False`, or where a computed key or a `**`
+mapping in `MINE_CONFIG` could set it (one that comes after the last
+`"wildcard_quests"` entry, or any when there is none, as in files from
+before the setting). Add `"wildcard_quests": False,` at the end of
+`MINE_CONFIG` to edit it from the dashboard. See
 [Quests outside your categories](categories-and-drops.md#quests-outside-your-categories).
 
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet

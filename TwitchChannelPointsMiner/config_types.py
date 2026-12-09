@@ -162,6 +162,9 @@ class ManagedWebConfig(TypedDict):
     followers_without_watch_streaks: bool
     category_drops_override_streamers: bool
     wildcard_quests: bool
+    # False: config.py sets wildcard_quests in a way the dashboard can't
+    # read or change, so its checkbox is read-only and a save leaves it out.
+    wildcard_quests_editable: bool
     logging: ManagedLoggingSettings
     updates: ManagedUpdateSettings
     login: ManagedLoginSettings

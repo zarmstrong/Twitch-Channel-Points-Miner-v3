@@ -162,7 +162,10 @@ Turning `wildcard_categories` off while `wildcard_quests` stays on retires the
 wildcard channels as soon as the change is applied, as turning the fallback
 off does. When `categories` leaves capacity idle in that refresh, the
 quest-only pass runs and keeps or finds the channels of quest categories;
-otherwise they come back at the first refresh that runs it.
+otherwise they come back at the first refresh that runs it. A wildcard
+channel whose category that quest-only pass couldn't check (a Twitch lookup
+failed) is kept until a later refresh retires it: one where the quest-only
+pass checks it and doesn't find it in a quest category, or doesn't run.
 
 ## Category configuration reference
 

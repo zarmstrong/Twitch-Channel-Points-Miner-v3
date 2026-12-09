@@ -1650,7 +1650,7 @@ function renderWebConfig(config) {
         });
     });
     draw(function () {
-        if (config.sources_editable === false) {
+        if (config.sources_editable === false || config.wildcard_quests_editable === false) {
             // Read-only: it shows what config.py holds.
             configEdits.forget('wildcard-quests');
         }
@@ -1923,7 +1923,9 @@ function renderSourceSettings(config, sourceOrder) {
     // A save would write the switches' values over settings they can't show.
     $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
     $('#category-drops-override-streamers').prop('disabled', !editable);
-    $('#wildcard-quests').prop('disabled', !editable);
+    // Its own check too: config.py may set it where the dashboard can't
+    // change it while the other switches still save.
+    $('#wildcard-quests').prop('disabled', !editable || config.wildcard_quests_editable === false);
     if (!sourceSettingsSortable) {
         sourceSettingsSortable = makeSortable(container[0], function () {
             configEdits.mark('source-order');
@@ -2897,13 +2899,17 @@ function saveSourceSettings(event) {
         return $(this).data('source-row');
     }).get();
     var button = $(this).find('button[type="submit"]');
-    updateWebConfig({
+    var payload = {
         action: 'update_sources',
         values: values,
         order: order,
-        category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked'),
-        wildcard_quests: $('#wildcard-quests').prop('checked')
-    }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button, this);
+        category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
+    };
+    // Read-only: the server would refuse the whole save for it.
+    if (!$('#wildcard-quests').prop('disabled')) {
+        payload.wildcard_quests = $('#wildcard-quests').prop('checked');
+    }
+    updateWebConfig(payload, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button, this);
 }
 
 function saveLoggingSettings(event) {

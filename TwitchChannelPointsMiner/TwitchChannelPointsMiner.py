@@ -900,7 +900,10 @@ class TwitchChannelPointsMiner:
         # What the latest discovery's wildcard pass looked at: None (it was
         # off), "all" (wildcard_categories) or "quests" (wildcard_quests
         # alone). A refresh that narrows "all" to "quests" retires the
-        # wildcard channels even when its pass stands down.
+        # wildcard channels even when its pass stands down, and records
+        # "quests" only when its wildcard reconcile left no category
+        # unevaluated; until then the scope stays "all", so the next
+        # refresh narrows again.
         self.wildcard_discovery_scope = None
         self.categories_enabled = True
         self.followers_enabled = False
@@ -3531,7 +3534,10 @@ class TwitchChannelPointsMiner:
         wildcard_pass_on = wildcard_scope is not None
         # Narrowed from every category to quest categories since the last
         # discovery: like turning wildcard_categories off, it retires the
-        # wildcard channels now, also when the pass stands down below.
+        # wildcard channels now, also when the pass stands down below. It
+        # stays a narrowing refresh until a wildcard reconcile retired them
+        # with no category left unevaluated (see wildcard_discovery_scope
+        # at the end).
         wildcard_narrowed = (
             getattr(self, "wildcard_discovery_scope", None) == "all"
             and wildcard_scope == "quests"
@@ -3765,7 +3771,17 @@ class TwitchChannelPointsMiner:
             self.__order_category_streamers(
                 wildcard_discovered_usernames, wildcard=True
             )
-        self.wildcard_discovery_scope = wildcard_scope
+        # A narrowing is done only once a wildcard reconcile has run for it
+        # with nothing exempt: one that kept a channel because its category
+        # went unevaluated keeps the scope "all", so the next refresh
+        # narrows again (and, should the pass stand down then, retires every
+        # wildcard channel as turning wildcard_categories off does) instead
+        # of keeping that channel through every later stand-down.
+        wildcard_reconciled_cleanly = (
+            not wildcard_standing_down and not unevaluated_wildcard_slugs
+        )
+        if not wildcard_narrowed or wildcard_reconciled_cleanly:
+            self.wildcard_discovery_scope = wildcard_scope
 
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both

@@ -2870,6 +2870,93 @@ def test_narrowing_to_quests_with_the_pass_running_keeps_only_quest_channels():
     ]
 
 
+class UnevaluatedQuestPassTwitch(FakeTwitch):
+    """Quest-only pass whose Twitch lookup failed for 'other-game' (a
+    tracked wildcard channel's category) while it found nothing else."""
+
+    def __init__(self, *args, unevaluated=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.wildcard_unevaluated = set(unevaluated)
+
+    def get_wildcard_categories_with_active_drops(self, **kwargs):
+        self.unevaluated_category_slugs = set(self.wildcard_unevaluated)
+        return super().get_wildcard_categories_with_active_drops(**kwargs)
+
+
+def test_narrowing_with_an_unevaluated_quest_pass_stays_pending_until_retired():
+    # The quest-only pass ran but could not evaluate the old wildcard
+    # channel's category: it is kept this refresh, but the narrowing isn't
+    # done, so a later refresh that stands down still retires it.
+    twitch = UnevaluatedQuestPassTwitch(
+        eligible_categories=[],
+        wildcard_categories=[],
+        unevaluated={"other-game"},
+    )
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "all"
+    wild = _tracked_in_game("wild-streamer", "Other Game", wildcard=True)
+    miner.streamers = [wild]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert twitch.wildcard_calls[0]["quests_only"] is True
+    assert miner.streamers == [wild]
+    assert miner.ws_pool.removed == []
+    assert miner.wildcard_discovery_scope == "all"
+
+    # The preferred pass now finds a channel, so the quest pass stands
+    # down: the pending narrowing retires the old wildcard channel.
+    twitch.eligible_categories = ["preferred-game"]
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert len(twitch.wildcard_calls) == 1
+    assert miner.ws_pool.removed == ["wild-streamer"]
+    assert wild.irc_chat.stopped is True
+    assert [streamer.username for streamer in miner.streamers] == [
+        "preferred-game-streamer"
+    ]
+    assert miner.wildcard_discovery_scope == "quests"
+
+
+def test_narrowing_with_a_fully_evaluated_quest_pass_records_quests():
+    twitch = UnevaluatedQuestPassTwitch(
+        eligible_categories=[], wildcard_categories=["quest-game"]
+    )
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "all"
+    wild = _tracked_in_game("wild-streamer", "Other Game", wildcard=True)
+    miner.streamers = [wild]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert miner.ws_pool.removed == ["wild-streamer"]
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer"
+    ]
+    assert miner.wildcard_discovery_scope == "quests"
+
+    # Narrowing done: a later stand-down keeps the quest channel.
+    twitch.eligible_categories = ["preferred-game"]
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+    assert len(twitch.wildcard_calls) == 1
+    assert miner.ws_pool.removed == ["wild-streamer"]
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer",
+        "preferred-game-streamer",
+    ]
+    assert miner.wildcard_discovery_scope == "quests"
+
+
 def test_hot_reload_applies_wildcard_quests():
     twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["quest-game"])
     miner = _bare_miner(twitch)
