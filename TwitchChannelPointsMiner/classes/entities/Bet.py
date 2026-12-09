@@ -1,6 +1,7 @@
 import copy
 from enum import Enum, auto
 from random import uniform
+from typing import cast
 
 from millify import millify
 
@@ -91,15 +92,15 @@ class BetSettings(object):
 
     def __init__(
         self,
-        strategy: Strategy = None,
-        percentage: int = None,
-        percentage_gap: int = None,
-        max_points: int = None,
-        minimum_points: int = None,
-        stealth_mode: bool = None,
-        filter_condition: FilterCondition = None,
-        delay: float = None,
-        delay_mode: DelayMode = None,
+        strategy: Strategy | None = None,
+        percentage: int | None = None,
+        percentage_gap: int | None = None,
+        max_points: int | None = None,
+        minimum_points: int | None = None,
+        stealth_mode: bool | None = None,
+        filter_condition: FilterCondition | None = None,
+        delay: float | None = None,
+        delay_mode: DelayMode | None = None,
     ):
         self.strategy = strategy
         self.percentage = percentage
@@ -248,7 +249,8 @@ class Bet(object):
         else:
             return 0
 
-    def skip(self) -> bool:
+    # (whether to skip the bet, the value the filter compared: int or float)
+    def skip(self) -> tuple[bool, float]:
         if self.settings.filter_condition is not None:
             # key == by , condition == where
             key = self.settings.filter_condition.by
@@ -330,9 +332,11 @@ class Bet(object):
                 if len(percentages_desc) > 1
                 else 0
             )
+            # The settings' None fields are filled in (BetSettings.default(),
+            # set_default_settings) before a streamer's predictions are bet.
             self.decision["choice"] = (
                 self.__return_choice(OutcomeKeys.ODDS)
-                if difference < self.settings.percentage_gap
+                if difference < cast(int, self.settings.percentage_gap)
                 else self.__return_choice(OutcomeKeys.TOTAL_USERS)
             )
 
@@ -340,9 +344,10 @@ class Bet(object):
             # index = char_decision_as_index(self.decision["choice"])
             index = self.decision["choice"]
             self.decision["id"] = self.outcomes[index]["id"]
+            # Filled in before betting (see the SMART case).
             self.decision["amount"] = min(
-                int(balance * (self.settings.percentage / 100)),
-                self.settings.max_points,
+                int(balance * (cast(int, self.settings.percentage) / 100)),
+                cast(int, self.settings.max_points),
             )
             top_points = self.outcomes[index][OutcomeKeys.TOP_POINTS]
             # Stealth keeps the bet under the current top bettor. With no top

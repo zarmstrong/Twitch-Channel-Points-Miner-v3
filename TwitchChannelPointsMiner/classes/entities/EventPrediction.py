@@ -65,8 +65,8 @@ class EventPrediction(object):
         # What Twitch says the account bet, from predictions-user-v1. The bet
         # may have been placed by hand, before the miner decided anything or
         # on another outcome than the miner's decision.
-        self.confirmed_outcome_id = None
-        self.confirmed_points = None
+        self.confirmed_outcome_id: str | None = None
+        self.confirmed_points: int | None = None
         # The miner sent its own bet (set before the request), and
         # bet_placed: Twitch accepted it.
         self.miner_bet_requested = False
@@ -86,7 +86,7 @@ class EventPrediction(object):
         self.points_floor = 0
         # Every total Twitch reported: one seen again is an older message
         # delivered late (a total only grows).
-        self.totals_seen = set()
+        self.totals_seen: set[int] = set()
         # The total on the prediction-result: the bet's final one.
         self.final_points = None
 
@@ -94,9 +94,10 @@ class EventPrediction(object):
         return f"EventPrediction(event_id={self.event_id}, streamer={self.streamer}, title={self.title})"
 
     def __str__(self):
+        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"EventPrediction: {self.streamer} - {self.title}"
-            if Settings.logger.less
+            if Settings.logger.less  # type: ignore[misc]
             else self.__repr__()
         )
 

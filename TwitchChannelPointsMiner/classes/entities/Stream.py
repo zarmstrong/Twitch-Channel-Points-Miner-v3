@@ -72,16 +72,16 @@ class Stream(object):
         # The closed quests a refresh was already requested for on this
         # broadcast (see Twitch.__category_drops_condition). A frozenset,
         # replaced whole, never changed in place.
-        self.closed_quest_refresh_ids = frozenset()
+        self.closed_quest_refresh_ids: frozenset[str] = frozenset()
 
         self.viewers_count = 0
-        self.__last_update = 0
+        self.__last_update: float = 0
         # Set by request_refresh(): the next online check must ask Twitch.
         self.__refresh_requested = False
 
         self.spade_url = None
         self.payload = None
-        self.live_seen_at = 0
+        self.live_seen_at: float = 0
         # The broadcast a missed-offline transition was last claimed for.
         self.watch_streak_transition_to = None
 
@@ -144,7 +144,12 @@ class Stream(object):
         return f"Stream(title={self.title}, game={self.__str_game()}, tags={self.__str_tags()})"
 
     def __str__(self):
-        return f"{self.title}" if Settings.logger.less else self.__repr__()
+        # Settings lists logger in __slots__ but sets it on the class.
+        return (
+            f"{self.title}"
+            if Settings.logger.less  # type: ignore[misc]
+            else self.__repr__()
+        )
 
     def __str_tags(self):
         return (
@@ -204,8 +209,8 @@ class Stream(object):
                 self.broadcast_id not in (None, "")
                 and self.watch_streak_broadcast_id == self.broadcast_id
             ):
-                self.__minute_watched_timestamp = 0
-                self.__watch_slot_timestamp = 0
+                self.__minute_watched_timestamp: float = 0
+                self.__watch_slot_timestamp: float = 0
                 self.__timers_stopped = False
                 return True
             self.__init_watch_streak_locked()
@@ -223,12 +228,12 @@ class Stream(object):
         # A milestone check queued for the minute watcher's budgeted
         # rechecks, ahead of the usual watched-minutes wait.
         self.watch_streak_check_due = False
-        self.minute_watched = 0
+        self.minute_watched: float = 0
         self.__minute_watched_timestamp = 0
         # Time holding a watch slot, whether or not Twitch accepted the
         # minute-watched posts: what watch_streak_max_minutes measures,
         # so a channel whose posts keep failing still lets its slot go.
-        self.watch_slot_minutes = 0
+        self.watch_slot_minutes: float = 0
         self.__watch_slot_timestamp = 0
         self.__timers_stopped = False
 
