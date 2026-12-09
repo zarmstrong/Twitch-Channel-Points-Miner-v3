@@ -18,6 +18,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,7 @@ from threading import (
     current_thread,
     local,
 )
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -125,8 +127,10 @@ from TwitchChannelPointsMiner.FinishedDropsState import (
     EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
 )
 from TwitchChannelPointsMiner.FinishedDropsState import (
+    FinishedDropRepeat,
     finished_drop_evidence_entry,
     normalize_finished_drop_evidence,
+    normalize_finished_drop_repeats,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
@@ -494,6 +498,7 @@ class Twitch(object):
         "finished_drop_unlocked_updates",
         "finished_drop_evidence_state",
         "finished_drop_unlocked_evidence",
+        "finished_drop_repeat_state",
         "finished_drops_listener",
         "accepted_drop_ids",
         "reward_group_finished_ids",
@@ -687,6 +692,11 @@ class Twitch(object):
         self.finished_drop_unlocked_updates = []
         # Called after the record changes; the miner sets it to wake its saver.
         self.finished_drops_listener = None
+        # What each repeating reward group was last stored with, saved so a
+        # restart numbers its repeats on (see __note_repeat_drop_ids):
+        # ({(campaign ID, group ID): FinishedDropRepeat}, version), replaced
+        # whole under watch_reward_lock, so a save reads both without a lock.
+        self.finished_drop_repeat_state = (MappingProxyType({}), 0)
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
@@ -11533,6 +11543,54 @@ class Twitch(object):
             campaigns = self.watch_reward_campaigns = {}
         return campaigns
 
+    def __finished_drop_repeat_state(self):
+        # Absent in tests that build Twitch with object.__new__.
+        state = getattr(self, "finished_drop_repeat_state", None)
+        return state if isinstance(state, tuple) else (MappingProxyType({}), 0)
+
+    def __note_repeat_drop_ids(self, stored):
+        """With watch_reward_lock held, once __keep_repeat_drop_ids has
+        numbered `stored`, a record with progress: keep what each of its
+        repeating groups was stored with, for the finished Drops save to
+        write (see FinishedDropsState), so that after a restart the group's
+        next listing is numbered after it (#353). Returns whether that made
+        a new version to save.
+
+        A reconcile: a listing that shows every group as already kept makes
+        no new version, so the steady state saves nothing. A group the
+        listing leaves out keeps its entry, as the record keeps its drop
+        (earlier_drops). An entry of a campaign with no readable end is
+        left out, as it could never be pruned: after a restart its repeats
+        are numbered from Twitch's count, as before.
+
+        Replaced whole, never changed in place: a save reads it without a
+        lock, end()'s from a signal handler included."""
+        campaign_id = str(stored.get("id") or "")
+        current, version = self.__finished_drop_repeat_state()
+        updated = dict(current)
+        for drop in stored.get("timeBasedDrops") or []:
+            group = drop["_reward_group"]
+            if group.get("repeat") is None:
+                continue
+            updated[(campaign_id, str(group["id"]))] = FinishedDropRepeat(
+                repeat=group["repeat"],
+                grants=group.get("grants") or 0,
+                claimable=group.get("claimable") is True,
+                finished=group.get("finished") is True,
+                times=group.get("times"),
+                campaign_end=stored.get("endAt"),
+            )
+        now = time.time()
+        kept = normalize_finished_drop_repeats(current, now)
+        updated = normalize_finished_drop_repeats(updated, now)
+        if updated == kept:
+            if kept != dict(current):
+                # Only ended ones pruned, which no save writes anyway.
+                self.finished_drop_repeat_state = (MappingProxyType(kept), version)
+            return False
+        self.finished_drop_repeat_state = (MappingProxyType(updated), version + 1)
+        return True
+
     def __remember_watch_reward_campaign(self, campaign, requested=None):
         """Record a reward campaign converted by campaign_from_reward_groups
         and return the stored copy, or None when it is not one.
@@ -11648,7 +11706,12 @@ class Twitch(object):
             # The newest answer's word on the groups, whichever record
             # carried it.
             self.__set_groups_incomplete(stored, groups_incomplete)
-            self.__keep_repeat_drop_ids(previous, stored)
+            self.__keep_repeat_drop_ids(
+                previous, stored, self.__finished_drop_repeat_state()[0]
+            )
+            repeats_changed = stored["_watch_reward"].get(
+                "progress_known"
+            ) is True and self.__note_repeat_drop_ids(stored)
             self.__forget_snapshots_of_restarted_drops(previous, stored)
             news = self.__watch_reward_progress_news(previous, stored)
             now = utc_now()
@@ -11700,6 +11763,16 @@ class Twitch(object):
             self.__note_read_for_locked_reward_group(stored, read_at)
             counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
+        # Outside every lock, like __record_finished_drops: the miner's
+        # listener only wakes its saver.
+        listener = getattr(self, "finished_drops_listener", None)
+        if repeats_changed and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
         # The inventory lists a reward campaign as completed once any of its
         # groups is (a claimed subscription reward, say), and the account-wide
         # evaluation files every reward campaign as purchase-gated. Neither
@@ -12149,7 +12222,33 @@ class Twitch(object):
                 drops[index] = copy.deepcopy(earlier)
 
     @staticmethod
-    def __keep_repeat_drop_ids(previous, stored):
+    def __saved_repeat(persisted, campaign_id, group):
+        """What a previous session saved for a repeating group (see
+        __note_repeat_drop_ids), shaped like a stored drop's group for
+        __keep_repeat_drop_ids to number after; None when nothing was saved
+        or it doesn't fit this listing: another number of repeats, or a
+        count below the one saved (Twitch started the group over). The
+        group is then numbered from Twitch's count, as with nothing saved.
+
+        A saved number can be the group's number of repeats or more: each
+        repeat whose claim never counted takes a number of its own (see
+        __keep_repeat_drop_ids), so it is kept like any other."""
+        saved = (persisted or {}).get((campaign_id, str(group["id"])))
+        if (
+            saved is None
+            or saved.times != group.get("times")
+            or (group.get("grants") or 0) < saved.grants
+        ):
+            return None
+        return {
+            "repeat": saved.repeat,
+            "grants": saved.grants,
+            "claimable": saved.claimable,
+            "finished": saved.finished,
+        }
+
+    @staticmethod
+    def __keep_repeat_drop_ids(previous, stored, persisted=None):
         """Number each repeating group's drop in `stored` after the drop the
         group had in `previous`, the record it replaces: the same repeat
         keeps its ID, and a new repeat gets one no earlier repeat had.
@@ -12161,59 +12260,98 @@ class Twitch(object):
         with the count unchanged and the next repeat be watched as "#1":
         the same numbers, which is what the rules below keep whichever way
         the count moves. They also keep a repeat's number when the count
-        alone would change it. What the group did since the last listing
-        names the repeat:
+        alone would change it, and when listings were missed (a restart, or
+        a group left out for a while) by as many repeats as the count moved.
 
-        - still watched, or still claimable, with the same count: the same
-          repeat. So is a watched repeat that turned claimable with the
-          count the same or one higher.
-        - watched after being claimable, or with a higher count: a new
-          repeat, numbered above the last one.
-        - finished: the last repeat, which the one before may already be."""
-        if previous is None:
-            return
-        # A listing can leave a group out for a while (Twitch reports no
-        # progress on it): its last drop is kept for when it is back.
-        before = {
-            **(previous["_watch_reward"].get("earlier_drops") or {}),
-            **{
-                drop["_reward_group"]["id"]: drop
-                for drop in previous.get("timeBasedDrops") or []
-            },
-        }
-        listed = {
-            drop["_reward_group"]["id"] for drop in stored.get("timeBasedDrops") or []
-        }
-        stored["_watch_reward"]["earlier_drops"] = {
-            group_id: drop
-            for group_id, drop in before.items()
-            if group_id not in listed
-        }
+        Whichever way Twitch counts, a repeat watched as #n has the count
+        n (plus one for each repeat before it whose claim never counted),
+        and one waiting to be claimed has n + 1 when counted on its
+        minutes, n when counted on its claim. So from the group's last
+        listing, as #L with a count c, to this one, with a count c + d, the
+        group moved on by:
+
+        - claimable then and now: d repeats, in either model.
+        - watched then and now: d repeats, in either model.
+        - claimable after being watched: d - 1 repeats, and none for a d
+          of 0 or 1 (the same repeat). Counted on the minutes this is
+          exact; counted on the claim it is one too few when a whole
+          repeat was both earned and claimed while the group was not
+          listed, which no listing shows, so the minutes reading (the
+          count's, see _reward_group_drop) is the one taken.
+        - watched after being claimable: d repeats counted on the claim
+          (d + 1 on the minutes, which the count gives), and at least one:
+          with the count unchanged the claim never counted, and this is
+          the next repeat.
+
+        No move keeps the number L. Otherwise the repeat is #(L + moves),
+        or the number the count gives when that is higher. A count that
+        went down (in this session: a group saved with a higher count is
+        not used, see __saved_repeat) is a new repeat, numbered L + 1 or
+        from the count, as before. Finished is the last
+        repeat, which the one before may already be; after a finished one
+        comes a new repeat, numbered above it.
+
+        A group with no drop in `previous` (none after a restart, or never
+        listed in this session) is numbered by the same rules after what
+        an earlier session saved for it, `persisted` ({(campaign ID, group
+        ID): FinishedDropRepeat}, see __note_repeat_drop_ids), when that
+        fits the listing (see __saved_repeat), so a restart keeps one ID
+        per repeat whichever way Twitch counts (#353). Only the numbers
+        come from it: it is no drop, and stays out of earlier_drops."""
+        campaign_id = str(stored.get("id") or "")
+        before = {}
+        if previous is not None:
+            # A listing can leave a group out for a while (Twitch reports no
+            # progress on it): its last drop is kept for when it is back.
+            before = {
+                **(previous["_watch_reward"].get("earlier_drops") or {}),
+                **{
+                    drop["_reward_group"]["id"]: drop
+                    for drop in previous.get("timeBasedDrops") or []
+                },
+            }
+            listed = {
+                drop["_reward_group"]["id"]
+                for drop in stored.get("timeBasedDrops") or []
+            }
+            stored["_watch_reward"]["earlier_drops"] = {
+                group_id: drop
+                for group_id, drop in before.items()
+                if group_id not in listed
+            }
         for drop in stored.get("timeBasedDrops") or []:
             group = drop["_reward_group"]
             earlier = before.get(group["id"])
             number = group.get("repeat")
-            if earlier is None or number is None:
+            if number is None:
                 continue
-            was = earlier["_reward_group"]
+            if earlier is not None:
+                was = earlier["_reward_group"]
+            else:
+                was = Twitch.__saved_repeat(persisted, campaign_id, group)
+                if was is None:
+                    continue
             last = was.get("repeat")
             if last is None:
                 continue
             counted = group.get("grants", 0) - was.get("grants", 0)
+            claimable = group.get("claimable") is True
+            was_claimable = was.get("claimable") is True
             if group.get("finished") is True:
-                same_repeat = last >= number
+                if last >= number:
+                    number = last
             elif was.get("finished") is True:
-                same_repeat = False
-            elif group.get("claimable") is True:
-                same_repeat = counted == 0 or (
-                    counted == 1 and was.get("claimable") is not True
-                )
-            else:
-                same_repeat = counted == 0 and was.get("claimable") is not True
-            if same_repeat:
-                number = last
-            elif group.get("finished") is not True:
                 number = max(number, last + 1)
+            else:
+                if counted < 0:
+                    moved = 1
+                elif claimable and not was_claimable:
+                    moved = max(counted - 1, 0)
+                elif was_claimable and not claimable:
+                    moved = max(counted, 1)
+                else:
+                    moved = counted
+                number = last if moved == 0 else max(number, last + moved)
             group["repeat"] = number
             drop["id"] = repeat_drop_id(group["id"], number)
             drop["name"] = repeat_drop_name(group["name"], number, group["times"])
@@ -15001,9 +15139,10 @@ class Twitch(object):
             # quest window that starts over was never earned (see
             # __forget_snapshots_of_restarted_drops). A captured row restored
             # from an earlier session (restore_drop_report_state) is kept the
-            # same way, unless it is a quest repeat's (repeat numbers start
-            # over after a restart, so a new repeat can come under the key of
-            # one captured before it) or still awaits its claim.
+            # same way, unless it is a quest repeat's (repeat numbers can
+            # start over after a restart when nothing was saved for the
+            # group, so a new repeat can come under the key of one captured
+            # before it) or still awaits its claim.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
@@ -15164,8 +15303,9 @@ class Twitch(object):
         as anything else is from an older copy, such as a stale startup
         inventory, and saved it would make the next restart forget the drop
         is finished. A quest repeat's row is not kept, since repeat numbers
-        start over after a restart and a new repeat can come under its key,
-        nor is a row still awaiting its claim, which is finished for this
+        can start over after a restart when nothing was saved for the group
+        (see __keep_repeat_drop_ids) and a new repeat can come under its
+        key, nor is a row still awaiting its claim, which is finished for this
         session only (a listing that shows the claim settled keeps it, see
         __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
@@ -16419,13 +16559,50 @@ class Twitch(object):
                     "Unable to schedule the finished Drops save", exc_info=True
                 )
 
-    def restore_finished_drops(self, entries, changed=False, wait=True, evidence=None):
+    def __restore_finished_drop_repeats(self, repeats, wait):
+        """Merge the reward groups' repeat numbers a previous session saved
+        (FinishedDropsLoad.repeats) into those this session keeps (see
+        __note_repeat_drop_ids). An entry this session already has stays:
+        it is newer. False when watch_reward_lock wasn't taken.
+
+        Under watch_reward_lock, like every change of them, so a listing
+        storing a record meanwhile loses nothing. Held only for this merge
+        in memory. With wait False it is waited for only as long as a
+        change waits for the record lock: the miner's save calls this, and
+        must not wait on a thread end() interrupted holding it.
+
+        Already in the file, so they make no new version to save, unless
+        this session holds entries the file lacks."""
+        if not isinstance(repeats, Mapping):
+            repeats = {}
+        lock = _watch_reward_lock(self)
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            current, version = self.__finished_drop_repeat_state()
+            now = time.time()
+            saved = normalize_finished_drop_repeats(repeats, now)
+            merged = normalize_finished_drop_repeats({**saved, **current}, now)
+            if merged != dict(current):
+                if merged != saved:
+                    version += 1
+                self.finished_drop_repeat_state = (MappingProxyType(merged), version)
+        finally:
+            lock.release()
+        return True
+
+    def restore_finished_drops(
+        self, entries, changed=False, wait=True, evidence=None, repeats=None
+    ):
         """Take the finished drops a previous session saved: they count as
         finished in channel checks and category discovery, though Twitch may
         no longer list their campaign. They are not accepted claims, so a
         claim the previous session never got accepted can still be sent.
         The gist-match evidence saved with them (FinishedDropsLoad.evidence)
-        is taken too.
+        is taken too, and so are the reward groups' repeat numbers
+        (FinishedDropsLoad.repeats, see __restore_finished_drop_repeats).
 
         They are already in the file, so they make no new version to save
         unless changed is True (the file also held entries to leave out).
@@ -16440,6 +16617,10 @@ class Twitch(object):
             for drop_id, expires_at in entries.items()
             if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
         }
+        # Before the record lock, never under it: that is a leaf. Merged
+        # again, to the same entries, when the record lock isn't taken.
+        if not self.__restore_finished_drop_repeats(repeats, wait):
+            return False
         lock = self.__finished_drop_record_lock()
         if not lock.acquire(
             timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
@@ -16523,30 +16704,35 @@ class Twitch(object):
                 | frozenset(awaiting_claim)
             )
 
-    def finished_drops_to_save(self, now=None, with_evidence=False):
-        """(entries, token) when the record or the gist-match evidence
-        changed since it was last saved, without the expired entries; None
-        otherwise. With with_evidence, (entries, token, evidence): also the
-        evidence still needed, for save_finished_drops. The token is for
-        finished_drops_saved.
+    def finished_drops_to_save(self, now=None, with_evidence=False, with_repeats=False):
+        """(entries, token) when the record, the gist-match evidence or the
+        reward groups' repeat numbers changed since they were last saved,
+        without the expired entries; None otherwise. With with_evidence,
+        (entries, token, evidence): also the evidence still needed, and with
+        with_repeats as well, (entries, token, evidence, repeats): also the
+        repeat numbers still needed, for save_finished_drops. The token is
+        for finished_drops_saved.
 
-        The token covers the record's version and the evidence's (its
-        version and the evidence added without the record lock), so a save
-        holding an older token never marks newer evidence saved. It is the
-        record's version alone until there is evidence to save, as before
-        #479.
+        The token covers the record's version, the evidence's (its version
+        and the evidence added without the record lock) and the repeat
+        numbers' version, so a save holding an older token never marks
+        newer evidence or numbers saved. It is the record's version alone
+        until there is evidence or a changed number to save, as before
+        #479, and without a changed number, what it was before #353.
 
         Takes no lock, nor does finished_drops_saved: end() saves as a signal
         handler, possibly on a thread interrupted while holding the record
         lock, and the saver must not wait on that thread either."""
         now = time.time() if now is None else now
         held, evidence_version, pending = self.__finished_drop_evidence_parts()
+        repeats, repeats_version = self.__finished_drop_repeat_state()
         record, version = self.__finished_drop_entries()
-        token = (
-            version
-            if not evidence_version and not pending
-            else (version, evidence_version, pending)
-        )
+        if repeats_version:
+            token = (version, evidence_version, pending, repeats_version)
+        elif evidence_version or pending:
+            token = (version, evidence_version, pending)
+        else:
+            token = version
         if token == getattr(self, "finished_drop_record_saved_version", 0):
             return None
         entries = {
@@ -16557,7 +16743,9 @@ class Twitch(object):
         if not with_evidence:
             return entries, token
         evidence = normalize_finished_drop_evidence(held.union(*pending), now)
-        return entries, token, evidence
+        if not with_repeats:
+            return entries, token, evidence
+        return entries, token, evidence, normalize_finished_drop_repeats(repeats, now)
 
     def finished_drops_saved(self, token):
         """The file now holds what finished_drops_to_save returned with this
