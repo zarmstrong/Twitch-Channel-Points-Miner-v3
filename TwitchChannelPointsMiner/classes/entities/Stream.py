@@ -144,12 +144,7 @@ class Stream(object):
         return f"Stream(title={self.title}, game={self.__str_game()}, tags={self.__str_tags()})"
 
     def __str__(self):
-        # Settings lists logger in __slots__ but sets it on the class.
-        return (
-            f"{self.title}"
-            if Settings.logger.less  # type: ignore[misc]
-            else self.__repr__()
-        )
+        return f"{self.title}" if Settings.logger.less else self.__repr__()
 
     def __str_tags(self):
         return (

@@ -183,10 +183,9 @@ class Drop(object):
             if self.needs_subscription()
             else ""
         )
-        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"{self.name} ({self.benefit}) {self.current_minutes_watched}/{self.minutes_required} ({self.percentage_progress}%){requirement}"
-            if Settings.logger.less  # type: ignore[misc]
+            if Settings.logger.less
             else self.__repr__()
         )
 
