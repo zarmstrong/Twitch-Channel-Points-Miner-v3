@@ -5,7 +5,8 @@ import logging
 import os
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import Any
 
 from TwitchChannelPointsMiner.history import (
     DEFAULT_RETENTION_DAYS,
@@ -36,7 +37,7 @@ VERSION_CHECK_SECONDS = 60.0
 # Databases this process has warned are a newer build's: one warning each,
 # however many recorders (a delete without a running one builds its own)
 # meet it.
-_refusals_warned = set()
+_refusals_warned: set[str] = set()
 _refusals_lock = threading.Lock()
 
 
@@ -44,6 +45,7 @@ _refusals_lock = threading.Lock()
 def analytics_file_lock():
     """The lock the miner holds while it rewrites an analytics JSON file."""
 
+    ANALYTICS_FILE_MUTEX: AbstractContextManager[Any]
     try:
         from TwitchChannelPointsMiner.classes.Settings import ANALYTICS_FILE_MUTEX
     except Exception:

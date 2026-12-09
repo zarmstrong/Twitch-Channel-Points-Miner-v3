@@ -68,7 +68,7 @@ class SavedDropMarks(dict):
         given can differ from the one the dict held while equal to it (1.0
         for 1): when its own drop ID's keys don't hold it, it is looked for
         among the others."""
-        drop_id = drop_id_of(key)
+        drop_id: str | None = drop_id_of(key)
         keys = self._by_drop.get(drop_id)
         if keys is None or key not in keys:
             drop_id = next(
@@ -132,6 +132,8 @@ class SavedDropMarks(dict):
         self[key] = default
         return default
 
-    def __ior__(self, other):
+    # mypy matches an in-place operator against the overloads of dict.__or__
+    # and refuses any single signature for it, even an untyped one.
+    def __ior__(self, other):  # type: ignore[misc]
         self.update(other)
         return self

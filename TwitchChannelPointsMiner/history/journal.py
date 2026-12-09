@@ -31,6 +31,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +151,7 @@ def read_delete_cutoffs(folder, finishable=False, times=None):
     importing without it could bring deleted History back.
     """
 
-    cutoffs = {}
+    cutoffs: dict[str, tuple[str, int]] = {}
     if times is None:
         times = {}
     try:
@@ -242,7 +243,7 @@ def read_deleted_drops(folder):
     count a deleted claim again when Twitch or the Drops data reports it.
     Raises ``OSError`` when the file exists but cannot be read."""
 
-    found = []
+    found: list[tuple[str, str, str | None, float, str]] = []
     try:
         with open(os.path.join(folder, DELETES_FILE), "rb") as handle:
             data = handle.read()
@@ -280,8 +281,8 @@ def _clean(username):
 # Module-level, like Streamer's _chat_lifecycle_lock, so Streamer.__slots__
 # and copies are unaffected.
 _locks_guard = threading.Lock()
-_lifecycle_locks = {}
-_points_locks = {}
+_lifecycle_locks: dict[str, threading.RLock] = {}
+_points_locks: dict[str, threading.RLock] = {}
 
 
 def _named_lock(table, username):
@@ -447,7 +448,7 @@ class _WatchState(object):
         self.live = live
         # Broadcasts this streamer moved on from: a request still in flight
         # for one of them credits nothing and leaves the boundary alone.
-        self.previous = ()
+        self.previous: tuple[Any, ...] = ()
         self.reason = reason
         self.streamer = streamer
 
@@ -747,6 +748,9 @@ class Journal(object):
             ).encode("utf-8")
             if self._handle is None and not self._open_locked():
                 return False
+            # Not None: _open_locked() returned True, and it sets the handle
+            # before it does.
+            assert self._handle is not None
             try:
                 self._handle.write(line)
                 self._handle.flush()
@@ -767,7 +771,11 @@ class Journal(object):
             return False
 
     def _path_locked(self):
-        return os.path.join(self._folder, segment_name(self._run, self._segment))
+        # Called only while a run is open, and start() sets the folder of
+        # every run it opens.
+        return os.path.join(
+            cast(str, self._folder), segment_name(self._run, self._segment)
+        )
 
     def _open_locked(self):
         """Open the current segment for append, ending a partial last line."""
@@ -805,7 +813,9 @@ class Journal(object):
     def _prune_locked(self):
         """Delete segments History acknowledged; enforce the size limit."""
 
-        folder = self._folder
+        # Called only while a run is open, and start() sets the folder of
+        # every run it opens.
+        folder = cast(str, self._folder)
         current = segment_name(self._run, self._segment)
         ack = read_ack(folder)
         remaining = []
