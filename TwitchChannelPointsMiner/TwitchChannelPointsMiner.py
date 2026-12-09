@@ -997,7 +997,10 @@ class TwitchChannelPointsMiner:
         self.finished_drops_save_failing = not loaded.writable
         # Expired or malformed entries left out: rewritten without them.
         self.twitch.restore_finished_drops(
-            loaded.drops, changed=loaded.stale, evidence=loaded.evidence
+            loaded.drops,
+            changed=loaded.stale,
+            evidence=loaded.evidence,
+            repeats=loaded.repeats,
         )
         # The gist-match evidence of the captured rows restored above (#479).
         self.sync_finished_drop_evidence()
@@ -4664,6 +4667,7 @@ class TwitchChannelPointsMiner:
                             changed=loaded.stale,
                             wait=False,
                             evidence=loaded.evidence,
+                            repeats=loaded.repeats,
                         ):
                             self.finished_drops_save_blocked = False
                             self.finished_drops_save_failing = False
@@ -4671,12 +4675,19 @@ class TwitchChannelPointsMiner:
                 for _attempt in range(3):
                     if getattr(self, "finished_drops_save_blocked", False):
                         break
-                    pending = twitch.finished_drops_to_save(with_evidence=True)
+                    pending = twitch.finished_drops_to_save(
+                        with_evidence=True, with_repeats=True
+                    )
                     if pending is None:
                         break
-                    entries, version, evidence = pending
+                    entries, version, evidence, repeats = pending
                     saved = save_finished_drops(
-                        path, entries, warn=False, errors=errors, evidence=evidence
+                        path,
+                        entries,
+                        warn=False,
+                        errors=errors,
+                        evidence=evidence,
+                        repeats=repeats,
                     )
                     self.finished_drops_save_failing = not saved
                     if not saved:

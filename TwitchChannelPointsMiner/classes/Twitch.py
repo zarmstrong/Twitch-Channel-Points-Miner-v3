@@ -18,6 +18,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,7 @@ from threading import (
     current_thread,
     local,
 )
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -127,8 +129,10 @@ from TwitchChannelPointsMiner.FinishedDropsState import (
     EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
 )
 from TwitchChannelPointsMiner.FinishedDropsState import (
+    FinishedDropRepeat,
     finished_drop_evidence_entry,
     normalize_finished_drop_evidence,
+    normalize_finished_drop_repeats,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.logger import (
@@ -496,6 +500,7 @@ class Twitch(object):
         "finished_drop_unlocked_updates",
         "finished_drop_evidence_state",
         "finished_drop_unlocked_evidence",
+        "finished_drop_repeat_state",
         "finished_drops_listener",
         "accepted_drop_ids",
         "reward_group_finished_ids",
@@ -689,6 +694,11 @@ class Twitch(object):
         self.finished_drop_unlocked_updates = []
         # Called after the record changes; the miner sets it to wake its saver.
         self.finished_drops_listener = None
+        # What each repeating reward group was last stored with, saved so a
+        # restart numbers its repeats on (see __note_repeat_drop_ids):
+        # ({(campaign ID, group ID): FinishedDropRepeat}, version), replaced
+        # whole under watch_reward_lock, so a save reads both without a lock.
+        self.finished_drop_repeat_state = (MappingProxyType({}), 0)
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
@@ -8741,6 +8751,21 @@ class Twitch(object):
                 extra={"emoji": ":white_check_mark:"},
             )
 
+    class _MinuteWatchedLoopState:
+        """State one minute-watcher cycle hands to the next:
+        ``spade_url_warned`` (streamers already warned about a missing spade
+        URL, so the warning is not repeated every cycle) and
+        ``source_priority`` (each cycle normalizes the source order starting
+        from the previous cycle's normalized list, not the caller's)."""
+
+        __slots__ = ("spade_url_warned", "source_priority")
+
+        def __init__(self, source_priority=None):
+            # Streamers already warned about a missing spade URL, so the warning
+            # is logged once per outage instead of on every watch cycle.
+            self.spade_url_warned = set()
+            self.source_priority = source_priority
+
     def send_minute_watched_events(
         self,
         streamers,
@@ -8753,1221 +8778,1197 @@ class Twitch(object):
         watch_status_interval_minutes=15,
         watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
     ):
-        # Streamers already warned about a missing spade URL, so the warning
-        # is logged once per outage instead of on every watch cycle.
-        spade_url_warned = set()
+        """Run the minute watcher until the miner stops.
+
+        This loop owns the timing: the stop check, the exception guard and
+        the per-cycle 20 s floor sleep in ``finally``.
+        ``_send_minute_watched_cycle`` does one iteration.
+        """
+        state = self._MinuteWatchedLoopState(source_priority)
         while self.running:
             iteration_started_at = time.time()
             try:
-                now = time.time()
-                # Snapshot the shared streamers list once per iteration - it can be
-                # reassigned in-place (self.streamers[:] = ...) from other threads
-                # (config reload / category reconciliation), and indexing into a
-                # list that shrinks mid-iteration raises IndexError.
-                streamers_snapshot = list(streamers)
-                # A pending streak can be confirmed mid-broadcast without a
-                # WATCH_STREAK event; clear it before choosing this cycle's
-                # slots so it stops bypassing points_limit and priority order.
-                self._reconcile_due_watch_streaks(
-                    streamers_snapshot, now, max_minutes=watch_streak_max_minutes
+                self._send_minute_watched_cycle(
+                    streamers,
+                    priority,
+                    state,
+                    chunk_size=chunk_size,
+                    streams_watched=streams_watched,
+                    drop_progress_stall_minutes=drop_progress_stall_minutes,
+                    drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+                    watch_status_interval_minutes=watch_status_interval_minutes,
+                    watch_streak_max_minutes=watch_streak_max_minutes,
                 )
-                drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
-                    streamers_snapshot,
-                    now,
-                    max(float(drop_progress_stall_minutes), 0) * 60,
-                )
-                # Refresh eligibility for every online streamer before filtering
-                # streamers_index below - a category streamer excluded here for a
-                # stale/negative __drops_condition result would otherwise never be
-                # passed to check_streamer_online again (that used to only run for
-                # streamers already in streamers_index), leaving a flaky negative
-                # cached until the next full category refresh (minutes later).
-                # Category streams use a tighter 2-minute gate matching the
-                # underlying Stream.update_required() granularity, so a false
-                # negative self-heals quickly instead of waiting up to 10 minutes.
-                for i in range(0, len(streamers_snapshot)):
-                    if streamers_snapshot[i].is_online is not True:
-                        continue
-                    stale_after_seconds = (
-                        120 if is_drop_discovered(streamers_snapshot[i]) else 600
-                    )
-                    refresh_requested = getattr(
-                        streamers_snapshot[i].stream, "refresh_requested", None
-                    )
-                    if (
-                        callable(refresh_requested) and refresh_requested() is True
-                    ) or (
-                        streamers_snapshot[i].stream.update_elapsed()
-                        >= stale_after_seconds
-                    ):
-                        # The last stream/eligibility update is older than the
-                        # staleness window for this streamer's source - refresh it
-                        # now instead of watching it drift further out of date.
-                        self.check_streamer_online(streamers_snapshot[i])
-
-                try:
-                    self.__refresh_channel_bans(streamers_snapshot, now)
-                except Exception as e:
-                    # Never let the ban check stop the watcher; channels keep
-                    # their last known state.
-                    logger.debug(f"Channel ban check failed: {e}")
-
-                streamers_index = [
-                    i
-                    for i in range(0, len(streamers_snapshot))
-                    if streamers_snapshot[i].is_online is True
-                    and not self.__channel_ban_active(streamers_snapshot[i], now)
-                    and (
-                        not is_drop_discovered(streamers_snapshot[i])
-                        or self.__drops_condition(streamers_snapshot[i]) is True
-                        # A transient per-channel eligibility failure must not
-                        # exclude the previous drop pick before the rescue
-                        # check below (Priority.DROPS) ever gets to see it -
-                        # without this, __previous_pick_still_farming's
-                        # streamer was already filtered out here and the
-                        # rescue path could never run.
-                        or self.__previous_pick_still_farming(streamers_snapshot[i])
-                        is True
-                    )
-                    and (
-                        streamers_snapshot[i].online_at == 0
-                        or (now - streamers_snapshot[i].online_at) > 30
-                    )
-                    and (
-                        (
-                            self._has_reached_points_limit(streamers_snapshot[i])
-                            is False
-                            and not self._is_streak_only(streamers_snapshot[i])
-                        )
-                        or self._streak_worth_watching(streamers_snapshot[i])
-                    )
-                    and (
-                        (
-                            self.__slugify(
-                                streamers_snapshot[i].stream.game_name() or ""
-                            ),
-                            streamers_snapshot[i].username,
-                        )
-                        not in drop_progress_cooldowns
-                    )
-                ]
-
-                """
-                Twitch has a limit - you can't watch more than 2 channels at one time.
-                Take the configured number of streamers from the final list in priority order.
-                """
-                # Twitch counts watch time on up to two streams, but Drops progress
-                # applies to only one. The category safety net below reserves at
-                # most one selection for a discovered Drops stream.
-                max_watch_amount = streams_watched
-                streamers_watching = set()
-                # Slots Priority.STREAK filled, as opposed to channels with a
-                # pending streak that an earlier priority already picked.
-                streak_selected_indexes = set()
-
-                default_source_priority = [
-                    StreamerSource.STREAMERS,
-                    StreamerSource.FOLLOWERS,
-                    StreamerSource.CATEGORIES,
-                    StreamerSource.BADGES,
-                    StreamerSource.WILDCARD_CATEGORIES,
-                ]
-                normalized_source_priority = []
-                for source in source_priority or default_source_priority:
-                    if (
-                        isinstance(source, StreamerSource)
-                        and source not in normalized_source_priority
-                    ):
-                        normalized_source_priority.append(source)
-                for source in default_source_priority:
-                    if source not in normalized_source_priority:
-                        normalized_source_priority.append(source)
-                source_priority = normalized_source_priority
-
-                def streamer_source(index):
-                    return discovery_source(streamers_snapshot[index], source_priority)
-
-                def remaining_watch_amount():
-                    return max_watch_amount - len(streamers_watching)
-
-                category_deadlines = getattr(self, "category_campaign_deadlines", {})
-
-                def category_expiration(index):
-                    game_slug = self.__slugify(
-                        streamers_snapshot[index].stream.game_name() or ""
-                    )
-                    return category_deadlines.get(game_slug, datetime.max)
-
-                indexes_by_source = {
-                    source: [
-                        index
-                        for index in streamers_index
-                        if streamer_source(index) == source
-                    ]
-                    for source in source_priority
-                }
-                # Category-discovered streams don't get a slot each in priority
-                # order like the other sources do (only one is ever watched at
-                # a time, below) - order them so whichever campaign is closest
-                # to expiring is always the one considered/selected first.
-                indexes_by_source[StreamerSource.CATEGORIES].sort(
-                    key=category_expiration
-                )
-                # Wildcard-discovered streams get the same soonest-expiring-first
-                # ordering as preferred categories, but as an independent tier --
-                # see the safety net below, which caps each tier at one watch
-                # slot per cycle separately so neither can crowd out the other.
-                indexes_by_source[StreamerSource.WILDCARD_CATEGORIES].sort(
-                    key=category_expiration
-                )
-
-                # Stickiness: a bare expiration sort hands the tier's watch
-                # slot to whichever campaign happens to be closest to expiring
-                # this cycle, so the watched campaign churns every time
-                # deadlines re-rank by a minute or the discovered channel set
-                # changes. When the previously picked streamer is still
-                # eligible and the best alternative is not more than the
-                # stickiness margin closer to expiring, move the previous pick
-                # to the front of the tier so it keeps the slot (0 disables
-                # the behavior).
-                stickiness_margin = timedelta(
-                    minutes=max(float(drop_pick_stickiness_minutes), 0)
-                )
-                previous_drop_pick = getattr(self, "last_drop_pick_streamer", None)
-
-                def _sticky_order(indexes):
-                    # Returns (indexes, sticky_held): sticky_held is True when
-                    # the previous pick was moved to the front by the margin
-                    # rule, so the final pick log can attribute the choice to
-                    # stickiness instead of plain expiration order. Works on a
-                    # copy: the caller's tier list must stay untouched.
-                    indexes = list(indexes)
-                    if (
-                        not indexes
-                        or stickiness_margin <= timedelta(0)
-                        or previous_drop_pick is None
-                    ):
-                        return indexes, False
-                    previous_index = next(
-                        (
-                            index
-                            for index in indexes
-                            if streamers_snapshot[index].username == previous_drop_pick
-                        ),
-                        None,
-                    )
-                    if previous_index is None:
-                        return indexes, False
-                    best_index = min(indexes, key=category_expiration)
-                    if best_index == previous_index:
-                        return indexes, False
-                    best_deadline = category_expiration(best_index)
-                    previous_deadline = category_expiration(previous_index)
-                    if (
-                        best_deadline < previous_deadline
-                        and (previous_deadline - best_deadline) > stickiness_margin
-                    ):
-                        # The alternative expires sooner by more than the
-                        # margin - let the expiration sort win.
-                        return indexes, False
-                    # The previous pick is at least as urgent (this also
-                    # covers both deadlines being unknown) - keep it.
-                    indexes.remove(previous_index)
-                    indexes.insert(0, previous_index)
-                    return indexes, True
-
-                def _stickiness_hold_reason(previous_index, best_index):
-                    return (
-                        "held by stickiness (margin "
-                        f"{stickiness_margin.total_seconds() / 60:.0f}m): "
-                        f"{streamers_snapshot[previous_index].username} kept "
-                        f"({_deadline_label(category_expiration(previous_index))} "
-                        "vs "
-                        f"{_deadline_label(category_expiration(best_index))} for "
-                        f"{streamers_snapshot[best_index].username})"
-                    )
-
-                def _deadline_label(deadline):
-                    if deadline == datetime.max:
-                        return "no known deadline"
-                    minutes = max((deadline - utc_now()).total_seconds() / 60, 0)
-                    return f"{minutes:.0f}m left"
-
-                (
-                    indexes_by_source[StreamerSource.CATEGORIES],
-                    category_sticky_held,
-                ) = _sticky_order(indexes_by_source[StreamerSource.CATEGORIES])
-                (
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                    wildcard_sticky_held,
-                ) = _sticky_order(indexes_by_source[StreamerSource.WILDCARD_CATEGORIES])
-
-                def _hold_reason(index, deadline, challenger_deadline):
-                    # Why the previously picked streamer must keep the slot:
-                    # its game still has an in-progress drop that can finish
-                    # before the campaign deadline. Returns None when there is
-                    # no such drop (or it can no longer complete in time).
-                    stream = getattr(streamers_snapshot[index], "stream", None)
-                    if stream is None:
-                        return None
-                    needs = self.__in_progress_drop_needs(
-                        self.__slugify(stream.game_name() or ""),
-                        streamers_snapshot[index].username,
-                    )
-                    if needs is None:
-                        return None
-                    needs_minutes, drop_name = needs
-                    if deadline == datetime.max:
-                        if challenger_deadline != datetime.max:
-                            # A real, known deadline on the challenger should
-                            # not lose to a hold with nothing to actually
-                            # measure feasibility against.
-                            return None
-                        return (
-                            f"holding in-progress drop '{drop_name}' "
-                            f"(needs {needs_minutes:.0f}m, no campaign deadline)"
-                        )
-                    minutes_to_deadline = max(
-                        (deadline - utc_now()).total_seconds() / 60, 0
-                    )
-                    if needs_minutes > minutes_to_deadline:
-                        return None
-                    return (
-                        f"holding in-progress drop '{drop_name}' "
-                        f"(needs {needs_minutes:.0f}m, campaign deadline in "
-                        f"{minutes_to_deadline:.0f}m)"
-                    )
-
-                def _prefer_sticky(candidates, best_index):
-                    # Same margin rule as _sticky_order, applied to the final
-                    # per-tier choice once the watch slots are allocated.
-                    if (
-                        not candidates
-                        or best_index is None
-                        or stickiness_margin <= timedelta(0)
-                    ):
-                        return best_index, None
-                    previous_index = next(
-                        (
-                            index
-                            for index in candidates
-                            if streamers_snapshot[index].username == previous_drop_pick
-                        ),
-                        None,
-                    )
-                    if previous_index is None or previous_index == best_index:
-                        return best_index, None
-                    best_deadline = category_expiration(best_index)
-                    previous_deadline = category_expiration(previous_index)
-                    if best_deadline >= previous_deadline:
-                        # The previous pick is at least as urgent (this also
-                        # covers both deadlines being unknown) - keep it.
-                        return previous_index, None
-                    if (previous_deadline - best_deadline) > stickiness_margin:
-                        # Normally the more urgent campaign wins - but a drop
-                        # that is still being farmed and can finish before its
-                        # deadline is worth more than switching to another
-                        # campaign and restarting its progress from zero.
-                        hold_reason = _hold_reason(
-                            previous_index, previous_deadline, best_deadline
-                        )
-                        if hold_reason is not None:
-                            return previous_index, hold_reason
-                        return best_index, None
-                    # The previous pick stays within the stickiness margin, so
-                    # it keeps the slot over the more urgent challenger - say
-                    # so, instead of falling back to the soonest-expiring text.
-                    return (
-                        previous_index,
-                        _stickiness_hold_reason(previous_index, best_index),
-                    )
-
-                for prior in priority:
-                    if remaining_watch_amount() <= 0:
-                        break
-
-                    for source in source_priority:
-                        if remaining_watch_amount() <= 0:
-                            break
-
-                        available_source_indexes = [
-                            index
-                            for index in indexes_by_source[source]
-                            if index not in streamers_watching
-                        ]
-
-                        if prior == Priority.ORDER:
-                            streamers_watching.update(
-                                available_source_indexes[: remaining_watch_amount()]
-                            )
-
-                        elif prior == Priority.FAVORITE:
-                            favorite_indexes = [
-                                index
-                                for index in available_source_indexes
-                                if streamers_snapshot[index].settings.favorite
-                            ]
-                            streamers_watching.update(
-                                favorite_indexes[: remaining_watch_amount()]
-                            )
-
-                        elif prior in [
-                            Priority.POINTS_ASCENDING,
-                            Priority.POINTS_DESCENDING,
-                        ]:
-                            items = [
-                                {
-                                    "points": streamers_snapshot[index].channel_points,
-                                    "index": index,
-                                }
-                                for index in available_source_indexes
-                            ]
-                            items = sorted(
-                                items,
-                                key=lambda x: x["points"],
-                                reverse=(prior == Priority.POINTS_DESCENDING),
-                            )
-                            streamers_watching.update(
-                                [item["index"] for item in items][
-                                    : remaining_watch_amount()
-                                ]
-                            )
-
-                        elif prior == Priority.STREAK:
-                            for index in available_source_indexes:
-                                if self._has_pending_watch_streak(
-                                    streamers_snapshot[index]
-                                ):
-                                    if index not in streamers_watching:
-                                        streak_selected_indexes.add(index)
-                                    streamers_watching.add(index)
-                                    if remaining_watch_amount() <= 0:
-                                        break
-
-                        elif prior == Priority.DROPS:
-                            for index in available_source_indexes:
-                                streamer = streamers_snapshot[index]
-                                if (
-                                    self.__drops_condition(streamer) is True
-                                    or self.__previous_pick_still_farming(streamer)
-                                    is True
-                                ):
-                                    streamers_watching.add(index)
-                                    if remaining_watch_amount() <= 0:
-                                        break
-
-                        elif prior == Priority.SUBSCRIBED:
-                            streamers_with_multiplier = [
-                                index
-                                for index in available_source_indexes
-                                if streamers_snapshot[
-                                    index
-                                ].viewer_has_points_multiplier()
-                            ]
-                            streamers_with_multiplier = sorted(
-                                streamers_with_multiplier,
-                                key=lambda x: streamers_snapshot[
-                                    x
-                                ].total_points_multiplier(),
-                                reverse=True,
-                            )
-                            streamers_watching.update(
-                                streamers_with_multiplier[: remaining_watch_amount()]
-                            )
-
-                source_rank = {
-                    source: rank for rank, source in enumerate(source_priority)
-                }
-                streamers_watching = sorted(
-                    streamers_watching,
-                    key=lambda index: (
-                        source_rank[streamer_source(index)],
-                        streamers_index.index(index),
-                    ),
-                )[:max_watch_amount]
-
-                # Tier membership (not the from_category/from_wildcard_category
-                # attributes alone) decides who can win the shared discovered
-                # slot below and who the later trim loop evicts - a
-                # BADGES-source streamer can also carry from_category=True, so
-                # an attribute-only check here let a badge stream win the slot
-                # and then evade the trim loop (which already used tier
-                # membership), silently dropping a genuine category/wildcard
-                # candidate for the whole cycle.
-                preferred_tier = set(indexes_by_source[StreamerSource.CATEGORIES])
-                wildcard_tier = set(
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES]
-                )
-
-                # Safety net: never watch more than one discovered ("not
-                # explicitly chosen by the user") Drops stream per cycle in
-                # total, across the preferred-category and wildcard-category
-                # tiers combined. Twitch only accrues Drops progress on one of
-                # the (up to two) watched streams regardless of source, so
-                # letting each tier keep its own slot would waste a slot that
-                # could otherwise go to an explicit/follower stream. When
-                # candidates exist in both tiers this cycle, the shared slot
-                # goes to whichever tier the user ranks higher in
-                # source_priority (see kept_discovered_index below) - only
-                # when just one tier has a candidate does that one get it
-                # unconditionally.
-
-                # Final choice per tier: min() by expiration, but keep the
-                # previously picked streamer while it is still within the
-                # stickiness margin (the tier ordering above already fronted
-                # it for slot allocation).
-                category_candidates = [
-                    index for index in streamers_watching if index in preferred_tier
-                ]
-                best_category_index = (
-                    min(category_candidates, key=category_expiration)
-                    if category_candidates
-                    else None
-                )
-                best_category_index, category_hold_reason = _prefer_sticky(
-                    category_candidates, best_category_index
-                )
-                if (
-                    category_hold_reason is None
-                    and category_sticky_held
-                    and best_category_index is not None
-                    and previous_drop_pick is not None
-                    and streamers_snapshot[best_category_index].username
-                    == previous_drop_pick
-                ):
-                    # The tier ordering fronted the previous pick (within the
-                    # stickiness margin) and it won the slot over the more
-                    # urgent tier minimum - attribute the choice correctly.
-                    tier_min_index = min(
-                        indexes_by_source[StreamerSource.CATEGORIES],
-                        key=category_expiration,
-                    )
-                    if best_category_index != tier_min_index:
-                        category_hold_reason = _stickiness_hold_reason(
-                            best_category_index, tier_min_index
-                        )
-                wildcard_category_candidates = [
-                    index for index in streamers_watching if index in wildcard_tier
-                ]
-                best_wildcard_category_index = (
-                    min(wildcard_category_candidates, key=category_expiration)
-                    if wildcard_category_candidates
-                    else None
-                )
-                best_wildcard_category_index, wildcard_hold_reason = _prefer_sticky(
-                    wildcard_category_candidates, best_wildcard_category_index
-                )
-                if (
-                    wildcard_hold_reason is None
-                    and wildcard_sticky_held
-                    and best_wildcard_category_index is not None
-                    and previous_drop_pick is not None
-                    and streamers_snapshot[best_wildcard_category_index].username
-                    == previous_drop_pick
-                ):
-                    tier_min_index = min(
-                        indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                        key=category_expiration,
-                    )
-                    if best_wildcard_category_index != tier_min_index:
-                        wildcard_hold_reason = _stickiness_hold_reason(
-                            best_wildcard_category_index, tier_min_index
-                        )
-                # The shared slot goes to whichever tier the user ranks higher
-                # in streamer_source_priority (CATEGORIES before
-                # WILDCARD_CATEGORIES by default) - not a hardcoded
-                # preference for categories, so a user who has deliberately
-                # reordered wildcard categories ahead of preferred ones gets
-                # that honored here too.
-                if best_category_index is None:
-                    kept_discovered_index = best_wildcard_category_index
-                elif best_wildcard_category_index is None:
-                    kept_discovered_index = best_category_index
-                elif (
-                    source_rank[StreamerSource.WILDCARD_CATEGORIES]
-                    < source_rank[StreamerSource.CATEGORIES]
-                ):
-                    kept_discovered_index = best_wildcard_category_index
-                else:
-                    kept_discovered_index = best_category_index
-
-                # Badge campaigns are time-based Drops campaigns too, and
-                # Twitch credits Drops progress to only one watched channel at
-                # a time - watching a badge stream next to the discovered
-                # category/wildcard Drops stream splits progress so neither
-                # campaign reliably advances. Keep whichever the user ranks
-                # higher in source_priority; the freed slot is backfilled with
-                # a non-discovered points stream below.
-                badge_tier = set(indexes_by_source[StreamerSource.BADGES])
-                kept_badge_index = next(
-                    (index for index in streamers_watching if index in badge_tier),
-                    None,
-                )
-                if kept_badge_index is not None and kept_discovered_index is not None:
-                    if (
-                        source_rank[StreamerSource.BADGES]
-                        < source_rank[streamer_source(kept_discovered_index)]
-                    ):
-                        kept_discovered_index = None
-                    else:
-                        kept_badge_index = None
-
-                # Category and badge discovery keep this channel in their
-                # results while it is live in its game, so a refresh cannot
-                # take the slot away from it (see __keep_drop_pick).
-                kept_pick_index = (
-                    kept_discovered_index
-                    if kept_discovered_index is not None
-                    else kept_badge_index
-                )
-                self.last_drop_pick_streamer = (
-                    streamers_snapshot[kept_pick_index].username
-                    if kept_pick_index is not None
-                    else None
-                )
-
-                # Only discovered category/wildcard tier members are trimmed
-                # here - membership in the tier lists (preferred_tier /
-                # wildcard_tier, defined above), not the from_category flag
-                # alone, since a BADGES-source streamer can also carry
-                # from_category=True.
-                # Badge-campaign streamers are capped at one watched stream
-                # (kept_badge_index, chosen above against the discovered Drops
-                # pick): badge discovery keeps adding a fresh live channel for
-                # the same campaign each refresh, so without a cap two channels
-                # for one badge campaign could fill both watch slots.
-                filtered_streamers_watching = []
-                for index in streamers_watching:
-                    if (
-                        index in preferred_tier or index in wildcard_tier
-                    ) and index != kept_discovered_index:
-                        continue
-                    if index in badge_tier and index != kept_badge_index:
-                        continue
-                    filtered_streamers_watching.append(index)
-
-                # Twitch credits Drops progress to only one watched channel at
-                # a time, whatever the source - a configured or followed
-                # streamer playing a Drops game competes with the discovered
-                # Drops pick just like a badge stream does. Keep the single
-                # Drops stream the user ranks highest in source_priority and
-                # evict the rest; their slots are backfilled with points-only
-                # streams below.
-                discovered_tiers = preferred_tier | wildcard_tier | badge_tier
-
-                # The helpers below are memoized per cycle: the same indexes
-                # are asked about repeatedly while the slots are settled.
-                @functools.lru_cache(maxsize=None)
-                def _is_drop_stream(index):
-                    return (
-                        index in discovered_tiers
-                        or self.__drops_condition(streamers_snapshot[index]) is True
-                    )
-
-                override_streamer_drops = (
-                    getattr(self, "category_drops_override_streamers", False) is True
-                )
-                configured_category_slugs = (
-                    getattr(self, "configured_category_slugs", None) or set()
-                )
-
-                def _streamer_drops_demoted(index):
-                    # category_drops_override_streamers: a configured or
-                    # followed streamer's Drops for a game outside the
-                    # configured category list rank below every discovered
-                    # Drops source.
-                    return (
-                        override_streamer_drops
-                        and streamer_source(index)
-                        in (StreamerSource.STREAMERS, StreamerSource.FOLLOWERS)
-                        and self.__slugify(
-                            streamers_snapshot[index].stream.game_name() or ""
-                        )
-                        not in configured_category_slugs
-                    )
-
-                def _drop_rank(index):
-                    rank = source_rank[streamer_source(index)]
-                    if _streamer_drops_demoted(index):
-                        rank += len(source_rank)
-                    return rank
-
-                def _watchable_campaigns(index):
-                    return [
-                        campaign
-                        for campaign in getattr(
-                            streamers_snapshot[index].stream, "campaigns", None
-                        )
-                        or []
-                        if campaign.has_watchable_drops()
-                    ]
-
-                def _earned_parts(campaign):
-                    # What watching a stream earns of a campaign, to compare
-                    # between streams. A Drop campaign is earned whole. A
-                    # reward campaign's stream holds only the groups its
-                    # category counts toward, so two streams of one campaign
-                    # can earn different rewards: each group is a part. Only
-                    # the groups watching can add to now: one that is
-                    # earned, or waits for a subscription, is no reward
-                    # another stream of the campaign would be missing.
-                    if getattr(campaign, "reward_categories", None) and campaign.drops:
-                        return [
-                            (campaign.id, drop.id)
-                            for drop in campaign.watchable_drops()
-                        ]
-                    return [campaign.id]
-
-                @functools.lru_cache(maxsize=None)
-                def _drop_campaign_key(index):
-                    # The campaign IDs a stream would earn, or None when that
-                    # is unknown or any campaign is limited to listed
-                    # channels (sharing the game is not enough: per-channel
-                    # campaigns of one game are still separate campaigns).
-                    campaigns = _watchable_campaigns(index)
-                    if not campaigns or any(
-                        getattr(campaign, "channels", None) for campaign in campaigns
-                    ):
-                        return None
-                    return frozenset(
-                        part
-                        for campaign in campaigns
-                        for part in _earned_parts(campaign)
-                    )
-
-                drop_cover_revoked = getattr(self, "drop_cover_revoked", None) or set()
-                # The stall check is a covering stream's safety net: it needs
-                # stall detection on and the game's progress in the
-                # inventory, or an uncredited stream would hold the slot
-                # unnoticed.
-                cover_games = (
-                    set(getattr(self, "drop_inventory_progress", None) or {})
-                    if float(drop_progress_stall_minutes) > 0
-                    else set()
-                )
-
-                @functools.lru_cache(maxsize=None)
-                def _channel_earned_campaign_ids(index):
-                    # The campaigns a stream provably earns: ones Twitch's
-                    # channel query advertised for this broadcast (game-level
-                    # fallback IDs do not prove Drops are enabled on it).
-                    # Empty once Twitch failed to credit the stream while it
-                    # stood in for a discovered pick, or while the stall
-                    # check could not watch it.
-                    streamer = streamers_snapshot[index]
-                    game_slug = self.__slugify(streamer.stream.game_name() or "")
-                    if (
-                        game_slug not in cover_games
-                        or (
-                            game_slug,
-                            streamer.username,
-                            getattr(streamer.stream, "broadcast_id", None),
-                        )
-                        in drop_cover_revoked
-                    ):
-                        return frozenset()
-                    advertised = set(
-                        getattr(streamer.stream, "channel_campaign_ids", None) or []
-                    )
-                    return frozenset(
-                        part
-                        for campaign in _watchable_campaigns(index)
-                        if campaign.id in advertised
-                        for part in _earned_parts(campaign)
-                    )
-
-                def _covers_discovered(index, discovered_index):
-                    # A discovered (category/wildcard/badge) stream is only
-                    # watched to earn its campaigns. When a configured or
-                    # followed stream - which also earns the points the user
-                    # wants - provably earns every one of them, watching the
-                    # discovered stream as well adds nothing. A discovered key
-                    # is never None here, so it holds no channel-restricted
-                    # campaign. Cheapest checks first: this runs for every
-                    # online streamer while a discovered pick holds the slot,
-                    # and _is_drop_stream prunes badge campaigns as a side
-                    # effect.
-                    if (
-                        index in discovered_tiers
-                        or discovered_index not in discovered_tiers
-                    ):
-                        return False
-                    discovered_key = _drop_campaign_key(discovered_index)
-                    if discovered_key is None or _streamer_drops_demoted(index):
-                        return False
-                    if not _channel_earned_campaign_ids(index) >= discovered_key:
-                        return False
-                    return _is_drop_stream(index)
-
-                streak_priority = Priority.STREAK in priority
-
-                def _may_share_drop_slot(index, kept_index):
-                    # Two streams earning exactly the same unrestricted
-                    # campaigns cannot split progress, and a pending watch
-                    # streak (when the user prioritizes streaks) is only a
-                    # few minutes of overlap - both may stay watched.
-                    if streak_priority and index not in discovered_tiers:
-                        if self._has_pending_watch_streak(streamers_snapshot[index]):
-                            return True
-                    kept_key = _drop_campaign_key(kept_index)
-                    return kept_key is not None and kept_key == _drop_campaign_key(
-                        index
-                    )
-
-                drop_streams = [
-                    index
-                    for index in filtered_streamers_watching
-                    if _is_drop_stream(index)
-                ]
-                kept_drop_index = (
-                    min(drop_streams, key=_drop_rank) if drop_streams else None
-                )
-                # Hand a discovered Drops pick's slot to a configured or
-                # followed stream that covers it, whichever ranks higher and
-                # even when that stream missed the initial capped selection:
-                # it takes the discovered pick's place, so no other watched
-                # stream is displaced.
-                if kept_drop_index in discovered_tiers:
-                    watching = set(filtered_streamers_watching)
-                    # In streamers_index order, so min() breaks ties by it.
-                    covering = [
-                        index
-                        for index in streamers_index
-                        if _covers_discovered(index, kept_drop_index)
-                    ]
-                    if covering:
-                        replaced_discovered_index = kept_drop_index
-                        kept_drop_index = min(
-                            covering,
-                            key=lambda index: (
-                                index not in watching,
-                                _drop_rank(index),
-                            ),
-                        )
-                        if kept_drop_index not in watching:
-                            filtered_streamers_watching[
-                                filtered_streamers_watching.index(
-                                    replaced_discovered_index
-                                )
-                            ] = kept_drop_index
-                            drop_streams.append(kept_drop_index)
-                # Every discovered Drops stream the kept stream covers,
-                # including a pick it just replaced.
-                redundant = [
-                    index
-                    for index in drop_streams
-                    if _covers_discovered(kept_drop_index, index)
-                ]
-                conflicting = [
-                    index
-                    for index in drop_streams
-                    if index != kept_drop_index
-                    and index not in redundant
-                    and not _may_share_drop_slot(index, kept_drop_index)
-                ]
-                evicted = set(redundant) | set(conflicting)
-                filtered_streamers_watching = [
-                    index
-                    for index in filtered_streamers_watching
-                    if index not in evicted
-                ]
-                # A redundant pick stays the remembered pick, so stickiness
-                # and discovery keep the same verified channel for when the
-                # covering stream stops covering it.
-                if kept_pick_index in conflicting:
-                    self.last_drop_pick_streamer = None
-                covering_username = (
-                    streamers_snapshot[kept_drop_index].username if redundant else None
-                )
-                self.drop_slot_covering_streamer = covering_username
-
-                def _describe(indexes):
-                    return ", ".join(
-                        f"{streamers_snapshot[index].username} "
-                        f"({streamer_source(index).name.lower()})"
-                        for index in indexes
-                    )
-
-                drop_conflict_parts = []
-                if redundant:
-                    drop_conflict_parts.append(
-                        f"{_describe([kept_drop_index])} already earns the same "
-                        "Drops campaign(s) as the discovered Drops pick: "
-                        f"skipping {_describe(redundant)}"
-                    )
-                if conflicting:
-                    drop_conflict_parts.append(
-                        "Drops progress only counts on one channel at a time: "
-                        f"keeping {_describe([kept_drop_index])}, "
-                        f"skipping {_describe(conflicting)}"
-                    )
-                # Discovery can offer a different channel for the same game
-                # on each refresh; the redundant channels it offers are left
-                # out of the key so the same decision is logged only once.
-                drop_conflict_key = (
-                    (
-                        bool(redundant),
-                        streamers_snapshot[kept_drop_index].username,
-                        tuple(
-                            streamers_snapshot[index].username for index in conflicting
-                        ),
-                    )
-                    if drop_conflict_parts
-                    else None
-                )
-                if drop_conflict_key != getattr(self, "last_drop_conflict_key", None):
-                    self.last_drop_conflict_key = drop_conflict_key
-                    if drop_conflict_parts:
-                        logger.info(
-                            "; ".join(drop_conflict_parts),
-                            extra={"emoji": ":dart:"},
-                        )
-
-                # Use any freed slot for a points-only stream - never another
-                # discovered stream, and never a second Drops stream unless it
-                # may share the Drops slot with the kept one.
-                for index in streamers_index:
-                    if len(filtered_streamers_watching) >= max_watch_amount:
-                        break
-                    if index in filtered_streamers_watching:
-                        continue
-                    if index in discovered_tiers:
-                        continue
-                    if _is_drop_stream(index):
-                        if kept_drop_index is None:
-                            kept_drop_index = index
-                        elif not _may_share_drop_slot(index, kept_drop_index):
-                            continue
-                    filtered_streamers_watching.append(index)
-                streamers_watching = filtered_streamers_watching
-
-                # Log the category/wildcard picks only now that every slot
-                # decision is final - a badge or higher-ranked Drops stream can
-                # evict the discovered pick after it was chosen, and reporting
-                # it as watched would be wrong (and would suppress the "no
-                # watch slot free" message on later cycles).
-                final_watched = set(streamers_watching)
-                self.__log_category_drop_pick(
-                    streamers_snapshot,
-                    (
-                        best_category_index
-                        if best_category_index in final_watched
-                        else None
-                    ),
-                    indexes_by_source[StreamerSource.CATEGORIES],
-                    category_expiration,
-                    reason=category_hold_reason,
-                    slotted_candidates=category_candidates,
-                    covered_by=(
-                        covering_username if best_category_index in redundant else None
-                    ),
-                )
-                self.__log_category_drop_pick(
-                    streamers_snapshot,
-                    (
-                        best_wildcard_category_index
-                        if best_wildcard_category_index in final_watched
-                        else None
-                    ),
-                    indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
-                    category_expiration,
-                    label="wildcard category",
-                    state_attr="last_wildcard_category_drop_selection",
-                    reason=wildcard_hold_reason,
-                    slotted_candidates=wildcard_category_candidates,
-                    covered_by=(
-                        covering_username
-                        if best_wildcard_category_index in redundant
-                        else None
-                    ),
-                )
-
-                watched_indexes = set(streamers_watching)
-                for index, streamer in enumerate(streamers_snapshot):
-                    streamer.is_watching = index in watched_indexes
-                    if streamer.is_watching is True:
-                        hold = getattr(
-                            getattr(streamer, "stream", None),
-                            "hold_watch_slot",
-                            None,
-                        )
-                        if callable(hold):
-                            hold()
-                    else:
-                        # Time out of a watch slot is not watch time: the next
-                        # post after the channel gets a slot back starts
-                        # counting again instead of adding the whole gap.
-                        pause = getattr(
-                            getattr(streamer, "stream", None),
-                            "pause_minute_watched",
-                            None,
-                        )
-                        if callable(pause):
-                            pause()
-
-                self._forget_idle_stream_segment_watchers()
-
-                history_journal.JOURNAL.watch_selection(
-                    {
-                        streamers_snapshot[index].username: (
-                            streamers_snapshot[index],
-                            self._watch_reason(
-                                streamers_snapshot[index],
-                                index,
-                                streamer_source,
-                                streak_selected_indexes,
-                            ),
-                        )
-                        for index in streamers_watching
-                    }
-                )
-
-                self.__save_now_watching_analytics(
-                    streamers_snapshot,
-                    streamers_watching,
-                    streamer_source,
-                    streak_selected_indexes=streak_selected_indexes,
-                )
-
-                self.__log_watched_streamers(
-                    streamers_snapshot,
-                    streamers_watching,
-                    streamer_source,
-                    is_drop_stream=_is_drop_stream,
-                    interval_minutes=watch_status_interval_minutes,
-                    streak_selected_indexes=streak_selected_indexes,
-                )
-
-                # Segment requests are what earn Drop progress now, so start
-                # every watched stream's (background) poll before the
-                # minute-watched requests: an unexpected error there aborts
-                # the rest of this cycle and must not skip them.
-                for index in streamers_watching:
-                    self._poll_stream_segments(
-                        streamers_snapshot[index], _is_drop_stream(index)
-                    )
-
-                for index in streamers_watching:
-                    # next_iteration = time.time() + 60 / len(streamers_watching)
-                    next_iteration = time.time() + 20 / len(streamers_watching)
-
-                    # History credits watch time only for an accepted
-                    # request; every other outcome, including a skip or an
-                    # exception, only moves its accounting boundary.
-                    history_attempt = None
-                    try:
-                        streamer = streamers_snapshot[index]
-                        # Under the lifecycle lock, where a stream update
-                        # changes both: the broadcast and the token agree.
-                        with history_journal.lifecycle_lock(streamer.username):
-                            history_attempt = (
-                                streamer,
-                                getattr(streamer.stream, "broadcast_id", None),
-                                history_journal.JOURNAL.watch_token(streamer),
-                            )
-                        if streamer.stream.spade_url is None:
-                            # Posting to a None URL raises MissingSchema, which
-                            # would abort this loop for every later streamer.
-                            # check_streamer_online() retries the extraction.
-                            message = f"Skipping minute watched for {streamer}: spade URL not loaded yet"
-                            if streamer.username in spade_url_warned:
-                                logger.debug(message)
-                            else:
-                                spade_url_warned.add(streamer.username)
-                                logger.warning(message)
-                            # The skip is this slot's attempt: move History's
-                            # boundary now, not after the sleep.
-                            history_journal.JOURNAL.watch_attempt(
-                                history_attempt[0],
-                                False,
-                                broadcast_id=history_attempt[1],
-                                token=history_attempt[2],
-                            )
-                            history_attempt = None
-                            self.__chuncked_sleep(
-                                next_iteration - time.time(), chunk_size=chunk_size
-                            )
-                            continue
-                        spade_url_warned.discard(streamer.username)
-                        # The broadcast this post's watch time belongs to,
-                        # in case the state is reset for the next one before
-                        # Twitch answers.
-                        posted_for = getattr(
-                            streamer.stream, "watch_streak_broadcast_id", None
-                        )
-                        for attempt in range(2):
-                            # One snapshot per request: its body and the
-                            # broadcast History credits come from the same
-                            # payload, even if a refresh replaces it.
-                            # Under the lifecycle lock, where a stream update
-                            # replaces the payload and moves History to the
-                            # new broadcast: the body and token agree.
-                            with history_journal.lifecycle_lock(streamer.username):
-                                data, sent_for = _minute_watched_request(
-                                    streamer.stream
-                                )
-                                history_attempt = (
-                                    streamer,
-                                    sent_for,
-                                    history_journal.JOURNAL.watch_token(streamer),
-                                )
-                            try:
-                                response = HttpSession.post(
-                                    streamer.stream.spade_url,
-                                    data=data,
-                                    headers={"User-Agent": self.user_agent},
-                                    # timeout=60,
-                                    timeout=20,
-                                )
-                                break
-                            except requests.exceptions.ConnectionError as e:
-                                if attempt == 0:
-                                    logger.warning(
-                                        f"Connection error sending minute watched for {streamer}, retrying once: {e}"
-                                    )
-                                    # The time until this failure is not
-                                    # watch time, whatever the retry gets.
-                                    history_journal.JOURNAL.watch_attempt(
-                                        streamer,
-                                        False,
-                                        broadcast_id=history_attempt[1],
-                                        token=history_attempt[2],
-                                    )
-                                    continue
-                                raise
-                        logger.debug(
-                            f"Send minute watched request for {streamer} - "
-                            f"Status code: {response.status_code}"
-                        )
-                        if response.status_code == 204:
-                            history_journal.JOURNAL.watch_attempt(
-                                streamer,
-                                True,
-                                broadcast_id=history_attempt[1],
-                                token=history_attempt[2],
-                            )
-                            history_attempt = None
-                            streamer.stream.update_minute_watched(
-                                broadcast_id=posted_for
-                            )
-
-                            """
-                            Remember, you can only earn progress towards a time-based Drop on one participating channel at a time.  [ ! ! ! ]
-                            You can also check your progress towards Drops within a campaign anytime by viewing the Drops Inventory.
-                            For time-based Drops, if you are unable to claim the Drop in time, you will be able to claim it from the inventory page until the Drops campaign ends.
-                            """
-
-                            for campaign in streamer.stream.campaigns:
-                                for drop in campaign.drops:
-                                    if (
-                                        drop.has_preconditions_met is not False
-                                        and drop.is_claimed is False
-                                        and drop.current_minutes_watched > 0
-                                    ):
-                                        last_saved_minutes = self.__save_watched_drop_progress_if_new(
-                                            drop,
-                                            functools.partial(
-                                                self.__save_drop_progress_analytics,
-                                                drop,
-                                                campaign=campaign,
-                                                streamer_username=streamer.username,
-                                                # A reward campaign's drop has
-                                                # one category it is reported
-                                                # under, which need not be the
-                                                # one being watched.
-                                                category_name_override=(
-                                                    getattr(
-                                                        campaign,
-                                                        "reward_drop_report_categories",
-                                                        None,
-                                                    )
-                                                    or {}
-                                                ).get(drop.id),
-                                            ),
-                                        )
-                                        if last_saved_minutes is not None:
-                                            if (
-                                                last_saved_minutes
-                                                < drop.minutes_required
-                                                and drop.current_minutes_watched
-                                                >= drop.minutes_required
-                                            ):
-                                                self.__claim_completed_drop_promptly(
-                                                    drop,
-                                                    campaign,
-                                                )
-
-                                    # We could add .has_preconditions_met condition inside is_printable
-                                    if (
-                                        drop.has_preconditions_met is not False
-                                        and drop.is_printable is True
-                                    ):
-                                        drop_messages = [
-                                            f"{streamer} is streaming {streamer.stream}",
-                                            f"Campaign: {campaign}",
-                                            f"Drop: {drop}",
-                                            f"{drop.progress_bar()}",
-                                        ]
-                                        for single_line in drop_messages:
-                                            logger.info(
-                                                single_line,
-                                                extra={
-                                                    "event": Events.DROP_STATUS,
-                                                    **SKIP_NOTIFICATIONS,
-                                                },
-                                            )
-
-                                        # One summary for notifiers instead of
-                                        # a notification per console line.
-                                        logger.info(
-                                            "\n".join(drop_messages),
-                                            extra={
-                                                "event": Events.DROP_STATUS,
-                                                "notification_only": True,
-                                            },
-                                        )
-
-                    except requests.exceptions.ConnectionError as e:
-                        logger.error(f"Error while trying to send minute watched: {e}")
-                        # The failure is the attempt: move History's boundary
-                        # now, not after waiting for the connection.
-                        if history_attempt is not None:
-                            history_journal.JOURNAL.watch_attempt(
-                                history_attempt[0],
-                                False,
-                                broadcast_id=history_attempt[1],
-                                token=history_attempt[2],
-                            )
-                            history_attempt = None
-                        self.__check_connection_handler(chunk_size)
-                    except requests.exceptions.Timeout as e:
-                        logger.error(f"Error while trying to send minute watched: {e}")
-                    finally:
-                        if history_attempt is not None:
-                            history_journal.JOURNAL.watch_attempt(
-                                history_attempt[0],
-                                False,
-                                broadcast_id=history_attempt[1],
-                                token=history_attempt[2],
-                            )
-
-                    self.__chuncked_sleep(
-                        next_iteration - time.time(), chunk_size=chunk_size
-                    )
-
-                if streamers_watching == []:
-                    # self.__chuncked_sleep(60, chunk_size=chunk_size)
-                    self.__chuncked_sleep(20, chunk_size=chunk_size)
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
             finally:
-                # Early failures use ``continue`` and skip the per-stream sleep.
-                # Keep the watcher from hammering Twitch when an upstream request
-                # or persisted query fails.
+                # Early failures raise out of the cycle before its per-stream
+                # sleeps. Keep the watcher from hammering Twitch when an
+                # upstream request or persisted query fails.
                 self.__chuncked_sleep(
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
                 )
+
+    def _send_minute_watched_cycle(
+        self,
+        streamers,
+        priority,
+        state,
+        *,
+        chunk_size,
+        streams_watched,
+        drop_progress_stall_minutes,
+        drop_pick_stickiness_minutes,
+        watch_status_interval_minutes,
+        watch_streak_max_minutes,
+    ):
+        """Run one polling iteration of the minute watcher: streamer
+        selection, Drops arbitration, watch-state updates, segment polls and
+        the minute-watched posts with their per-stream sleeps, plus the idle
+        20 s sleep when nothing is watched.
+
+        Exceptions propagate to the caller's loop, which logs them and
+        applies the cycle sleep. ``state`` (a ``_MinuteWatchedLoopState``)
+        carries ``spade_url_warned`` and the normalized ``source_priority``
+        to the next cycle.
+        """
+        now = time.time()
+        # Snapshot the shared streamers list once per iteration - it can be
+        # reassigned in-place (self.streamers[:] = ...) from other threads
+        # (config reload / category reconciliation), and indexing into a
+        # list that shrinks mid-iteration raises IndexError.
+        streamers_snapshot = list(streamers)
+        # A pending streak can be confirmed mid-broadcast without a
+        # WATCH_STREAK event; clear it before choosing this cycle's
+        # slots so it stops bypassing points_limit and priority order.
+        self._reconcile_due_watch_streaks(
+            streamers_snapshot, now, max_minutes=watch_streak_max_minutes
+        )
+        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
+            streamers_snapshot,
+            now,
+            max(float(drop_progress_stall_minutes), 0) * 60,
+        )
+        # Refresh eligibility for every online streamer before filtering
+        # streamers_index below - a category streamer excluded here for a
+        # stale/negative __drops_condition result would otherwise never be
+        # passed to check_streamer_online again (that used to only run for
+        # streamers already in streamers_index), leaving a flaky negative
+        # cached until the next full category refresh (minutes later).
+        # Category streams use a tighter 2-minute gate matching the
+        # underlying Stream.update_required() granularity, so a false
+        # negative self-heals quickly instead of waiting up to 10 minutes.
+        for i in range(0, len(streamers_snapshot)):
+            if streamers_snapshot[i].is_online is not True:
+                continue
+            stale_after_seconds = (
+                120 if is_drop_discovered(streamers_snapshot[i]) else 600
+            )
+            refresh_requested = getattr(
+                streamers_snapshot[i].stream, "refresh_requested", None
+            )
+            if (callable(refresh_requested) and refresh_requested() is True) or (
+                streamers_snapshot[i].stream.update_elapsed() >= stale_after_seconds
+            ):
+                # The last stream/eligibility update is older than the
+                # staleness window for this streamer's source - refresh it
+                # now instead of watching it drift further out of date.
+                self.check_streamer_online(streamers_snapshot[i])
+
+        try:
+            self.__refresh_channel_bans(streamers_snapshot, now)
+        except Exception as e:
+            # Never let the ban check stop the watcher; channels keep
+            # their last known state.
+            logger.debug(f"Channel ban check failed: {e}")
+
+        streamers_index = [
+            i
+            for i in range(0, len(streamers_snapshot))
+            if streamers_snapshot[i].is_online is True
+            and not self.__channel_ban_active(streamers_snapshot[i], now)
+            and (
+                not is_drop_discovered(streamers_snapshot[i])
+                or self.__drops_condition(streamers_snapshot[i]) is True
+                # A transient per-channel eligibility failure must not
+                # exclude the previous drop pick before the rescue
+                # check below (Priority.DROPS) ever gets to see it -
+                # without this, __previous_pick_still_farming's
+                # streamer was already filtered out here and the
+                # rescue path could never run.
+                or self.__previous_pick_still_farming(streamers_snapshot[i]) is True
+            )
+            and (
+                streamers_snapshot[i].online_at == 0
+                or (now - streamers_snapshot[i].online_at) > 30
+            )
+            and (
+                (
+                    self._has_reached_points_limit(streamers_snapshot[i]) is False
+                    and not self._is_streak_only(streamers_snapshot[i])
+                )
+                or self._streak_worth_watching(streamers_snapshot[i])
+            )
+            and (
+                (
+                    self.__slugify(streamers_snapshot[i].stream.game_name() or ""),
+                    streamers_snapshot[i].username,
+                )
+                not in drop_progress_cooldowns
+            )
+        ]
+
+        """
+        Twitch has a limit - you can't watch more than 2 channels at one time.
+        Take the configured number of streamers from the final list in priority order.
+        """
+        # Twitch counts watch time on up to two streams, but Drops progress
+        # applies to only one. The category safety net below reserves at
+        # most one selection for a discovered Drops stream.
+        max_watch_amount = streams_watched
+        streamers_watching = set()
+        # Slots Priority.STREAK filled, as opposed to channels with a
+        # pending streak that an earlier priority already picked.
+        streak_selected_indexes = set()
+
+        default_source_priority = [
+            StreamerSource.STREAMERS,
+            StreamerSource.FOLLOWERS,
+            StreamerSource.CATEGORIES,
+            StreamerSource.BADGES,
+            StreamerSource.WILDCARD_CATEGORIES,
+        ]
+        normalized_source_priority = []
+        for source in state.source_priority or default_source_priority:
+            if (
+                isinstance(source, StreamerSource)
+                and source not in normalized_source_priority
+            ):
+                normalized_source_priority.append(source)
+        for source in default_source_priority:
+            if source not in normalized_source_priority:
+                normalized_source_priority.append(source)
+        source_priority = normalized_source_priority
+        state.source_priority = source_priority
+
+        def streamer_source(index):
+            return discovery_source(streamers_snapshot[index], source_priority)
+
+        def remaining_watch_amount():
+            return max_watch_amount - len(streamers_watching)
+
+        category_deadlines = getattr(self, "category_campaign_deadlines", {})
+
+        def category_expiration(index):
+            game_slug = self.__slugify(
+                streamers_snapshot[index].stream.game_name() or ""
+            )
+            return category_deadlines.get(game_slug, datetime.max)
+
+        indexes_by_source = {
+            source: [
+                index for index in streamers_index if streamer_source(index) == source
+            ]
+            for source in source_priority
+        }
+        # Category-discovered streams don't get a slot each in priority
+        # order like the other sources do (only one is ever watched at
+        # a time, below) - order them so whichever campaign is closest
+        # to expiring is always the one considered/selected first.
+        indexes_by_source[StreamerSource.CATEGORIES].sort(key=category_expiration)
+        # Wildcard-discovered streams get the same soonest-expiring-first
+        # ordering as preferred categories, but as an independent tier --
+        # see the safety net below, which caps each tier at one watch
+        # slot per cycle separately so neither can crowd out the other.
+        indexes_by_source[StreamerSource.WILDCARD_CATEGORIES].sort(
+            key=category_expiration
+        )
+
+        # Stickiness: a bare expiration sort hands the tier's watch
+        # slot to whichever campaign happens to be closest to expiring
+        # this cycle, so the watched campaign churns every time
+        # deadlines re-rank by a minute or the discovered channel set
+        # changes. When the previously picked streamer is still
+        # eligible and the best alternative is not more than the
+        # stickiness margin closer to expiring, move the previous pick
+        # to the front of the tier so it keeps the slot (0 disables
+        # the behavior).
+        stickiness_margin = timedelta(
+            minutes=max(float(drop_pick_stickiness_minutes), 0)
+        )
+        previous_drop_pick = getattr(self, "last_drop_pick_streamer", None)
+
+        def _sticky_order(indexes):
+            # Returns (indexes, sticky_held): sticky_held is True when
+            # the previous pick was moved to the front by the margin
+            # rule, so the final pick log can attribute the choice to
+            # stickiness instead of plain expiration order. Works on a
+            # copy: the caller's tier list must stay untouched.
+            indexes = list(indexes)
+            if (
+                not indexes
+                or stickiness_margin <= timedelta(0)
+                or previous_drop_pick is None
+            ):
+                return indexes, False
+            previous_index = next(
+                (
+                    index
+                    for index in indexes
+                    if streamers_snapshot[index].username == previous_drop_pick
+                ),
+                None,
+            )
+            if previous_index is None:
+                return indexes, False
+            best_index = min(indexes, key=category_expiration)
+            if best_index == previous_index:
+                return indexes, False
+            best_deadline = category_expiration(best_index)
+            previous_deadline = category_expiration(previous_index)
+            if (
+                best_deadline < previous_deadline
+                and (previous_deadline - best_deadline) > stickiness_margin
+            ):
+                # The alternative expires sooner by more than the
+                # margin - let the expiration sort win.
+                return indexes, False
+            # The previous pick is at least as urgent (this also
+            # covers both deadlines being unknown) - keep it.
+            indexes.remove(previous_index)
+            indexes.insert(0, previous_index)
+            return indexes, True
+
+        def _stickiness_hold_reason(previous_index, best_index):
+            return (
+                "held by stickiness (margin "
+                f"{stickiness_margin.total_seconds() / 60:.0f}m): "
+                f"{streamers_snapshot[previous_index].username} kept "
+                f"({_deadline_label(category_expiration(previous_index))} "
+                "vs "
+                f"{_deadline_label(category_expiration(best_index))} for "
+                f"{streamers_snapshot[best_index].username})"
+            )
+
+        def _deadline_label(deadline):
+            if deadline == datetime.max:
+                return "no known deadline"
+            minutes = max((deadline - utc_now()).total_seconds() / 60, 0)
+            return f"{minutes:.0f}m left"
+
+        (
+            indexes_by_source[StreamerSource.CATEGORIES],
+            category_sticky_held,
+        ) = _sticky_order(indexes_by_source[StreamerSource.CATEGORIES])
+        (
+            indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
+            wildcard_sticky_held,
+        ) = _sticky_order(indexes_by_source[StreamerSource.WILDCARD_CATEGORIES])
+
+        def _hold_reason(index, deadline, challenger_deadline):
+            # Why the previously picked streamer must keep the slot:
+            # its game still has an in-progress drop that can finish
+            # before the campaign deadline. Returns None when there is
+            # no such drop (or it can no longer complete in time).
+            stream = getattr(streamers_snapshot[index], "stream", None)
+            if stream is None:
+                return None
+            needs = self.__in_progress_drop_needs(
+                self.__slugify(stream.game_name() or ""),
+                streamers_snapshot[index].username,
+            )
+            if needs is None:
+                return None
+            needs_minutes, drop_name = needs
+            if deadline == datetime.max:
+                if challenger_deadline != datetime.max:
+                    # A real, known deadline on the challenger should
+                    # not lose to a hold with nothing to actually
+                    # measure feasibility against.
+                    return None
+                return (
+                    f"holding in-progress drop '{drop_name}' "
+                    f"(needs {needs_minutes:.0f}m, no campaign deadline)"
+                )
+            minutes_to_deadline = max((deadline - utc_now()).total_seconds() / 60, 0)
+            if needs_minutes > minutes_to_deadline:
+                return None
+            return (
+                f"holding in-progress drop '{drop_name}' "
+                f"(needs {needs_minutes:.0f}m, campaign deadline in "
+                f"{minutes_to_deadline:.0f}m)"
+            )
+
+        def _prefer_sticky(candidates, best_index):
+            # Same margin rule as _sticky_order, applied to the final
+            # per-tier choice once the watch slots are allocated.
+            if (
+                not candidates
+                or best_index is None
+                or stickiness_margin <= timedelta(0)
+            ):
+                return best_index, None
+            previous_index = next(
+                (
+                    index
+                    for index in candidates
+                    if streamers_snapshot[index].username == previous_drop_pick
+                ),
+                None,
+            )
+            if previous_index is None or previous_index == best_index:
+                return best_index, None
+            best_deadline = category_expiration(best_index)
+            previous_deadline = category_expiration(previous_index)
+            if best_deadline >= previous_deadline:
+                # The previous pick is at least as urgent (this also
+                # covers both deadlines being unknown) - keep it.
+                return previous_index, None
+            if (previous_deadline - best_deadline) > stickiness_margin:
+                # Normally the more urgent campaign wins - but a drop
+                # that is still being farmed and can finish before its
+                # deadline is worth more than switching to another
+                # campaign and restarting its progress from zero.
+                hold_reason = _hold_reason(
+                    previous_index, previous_deadline, best_deadline
+                )
+                if hold_reason is not None:
+                    return previous_index, hold_reason
+                return best_index, None
+            # The previous pick stays within the stickiness margin, so
+            # it keeps the slot over the more urgent challenger - say
+            # so, instead of falling back to the soonest-expiring text.
+            return (
+                previous_index,
+                _stickiness_hold_reason(previous_index, best_index),
+            )
+
+        for prior in priority:
+            if remaining_watch_amount() <= 0:
+                break
+
+            for source in source_priority:
+                if remaining_watch_amount() <= 0:
+                    break
+
+                available_source_indexes = [
+                    index
+                    for index in indexes_by_source[source]
+                    if index not in streamers_watching
+                ]
+
+                if prior == Priority.ORDER:
+                    streamers_watching.update(
+                        available_source_indexes[: remaining_watch_amount()]
+                    )
+
+                elif prior == Priority.FAVORITE:
+                    favorite_indexes = [
+                        index
+                        for index in available_source_indexes
+                        if streamers_snapshot[index].settings.favorite
+                    ]
+                    streamers_watching.update(
+                        favorite_indexes[: remaining_watch_amount()]
+                    )
+
+                elif prior in [
+                    Priority.POINTS_ASCENDING,
+                    Priority.POINTS_DESCENDING,
+                ]:
+                    items = [
+                        {
+                            "points": streamers_snapshot[index].channel_points,
+                            "index": index,
+                        }
+                        for index in available_source_indexes
+                    ]
+                    items = sorted(
+                        items,
+                        key=lambda x: x["points"],
+                        reverse=(prior == Priority.POINTS_DESCENDING),
+                    )
+                    streamers_watching.update(
+                        [item["index"] for item in items][: remaining_watch_amount()]
+                    )
+
+                elif prior == Priority.STREAK:
+                    for index in available_source_indexes:
+                        if self._has_pending_watch_streak(streamers_snapshot[index]):
+                            if index not in streamers_watching:
+                                streak_selected_indexes.add(index)
+                            streamers_watching.add(index)
+                            if remaining_watch_amount() <= 0:
+                                break
+
+                elif prior == Priority.DROPS:
+                    for index in available_source_indexes:
+                        streamer = streamers_snapshot[index]
+                        if (
+                            self.__drops_condition(streamer) is True
+                            or self.__previous_pick_still_farming(streamer) is True
+                        ):
+                            streamers_watching.add(index)
+                            if remaining_watch_amount() <= 0:
+                                break
+
+                elif prior == Priority.SUBSCRIBED:
+                    streamers_with_multiplier = [
+                        index
+                        for index in available_source_indexes
+                        if streamers_snapshot[index].viewer_has_points_multiplier()
+                    ]
+                    streamers_with_multiplier = sorted(
+                        streamers_with_multiplier,
+                        key=lambda x: streamers_snapshot[x].total_points_multiplier(),
+                        reverse=True,
+                    )
+                    streamers_watching.update(
+                        streamers_with_multiplier[: remaining_watch_amount()]
+                    )
+
+        source_rank = {source: rank for rank, source in enumerate(source_priority)}
+        streamers_watching = sorted(
+            streamers_watching,
+            key=lambda index: (
+                source_rank[streamer_source(index)],
+                streamers_index.index(index),
+            ),
+        )[:max_watch_amount]
+
+        # Tier membership (not the from_category/from_wildcard_category
+        # attributes alone) decides who can win the shared discovered
+        # slot below and who the later trim loop evicts - a
+        # BADGES-source streamer can also carry from_category=True, so
+        # an attribute-only check here let a badge stream win the slot
+        # and then evade the trim loop (which already used tier
+        # membership), silently dropping a genuine category/wildcard
+        # candidate for the whole cycle.
+        preferred_tier = set(indexes_by_source[StreamerSource.CATEGORIES])
+        wildcard_tier = set(indexes_by_source[StreamerSource.WILDCARD_CATEGORIES])
+
+        # Safety net: never watch more than one discovered ("not
+        # explicitly chosen by the user") Drops stream per cycle in
+        # total, across the preferred-category and wildcard-category
+        # tiers combined. Twitch only accrues Drops progress on one of
+        # the (up to two) watched streams regardless of source, so
+        # letting each tier keep its own slot would waste a slot that
+        # could otherwise go to an explicit/follower stream. When
+        # candidates exist in both tiers this cycle, the shared slot
+        # goes to whichever tier the user ranks higher in
+        # source_priority (see kept_discovered_index below) - only
+        # when just one tier has a candidate does that one get it
+        # unconditionally.
+
+        # Final choice per tier: min() by expiration, but keep the
+        # previously picked streamer while it is still within the
+        # stickiness margin (the tier ordering above already fronted
+        # it for slot allocation).
+        category_candidates = [
+            index for index in streamers_watching if index in preferred_tier
+        ]
+        best_category_index = (
+            min(category_candidates, key=category_expiration)
+            if category_candidates
+            else None
+        )
+        best_category_index, category_hold_reason = _prefer_sticky(
+            category_candidates, best_category_index
+        )
+        if (
+            category_hold_reason is None
+            and category_sticky_held
+            and best_category_index is not None
+            and previous_drop_pick is not None
+            and streamers_snapshot[best_category_index].username == previous_drop_pick
+        ):
+            # The tier ordering fronted the previous pick (within the
+            # stickiness margin) and it won the slot over the more
+            # urgent tier minimum - attribute the choice correctly.
+            tier_min_index = min(
+                indexes_by_source[StreamerSource.CATEGORIES],
+                key=category_expiration,
+            )
+            if best_category_index != tier_min_index:
+                category_hold_reason = _stickiness_hold_reason(
+                    best_category_index, tier_min_index
+                )
+        wildcard_category_candidates = [
+            index for index in streamers_watching if index in wildcard_tier
+        ]
+        best_wildcard_category_index = (
+            min(wildcard_category_candidates, key=category_expiration)
+            if wildcard_category_candidates
+            else None
+        )
+        best_wildcard_category_index, wildcard_hold_reason = _prefer_sticky(
+            wildcard_category_candidates, best_wildcard_category_index
+        )
+        if (
+            wildcard_hold_reason is None
+            and wildcard_sticky_held
+            and best_wildcard_category_index is not None
+            and previous_drop_pick is not None
+            and streamers_snapshot[best_wildcard_category_index].username
+            == previous_drop_pick
+        ):
+            tier_min_index = min(
+                indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
+                key=category_expiration,
+            )
+            if best_wildcard_category_index != tier_min_index:
+                wildcard_hold_reason = _stickiness_hold_reason(
+                    best_wildcard_category_index, tier_min_index
+                )
+        # The shared slot goes to whichever tier the user ranks higher
+        # in streamer_source_priority (CATEGORIES before
+        # WILDCARD_CATEGORIES by default) - not a hardcoded
+        # preference for categories, so a user who has deliberately
+        # reordered wildcard categories ahead of preferred ones gets
+        # that honored here too.
+        if best_category_index is None:
+            kept_discovered_index = best_wildcard_category_index
+        elif best_wildcard_category_index is None:
+            kept_discovered_index = best_category_index
+        elif (
+            source_rank[StreamerSource.WILDCARD_CATEGORIES]
+            < source_rank[StreamerSource.CATEGORIES]
+        ):
+            kept_discovered_index = best_wildcard_category_index
+        else:
+            kept_discovered_index = best_category_index
+
+        # Badge campaigns are time-based Drops campaigns too, and
+        # Twitch credits Drops progress to only one watched channel at
+        # a time - watching a badge stream next to the discovered
+        # category/wildcard Drops stream splits progress so neither
+        # campaign reliably advances. Keep whichever the user ranks
+        # higher in source_priority; the freed slot is backfilled with
+        # a non-discovered points stream below.
+        badge_tier = set(indexes_by_source[StreamerSource.BADGES])
+        kept_badge_index = next(
+            (index for index in streamers_watching if index in badge_tier),
+            None,
+        )
+        if kept_badge_index is not None and kept_discovered_index is not None:
+            if (
+                source_rank[StreamerSource.BADGES]
+                < source_rank[streamer_source(kept_discovered_index)]
+            ):
+                kept_discovered_index = None
+            else:
+                kept_badge_index = None
+
+        # Category and badge discovery keep this channel in their
+        # results while it is live in its game, so a refresh cannot
+        # take the slot away from it (see __keep_drop_pick).
+        kept_pick_index = (
+            kept_discovered_index
+            if kept_discovered_index is not None
+            else kept_badge_index
+        )
+        self.last_drop_pick_streamer = (
+            streamers_snapshot[kept_pick_index].username
+            if kept_pick_index is not None
+            else None
+        )
+
+        # Only discovered category/wildcard tier members are trimmed
+        # here - membership in the tier lists (preferred_tier /
+        # wildcard_tier, defined above), not the from_category flag
+        # alone, since a BADGES-source streamer can also carry
+        # from_category=True.
+        # Badge-campaign streamers are capped at one watched stream
+        # (kept_badge_index, chosen above against the discovered Drops
+        # pick): badge discovery keeps adding a fresh live channel for
+        # the same campaign each refresh, so without a cap two channels
+        # for one badge campaign could fill both watch slots.
+        filtered_streamers_watching = []
+        for index in streamers_watching:
+            if (
+                index in preferred_tier or index in wildcard_tier
+            ) and index != kept_discovered_index:
+                continue
+            if index in badge_tier and index != kept_badge_index:
+                continue
+            filtered_streamers_watching.append(index)
+
+        # Twitch credits Drops progress to only one watched channel at
+        # a time, whatever the source - a configured or followed
+        # streamer playing a Drops game competes with the discovered
+        # Drops pick just like a badge stream does. Keep the single
+        # Drops stream the user ranks highest in source_priority and
+        # evict the rest; their slots are backfilled with points-only
+        # streams below.
+        discovered_tiers = preferred_tier | wildcard_tier | badge_tier
+
+        # The helpers below are memoized per cycle: the same indexes
+        # are asked about repeatedly while the slots are settled.
+        @functools.lru_cache(maxsize=None)
+        def _is_drop_stream(index):
+            return (
+                index in discovered_tiers
+                or self.__drops_condition(streamers_snapshot[index]) is True
+            )
+
+        override_streamer_drops = (
+            getattr(self, "category_drops_override_streamers", False) is True
+        )
+        configured_category_slugs = (
+            getattr(self, "configured_category_slugs", None) or set()
+        )
+
+        def _streamer_drops_demoted(index):
+            # category_drops_override_streamers: a configured or
+            # followed streamer's Drops for a game outside the
+            # configured category list rank below every discovered
+            # Drops source.
+            return (
+                override_streamer_drops
+                and streamer_source(index)
+                in (StreamerSource.STREAMERS, StreamerSource.FOLLOWERS)
+                and self.__slugify(streamers_snapshot[index].stream.game_name() or "")
+                not in configured_category_slugs
+            )
+
+        def _drop_rank(index):
+            rank = source_rank[streamer_source(index)]
+            if _streamer_drops_demoted(index):
+                rank += len(source_rank)
+            return rank
+
+        def _watchable_campaigns(index):
+            return [
+                campaign
+                for campaign in getattr(
+                    streamers_snapshot[index].stream, "campaigns", None
+                )
+                or []
+                if campaign.has_watchable_drops()
+            ]
+
+        def _earned_parts(campaign):
+            # What watching a stream earns of a campaign, to compare
+            # between streams. A Drop campaign is earned whole. A
+            # reward campaign's stream holds only the groups its
+            # category counts toward, so two streams of one campaign
+            # can earn different rewards: each group is a part. Only
+            # the groups watching can add to now: one that is
+            # earned, or waits for a subscription, is no reward
+            # another stream of the campaign would be missing.
+            if getattr(campaign, "reward_categories", None) and campaign.drops:
+                return [(campaign.id, drop.id) for drop in campaign.watchable_drops()]
+            return [campaign.id]
+
+        @functools.lru_cache(maxsize=None)
+        def _drop_campaign_key(index):
+            # The campaign IDs a stream would earn, or None when that
+            # is unknown or any campaign is limited to listed
+            # channels (sharing the game is not enough: per-channel
+            # campaigns of one game are still separate campaigns).
+            campaigns = _watchable_campaigns(index)
+            if not campaigns or any(
+                getattr(campaign, "channels", None) for campaign in campaigns
+            ):
+                return None
+            return frozenset(
+                part for campaign in campaigns for part in _earned_parts(campaign)
+            )
+
+        drop_cover_revoked = getattr(self, "drop_cover_revoked", None) or set()
+        # The stall check is a covering stream's safety net: it needs
+        # stall detection on and the game's progress in the
+        # inventory, or an uncredited stream would hold the slot
+        # unnoticed.
+        cover_games = (
+            set(getattr(self, "drop_inventory_progress", None) or {})
+            if float(drop_progress_stall_minutes) > 0
+            else set()
+        )
+
+        @functools.lru_cache(maxsize=None)
+        def _channel_earned_campaign_ids(index):
+            # The campaigns a stream provably earns: ones Twitch's
+            # channel query advertised for this broadcast (game-level
+            # fallback IDs do not prove Drops are enabled on it).
+            # Empty once Twitch failed to credit the stream while it
+            # stood in for a discovered pick, or while the stall
+            # check could not watch it.
+            streamer = streamers_snapshot[index]
+            game_slug = self.__slugify(streamer.stream.game_name() or "")
+            if (
+                game_slug not in cover_games
+                or (
+                    game_slug,
+                    streamer.username,
+                    getattr(streamer.stream, "broadcast_id", None),
+                )
+                in drop_cover_revoked
+            ):
+                return frozenset()
+            advertised = set(
+                getattr(streamer.stream, "channel_campaign_ids", None) or []
+            )
+            return frozenset(
+                part
+                for campaign in _watchable_campaigns(index)
+                if campaign.id in advertised
+                for part in _earned_parts(campaign)
+            )
+
+        def _covers_discovered(index, discovered_index):
+            # A discovered (category/wildcard/badge) stream is only
+            # watched to earn its campaigns. When a configured or
+            # followed stream - which also earns the points the user
+            # wants - provably earns every one of them, watching the
+            # discovered stream as well adds nothing. A discovered key
+            # is never None here, so it holds no channel-restricted
+            # campaign. Cheapest checks first: this runs for every
+            # online streamer while a discovered pick holds the slot,
+            # and _is_drop_stream prunes badge campaigns as a side
+            # effect.
+            if index in discovered_tiers or discovered_index not in discovered_tiers:
+                return False
+            discovered_key = _drop_campaign_key(discovered_index)
+            if discovered_key is None or _streamer_drops_demoted(index):
+                return False
+            if not _channel_earned_campaign_ids(index) >= discovered_key:
+                return False
+            return _is_drop_stream(index)
+
+        streak_priority = Priority.STREAK in priority
+
+        def _may_share_drop_slot(index, kept_index):
+            # Two streams earning exactly the same unrestricted
+            # campaigns cannot split progress, and a pending watch
+            # streak (when the user prioritizes streaks) is only a
+            # few minutes of overlap - both may stay watched.
+            if streak_priority and index not in discovered_tiers:
+                if self._has_pending_watch_streak(streamers_snapshot[index]):
+                    return True
+            kept_key = _drop_campaign_key(kept_index)
+            return kept_key is not None and kept_key == _drop_campaign_key(index)
+
+        drop_streams = [
+            index for index in filtered_streamers_watching if _is_drop_stream(index)
+        ]
+        kept_drop_index = min(drop_streams, key=_drop_rank) if drop_streams else None
+        # Hand a discovered Drops pick's slot to a configured or
+        # followed stream that covers it, whichever ranks higher and
+        # even when that stream missed the initial capped selection:
+        # it takes the discovered pick's place, so no other watched
+        # stream is displaced.
+        if kept_drop_index in discovered_tiers:
+            watching = set(filtered_streamers_watching)
+            # In streamers_index order, so min() breaks ties by it.
+            covering = [
+                index
+                for index in streamers_index
+                if _covers_discovered(index, kept_drop_index)
+            ]
+            if covering:
+                replaced_discovered_index = kept_drop_index
+                kept_drop_index = min(
+                    covering,
+                    key=lambda index: (
+                        index not in watching,
+                        _drop_rank(index),
+                    ),
+                )
+                if kept_drop_index not in watching:
+                    filtered_streamers_watching[
+                        filtered_streamers_watching.index(replaced_discovered_index)
+                    ] = kept_drop_index
+                    drop_streams.append(kept_drop_index)
+        # Every discovered Drops stream the kept stream covers,
+        # including a pick it just replaced.
+        redundant = [
+            index
+            for index in drop_streams
+            if _covers_discovered(kept_drop_index, index)
+        ]
+        conflicting = [
+            index
+            for index in drop_streams
+            if index != kept_drop_index
+            and index not in redundant
+            and not _may_share_drop_slot(index, kept_drop_index)
+        ]
+        evicted = set(redundant) | set(conflicting)
+        filtered_streamers_watching = [
+            index for index in filtered_streamers_watching if index not in evicted
+        ]
+        # A redundant pick stays the remembered pick, so stickiness
+        # and discovery keep the same verified channel for when the
+        # covering stream stops covering it.
+        if kept_pick_index in conflicting:
+            self.last_drop_pick_streamer = None
+        covering_username = (
+            streamers_snapshot[kept_drop_index].username if redundant else None
+        )
+        self.drop_slot_covering_streamer = covering_username
+
+        def _describe(indexes):
+            return ", ".join(
+                f"{streamers_snapshot[index].username} "
+                f"({streamer_source(index).name.lower()})"
+                for index in indexes
+            )
+
+        drop_conflict_parts = []
+        if redundant:
+            drop_conflict_parts.append(
+                f"{_describe([kept_drop_index])} already earns the same "
+                "Drops campaign(s) as the discovered Drops pick: "
+                f"skipping {_describe(redundant)}"
+            )
+        if conflicting:
+            drop_conflict_parts.append(
+                "Drops progress only counts on one channel at a time: "
+                f"keeping {_describe([kept_drop_index])}, "
+                f"skipping {_describe(conflicting)}"
+            )
+        # Discovery can offer a different channel for the same game
+        # on each refresh; the redundant channels it offers are left
+        # out of the key so the same decision is logged only once.
+        drop_conflict_key = (
+            (
+                bool(redundant),
+                streamers_snapshot[kept_drop_index].username,
+                tuple(streamers_snapshot[index].username for index in conflicting),
+            )
+            if drop_conflict_parts
+            else None
+        )
+        if drop_conflict_key != getattr(self, "last_drop_conflict_key", None):
+            self.last_drop_conflict_key = drop_conflict_key
+            if drop_conflict_parts:
+                logger.info(
+                    "; ".join(drop_conflict_parts),
+                    extra={"emoji": ":dart:"},
+                )
+
+        # Use any freed slot for a points-only stream - never another
+        # discovered stream, and never a second Drops stream unless it
+        # may share the Drops slot with the kept one.
+        for index in streamers_index:
+            if len(filtered_streamers_watching) >= max_watch_amount:
+                break
+            if index in filtered_streamers_watching:
+                continue
+            if index in discovered_tiers:
+                continue
+            if _is_drop_stream(index):
+                if kept_drop_index is None:
+                    kept_drop_index = index
+                elif not _may_share_drop_slot(index, kept_drop_index):
+                    continue
+            filtered_streamers_watching.append(index)
+        streamers_watching = filtered_streamers_watching
+
+        # Log the category/wildcard picks only now that every slot
+        # decision is final - a badge or higher-ranked Drops stream can
+        # evict the discovered pick after it was chosen, and reporting
+        # it as watched would be wrong (and would suppress the "no
+        # watch slot free" message on later cycles).
+        final_watched = set(streamers_watching)
+        self.__log_category_drop_pick(
+            streamers_snapshot,
+            (best_category_index if best_category_index in final_watched else None),
+            indexes_by_source[StreamerSource.CATEGORIES],
+            category_expiration,
+            reason=category_hold_reason,
+            slotted_candidates=category_candidates,
+            covered_by=(
+                covering_username if best_category_index in redundant else None
+            ),
+        )
+        self.__log_category_drop_pick(
+            streamers_snapshot,
+            (
+                best_wildcard_category_index
+                if best_wildcard_category_index in final_watched
+                else None
+            ),
+            indexes_by_source[StreamerSource.WILDCARD_CATEGORIES],
+            category_expiration,
+            label="wildcard category",
+            state_attr="last_wildcard_category_drop_selection",
+            reason=wildcard_hold_reason,
+            slotted_candidates=wildcard_category_candidates,
+            covered_by=(
+                covering_username if best_wildcard_category_index in redundant else None
+            ),
+        )
+
+        watched_indexes = set(streamers_watching)
+        for index, streamer in enumerate(streamers_snapshot):
+            streamer.is_watching = index in watched_indexes
+            if streamer.is_watching is True:
+                hold = getattr(
+                    getattr(streamer, "stream", None),
+                    "hold_watch_slot",
+                    None,
+                )
+                if callable(hold):
+                    hold()
+            else:
+                # Time out of a watch slot is not watch time: the next
+                # post after the channel gets a slot back starts
+                # counting again instead of adding the whole gap.
+                pause = getattr(
+                    getattr(streamer, "stream", None),
+                    "pause_minute_watched",
+                    None,
+                )
+                if callable(pause):
+                    pause()
+
+        self._forget_idle_stream_segment_watchers()
+
+        history_journal.JOURNAL.watch_selection(
+            {
+                streamers_snapshot[index].username: (
+                    streamers_snapshot[index],
+                    self._watch_reason(
+                        streamers_snapshot[index],
+                        index,
+                        streamer_source,
+                        streak_selected_indexes,
+                    ),
+                )
+                for index in streamers_watching
+            }
+        )
+
+        self.__save_now_watching_analytics(
+            streamers_snapshot,
+            streamers_watching,
+            streamer_source,
+            streak_selected_indexes=streak_selected_indexes,
+        )
+
+        self.__log_watched_streamers(
+            streamers_snapshot,
+            streamers_watching,
+            streamer_source,
+            is_drop_stream=_is_drop_stream,
+            interval_minutes=watch_status_interval_minutes,
+            streak_selected_indexes=streak_selected_indexes,
+        )
+
+        # Segment requests are what earn Drop progress now, so start
+        # every watched stream's (background) poll before the
+        # minute-watched requests: an unexpected error there aborts
+        # the rest of this cycle and must not skip them.
+        for index in streamers_watching:
+            self._poll_stream_segments(
+                streamers_snapshot[index], _is_drop_stream(index)
+            )
+
+        for index in streamers_watching:
+            # next_iteration = time.time() + 60 / len(streamers_watching)
+            next_iteration = time.time() + 20 / len(streamers_watching)
+
+            # History credits watch time only for an accepted
+            # request; every other outcome, including a skip or an
+            # exception, only moves its accounting boundary.
+            history_attempt = None
+            try:
+                streamer = streamers_snapshot[index]
+                # Under the lifecycle lock, where a stream update
+                # changes both: the broadcast and the token agree.
+                with history_journal.lifecycle_lock(streamer.username):
+                    history_attempt = (
+                        streamer,
+                        getattr(streamer.stream, "broadcast_id", None),
+                        history_journal.JOURNAL.watch_token(streamer),
+                    )
+                if streamer.stream.spade_url is None:
+                    # Posting to a None URL raises MissingSchema, which
+                    # would abort this loop for every later streamer.
+                    # check_streamer_online() retries the extraction.
+                    message = f"Skipping minute watched for {streamer}: spade URL not loaded yet"
+                    if streamer.username in state.spade_url_warned:
+                        logger.debug(message)
+                    else:
+                        state.spade_url_warned.add(streamer.username)
+                        logger.warning(message)
+                    # The skip is this slot's attempt: move History's
+                    # boundary now, not after the sleep.
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                    self.__chuncked_sleep(
+                        next_iteration - time.time(), chunk_size=chunk_size
+                    )
+                    continue
+                state.spade_url_warned.discard(streamer.username)
+                # The broadcast this post's watch time belongs to,
+                # in case the state is reset for the next one before
+                # Twitch answers.
+                posted_for = getattr(streamer.stream, "watch_streak_broadcast_id", None)
+                for attempt in range(2):
+                    # One snapshot per request: its body and the
+                    # broadcast History credits come from the same
+                    # payload, even if a refresh replaces it.
+                    # Under the lifecycle lock, where a stream update
+                    # replaces the payload and moves History to the
+                    # new broadcast: the body and token agree.
+                    with history_journal.lifecycle_lock(streamer.username):
+                        data, sent_for = _minute_watched_request(streamer.stream)
+                        history_attempt = (
+                            streamer,
+                            sent_for,
+                            history_journal.JOURNAL.watch_token(streamer),
+                        )
+                    try:
+                        response = HttpSession.post(
+                            streamer.stream.spade_url,
+                            data=data,
+                            headers={"User-Agent": self.user_agent},
+                            # timeout=60,
+                            timeout=20,
+                        )
+                        break
+                    except requests.exceptions.ConnectionError as e:
+                        if attempt == 0:
+                            logger.warning(
+                                f"Connection error sending minute watched for {streamer}, retrying once: {e}"
+                            )
+                            # The time until this failure is not
+                            # watch time, whatever the retry gets.
+                            history_journal.JOURNAL.watch_attempt(
+                                streamer,
+                                False,
+                                broadcast_id=history_attempt[1],
+                                token=history_attempt[2],
+                            )
+                            continue
+                        raise
+                logger.debug(
+                    f"Send minute watched request for {streamer} - "
+                    f"Status code: {response.status_code}"
+                )
+                if response.status_code == 204:
+                    history_journal.JOURNAL.watch_attempt(
+                        streamer,
+                        True,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                    streamer.stream.update_minute_watched(broadcast_id=posted_for)
+
+                    """
+                    Remember, you can only earn progress towards a time-based Drop on one participating channel at a time.  [ ! ! ! ]
+                    You can also check your progress towards Drops within a campaign anytime by viewing the Drops Inventory.
+                    For time-based Drops, if you are unable to claim the Drop in time, you will be able to claim it from the inventory page until the Drops campaign ends.
+                    """
+
+                    for campaign in streamer.stream.campaigns:
+                        for drop in campaign.drops:
+                            if (
+                                drop.has_preconditions_met is not False
+                                and drop.is_claimed is False
+                                and drop.current_minutes_watched > 0
+                            ):
+                                last_saved_minutes = self.__save_watched_drop_progress_if_new(
+                                    drop,
+                                    functools.partial(
+                                        self.__save_drop_progress_analytics,
+                                        drop,
+                                        campaign=campaign,
+                                        streamer_username=streamer.username,
+                                        # A reward campaign's drop has
+                                        # one category it is reported
+                                        # under, which need not be the
+                                        # one being watched.
+                                        category_name_override=(
+                                            getattr(
+                                                campaign,
+                                                "reward_drop_report_categories",
+                                                None,
+                                            )
+                                            or {}
+                                        ).get(drop.id),
+                                    ),
+                                )
+                                if last_saved_minutes is not None:
+                                    if (
+                                        last_saved_minutes < drop.minutes_required
+                                        and drop.current_minutes_watched
+                                        >= drop.minutes_required
+                                    ):
+                                        self.__claim_completed_drop_promptly(
+                                            drop,
+                                            campaign,
+                                        )
+
+                            # We could add .has_preconditions_met condition inside is_printable
+                            if (
+                                drop.has_preconditions_met is not False
+                                and drop.is_printable is True
+                            ):
+                                drop_messages = [
+                                    f"{streamer} is streaming {streamer.stream}",
+                                    f"Campaign: {campaign}",
+                                    f"Drop: {drop}",
+                                    f"{drop.progress_bar()}",
+                                ]
+                                for single_line in drop_messages:
+                                    logger.info(
+                                        single_line,
+                                        extra={
+                                            "event": Events.DROP_STATUS,
+                                            **SKIP_NOTIFICATIONS,
+                                        },
+                                    )
+
+                                # One summary for notifiers instead of
+                                # a notification per console line.
+                                logger.info(
+                                    "\n".join(drop_messages),
+                                    extra={
+                                        "event": Events.DROP_STATUS,
+                                        "notification_only": True,
+                                    },
+                                )
+
+            except requests.exceptions.ConnectionError as e:
+                logger.error(f"Error while trying to send minute watched: {e}")
+                # The failure is the attempt: move History's boundary
+                # now, not after waiting for the connection.
+                if history_attempt is not None:
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+                    history_attempt = None
+                self.__check_connection_handler(chunk_size)
+            except requests.exceptions.Timeout as e:
+                logger.error(f"Error while trying to send minute watched: {e}")
+            finally:
+                if history_attempt is not None:
+                    history_journal.JOURNAL.watch_attempt(
+                        history_attempt[0],
+                        False,
+                        broadcast_id=history_attempt[1],
+                        token=history_attempt[2],
+                    )
+
+            self.__chuncked_sleep(next_iteration - time.time(), chunk_size=chunk_size)
+
+        if streamers_watching == []:
+            # self.__chuncked_sleep(60, chunk_size=chunk_size)
+            self.__chuncked_sleep(20, chunk_size=chunk_size)
 
     # === CHANNEL POINTS / PREDICTION === #
     # Load the amount of current points for a channel, check if a bonus is available
@@ -11550,6 +11551,54 @@ class Twitch(object):
             campaigns = self.watch_reward_campaigns = {}
         return campaigns
 
+    def __finished_drop_repeat_state(self):
+        # Absent in tests that build Twitch with object.__new__.
+        state = getattr(self, "finished_drop_repeat_state", None)
+        return state if isinstance(state, tuple) else (MappingProxyType({}), 0)
+
+    def __note_repeat_drop_ids(self, stored):
+        """With watch_reward_lock held, once __keep_repeat_drop_ids has
+        numbered `stored`, a record with progress: keep what each of its
+        repeating groups was stored with, for the finished Drops save to
+        write (see FinishedDropsState), so that after a restart the group's
+        next listing is numbered after it (#353). Returns whether that made
+        a new version to save.
+
+        A reconcile: a listing that shows every group as already kept makes
+        no new version, so the steady state saves nothing. A group the
+        listing leaves out keeps its entry, as the record keeps its drop
+        (earlier_drops). An entry of a campaign with no readable end is
+        left out, as it could never be pruned: after a restart its repeats
+        are numbered from Twitch's count, as before.
+
+        Replaced whole, never changed in place: a save reads it without a
+        lock, end()'s from a signal handler included."""
+        campaign_id = str(stored.get("id") or "")
+        current, version = self.__finished_drop_repeat_state()
+        updated = dict(current)
+        for drop in stored.get("timeBasedDrops") or []:
+            group = drop["_reward_group"]
+            if group.get("repeat") is None:
+                continue
+            updated[(campaign_id, str(group["id"]))] = FinishedDropRepeat(
+                repeat=group["repeat"],
+                grants=group.get("grants") or 0,
+                claimable=group.get("claimable") is True,
+                finished=group.get("finished") is True,
+                times=group.get("times"),
+                campaign_end=stored.get("endAt"),
+            )
+        now = time.time()
+        kept = normalize_finished_drop_repeats(current, now)
+        updated = normalize_finished_drop_repeats(updated, now)
+        if updated == kept:
+            if kept != dict(current):
+                # Only ended ones pruned, which no save writes anyway.
+                self.finished_drop_repeat_state = (MappingProxyType(kept), version)
+            return False
+        self.finished_drop_repeat_state = (MappingProxyType(updated), version + 1)
+        return True
+
     def __remember_watch_reward_campaign(self, campaign, requested=None):
         """Record a reward campaign converted by campaign_from_reward_groups
         and return the stored copy, or None when it is not one.
@@ -11665,7 +11714,12 @@ class Twitch(object):
             # The newest answer's word on the groups, whichever record
             # carried it.
             self.__set_groups_incomplete(stored, groups_incomplete)
-            self.__keep_repeat_drop_ids(previous, stored)
+            self.__keep_repeat_drop_ids(
+                previous, stored, self.__finished_drop_repeat_state()[0]
+            )
+            repeats_changed = stored["_watch_reward"].get(
+                "progress_known"
+            ) is True and self.__note_repeat_drop_ids(stored)
             self.__forget_snapshots_of_restarted_drops(previous, stored)
             news = self.__watch_reward_progress_news(previous, stored)
             now = utc_now()
@@ -11717,6 +11771,16 @@ class Twitch(object):
             self.__note_read_for_locked_reward_group(stored, read_at)
             counted = self.__note_earned_reward_rows(previous, stored)
             known[campaign_id] = stored
+        # Outside every lock, like __record_finished_drops: the miner's
+        # listener only wakes its saver.
+        listener = getattr(self, "finished_drops_listener", None)
+        if repeats_changed and listener is not None:
+            try:
+                listener()
+            except Exception:
+                logger.debug(
+                    "Unable to schedule the finished Drops save", exc_info=True
+                )
         # The inventory lists a reward campaign as completed once any of its
         # groups is (a claimed subscription reward, say), and the account-wide
         # evaluation files every reward campaign as purchase-gated. Neither
@@ -12166,7 +12230,33 @@ class Twitch(object):
                 drops[index] = copy.deepcopy(earlier)
 
     @staticmethod
-    def __keep_repeat_drop_ids(previous, stored):
+    def __saved_repeat(persisted, campaign_id, group):
+        """What a previous session saved for a repeating group (see
+        __note_repeat_drop_ids), shaped like a stored drop's group for
+        __keep_repeat_drop_ids to number after; None when nothing was saved
+        or it doesn't fit this listing: another number of repeats, or a
+        count below the one saved (Twitch started the group over). The
+        group is then numbered from Twitch's count, as with nothing saved.
+
+        A saved number can be the group's number of repeats or more: each
+        repeat whose claim never counted takes a number of its own (see
+        __keep_repeat_drop_ids), so it is kept like any other."""
+        saved = (persisted or {}).get((campaign_id, str(group["id"])))
+        if (
+            saved is None
+            or saved.times != group.get("times")
+            or (group.get("grants") or 0) < saved.grants
+        ):
+            return None
+        return {
+            "repeat": saved.repeat,
+            "grants": saved.grants,
+            "claimable": saved.claimable,
+            "finished": saved.finished,
+        }
+
+    @staticmethod
+    def __keep_repeat_drop_ids(previous, stored, persisted=None):
         """Number each repeating group's drop in `stored` after the drop the
         group had in `previous`, the record it replaces: the same repeat
         keeps its ID, and a new repeat gets one no earlier repeat had.
@@ -12178,59 +12268,98 @@ class Twitch(object):
         with the count unchanged and the next repeat be watched as "#1":
         the same numbers, which is what the rules below keep whichever way
         the count moves. They also keep a repeat's number when the count
-        alone would change it. What the group did since the last listing
-        names the repeat:
+        alone would change it, and when listings were missed (a restart, or
+        a group left out for a while) by as many repeats as the count moved.
 
-        - still watched, or still claimable, with the same count: the same
-          repeat. So is a watched repeat that turned claimable with the
-          count the same or one higher.
-        - watched after being claimable, or with a higher count: a new
-          repeat, numbered above the last one.
-        - finished: the last repeat, which the one before may already be."""
-        if previous is None:
-            return
-        # A listing can leave a group out for a while (Twitch reports no
-        # progress on it): its last drop is kept for when it is back.
-        before = {
-            **(previous["_watch_reward"].get("earlier_drops") or {}),
-            **{
-                drop["_reward_group"]["id"]: drop
-                for drop in previous.get("timeBasedDrops") or []
-            },
-        }
-        listed = {
-            drop["_reward_group"]["id"] for drop in stored.get("timeBasedDrops") or []
-        }
-        stored["_watch_reward"]["earlier_drops"] = {
-            group_id: drop
-            for group_id, drop in before.items()
-            if group_id not in listed
-        }
+        Whichever way Twitch counts, a repeat watched as #n has the count
+        n (plus one for each repeat before it whose claim never counted),
+        and one waiting to be claimed has n + 1 when counted on its
+        minutes, n when counted on its claim. So from the group's last
+        listing, as #L with a count c, to this one, with a count c + d, the
+        group moved on by:
+
+        - claimable then and now: d repeats, in either model.
+        - watched then and now: d repeats, in either model.
+        - claimable after being watched: d - 1 repeats, and none for a d
+          of 0 or 1 (the same repeat). Counted on the minutes this is
+          exact; counted on the claim it is one too few when a whole
+          repeat was both earned and claimed while the group was not
+          listed, which no listing shows, so the minutes reading (the
+          count's, see _reward_group_drop) is the one taken.
+        - watched after being claimable: d repeats counted on the claim
+          (d + 1 on the minutes, which the count gives), and at least one:
+          with the count unchanged the claim never counted, and this is
+          the next repeat.
+
+        No move keeps the number L. Otherwise the repeat is #(L + moves),
+        or the number the count gives when that is higher. A count that
+        went down (in this session: a group saved with a higher count is
+        not used, see __saved_repeat) is a new repeat, numbered L + 1 or
+        from the count, as before. Finished is the last
+        repeat, which the one before may already be; after a finished one
+        comes a new repeat, numbered above it.
+
+        A group with no drop in `previous` (none after a restart, or never
+        listed in this session) is numbered by the same rules after what
+        an earlier session saved for it, `persisted` ({(campaign ID, group
+        ID): FinishedDropRepeat}, see __note_repeat_drop_ids), when that
+        fits the listing (see __saved_repeat), so a restart keeps one ID
+        per repeat whichever way Twitch counts (#353). Only the numbers
+        come from it: it is no drop, and stays out of earlier_drops."""
+        campaign_id = str(stored.get("id") or "")
+        before = {}
+        if previous is not None:
+            # A listing can leave a group out for a while (Twitch reports no
+            # progress on it): its last drop is kept for when it is back.
+            before = {
+                **(previous["_watch_reward"].get("earlier_drops") or {}),
+                **{
+                    drop["_reward_group"]["id"]: drop
+                    for drop in previous.get("timeBasedDrops") or []
+                },
+            }
+            listed = {
+                drop["_reward_group"]["id"]
+                for drop in stored.get("timeBasedDrops") or []
+            }
+            stored["_watch_reward"]["earlier_drops"] = {
+                group_id: drop
+                for group_id, drop in before.items()
+                if group_id not in listed
+            }
         for drop in stored.get("timeBasedDrops") or []:
             group = drop["_reward_group"]
             earlier = before.get(group["id"])
             number = group.get("repeat")
-            if earlier is None or number is None:
+            if number is None:
                 continue
-            was = earlier["_reward_group"]
+            if earlier is not None:
+                was = earlier["_reward_group"]
+            else:
+                was = Twitch.__saved_repeat(persisted, campaign_id, group)
+                if was is None:
+                    continue
             last = was.get("repeat")
             if last is None:
                 continue
             counted = group.get("grants", 0) - was.get("grants", 0)
+            claimable = group.get("claimable") is True
+            was_claimable = was.get("claimable") is True
             if group.get("finished") is True:
-                same_repeat = last >= number
+                if last >= number:
+                    number = last
             elif was.get("finished") is True:
-                same_repeat = False
-            elif group.get("claimable") is True:
-                same_repeat = counted == 0 or (
-                    counted == 1 and was.get("claimable") is not True
-                )
-            else:
-                same_repeat = counted == 0 and was.get("claimable") is not True
-            if same_repeat:
-                number = last
-            elif group.get("finished") is not True:
                 number = max(number, last + 1)
+            else:
+                if counted < 0:
+                    moved = 1
+                elif claimable and not was_claimable:
+                    moved = max(counted - 1, 0)
+                elif was_claimable and not claimable:
+                    moved = max(counted, 1)
+                else:
+                    moved = counted
+                number = last if moved == 0 else max(number, last + moved)
             group["repeat"] = number
             drop["id"] = repeat_drop_id(group["id"], number)
             drop["name"] = repeat_drop_name(group["name"], number, group["times"])
@@ -15033,9 +15162,10 @@ class Twitch(object):
             # quest window that starts over was never earned (see
             # __forget_snapshots_of_restarted_drops). A captured row restored
             # from an earlier session (restore_drop_report_state) is kept the
-            # same way, unless it is a quest repeat's (repeat numbers start
-            # over after a restart, so a new repeat can come under the key of
-            # one captured before it) or still awaits its claim.
+            # same way, unless it is a quest repeat's (repeat numbers can
+            # start over after a restart when nothing was saved for the
+            # group, so a new repeat can come under the key of one captured
+            # before it) or still awaits its claim.
             if payload["status"] == "captured":
                 self.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
@@ -15196,8 +15326,9 @@ class Twitch(object):
         as anything else is from an older copy, such as a stale startup
         inventory, and saved it would make the next restart forget the drop
         is finished. A quest repeat's row is not kept, since repeat numbers
-        start over after a restart and a new repeat can come under its key,
-        nor is a row still awaiting its claim, which is finished for this
+        can start over after a restart when nothing was saved for the group
+        (see __keep_repeat_drop_ids) and a new repeat can come under its
+        key, nor is a row still awaiting its claim, which is finished for this
         session only (a listing that shows the claim settled keeps it, see
         __finish_earned_reward_rows)."""
         if not isinstance(snapshot, dict):
@@ -16451,13 +16582,50 @@ class Twitch(object):
                     "Unable to schedule the finished Drops save", exc_info=True
                 )
 
-    def restore_finished_drops(self, entries, changed=False, wait=True, evidence=None):
+    def __restore_finished_drop_repeats(self, repeats, wait):
+        """Merge the reward groups' repeat numbers a previous session saved
+        (FinishedDropsLoad.repeats) into those this session keeps (see
+        __note_repeat_drop_ids). An entry this session already has stays:
+        it is newer. False when watch_reward_lock wasn't taken.
+
+        Under watch_reward_lock, like every change of them, so a listing
+        storing a record meanwhile loses nothing. Held only for this merge
+        in memory. With wait False it is waited for only as long as a
+        change waits for the record lock: the miner's save calls this, and
+        must not wait on a thread end() interrupted holding it.
+
+        Already in the file, so they make no new version to save, unless
+        this session holds entries the file lacks."""
+        if not isinstance(repeats, Mapping):
+            repeats = {}
+        lock = _watch_reward_lock(self)
+        if not lock.acquire(
+            timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
+        ):
+            return False
+        try:
+            current, version = self.__finished_drop_repeat_state()
+            now = time.time()
+            saved = normalize_finished_drop_repeats(repeats, now)
+            merged = normalize_finished_drop_repeats({**saved, **current}, now)
+            if merged != dict(current):
+                if merged != saved:
+                    version += 1
+                self.finished_drop_repeat_state = (MappingProxyType(merged), version)
+        finally:
+            lock.release()
+        return True
+
+    def restore_finished_drops(
+        self, entries, changed=False, wait=True, evidence=None, repeats=None
+    ):
         """Take the finished drops a previous session saved: they count as
         finished in channel checks and category discovery, though Twitch may
         no longer list their campaign. They are not accepted claims, so a
         claim the previous session never got accepted can still be sent.
         The gist-match evidence saved with them (FinishedDropsLoad.evidence)
-        is taken too.
+        is taken too, and so are the reward groups' repeat numbers
+        (FinishedDropsLoad.repeats, see __restore_finished_drop_repeats).
 
         They are already in the file, so they make no new version to save
         unless changed is True (the file also held entries to leave out).
@@ -16472,6 +16640,10 @@ class Twitch(object):
             for drop_id, expires_at in entries.items()
             if drop_id not in [None, ""] and not is_repeat_drop_id(drop_id)
         }
+        # Before the record lock, never under it: that is a leaf. Merged
+        # again, to the same entries, when the record lock isn't taken.
+        if not self.__restore_finished_drop_repeats(repeats, wait):
+            return False
         lock = self.__finished_drop_record_lock()
         if not lock.acquire(
             timeout=-1 if wait else FINISHED_DROP_RECORD_LOCK_WAIT_SECONDS
@@ -16555,30 +16727,35 @@ class Twitch(object):
                 | frozenset(awaiting_claim)
             )
 
-    def finished_drops_to_save(self, now=None, with_evidence=False):
-        """(entries, token) when the record or the gist-match evidence
-        changed since it was last saved, without the expired entries; None
-        otherwise. With with_evidence, (entries, token, evidence): also the
-        evidence still needed, for save_finished_drops. The token is for
-        finished_drops_saved.
+    def finished_drops_to_save(self, now=None, with_evidence=False, with_repeats=False):
+        """(entries, token) when the record, the gist-match evidence or the
+        reward groups' repeat numbers changed since they were last saved,
+        without the expired entries; None otherwise. With with_evidence,
+        (entries, token, evidence): also the evidence still needed, and with
+        with_repeats as well, (entries, token, evidence, repeats): also the
+        repeat numbers still needed, for save_finished_drops. The token is
+        for finished_drops_saved.
 
-        The token covers the record's version and the evidence's (its
-        version and the evidence added without the record lock), so a save
-        holding an older token never marks newer evidence saved. It is the
-        record's version alone until there is evidence to save, as before
-        #479.
+        The token covers the record's version, the evidence's (its version
+        and the evidence added without the record lock) and the repeat
+        numbers' version, so a save holding an older token never marks
+        newer evidence or numbers saved. It is the record's version alone
+        until there is evidence or a changed number to save, as before
+        #479, and without a changed number, what it was before #353.
 
         Takes no lock, nor does finished_drops_saved: end() saves as a signal
         handler, possibly on a thread interrupted while holding the record
         lock, and the saver must not wait on that thread either."""
         now = time.time() if now is None else now
         held, evidence_version, pending = self.__finished_drop_evidence_parts()
+        repeats, repeats_version = self.__finished_drop_repeat_state()
         record, version = self.__finished_drop_entries()
-        token = (
-            version
-            if not evidence_version and not pending
-            else (version, evidence_version, pending)
-        )
+        if repeats_version:
+            token = (version, evidence_version, pending, repeats_version)
+        elif evidence_version or pending:
+            token = (version, evidence_version, pending)
+        else:
+            token = version
         if token == getattr(self, "finished_drop_record_saved_version", 0):
             return None
         entries = {
@@ -16589,7 +16766,9 @@ class Twitch(object):
         if not with_evidence:
             return entries, token
         evidence = normalize_finished_drop_evidence(held.union(*pending), now)
-        return entries, token, evidence
+        if not with_repeats:
+            return entries, token, evidence
+        return entries, token, evidence, normalize_finished_drop_repeats(repeats, now)
 
     def finished_drops_saved(self, token):
         """The file now holds what finished_drops_to_save returned with this

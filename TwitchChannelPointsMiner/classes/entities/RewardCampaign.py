@@ -726,11 +726,14 @@ def _reward_group_drop(
         # pays out once every repeat is in when the count reaches the
         # number of repeats). So the repeat being watched has the count for
         # its number, and the one earned or waiting to be claimed is the
-        # last one counted. Numbered from what Twitch sends alone, a repeat
-        # keeps its ID across a restart. (Should Twitch count a repeat only
-        # when it is claimed, the stored record keeps the numbers right
-        # while the miner runs; a miner started while a repeat waits to be
-        # claimed then numbers that one repeat one too low.)
+        # last one counted. This is only where the number starts: should
+        # Twitch count a repeat only when it is claimed, a repeat waiting to
+        # be claimed would be numbered one too low. The miner numbers each
+        # repeat after what the group was last stored with (see
+        # Twitch.__keep_repeat_drop_ids), kept across a restart in the
+        # finished Drops state, so a repeat keeps one ID whichever way
+        # Twitch counts. Only with nothing saved for the group (or nothing
+        # that fits) does a restart number it from the count alone (#353).
         repeat_number = grants
         if claimed or claimable:
             repeat_number = max(min(grants, times) - 1, 0)
