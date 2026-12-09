@@ -153,8 +153,39 @@ Any live channel in the category counts, with the Drops tag or without. When
 the category also has a Drop campaign, Drops-enabled channels are picked
 first, because they earn both; the others are used when none is live.
 
-Nothing has to be configured beyond listing the category. A reward campaign
-that only asks for subscriptions is still skipped.
+For a quest in a category you list, nothing has to be configured beyond
+listing the category. A reward campaign that only asks for subscriptions is
+still skipped.
+
+#### Quests outside your categories
+
+Many quests count in broad categories such as Just Chatting that you may not
+list. By default a quest is mined only through a category in `categories`.
+Set `MINE_CONFIG["wildcard_quests"] = True` to also look for channels in the
+categories of quests outside your list. It is off by default and works as a
+narrow [wildcard category fallback](#wildcard-category-fallback):
+
+- it only fills capacity the `categories` pass leaves idle. While a
+  configured category has a live eligible channel, quests outside your list
+  wait;
+- the channels it finds are wildcard channels: they use the
+  `StreamerSource.WILDCARD_CATEGORIES` tier (lowest by default) and the
+  `wildcard_category_limit`, `wildcard_category_streamer_limit` and
+  `wildcard_category_pin_active` limits;
+- it needs `category_drops_enabled`, as the wildcard fallback does;
+- with `wildcard_categories` on it changes nothing, because that fallback
+  already includes quest categories;
+- a channel found for a quest can also earn a Drop campaign of that category
+  that it is eligible for, as any category channel does.
+
+Turning `wildcard_categories` off while `wildcard_quests` stays on retires the
+wildcard channels as soon as the change is applied, as turning the fallback
+off does. When `categories` leaves capacity idle in that refresh, the
+quest-only pass runs and keeps or finds the channels of quest categories;
+otherwise they come back at the first refresh that runs it. A wildcard
+channel whose category that quest-only pass couldn't check (a Twitch lookup
+failed) is kept until a later refresh retires it: one where the quest-only
+pass checks it and doesn't find it in a quest category, or doesn't run.
 
 ## Category configuration reference
 
@@ -355,6 +386,7 @@ MINE_CONFIG = {
 | `wildcard_category_limit` | `10` | Maximum distinct wildcard categories added per refresh cycle. With `wildcard_category_pin_active=True`, an already-tracked wildcard category doesn't count against this cap, so the effective tracked count can exceed it -- that throttles new additions only, it does not cap the total. |
 | `wildcard_category_streamer_limit` | `1` | Live channels pulled per wildcard category. Kept small by default since this is best-effort filler, not a curated list. |
 | `wildcard_category_pin_active` | `True` | Keep an already-tracked wildcard category even if a re-sort by campaign expiration pushes it out of the top `wildcard_category_limit`, as long as its campaign is still active. Prevents pointlessly retiring and re-picking a streamer between refreshes. Set to `False` for a strict top-N-by-expiration set every cycle. |
+| `wildcard_quests` | `False` | With `wildcard_categories` off, run the same fallback for the categories of quests (reward campaigns earned by watching) outside `categories` only, with the limits above. Changes nothing while `wildcard_categories` is on. See [Quests outside your categories](#quests-outside-your-categories). |
 
 This is its own `StreamerSource.WILDCARD_CATEGORIES` priority tier -- see
 [MINER_CONFIG](configuration.md#miner_config) -- independent from `StreamerSource.CATEGORIES`.

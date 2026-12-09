@@ -2097,6 +2097,227 @@ def test_managed_web_config_rejects_non_boolean_category_drops_override(tmp_path
         )
 
 
+def _config_with_wildcard_quests(path, value):
+    write_config(path)
+    source = path.read_text(encoding="utf-8")
+    path.write_text(
+        source.replace(
+            '"auto_mine_badge_drops": False,',
+            '"auto_mine_badge_drops": False,\n    "wildcard_quests": ' + value + ",",
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_managed_web_config_reads_wildcard_quests_off_by_default(tmp_path):
+    config = tmp_path / "config.py"
+    write_config(config)
+
+    assert read_managed_web_config(config)["wildcard_quests"] is False
+
+
+def test_managed_web_config_reads_wildcard_quests_on(tmp_path):
+    config = tmp_path / "config.py"
+    _config_with_wildcard_quests(config, "True")
+
+    result = read_managed_web_config(config)
+
+    assert result["wildcard_quests"] is True
+    assert result["sources_editable"] is True
+
+
+def test_managed_web_config_writes_wildcard_quests_only_when_it_changes(tmp_path):
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_bytes()
+
+    update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {}, "wildcard_quests": False},
+    )
+
+    # Missing means False: the same value isn't written.
+    assert config.read_bytes() == before
+
+    result = update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {}, "wildcard_quests": True},
+    )
+
+    assert result["wildcard_quests"] is True
+    assert _load_config(config).MINE_CONFIG["wildcard_quests"] is True
+    saved = config.read_bytes()
+
+    update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {}, "wildcard_quests": True},
+    )
+
+    assert config.read_bytes() == saved
+
+    result = update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {}, "wildcard_quests": False},
+    )
+
+    assert result["wildcard_quests"] is False
+    assert _load_config(config).MINE_CONFIG["wildcard_quests"] is False
+
+
+def test_managed_web_config_keeps_wildcard_quests_when_a_save_omits_it(tmp_path):
+    config = tmp_path / "config.py"
+    _config_with_wildcard_quests(config, "True")
+
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {},
+            "category_drops_override_streamers": True,
+        },
+    )
+
+    assert _load_config(config).MINE_CONFIG["wildcard_quests"] is True
+
+
+@pytest.mark.parametrize("value", ["yes", 1, [True]])
+def test_managed_web_config_rejects_non_boolean_wildcard_quests(tmp_path, value):
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_bytes()
+
+    with pytest.raises(ConfigEditError, match="Wildcard quests"):
+        update_managed_web_config(
+            config,
+            {"action": "update_sources", "values": {}, "wildcard_quests": value},
+        )
+
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["1", "bool(True)", "SOME_FLAG"])
+def test_managed_web_config_refuses_an_unreadable_wildcard_quests(tmp_path, value):
+    config = tmp_path / "config.py"
+    _config_with_wildcard_quests(config, value)
+    if value == "SOME_FLAG":
+        source = config.read_text(encoding="utf-8")
+        config.write_text(
+            source.replace("MINE_CONFIG = {", "SOME_FLAG = True\nMINE_CONFIG = {"),
+            encoding="utf-8",
+        )
+    before = config.read_bytes()
+
+    result = read_managed_web_config(config)
+
+    # Only its own checkbox is read-only.
+    assert result["sources_editable"] is True
+    assert result["wildcard_quests_editable"] is False
+    assert result["wildcard_quests"] is False
+    with pytest.raises(ConfigEditError, match="wildcard_quests"):
+        update_managed_web_config(
+            config,
+            {"action": "update_sources", "values": {}, "wildcard_quests": False},
+        )
+    assert config.read_bytes() == before
+
+
+# Every stream source setting the dashboard writes, as literal entries after
+# whatever MINE_CONFIG entry the test puts before them.
+_LITERAL_SOURCE_SETTINGS = (
+    '    "streamers_enabled": True,\n'
+    '    "followers": True,\n'
+    '    "followers_watch_streak": True,\n'
+    '    "categories_enabled": True,\n'
+    '    "wildcard_categories": False,\n'
+    '    "category_drops_override_streamers": False,\n'
+    '    "drop_badge_catalog": True,\n'
+)
+
+
+@pytest.mark.parametrize(
+    "entry", ['str("category_limit"): 5', "**OTHER_SETTINGS"], ids=["computed", "**"]
+)
+def test_an_entry_that_could_set_wildcard_quests_leaves_the_other_switches_editable(
+    tmp_path, entry
+):
+    # config.py files from before wildcard_quests have no literal entry for
+    # it (the migration skips a MINE_CONFIG like this), so only its checkbox
+    # is read-only.
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        ('    "followers": False,\n', f"    {entry},\n" + _LITERAL_SOURCE_SETTINGS),
+        ("MINE_CONFIG = {", "OTHER_SETTINGS = {}\nMINE_CONFIG = {"),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources_editable"] is True
+    assert result["wildcard_quests_editable"] is False
+    assert result["wildcard_quests"] is False
+    # The dashboard's save leaves the read-only checkbox out.
+    update_managed_web_config(
+        config,
+        {
+            "action": "update_sources",
+            "values": {**result["sources"], "wildcard_categories": True},
+            "order": result["source_order"],
+            "category_drops_override_streamers": True,
+        },
+    )
+    executed = _executed_config(config)["MINE_CONFIG"]
+    assert executed["wildcard_categories"] is True
+    assert executed["category_drops_override_streamers"] is True
+    assert "wildcard_quests" not in executed
+    before = config.read_bytes()
+
+    # One that sends it anyway is refused, whatever the value.
+    for value in (True, False):
+        with pytest.raises(ConfigEditError, match="wildcard_quests"):
+            update_managed_web_config(
+                config,
+                {"action": "update_sources", "values": {}, "wildcard_quests": value},
+            )
+    assert config.read_bytes() == before
+
+
+def test_a_literal_wildcard_quests_after_a_computed_key_is_editable(tmp_path):
+    config = tmp_path / "config.py"
+    _edited_config(
+        config,
+        (
+            '    "followers": False,\n',
+            '    str("category_limit"): 5,\n'
+            + _LITERAL_SOURCE_SETTINGS
+            + '    "wildcard_quests": False,\n',
+        ),
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources_editable"] is True
+    assert result["wildcard_quests_editable"] is True
+    update_managed_web_config(
+        config,
+        {"action": "update_sources", "values": {}, "wildcard_quests": True},
+    )
+    assert _executed_config(config)["MINE_CONFIG"]["wildcard_quests"] is True
+
+
+def test_wildcard_quests_is_read_only_whenever_the_sources_are(tmp_path):
+    config = tmp_path / "config.py"
+    _config_with_wildcard_quests(config, "True")
+    source = config.read_text(encoding="utf-8")
+    config.write_text(
+        source.replace('"followers": False,', '"followers": 1,'), encoding="utf-8"
+    )
+
+    result = read_managed_web_config(config)
+
+    assert result["sources_editable"] is False
+    assert result["wildcard_quests_editable"] is False
+
+
 def _example_config(tmp_path):
     config = tmp_path / "config.py"
     example = Path(__file__).resolve().parent.parent / "config.example.py"
@@ -6147,6 +6368,7 @@ _NO_CHANGE_SOURCE_PAYLOADS = [
         },
         "order": list(config_editor.DEFAULT_SOURCE_ORDER),
         "category_drops_override_streamers": False,
+        "wildcard_quests": False,
     },
 ]
 

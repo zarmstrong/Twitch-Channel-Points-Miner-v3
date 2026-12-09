@@ -13311,3 +13311,45 @@ def test_sync_goes_on_when_an_opened_repeat_cannot_be_added(monkeypatch, caplog)
         "[drops-check] unable to add the reward campaign repeats that opened: "
         "'timeBasedDrops'"
     ) in [record.getMessage() for record in caplog.records]
+
+
+def test_wildcard_quests_finds_a_quest_outside_the_configured_categories(
+    monkeypatch,
+):
+    # MINE_CONFIG["wildcard_quests"]: the real evaluation finds a quest whose
+    # only category is not configured and an ordinary Drop campaign in
+    # another unconfigured game. The quest-only wildcard pass returns the
+    # quest's category alone; the full pass returns both.
+    twitch, _, _ = evaluation_twitch(
+        watch_group(
+            progress(minutes=12, window=open_window()), categories=[OTHER_CATEGORY]
+        ),
+        structure=reward_campaign(watch_group(categories=[OTHER_CATEGORY])),
+    )
+    drop_campaign = ordinary_campaign() | {
+        "game": {"id": "999", "displayName": "Drop Game"}
+    }
+    twitch.gql.post_gql_request_batch_raw = lambda operation_name, payload: [
+        {"data": {"user": {"dropCampaign": copy.deepcopy(drop_campaign)}}}
+        for _ in payload
+    ]
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__twitchdrops_app_fallback",
+        lambda self, categories, known_slugs, inventory=None: {},
+    )
+    dashboard = [listing(), copy.deepcopy(drop_campaign)]
+    inventory = {"dropCampaignsInProgress": []}
+    evaluate(monkeypatch, twitch, dashboard, inventory, requested=None)
+
+    quests = twitch.get_wildcard_categories_with_active_drops(
+        exclude_category_slugs={"example-game"},
+        inventory=inventory,
+        quests_only=True,
+    )
+    everything = twitch.get_wildcard_categories_with_active_drops(
+        exclude_category_slugs={"example-game"}, inventory=inventory
+    )
+
+    assert quests == ["other-game"]
+    assert sorted(everything) == ["drop-game", "other-game"]

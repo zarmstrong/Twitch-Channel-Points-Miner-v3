@@ -472,6 +472,7 @@ function configPage() {
         element('p', { id: 'source-settings-note' }),
         element('div', { id: 'source-settings-list' }),
         checkbox('category-drops-override-streamers'),
+        checkbox('wildcard-quests'),
       ]),
       form('logging-settings-form', [
         select('console-log-level'),
@@ -564,6 +565,8 @@ function configReply(changes = {}) {
     locked_sources: [],
     sources_editable: true,
     category_drops_override_streamers: false,
+    wildcard_quests: false,
+    wildcard_quests_editable: true,
     logging: { console_level: 'INFO', file_level: 'DEBUG', daily_report: false, daily_report_time: '09:00' },
     updates: { enabled: true, interval_hours: 24, startup_only: false },
     login: { android: false },
@@ -2786,6 +2789,84 @@ test('a source order shown read-only is config.py\'s', async () => {
   await tab.answer(configReply({ sources_editable: false }));
   assert.deepEqual(tab.rowNames('source-settings-list', SOURCE_ROW), configReply().source_order);
   assert.equal(tab.context.configEdits.isEdited('source-order'), false);
+});
+
+test('the Wildcard quests checkbox shows config.py\'s setting', async () => {
+  const tab = await loadedTab();
+  assert.equal(tab.field('#wildcard-quests').props.checked, false);
+  assert.equal(tab.field('#wildcard-quests').props.disabled, false);
+
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ wildcard_quests: true }));
+  assert.equal(tab.field('#wildcard-quests').props.checked, true);
+});
+
+test('Save sources sends the Wildcard quests checkbox', async () => {
+  const tab = await loadedTab();
+  tab.change('#wildcard-quests', true);
+
+  tab.submit('source-settings-form', 'saveSourceSettings');
+  await tab.settle();
+  const payload = tab.sent[tab.sent.length - 1].payload;
+  assert.equal(payload.action, 'update_sources');
+  assert.equal(payload.wildcard_quests, true);
+  assert.equal(payload.category_drops_override_streamers, false);
+  await tab.answer(configReply({ wildcard_quests: true }));
+  assert.equal(tab.context.configEdits.isEdited('wildcard-quests'), false);
+  assert.equal(tab.field('#wildcard-quests').props.checked, true);
+});
+
+test('a Wildcard quests edit survives another section\'s save', async () => {
+  const tab = await loadedTab();
+  tab.change('#wildcard-quests', true);
+
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+  assert.equal(tab.field('#wildcard-quests').props.checked, true);
+  assert.equal(tab.context.configEdits.isEdited('wildcard-quests'), true);
+});
+
+test('a Wildcard quests checkbox shown read-only is config.py\'s and disabled', async () => {
+  const tab = await loadedTab();
+  tab.change('#wildcard-quests', true);
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ sources_editable: false, wildcard_quests: false }));
+  assert.equal(tab.field('#wildcard-quests').props.checked, false);
+  assert.equal(tab.field('#wildcard-quests').props.disabled, true);
+  assert.equal(tab.context.configEdits.isEdited('wildcard-quests'), false);
+});
+
+test('a Wildcard quests checkbox config.py sets out of reach is read-only alone and left out of the save', async () => {
+  const tab = await loadedTab();
+  tab.change('#wildcard-quests', true);
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ wildcard_quests_editable: false, wildcard_quests: false }));
+  assert.equal(tab.field('#wildcard-quests').props.checked, false);
+  assert.equal(tab.field('#wildcard-quests').props.disabled, true);
+  assert.equal(tab.context.configEdits.isEdited('wildcard-quests'), false);
+  // The other switches still save.
+  assert.equal(tab.field('#category-drops-override-streamers').props.disabled, false);
+  tab.change('#category-drops-override-streamers', true);
+
+  tab.submit('source-settings-form', 'saveSourceSettings');
+  await tab.settle();
+  const payload = tab.sent[tab.sent.length - 1].payload;
+  assert.equal(payload.action, 'update_sources');
+  assert.equal(payload.category_drops_override_streamers, true);
+  assert.equal('wildcard_quests' in payload, false);
+});
+
+test('Save sources sends an unchecked Wildcard quests checkbox when it is editable', async () => {
+  const tab = await loadedTab();
+  tab.context.loadWebConfig();
+  await tab.answer(configReply({ wildcard_quests_editable: true, wildcard_quests: true }));
+  assert.equal(tab.field('#wildcard-quests').props.disabled, false);
+  tab.change('#wildcard-quests', false);
+
+  tab.submit('source-settings-form', 'saveSourceSettings');
+  await tab.settle();
+  const payload = tab.sent[tab.sent.length - 1].payload;
+  assert.equal(payload.wildcard_quests, false);
 });
 
 const THREE_STREAMERS = ['alice', 'bob', 'carol'].map((username) => ({ username, settings: {} }));

@@ -126,6 +126,21 @@ them in `config.py`. With `drop_badge_catalog` off, the Badge campaigns switch
 stays off and can't be turned on, and so does the Wildcard categories switch
 with `category_drops_enabled` off.
 
+Below the list, the Wildcard quests checkbox writes
+`MINE_CONFIG["wildcard_quests"]` (only when it changes): with Wildcard
+categories off, it looks for channels in the categories of quests outside
+your category list once `categories` leaves capacity idle, with the wildcard
+tier and limits. It is off by default, needs `category_drops_enabled`, and
+changes nothing while Wildcard categories is on. The checkbox is shown
+read-only, and a save leaves the setting as it is, when the switches are, or
+when `config.py` sets it in a way the dashboard can't read: to something
+other than a plain `True` or `False`, or where a computed key or a `**`
+mapping in `MINE_CONFIG` could set it (one that comes after the last
+`"wildcard_quests"` entry, or any when there is none, as in files from
+before the setting). Add `"wildcard_quests": False,` at the end of
+`MINE_CONFIG` to edit it from the dashboard. See
+[Quests outside your categories](categories-and-drops.md#quests-outside-your-categories).
+
 See [Settings](settings.md#settings) for the available priority, logger, streamer, and bet
 objects. Keep credentials and integration tokens only in your private
 `config/config.py`.
@@ -250,13 +265,18 @@ mark, still stops, because that change is saved first.
   is listed in `STREAMERS` again gets the watch streak its entry gives it.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
-- `streamers_enabled`, `categories_enabled` and `wildcard_categories` are
-  applied without a restart. Turning `streamers_enabled` off works like
+- `streamers_enabled`, `categories_enabled`, `wildcard_categories` and
+  `wildcard_quests` are applied without a restart. Turning
+  `streamers_enabled` off works like
   removing every entry from `STREAMERS`, and turning it on like adding them
   back. After a channel leaves `STREAMERS` this way, the miner looks for it in
   the mined categories straight away, so a channel that is live in one of
   them stays loaded from there. Turning `categories_enabled` off works like
-  emptying `MINE_CONFIG["categories"]`.
+  emptying `MINE_CONFIG["categories"]`. Turning `wildcard_categories` off
+  while `wildcard_quests` stays on retires the wildcard channels found for
+  other campaigns at once. When `categories` leaves capacity idle, the
+  quest-only pass keeps or finds the channels of quest categories; otherwise
+  every wildcard channel goes, as turning both off does, until it does.
 - `followers`, `followers_watch_streak` and `auto_mine_badge_drops` are also
   applied without a restart. Turning `followers` on loads your followed
   channels as startup does (if Twitch doesn't return the follow list,
