@@ -8784,9 +8784,9 @@ class Twitch(object):
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
             finally:
-                # Early failures use ``continue`` and skip the per-stream sleep.
-                # Keep the watcher from hammering Twitch when an upstream request
-                # or persisted query fails.
+                # Early failures raise out of the cycle before its per-stream
+                # sleeps. Keep the watcher from hammering Twitch when an
+                # upstream request or persisted query fails.
                 self.__chuncked_sleep(
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
