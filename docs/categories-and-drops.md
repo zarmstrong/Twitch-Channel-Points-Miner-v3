@@ -163,6 +163,9 @@ narrow [wildcard category fallback](#wildcard-category-fallback):
 - it needs `category_drops_enabled`, as the wildcard fallback does;
 - with `wildcard_categories` on it changes nothing, because that fallback
   already includes quest categories;
+- a category counts only while a quest still has something to watch for in
+  it (an unfinished quest reward that counts there). A finished quest
+  doesn't keep it, even when the category also runs a Drop campaign;
 - a channel found for a quest can also earn a Drop campaign of that category
   that it is eligible for, as any category channel does.
 
