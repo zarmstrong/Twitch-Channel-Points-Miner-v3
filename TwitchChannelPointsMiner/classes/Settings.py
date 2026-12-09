@@ -1,5 +1,6 @@
 from enum import Enum, auto
 from threading import Lock
+from typing import ClassVar
 
 ANALYTICS_FILE_MUTEX = Lock()
 # Held while drops_by_category.json is replaced, and while it is read by code
@@ -66,6 +67,8 @@ class Settings(object):
         "disable_at_in_nickname",
         "track_category_streamer_points",
     ]
+    # Set on the class by the runner and the miner; read by other modules.
+    config_path: ClassVar[str]
 
 
 class Events(Enum):

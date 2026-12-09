@@ -77,7 +77,7 @@ def _load_config_locked(path: Path, attempts: int) -> types.ModuleType:
     )
     # Each repair moves one import the config's own load showed is read
     # before it runs, so there is at most one per name the migration imports.
-    moved = []
+    moved: list[str | None] = []
     while True:
         if moved:
             # Free the failed run's module and frames first (its functions
@@ -89,6 +89,9 @@ def _load_config_locked(path: Path, attempts: int) -> types.ModuleType:
             break
         except NameError as error:
             traceback = error.__traceback__
+            # Not None: a caught exception holds the traceback of the frames
+            # it was raised through, this one included.
+            assert traceback is not None
             while traceback.tb_next is not None:
                 traceback = traceback.tb_next
             if traceback.tb_frame.f_code.co_filename != str(path):
@@ -173,7 +176,9 @@ def _exec_config(path, source):
     if path.with_name(".converted-from-run-py").is_file():
         from TwitchChannelPointsMiner.classes.Settings import StreamerSource
 
-        module.StreamerSource = StreamerSource
+        # A module takes any attribute; typeshed's ModuleType declares none
+        # beyond its own.
+        module.StreamerSource = StreamerSource  # type: ignore[attr-defined]
     exec(compile(source, str(path), "exec"), module.__dict__)
     return module
 
@@ -325,7 +330,7 @@ def _watch_config(path, miner, initial_config, interval):
         for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
-    hot_reload_mine_defaults = {
+    hot_reload_mine_defaults: dict[str, object] = {
         "categories_enabled": True,
         "wildcard_categories": False,
         "wildcard_category_limit": 10,

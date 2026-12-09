@@ -233,7 +233,7 @@ class JournalImporter(object):
 
     def _load_finishable_deletes(self):
         if self._finishable_deletes is None:
-            times = {}
+            times: dict[str, float | None] = {}
             self._finishable_deletes = read_delete_cutoffs(
                 self.folder, finishable=True, times=times
             )
@@ -491,7 +491,7 @@ class JournalImporter(object):
                 position = (row["segment"], row["offset"])
                 if position > deleted.get(row["streamer"], ("", 0)):
                     deleted[row["streamer"]] = position
-            runs = {}
+            runs: dict[int, tuple[int, float | None]] = {}
             self._first_at = None
             # Read before this batch adds anything: rows a database already
             # held when it began keeping journal_first_at.
@@ -1007,6 +1007,7 @@ class JournalImporter(object):
             if ended_at is None or not 0 < ended_at <= at:
                 ended_at, reason = at, "offline_unverified"
         broadcast_id = _text(record.get("broadcast_id"))
+        params: tuple[str, ...]
         if broadcast_id is None:
             where, params = "streamer = ?", (streamer,)
         else:

@@ -12,7 +12,7 @@ from datetime import datetime
 from enum import Enum
 from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import emoji
 import pytz
@@ -46,6 +46,8 @@ class ColorPalette(object):
         # Init with default values RESET for all, GREEN and RED for WIN and LOSE
         # bet, and GREEN for WATCH_STATUS (the "Watching for points" line).
         # Then set args from kwargs
+        # An event in the first loop, an argument's name in the second.
+        k: Events | str
         for k in Events:
             setattr(self, str(k), Fore.RESET)
         setattr(self, "BET_WIN", Fore.GREEN)
@@ -133,7 +135,7 @@ class LoggerSettings:
         less: bool = False,
         console_level: int = logging.INFO,
         console_username: bool = False,
-        time_zone: str or None = None,
+        time_zone: str | None = None,
         date_format: str = "dd/mm/yy",
         file_level: int = logging.DEBUG,
         emoji: bool = platform.system() != "Windows",
@@ -141,21 +143,21 @@ class LoggerSettings:
         color_palette: ColorPalette = ColorPalette(),
         auto_clear: bool = True,
         log_retention_days: int = 7,
-        telegram: Telegram or None = None,
-        discord: Discord or None = None,
-        webhook: Webhook or None = None,
-        matrix: Matrix or None = None,
-        pushover: Pushover or None = None,
-        gotify: Gotify or None = None,
-        ntfy: Ntfy or None = None,
-        email: Email or None = None,
+        telegram: Telegram | None = None,
+        discord: Discord | None = None,
+        webhook: Webhook | None = None,
+        matrix: Matrix | None = None,
+        pushover: Pushover | None = None,
+        gotify: Gotify | None = None,
+        ntfy: Ntfy | None = None,
+        email: Email | None = None,
         daily_report: bool = False,
         daily_report_time: str = "00:00",
-        username: str or None = None,
+        username: str | None = None,
         # Added last so existing positional calls keep their meaning.
         console_format: LoggingFormat | str = LoggingFormat.TEXT,
         file_format: LoggingFormat | str = LoggingFormat.TEXT,
-        apprise: Apprise or None = None,
+        apprise: Apprise | None = None,
     ):
         self.save = save
         self.less = less
@@ -482,7 +484,7 @@ class NotificationHandler(logging.Handler):
         self.settings = settings
         # Last failure reason of each provider that is currently failing, so
         # an outage is reported once rather than on every event.
-        self._failures = {}
+        self._failures: dict[str, str | None] = {}
 
     def has_providers(self):
         """Return True when at least one provider is set up to send."""
@@ -552,15 +554,16 @@ class NotificationHandler(logging.Handler):
         notifier: Any, record: logging.LogRecord, message: str
     ) -> SendResult | None:
         """Send a record, optionally bypassing a notifier's event allowlist."""
-        event = str(record.event)
+        # emit() sends only records with an event: the logging extra sets it.
+        event = str(record.event)  # type: ignore[attr-defined]
         force_alert = getattr(record, "force_alert", False)
         added = force_alert and event not in notifier.events
         if not added and event not in notifier.events:
-            return
+            return None
         if added:
             notifier.events.append(event)
         try:
-            return notifier.send(message, record.event)
+            return notifier.send(message, record.event)  # type: ignore[attr-defined]
         finally:
             if added:
                 notifier.events.remove(event)
@@ -604,6 +607,8 @@ class LoggingQueueListener(QueueListener):
     """
 
     NOTIFICATION_SHUTDOWN_TIMEOUT = 30
+    # QueueListener's own, which typeshed doesn't declare.
+    _sentinel: None
 
     def __init__(self, logger_queue, *handlers, settings, respect_handler_level=True):
         self.notification_listener = None
@@ -613,7 +618,7 @@ class LoggingQueueListener(QueueListener):
         if notification_handler.has_providers():
             # Logger settings changes restart the miner, so a notification
             # thread is only needed when a provider is set up at startup.
-            notification_queue = queue.Queue(-1)
+            notification_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
             self.notification_listener = QueueListener(
                 notification_queue, notification_handler
             )
@@ -652,7 +657,9 @@ class LoggingQueueListener(QueueListener):
     def _stop_notifications(self):
         # QueueListener.stop() joins without a timeout, so an unreachable
         # notifier with a backlog could hold up shutdown indefinitely.
-        listener = self.notification_listener
+        # Any: this reaches into QueueListener's thread, which typeshed types
+        # as optional. stop() calls this only when the listener is set.
+        listener: Any = self.notification_listener
         listener.enqueue_sentinel()
         listener._thread.join(self.NOTIFICATION_SHUTDOWN_TIMEOUT)
         if listener._thread.is_alive():
@@ -695,7 +702,7 @@ def configure_loggers(username, settings):
 
     # Queue handler that will handle the logger queue. The stdlib one is
     # enough unless a JSON handler needs the traceback kept apart.
-    logger_queue = queue.Queue(-1)
+    logger_queue: queue.Queue[logging.LogRecord] = queue.Queue(-1)
     writes_json = settings.console_format is LoggingFormat.JSON or (
         settings.save is True and settings.file_format is LoggingFormat.JSON
     )
@@ -725,6 +732,7 @@ def configure_loggers(username, settings):
     console_handler.addFilter(CategoryConsoleFilter(settings.console_level))
     console_handler.addFilter(NotificationOnlyFilter())
 
+    formatter: _TimezoneFormatter
     if settings.console_format is LoggingFormat.JSON:
         formatter = JsonFormatter(
             settings=settings,
@@ -754,7 +762,7 @@ def configure_loggers(username, settings):
                 logs_path,
                 f"{username}.log",
             )
-            file_handler = TimedRotatingFileHandler(
+            file_handler: logging.FileHandler = TimedRotatingFileHandler(
                 logs_file,
                 when="midnight",
                 interval=1,
@@ -764,13 +772,15 @@ def configure_loggers(username, settings):
             )
         else:
             # Every formatter resolves the same time zone, so reuse the console's.
-            tz = console_handler.formatter.timezone
+            # Set above to a JsonFormatter or GlobalFormatter.
+            tz = cast(_TimezoneFormatter, console_handler.formatter).timezone
             logs_file = os.path.join(
                 logs_path,
                 f"{username}.{datetime.now(tz).strftime('%Y%m%d-%H%M%S')}.log",
             )
             file_handler = logging.FileHandler(logs_file, "w", "utf-8")
 
+        file_formatter: logging.Formatter
         if settings.file_format is LoggingFormat.JSON:
             file_formatter = JsonFormatter(
                 settings=settings,
