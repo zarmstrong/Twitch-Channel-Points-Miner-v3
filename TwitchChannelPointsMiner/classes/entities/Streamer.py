@@ -139,9 +139,10 @@ ONLINE_HISTORY_SIZE = 5
 # The generation counts websocket stream-downs, requested refreshes and
 # online/offline changes. A refresh that sees it move while its requests were
 # out drops the reply: something newer than that reply happened meanwhile.
-_streamer_refresh_locks = {}
-_streamer_state_locks = {}
-_streamer_state_generations = {}
+# Keyed by username.
+_streamer_refresh_locks: dict[str, RLock] = {}
+_streamer_state_locks: dict[str, RLock] = {}
+_streamer_state_generations: dict[str, int] = {}
 _streamer_state_locks_guard = Lock()
 
 
@@ -224,21 +225,21 @@ class StreamerSettings(object):
 
     def __init__(
         self,
-        make_predictions: bool = None,
-        follow_raid: bool = None,
-        claim_drops: bool = None,
-        claim_moments: bool = None,
-        watch_streak: bool = None,
-        favorite: bool = None,
-        points_limit: int = None,
-        community_goals: bool = None,
-        bet: BetSettings = None,
-        chat: ChatPresence = None,
-        gift_sub_thanks: bool = None,
-        gift_sub_message: str = None,
+        make_predictions: bool | None = None,
+        follow_raid: bool | None = None,
+        claim_drops: bool | None = None,
+        claim_moments: bool | None = None,
+        watch_streak: bool | None = None,
+        favorite: bool | None = None,
+        points_limit: int | None = None,
+        community_goals: bool | None = None,
+        bet: BetSettings | None = None,
+        chat: ChatPresence | None = None,
+        gift_sub_thanks: bool | None = None,
+        gift_sub_message: str | None = None,
         # Last, so configs that pass the earlier settings positionally keep
         # their meaning.
-        streak_only: bool | int = None,
+        streak_only: bool | int | None = None,
     ):
         self.make_predictions = make_predictions
         self.follow_raid = follow_raid
@@ -343,12 +344,12 @@ class Streamer(object):
         self.is_online = False
         self.is_watching = False
         self.stream_up = 0
-        self.online_at = 0
+        self.online_at: float = 0
         # (broadcast ID, online_at) for the last few times the miner marked
         # this streamer online, oldest first: which broadcast was online when
         # Twitch sent a late message.
-        self.online_history = ()
-        self.offline_at = 0
+        self.online_history: tuple[tuple[str | None, float], ...] = ()
+        self.offline_at: float = 0
         self.channel_points = 0
         self.community_goals = {}
         self.minute_watched_requests = None
@@ -371,9 +372,10 @@ class Streamer(object):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
 
     def __str__(self):
+        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"{self.username} ({_millify(self.channel_points)} points)"
-            if Settings.logger.less
+            if Settings.logger.less  # type: ignore[misc]
             else self.__repr__()
         )
 
