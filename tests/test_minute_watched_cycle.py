@@ -1,6 +1,7 @@
 """One minute-watcher cycle (`Twitch._send_minute_watched_cycle`), driven
 directly without the timing loop of `send_minute_watched_events`."""
 
+import importlib
 import logging
 from threading import Lock
 from types import SimpleNamespace
@@ -15,28 +16,39 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSource
 from tests.test_streams_watched import _watch_streamer
 
 SPADE_MESSAGE = "spade URL not loaded yet"
+START = 1000.0
 
 
 @pytest.fixture
-def sleeps(monkeypatch):
+def clock(monkeypatch):
+    # A fake clock for the Twitch module: it only moves when a sleep (or a
+    # test) moves it, so every sleep length is exact.
+    twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+    current = [START]
+    monkeypatch.setattr(twitch_module.time, "time", lambda: current[0])
+    return current
+
+
+@pytest.fixture
+def events(monkeypatch, clock):
+    # Posts and sleeps in the order they happen. A sleep advances the clock.
     calls = []
-    monkeypatch.setattr(
-        Twitch,
-        "_Twitch__chuncked_sleep",
-        lambda self, *args, **kwargs: calls.append((args, kwargs)),
-    )
+
+    def _sleep(self, delay, chunk_size=None):
+        calls.append(("sleep", delay, chunk_size))
+        clock[0] += max(delay, 0)
+
+    def _post(url, **kwargs):
+        calls.append(("post", url))
+        return SimpleNamespace(status_code=500)
+
+    monkeypatch.setattr(Twitch, "_Twitch__chuncked_sleep", _sleep)
+    monkeypatch.setattr(HttpSession, "post", _post)
     return calls
 
 
-@pytest.fixture
-def posted(monkeypatch):
-    urls = []
-    monkeypatch.setattr(
-        HttpSession,
-        "post",
-        lambda url, **kwargs: urls.append(url) or SimpleNamespace(status_code=500),
-    )
-    return urls
+def _posted(events):
+    return [event[1] for event in events if event[0] == "post"]
 
 
 @pytest.fixture(autouse=True)
@@ -83,27 +95,30 @@ def _cycle(twitch, streamers, state, streams_watched=2, priority=None):
     )
 
 
-def test_one_cycle_posts_for_selected_streamers_without_touching_running(
-    sleeps, posted
-):
+def test_one_cycle_posts_for_selected_streamers_without_touching_running(events):
     twitch = _twitch()
     streamers = [_watch_streamer("first"), _watch_streamer("second")]
 
     _cycle(twitch, streamers, Twitch._MinuteWatchedLoopState())
 
-    assert posted == ["https://spade.test/first", "https://spade.test/second"]
+    # Each watched stream gets its share of the 20 s cycle after its post,
+    # and there is no idle sleep while something is watched.
+    assert events == [
+        ("post", "https://spade.test/first"),
+        ("sleep", 10.0, 3),
+        ("post", "https://spade.test/second"),
+        ("sleep", 10.0, 3),
+    ]
     assert [streamer.is_watching for streamer in streamers] == [True, True]
     assert not hasattr(twitch, "running")
-    # One per-stream sleep each; no idle sleep while something is watched.
-    assert len(sleeps) == 2
-    assert all(kwargs == {"chunk_size": 3} for _args, kwargs in sleeps)
 
 
-def test_spade_url_warning_state_carries_across_cycles(sleeps, posted, caplog):
+def test_spade_url_warning_state_carries_across_cycles(events, caplog):
     caplog.set_level(logging.DEBUG)
     twitch = _twitch()
     broken = _watch_streamer("broken")
     broken.stream.spade_url = None
+    healthy = _watch_streamer("healthy")
     state = Twitch._MinuteWatchedLoopState()
 
     def spade_levels():
@@ -115,23 +130,35 @@ def test_spade_url_warning_state_carries_across_cycles(sleeps, posted, caplog):
         caplog.clear()
         return levels
 
-    _cycle(twitch, [broken], state, streams_watched=1)
+    _cycle(twitch, [broken, healthy], state)
     assert spade_levels() == [logging.WARNING]
     assert state.spade_url_warned == {"broken"}
+    # The skipped stream still waits out its share of the cycle before the
+    # next stream's post.
+    assert events == [
+        ("sleep", 10.0, 3),
+        ("post", "https://spade.test/healthy"),
+        ("sleep", 10.0, 3),
+    ]
+    events.clear()
 
-    _cycle(twitch, [broken], state, streams_watched=1)
+    _cycle(twitch, [broken, healthy], state)
     assert spade_levels() == [logging.DEBUG]
     assert state.spade_url_warned == {"broken"}
-    assert posted == []
+    assert _posted(events) == ["https://spade.test/healthy"]
+    events.clear()
 
     broken.stream.spade_url = "https://spade.test/broken"
-    _cycle(twitch, [broken], state, streams_watched=1)
+    _cycle(twitch, [broken, healthy], state)
     assert spade_levels() == []
     assert state.spade_url_warned == set()
-    assert posted == ["https://spade.test/broken"]
+    assert _posted(events) == [
+        "https://spade.test/broken",
+        "https://spade.test/healthy",
+    ]
 
 
-def test_cycle_stores_normalized_source_priority(sleeps, posted):
+def test_cycle_stores_normalized_source_priority(events):
     twitch = _twitch()
     caller_priority = [StreamerSource.CATEGORIES]
     state = Twitch._MinuteWatchedLoopState(caller_priority)
@@ -155,43 +182,42 @@ def test_cycle_stores_normalized_source_priority(sleeps, posted):
     assert caller_priority == [StreamerSource.CATEGORIES]
 
 
-def _raise(*_args, **_kwargs):
-    raise RuntimeError("cycle failed")
-
-
 def test_cycle_exception_propagates_and_the_loop_logs_and_sleeps(
-    monkeypatch, sleeps, posted, caplog
+    monkeypatch, clock, events, caplog
 ):
-    monkeypatch.setattr(Twitch, "_reconcile_due_watch_streaks", _raise)
+    def _fail_after_seven_seconds(*_args, **_kwargs):
+        clock[0] += 7
+        raise RuntimeError("cycle failed")
+
+    monkeypatch.setattr(
+        Twitch, "_reconcile_due_watch_streaks", _fail_after_seven_seconds
+    )
     twitch = _twitch()
     streamers = [_watch_streamer("solo")]
 
     with pytest.raises(RuntimeError, match="cycle failed"):
         _cycle(twitch, streamers, Twitch._MinuteWatchedLoopState())
-    assert sleeps == []
+    assert events == []
 
-    def stop_on_sleep(self, *args, **kwargs):
-        sleeps.append((args, kwargs))
+    def stop_on_sleep(self, delay, chunk_size=None):
+        events.append(("sleep", delay, chunk_size))
         self.running = False
 
     monkeypatch.setattr(Twitch, "_Twitch__chuncked_sleep", stop_on_sleep)
     twitch.running = True
+    clock[0] = START
     twitch.send_minute_watched_events(streamers, [Priority.ORDER], chunk_size=3)
 
     assert "Exception raised in send minute watched" in caplog.text
-    assert posted == []
-    # Only the loop's floor sleep ran: the remainder of the 20 s cycle.
-    assert len(sleeps) == 1
-    (delay,), kwargs = sleeps[0]
-    assert 0 < delay <= 20
-    assert kwargs == {"chunk_size": 3}
+    # Only the loop's floor sleep ran: the rest of the 20 s cycle after the
+    # 7 s the failed cycle took.
+    assert events == [("sleep", 13.0, 3)]
     assert twitch.running is False
 
 
-def test_cycle_with_nothing_watched_makes_the_idle_sleep(sleeps, posted):
+def test_cycle_with_nothing_watched_makes_the_idle_sleep(events):
     twitch = _twitch()
 
     _cycle(twitch, [], Twitch._MinuteWatchedLoopState())
 
-    assert posted == []
-    assert sleeps == [((20,), {"chunk_size": 3})]
+    assert events == [("sleep", 20, 3)]
