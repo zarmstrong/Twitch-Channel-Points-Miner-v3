@@ -2666,6 +2666,27 @@ def test_repeats_round_trip_and_an_older_reader_keeps_its_drops(tmp_path):
     assert payload["repeats"][0] == _repeat_row(_iso(now + 86400))
 
 
+def test_repeat_number_at_or_past_the_number_of_repeats_round_trips(tmp_path):
+    # Each repeat whose claim never counted takes a number of its own, so a
+    # group of 3 repeats can be on #3 or later: not malformed.
+    path = tmp_path / "finished_drops.someone.json"
+    end = _iso(time.time() + 86400)
+    repeats = _repeats(
+        _repeat_row(end, repeat=3, grants=0, claimable=False),
+        _repeat_row(end, group="group-2", repeat=7, grants=2),
+    )
+
+    assert save_finished_drops(path, {}, repeats=repeats)
+
+    loaded = read_finished_drops(path)
+    assert dict(loaded.repeats) == repeats
+    assert loaded.stale is False
+    assert [row["repeat"] for row in json.loads(path.read_text())["repeats"]] == [
+        3,
+        7,
+    ]
+
+
 def test_state_without_repeats_loads_and_saves_without_the_key(tmp_path):
     path = tmp_path / "finished_drops.someone.json"
     expires = time.time() + 3600

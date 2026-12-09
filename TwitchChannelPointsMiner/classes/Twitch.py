@@ -12235,16 +12235,18 @@ class Twitch(object):
         """What a previous session saved for a repeating group (see
         __note_repeat_drop_ids), shaped like a stored drop's group for
         __keep_repeat_drop_ids to number after; None when nothing was saved
-        or it doesn't fit this listing: another number of repeats, a count
-        below the one saved (Twitch started the group over), or a number
-        no repeat can have. The group is then numbered from Twitch's count,
-        as with nothing saved."""
+        or it doesn't fit this listing: another number of repeats, or a
+        count below the one saved (Twitch started the group over). The
+        group is then numbered from Twitch's count, as with nothing saved.
+
+        A saved number can be the group's number of repeats or more: each
+        repeat whose claim never counted takes a number of its own (see
+        __keep_repeat_drop_ids), so it is kept like any other."""
         saved = (persisted or {}).get((campaign_id, str(group["id"])))
         if (
             saved is None
             or saved.times != group.get("times")
             or (group.get("grants") or 0) < saved.grants
-            or saved.repeat >= saved.times
         ):
             return None
         return {
@@ -12267,15 +12269,36 @@ class Twitch(object):
         with the count unchanged and the next repeat be watched as "#1":
         the same numbers, which is what the rules below keep whichever way
         the count moves. They also keep a repeat's number when the count
-        alone would change it. What the group did since the last listing
-        names the repeat:
+        alone would change it, and when listings were missed (a restart, or
+        a group left out for a while) by as many repeats as the count moved.
 
-        - still watched, or still claimable, with the same count: the same
-          repeat. So is a watched repeat that turned claimable with the
-          count the same or one higher.
-        - watched after being claimable, or with a higher count: a new
-          repeat, numbered above the last one.
-        - finished: the last repeat, which the one before may already be.
+        Whichever way Twitch counts, a repeat watched as #n has the count
+        n (plus one for each repeat before it whose claim never counted),
+        and one waiting to be claimed has n + 1 when counted on its
+        minutes, n when counted on its claim. So from the group's last
+        listing, as #L with a count c, to this one, with a count c + d, the
+        group moved on by:
+
+        - claimable then and now: d repeats, in either model.
+        - watched then and now: d repeats, in either model.
+        - claimable after being watched: d - 1 repeats, and none for a d
+          of 0 or 1 (the same repeat). Counted on the minutes this is
+          exact; counted on the claim it is one too few when a whole
+          repeat was both earned and claimed while the group was not
+          listed, which no listing shows, so the minutes reading (the
+          count's, see _reward_group_drop) is the one taken.
+        - watched after being claimable: d repeats counted on the claim
+          (d + 1 on the minutes, which the count gives), and at least one:
+          with the count unchanged the claim never counted, and this is
+          the next repeat.
+
+        No move keeps the number L. Otherwise the repeat is #(L + moves),
+        or the number the count gives when that is higher. A count that
+        went down (in this session: a group saved with a higher count is
+        not used, see __saved_repeat) is a new repeat, numbered L + 1 or
+        from the count, as before. Finished is the last
+        repeat, which the one before may already be; after a finished one
+        comes a new repeat, numbered above it.
 
         A group with no drop in `previous` (none after a restart, or never
         listed in this session) is numbered by the same rules after what
@@ -12321,20 +12344,23 @@ class Twitch(object):
             if last is None:
                 continue
             counted = group.get("grants", 0) - was.get("grants", 0)
+            claimable = group.get("claimable") is True
+            was_claimable = was.get("claimable") is True
             if group.get("finished") is True:
-                same_repeat = last >= number
+                if last >= number:
+                    number = last
             elif was.get("finished") is True:
-                same_repeat = False
-            elif group.get("claimable") is True:
-                same_repeat = counted == 0 or (
-                    counted == 1 and was.get("claimable") is not True
-                )
-            else:
-                same_repeat = counted == 0 and was.get("claimable") is not True
-            if same_repeat:
-                number = last
-            elif group.get("finished") is not True:
                 number = max(number, last + 1)
+            else:
+                if counted < 0:
+                    moved = 1
+                elif claimable and not was_claimable:
+                    moved = max(counted - 1, 0)
+                elif was_claimable and not claimable:
+                    moved = max(counted, 1)
+                else:
+                    moved = counted
+                number = last if moved == 0 else max(number, last + moved)
             group["repeat"] = number
             drop["id"] = repeat_drop_id(group["id"], number)
             drop["name"] = repeat_drop_name(group["name"], number, group["times"])
