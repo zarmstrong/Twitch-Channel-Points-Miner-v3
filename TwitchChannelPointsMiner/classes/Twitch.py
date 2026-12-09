@@ -8766,6 +8766,37 @@ class Twitch(object):
             self.spade_url_warned = set()
             self.source_priority = source_priority
 
+    class _MinuteWatchedSelection:
+        """What one cycle's selection step hands to its posting step:
+        ``streamers_snapshot`` (the streamers list as this cycle saw it),
+        ``streamers_watching`` (the indexes into it that get the watch
+        slots, in watch order), ``streamer_source`` (an index's source),
+        ``streak_selected_indexes`` (the slots Priority.STREAK filled) and
+        ``is_drop_stream`` (the cycle's memoized Drops check, reused by the
+        posting step so it is not evaluated again)."""
+
+        __slots__ = (
+            "streamers_snapshot",
+            "streamers_watching",
+            "streamer_source",
+            "streak_selected_indexes",
+            "is_drop_stream",
+        )
+
+        def __init__(
+            self,
+            streamers_snapshot,
+            streamers_watching,
+            streamer_source,
+            streak_selected_indexes,
+            is_drop_stream,
+        ):
+            self.streamers_snapshot = streamers_snapshot
+            self.streamers_watching = streamers_watching
+            self.streamer_source = streamer_source
+            self.streak_selected_indexes = streak_selected_indexes
+            self.is_drop_stream = is_drop_stream
+
     def send_minute_watched_events(
         self,
         streamers,
@@ -8823,15 +8854,72 @@ class Twitch(object):
         watch_status_interval_minutes,
         watch_streak_max_minutes,
     ):
-        """Run one polling iteration of the minute watcher: streamer
-        selection, Drops arbitration, watch-state updates, segment polls and
-        the minute-watched posts with their per-stream sleeps, plus the idle
-        20 s sleep when nothing is watched.
+        """Run one polling iteration of the minute watcher: the selection
+        step (``_select_minute_watched_streamers``: streamer selection and
+        Drops arbitration), then the posting step
+        (``_post_minute_watched``: watch-state updates, segment polls and
+        the minute-watched posts with their per-stream sleeps, plus the
+        idle 20 s sleep when nothing is watched).
 
-        Exceptions propagate to the caller's loop, which logs them and
-        applies the cycle sleep. ``state`` (a ``_MinuteWatchedLoopState``)
-        carries ``spade_url_warned`` and the normalized ``source_priority``
-        to the next cycle.
+        Exceptions from either step propagate to the caller's loop, which
+        logs them and applies the cycle sleep. ``state`` (a
+        ``_MinuteWatchedLoopState``) carries ``spade_url_warned`` and the
+        normalized ``source_priority`` to the next cycle.
+        """
+        selection = self._select_minute_watched_streamers(
+            streamers,
+            priority,
+            state,
+            streams_watched=streams_watched,
+            drop_progress_stall_minutes=drop_progress_stall_minutes,
+            drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+            watch_streak_max_minutes=watch_streak_max_minutes,
+        )
+        self._post_minute_watched(
+            selection,
+            state,
+            chunk_size=chunk_size,
+            watch_status_interval_minutes=watch_status_interval_minutes,
+        )
+
+    def _select_minute_watched_streamers(
+        self,
+        streamers,
+        priority,
+        state,
+        *,
+        streams_watched,
+        drop_progress_stall_minutes,
+        drop_pick_stickiness_minutes,
+        watch_streak_max_minutes,
+    ):
+        """Choose the channels one minute-watcher cycle watches and return
+        them as a ``_MinuteWatchedSelection`` for ``_post_minute_watched``.
+
+        Refreshes stale eligibility, checks channel bans, applies the
+        priority and source order, Drops stickiness and the one-Drops-slot
+        arbitration, and stores the normalized source order in
+        ``state.source_priority``. It neither posts nor sleeps.
+
+        These side effects stay here because they come before the posting
+        step's, and moving them would reorder them:
+
+        - ``_reconcile_due_watch_streaks`` clears confirmed pending streaks
+          before the slots are chosen;
+        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
+          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
+          log, reading the previous cycle's ``is_watching``;
+        - ``check_streamer_online`` (Twitch requests) refreshes stale
+          streamers before they are filtered;
+        - ``__refresh_channel_bans`` (Twitch requests) updates ban state;
+        - ``__drops_condition`` may prune badge campaigns and ask for a
+          stream refresh;
+        - the Drops pick state: ``last_drop_pick_streamer``,
+          ``drop_slot_covering_streamer``, ``last_drop_conflict_key`` and
+          the Drops conflict log;
+        - the category and wildcard category pick logs
+          (``__log_category_drop_pick``), which need the arbitration's
+          intermediate results.
         """
         now = time.time()
         # Snapshot the shared streamers list once per iteration - it can be
@@ -9701,6 +9789,35 @@ class Twitch(object):
                 covering_username if best_wildcard_category_index in redundant else None
             ),
         )
+        return self._MinuteWatchedSelection(
+            streamers_snapshot=streamers_snapshot,
+            streamers_watching=streamers_watching,
+            streamer_source=streamer_source,
+            streak_selected_indexes=streak_selected_indexes,
+            is_drop_stream=_is_drop_stream,
+        )
+
+    def _post_minute_watched(
+        self, selection, state, *, chunk_size, watch_status_interval_minutes
+    ):
+        """Watch the channels ``selection`` (a ``_MinuteWatchedSelection``)
+        chose: update each streamer's watch state (``is_watching``, the
+        stream's watch-slot hold or pause), forget idle segment watchers,
+        record the History selection and the now-watching analytics, log
+        the watched streamers, start the segment polls, then post minute
+        watched for each chosen stream with its History attempt, Drops
+        progress, prompt claim and DROP_STATUS logs and its share of the
+        cycle's sleep. When nothing is chosen, it sleeps the idle 20 s.
+
+        ``state.spade_url_warned`` carries the missing-spade-URL warnings
+        to the next cycle. The selection's side effects stay in
+        ``_select_minute_watched_streamers`` (see its docstring).
+        """
+        streamers_snapshot = selection.streamers_snapshot
+        streamers_watching = selection.streamers_watching
+        streamer_source = selection.streamer_source
+        streak_selected_indexes = selection.streak_selected_indexes
+        _is_drop_stream = selection.is_drop_stream
 
         watched_indexes = set(streamers_watching)
         for index, streamer in enumerate(streamers_snapshot):
