@@ -14,7 +14,9 @@ import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, TypeGuard, cast
 
 logger = logging.getLogger(__name__)
 _LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
@@ -428,7 +430,7 @@ def _followers_listed_streaks(tree, config):
     return "False" if priority.elts else "True"
 
 
-def _source_member(item, enum_names):
+def _source_member(item, enum_names) -> TypeGuard[ast.Attribute]:
     """Whether item is <name>.<member> with name in enum_names."""
     return (
         isinstance(item, ast.Attribute)
@@ -529,10 +531,11 @@ def _commented_call_defaults(source, line_offsets, call, names):
     if not missing:
         return []
 
-    closing_offset = _source_offset(
-        line_offsets, call.end_lineno, call.end_col_offset - 1
-    )
-    closing_line_start = line_offsets[call.end_lineno - 1]
+    # A parsed node always has its end position.
+    end_lineno = cast(int, call.end_lineno)
+    end_col_offset = cast(int, call.end_col_offset)
+    closing_offset = _source_offset(line_offsets, end_lineno, end_col_offset - 1)
+    closing_line_start = line_offsets[end_lineno - 1]
     closing_prefix = source[closing_line_start:closing_offset]
     if closing_prefix.strip():
         # Keep compact calls compact. Adding line comments before their closing
@@ -540,7 +543,7 @@ def _commented_call_defaults(source, line_offsets, call, names):
         # call is nested in a single-line dictionary.
         return []
 
-    candidates = [*call.args, *call.keywords]
+    candidates: list[ast.expr | ast.keyword] = [*call.args, *call.keywords]
     if candidates:
         first = candidates[0]
         indent = source[
@@ -724,7 +727,10 @@ def _import_offset(source, line_offsets, tree, first_use):
         comment = re.match(r"[ \t]*#[^\r\n]*(?:\r\n|\r|\n)?", source[end:])
         return end + comment.end() if comment else end
     for node in above_first_use:
-        if _assignment_value(ast.Module(body=[node]), "CONFIG_VERSION") is not None:
+        # _assignment_value reads only body; type_ignores=[] is the default
+        # from Python 3.13.
+        module = ast.Module(body=[node], type_ignores=[])
+        if _assignment_value(module, "CONFIG_VERSION") is not None:
             following = _statement_on_same_line(source, line_offsets, tree, node)
             if following is not None:
                 return following
@@ -786,7 +792,7 @@ def _enum_list_additions(
     import_statement,
     required_imports,
     rebound,
-    where,
+    where: tuple[str, str],
 ):
     """The members of additions node lacks; where is (source_name, option)."""
     existing_members = {
@@ -830,6 +836,7 @@ class _LineOffsets(list):
     """
 
     __slots__ = ("lines",)
+    lines: list[str]
 
 
 def _line_start_offsets(source):
@@ -996,7 +1003,9 @@ def _closing_line_insertion(source, line_offsets, node, lines):
     closing_line_start = line_offsets[node.end_lineno - 1]
     closing_prefix = source[closing_line_start:closing_offset]
     if isinstance(node, ast.Dict):
-        candidates = node.keys
+        # Callers pass only dicts whose keys are all string constants
+        # (_dict_has_literal_string_keys), so no key is a ** unpacking's None.
+        candidates = cast(list[ast.expr], node.keys)
         final_candidates = node.values
     else:
         candidates = [
@@ -1098,7 +1107,8 @@ def migrate_config_source(source, source_name="config.py", legacy_sources=False)
         config = _config_dict(tree)
 
     line_offsets = _line_start_offsets(source)
-    edits = []
+    # (offset, insertion) or (start, end, replacement), see _apply_edits.
+    edits: list[tuple[int, str] | tuple[int, int, str]] = []
     # Edits from here on may use the names in required_imports.
     first_default_edit = len(edits)
     if version == CONFIG_VERSION:
@@ -1819,8 +1829,9 @@ def _enclosing_scope_parts(node):
             for argument in every_argument
             if argument.annotation is not None
         ]
-        if getattr(node, "returns", None) is not None:
-            parts.append(node.returns)
+        returns = getattr(node, "returns", None)
+        if returns is not None:
+            parts.append(returns)
         return parts
     if isinstance(node, ast.ClassDef):
         return [*node.decorator_list, *node.bases, *node.keywords]
@@ -1957,6 +1968,7 @@ def rebound_names(tree, expected=None, module_scope=False):
     """
     if expected is None:
         expected = _MIGRATION_IMPORTS
+    nodes: Iterable[ast.AST]
     if module_scope:
         nodes = list(_module_scope_nodes(tree))
         top_level = {
@@ -1988,7 +2000,7 @@ def rebound_names(tree, expected=None, module_scope=False):
                     binding = import_binding(node, alias) if alias.name != "*" else None
                     if binding and expected.get(binding[3]) == binding:
                         exact_after[binding[3]] = (node.lineno, node.col_offset)
-    names = set()
+    names: set[str] = set()
     for node in nodes:
         if id(node) in declared_only:
             continue
@@ -1999,10 +2011,12 @@ def rebound_names(tree, expected=None, module_scope=False):
                     # binds its loaded submodules), so only one from the
                     # expected module is known to bind the expected object,
                     # or one followed by the expected import.
+                    # Only `from ... import *` parses, so node is an ImportFrom.
+                    wildcard = cast(ast.ImportFrom, node)
                     names.update(
                         bound
                         for bound, binding in expected.items()
-                        if binding[:2] != (node.level, node.module)
+                        if binding[:2] != (wildcard.level, wildcard.module)
                         and exact_after.get(bound, (0, 0))
                         <= (node.lineno, node.col_offset)
                     )
@@ -2033,8 +2047,9 @@ def rebound_names(tree, expected=None, module_scope=False):
                 ast.MatchStar,
             ),
         ) or type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple"):
-            if getattr(node, "name", None):
-                names.add(node.name)
+            name = getattr(node, "name", None)
+            if name:
+                names.add(name)
     return names
 
 
@@ -2122,7 +2137,7 @@ def _class_rebinds_after_reading(tree):
             continue
         body = ast.Module(body=node.body, type_ignores=[])
         nodes = list(_module_scope_nodes(body))
-        parents = {}
+        parents: dict[ast.AST, ast.AST] = {}
         for parent in nodes:
             for child in ast.iter_child_nodes(parent):
                 parents.setdefault(child, parent)
@@ -2134,11 +2149,12 @@ def _class_rebinds_after_reading(tree):
                 reading.extend(ast.walk(child.value))
             for parameter in getattr(child, "type_params", None) or ():
                 reading.extend(ast.walk(parameter))
-        reads = {}
+        reads: dict[str, list[ast.Name]] = {}
         for child in reading:
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
                 reads.setdefault(child.id, []).append(child)
-        changes = {}
+        # name: [(position, bound, node)], see _class_binding_events.
+        changes: dict[str, list[tuple[Any, bool, ast.AST]]] = {}
         for position, name, bound, child in _class_binding_events(nodes, parents):
             if name in reads:
                 changes.setdefault(name, []).append((position, bound, child))
@@ -2158,7 +2174,8 @@ def _class_rebinds_after_reading(tree):
                 + [(position, 1, bound) for position, bound, _ in events],
                 key=lambda event: event[:2],
             )
-            held = False
+            # A change's value is its bound flag; a read's is the Name.
+            held: bool | ast.Name = False
             for _, is_change, value in timeline:
                 if is_change:
                     held = value
@@ -2188,7 +2205,8 @@ def late_import_repair(source, names, source_name="config.py"):
     # Each top-level statement binding exactly what the migration imports, as
     # it is written: `import logging.config` binds logging too, but code above
     # it may also read logging.config, so that's the statement to repeat.
-    imports = {}
+    # import_binding(...): [statement]
+    imports: dict[tuple[int, str | None, str, str], list[str]] = {}
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:

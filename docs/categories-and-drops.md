@@ -90,10 +90,18 @@ Known gaps:
   again. The same goes for its daily-report row: it says captured once the
   minutes are in, but a restart doesn't save it until the Drop is claimed or
   its claim accepted. A row written by an older version is saved as before.
-- Repeats of a repeating reward group (IDs ending in `#N`) are not saved: their
-  numbering is per session and can name a different repeat after a restart.
-  After a restart, a finished repeat is known again only once Twitch lists the
-  group's progress.
+- A repeating reward group numbers its repeats (Drop IDs ending in `#N`), and
+  the same file saves each group's numbering once Twitch has listed the group's
+  progress, so after a restart the group's next listing carries on from it and
+  a repeat keeps its ID. The saved numbering is used only when it fits that
+  listing: the group has the same number of repeats, and Twitch's count of
+  repeats granted is not below the saved one. Otherwise, or when nothing was
+  saved for the group (for example, its campaign has no readable end date), the
+  repeats are numbered from Twitch's count alone and can name a different
+  repeat than before the restart. A group's numbering is kept until a day after
+  its campaign ends.
+- The repeats themselves are not saved as finished Drops: after a restart, a
+  finished repeat is known again only once Twitch lists the group's progress.
 
 Discovered category channels use the miner's default `StreamerSettings`, except
 that `category_chat` can override their chat presence. The blacklist also applies
