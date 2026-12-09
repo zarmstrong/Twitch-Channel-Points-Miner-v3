@@ -5963,6 +5963,26 @@ class Twitch(object):
 
         return filtered_categories
 
+    def __quest_category_slugs(self) -> set:
+        """The games of active_drop_campaigns that list a stored quest (a
+        reward campaign earned by watching, see watch_reward_campaigns), as
+        the latest evaluation left them. The quest IDs are read under
+        watch_reward_lock, held only for that copy."""
+        with _watch_reward_lock(self):
+            quest_ids = {str(key) for key in self.__watch_reward_campaigns()}
+        if not quest_ids:
+            return set()
+        return {
+            slug
+            for slug, campaigns in (
+                getattr(self, "active_drop_campaigns", None) or {}
+            ).items()
+            if any(
+                isinstance(campaign, dict) and str(campaign.get("id")) in quest_ids
+                for campaign in campaigns or ()
+            )
+        }
+
     def get_wildcard_categories_with_active_drops(
         self,
         exclude_category_slugs: set | None = None,
@@ -5973,11 +5993,19 @@ class Twitch(object):
         inventory: dict | None = None,
         refresh_external_catalog: bool = True,
         tracked_category_slugs: set | None = None,
+        quests_only: bool = False,
     ) -> List[str]:
         """Return game slugs with an active incomplete drop campaign,
         unfiltered by any configured category list. Used by the
         wildcard-categories fallback once the preferred category list has no
         eligible categories left this cycle.
+
+        `quests_only` (MINE_CONFIG["wildcard_quests"] with
+        wildcard_categories off): evaluate and record deadlines exactly as
+        without it, but return only the games in which the evaluation found
+        a stored quest (a reward campaign earned by watching). A game with
+        only Drop campaigns is left out; one with a quest and a Drop
+        campaign is kept. Pinned games that run no quest are left out too.
 
         pinned_category_slugs (when pin_active is True) are kept regardless
         of the expiration sort/limit as long as they're still eligible --
@@ -6098,6 +6126,13 @@ class Twitch(object):
             for slug, deadline in active_category_deadlines.items()
             if slug not in exclude
         }
+        if quests_only:
+            quest_slugs = self.__quest_category_slugs()
+            eligible = {
+                slug: deadline
+                for slug, deadline in eligible.items()
+                if slug in quest_slugs
+            }
         pinned = (pinned_category_slugs or set()) if pin_active else set()
 
         still_pinned = [slug for slug in pinned if slug in eligible]
@@ -6120,8 +6155,13 @@ class Twitch(object):
 
         top_candidates = ", ".join(describe_deadline(slug) for slug in ranked[:5])
         self.__log_category(
-            "Wildcard candidate catalog: "
-            f"{twitch_candidate_count} Twitch, "
+            "Wildcard candidate catalog"
+            + (
+                f" (quests only, {len(eligible)} quest categories): "
+                if quests_only
+                else ": "
+            )
+            + f"{twitch_candidate_count} Twitch, "
             f"{len(external_additions)} external additions, "
             f"{len(set(active_category_deadlines).intersection(exclude))} "
             "configured exclusions; top by expiration: "

@@ -186,11 +186,13 @@ SOURCE_SWITCHES = {
 # StreamerSource.FOLLOWERS out turns them off, as it did before this setting.
 FOLLOWERS_WATCH_STREAK_KEY = "followers_watch_streak"
 # The MINE_CONFIG keys a stream source save can write: the source switches,
-# the Followers watch streak setting, then the Category Drops override.
+# the Followers watch streak setting, the Category Drops override, then the
+# wildcard pass for quests outside `categories`.
 SOURCE_FLAG_KEYS = (
     *(key for key, _default in SOURCE_SWITCHES.values()),
     FOLLOWERS_WATCH_STREAK_KEY,
     "category_drops_override_streamers",
+    "wildcard_quests",
 )
 # The sources the miner ran whatever the priority list said, before they had
 # their own settings. A web-config.json saved then is migrated the old way.
@@ -798,6 +800,7 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         "category_drops_override_streamers": _source_flag_true(
             mine_node, "category_drops_override_streamers"
         ),
+        "wildcard_quests": _source_flag_true(mine_node, "wildcard_quests"),
         "logging": {
             "console_level": logger_settings.get("console_level", "INFO"),
             "file_level": logger_settings.get("file_level", "DEBUG"),
@@ -3261,7 +3264,8 @@ def _require_readable_source_priority(node):
 
 
 def _source_payload(payload):
-    """The validated values, order and Category Drops override of a save."""
+    """The validated values, order, Category Drops override and Wildcard
+    quests setting of a save."""
     values = payload.get("values") or {}
     if (
         not isinstance(values, dict)
@@ -3281,7 +3285,10 @@ def _source_payload(payload):
         override_streamer_drops, bool
     ):
         raise ConfigEditError("Category Drops override must be true or false.")
-    return values, order, override_streamer_drops
+    wildcard_quests = payload.get("wildcard_quests")
+    if wildcard_quests is not None and not isinstance(wildcard_quests, bool):
+        raise ConfigEditError("Wildcard quests must be true or false.")
+    return values, order, override_streamer_drops, wildcard_quests
 
 
 def _write_source_priority(config_path, members):
@@ -3309,7 +3316,7 @@ def _update_sources(config_path, payload):
     differs from the order the miner runs now, so an unchanged save keeps
     the list as written, [] included.
     """
-    values, order, override_streamer_drops = _source_payload(payload)
+    values, order, override_streamer_drops, wildcard_quests = _source_payload(payload)
     tree = ast.parse(_read_config_source(config_path))
     miner_node = _assignment(tree, "MINER_CONFIG")
     if not isinstance(miner_node, ast.Dict):
@@ -3322,6 +3329,8 @@ def _update_sources(config_path, payload):
     written = [SOURCE_SWITCHES[name][0] for name in values]
     if override_streamer_drops is not None:
         written.append("category_drops_override_streamers")
+    if wildcard_quests is not None:
+        written.append("wildcard_quests")
     for key in written:
         # Even for a value the save leaves as it is: a later ** mapping or
         # computed key would make the miner use another one.
@@ -3364,6 +3373,10 @@ def _update_sources(config_path, payload):
         _source_flag_true(mine_node, "category_drops_override_streamers")
     ):
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
+    if wildcard_quests is not None and wildcard_quests != (
+        _source_flag_true(mine_node, "wildcard_quests")
+    ):
+        mine_values["wildcard_quests"] = repr(wildcard_quests)
     followers_was_on = _source_flag_true(mine_node, "followers")
     followers_on = values.get("followers", followers_was_on) is True
     new_priority = None
@@ -3459,7 +3472,8 @@ def _migrate_legacy_sources(config_path, payload):
     The Explicit streamers and Categories sources ran whatever the list said,
     so their own settings aren't written: they keep running, as they did.
     """
-    values, order, override_streamer_drops = _source_payload(payload)
+    # web-config.json predates wildcard_quests, so a legacy save has none.
+    values, order, override_streamer_drops, _wildcard_quests = _source_payload(payload)
     for name in LEGACY_ALWAYS_ON_SOURCES:
         if values.get(name) is False:
             # It is still taken out of the list, as it always was, which

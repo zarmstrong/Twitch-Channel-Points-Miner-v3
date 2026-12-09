@@ -1650,6 +1650,15 @@ function renderWebConfig(config) {
         });
     });
     draw(function () {
+        if (config.sources_editable === false) {
+            // Read-only: it shows what config.py holds.
+            configEdits.forget('wildcard-quests');
+        }
+        showConfigValue('#wildcard-quests', function (field) {
+            field.prop('checked', config.wildcard_quests === true);
+        });
+    });
+    draw(function () {
         showConfigValue('#console-log-level', function (field) { field.val(config.logging.console_level); });
         showConfigValue('#file-log-level', function (field) { field.val(config.logging.file_level); });
         showConfigValue('#daily-report-enabled', function (field) { field.prop('checked', config.logging.daily_report); });
@@ -1914,6 +1923,7 @@ function renderSourceSettings(config, sourceOrder) {
     // A save would write the switches' values over settings they can't show.
     $('#source-settings-form button[type="submit"]').prop('disabled', !editable);
     $('#category-drops-override-streamers').prop('disabled', !editable);
+    $('#wildcard-quests').prop('disabled', !editable);
     if (!sourceSettingsSortable) {
         sourceSettingsSortable = makeSortable(container[0], function () {
             configEdits.mark('source-order');
@@ -2891,7 +2901,8 @@ function saveSourceSettings(event) {
         action: 'update_sources',
         values: values,
         order: order,
-        category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked')
+        category_drops_override_streamers: $('#category-drops-override-streamers').prop('checked'),
+        wildcard_quests: $('#wildcard-quests').prop('checked')
     }, 'Stream sources were saved. The switches apply when the miner reloads config.py; a new order applies after a restart.', button, this);
 }
 

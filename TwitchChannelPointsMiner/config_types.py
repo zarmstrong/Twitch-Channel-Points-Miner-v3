@@ -161,6 +161,7 @@ class ManagedWebConfig(TypedDict):
     locked_sources: list[SourceName]
     followers_without_watch_streaks: bool
     category_drops_override_streamers: bool
+    wildcard_quests: bool
     logging: ManagedLoggingSettings
     updates: ManagedUpdateSettings
     login: ManagedLoginSettings
@@ -198,6 +199,7 @@ class ConfigUpdatePayload(TypedDict, total=False):
     # update_sources
     order: list[SourceName]
     category_drops_override_streamers: bool
+    wildcard_quests: bool
     # update_notification
     provider: NotificationProvider
 

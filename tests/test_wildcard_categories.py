@@ -204,6 +204,113 @@ def test_get_wildcard_categories_pinned_slug_no_longer_eligible_is_dropped(monke
     assert result == ["still-open"]
 
 
+def _quest_twitch(monkeypatch):
+    """A bare Twitch whose evaluation found four games: a quest alone
+    ("quest-game"), a quest and a Drop campaign ("mixed-game"), a Drop
+    campaign alone ("drop-game", the soonest to end) and another quest
+    ("late-quest-game", the latest to end)."""
+    deadlines = {
+        "drop-game": datetime(2020, 1, 1),
+        "quest-game": datetime(2030, 1, 1),
+        "mixed-game": datetime(2040, 1, 1),
+        "late-quest-game": datetime(2099, 1, 1),
+    }
+    twitch = _bare_twitch(monkeypatch, deadlines)
+    twitch.watch_reward_campaigns = {
+        "quest-1": {"id": "quest-1"},
+        "quest-2": {"id": "quest-2"},
+        "quest-3": {"id": "quest-3"},
+    }
+    twitch.active_drop_campaigns = {
+        "drop-game": [{"id": "drop-1", "name": "Drops"}],
+        "quest-game": [{"id": "quest-1", "name": "Quest"}],
+        "mixed-game": [
+            {"id": "drop-2", "name": "Drops"},
+            {"id": "quest-2", "name": "Quest"},
+        ],
+        "late-quest-game": [{"id": "quest-3", "name": "Quest"}],
+    }
+    return twitch, deadlines
+
+
+def test_quests_only_keeps_only_games_with_a_stored_quest(monkeypatch):
+    twitch, _ = _quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    # The Drop campaign's game is left out, the game with a quest and a Drop
+    # campaign is kept, in expiration order.
+    assert result == ["quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_quests_only_off_is_unchanged(monkeypatch):
+    twitch, _ = _quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops()
+
+    assert result == ["drop-game", "quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_quests_only_keeps_every_deadline(monkeypatch):
+    # The evaluation and its bookkeeping are unchanged: only the candidates
+    # are narrowed, so the configured categories' deadlines aren't lost.
+    twitch, deadlines = _quest_twitch(monkeypatch)
+
+    twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert twitch.category_campaign_deadlines == deadlines
+
+
+def test_quests_only_respects_exclusions_and_limit(monkeypatch):
+    twitch, _ = _quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops(
+        exclude_category_slugs={"quest-game"}, limit=1, quests_only=True
+    )
+
+    assert result == ["mixed-game"]
+
+
+def test_quests_only_drops_pinned_games_without_a_quest(monkeypatch):
+    twitch, _ = _quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops(
+        limit=1,
+        pinned_category_slugs={"drop-game", "late-quest-game"},
+        pin_active=True,
+        quests_only=True,
+    )
+
+    # The pinned quest game stays past the limit; the pinned Drops-only
+    # game is not a candidate, so it takes no room either.
+    assert result == ["late-quest-game"]
+
+
+def test_quests_only_finds_nothing_without_stored_quests(monkeypatch):
+    twitch, _ = _quest_twitch(monkeypatch)
+    twitch.watch_reward_campaigns = {}
+
+    assert twitch.get_wildcard_categories_with_active_drops(quests_only=True) == []
+
+
+def test_quests_only_says_so_in_the_candidate_log(monkeypatch, caplog):
+    twitch, _ = _quest_twitch(monkeypatch)
+
+    with caplog.at_level(logging.DEBUG):
+        twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+        twitch.get_wildcard_categories_with_active_drops()
+
+    catalog_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Wildcard candidate catalog")
+    ]
+    assert catalog_lines[0].startswith(
+        "Wildcard candidate catalog (quests only, 3 quest categories): "
+    )
+    assert catalog_lines[1].startswith("Wildcard candidate catalog: 4 Twitch, ")
+
+
 def test_get_wildcard_categories_replaces_rather_than_merges_deadlines(monkeypatch):
     # The unfiltered fetch is always a superset of what a same-cycle preferred
     # pass could have found (wildcard only triggers once that pass found
@@ -2261,7 +2368,7 @@ class _StartupDone(Exception):
     starts its threads."""
 
 
-def _startup_streamers(twitch, categories, wildcard_categories=True):
+def _startup_streamers(twitch, categories, wildcard_categories=True, **run_options):
     """Run the miner's startup up to the point its streamers are built and
     return them, with the startup discovery passes left as they ran."""
 
@@ -2282,6 +2389,7 @@ def _startup_streamers(twitch, categories, wildcard_categories=True):
             category_limit=2,
             drop_badge_catalog=False,
             wildcard_categories=wildcard_categories,
+            **run_options,
         )
     return miner.streamers
 
@@ -2585,3 +2693,309 @@ def test_category_refresh_starts_no_claim_worker_once_workers_are_stopping(
     assert len(miner.streamers) == int(added)
     assert started == []
     assert miner.sync_campaigns_thread is None
+
+
+# MINE_CONFIG["wildcard_quests"]: the wildcard pass limited to the
+# categories of quests outside `categories`, with wildcard_categories off.
+
+
+def _refresh_sources(miner, categories, wildcard_categories, wildcard_quests):
+    miner._TwitchChannelPointsMiner__refresh_category_streamers(
+        categories,
+        [],
+        True,
+        2,
+        "VIEWERS_DESC",
+        "ORDER",
+        ChatPresence.NEVER,
+        logging.INFO,
+        wildcard_categories=wildcard_categories,
+        wildcard_category_limit=3,
+        wildcard_category_streamer_limit=1,
+        wildcard_category_pin_active=True,
+        wildcard_quests=wildcard_quests,
+    )
+
+
+def test_wildcard_quests_alone_runs_a_quest_only_wildcard_pass(caplog):
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["quest-game"])
+    miner = _bare_miner(twitch)
+
+    with caplog.at_level(logging.INFO):
+        _refresh_sources(
+            miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+        )
+
+    assert len(twitch.wildcard_calls) == 1
+    assert twitch.wildcard_calls[0]["quests_only"] is True
+    # The wildcard limits apply as to the full pass.
+    assert twitch.wildcard_calls[0]["limit"] == 3
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer"
+    ]
+    assert miner.streamers[0].from_wildcard_category is True
+    assert miner.wildcard_discovery_scope == "quests"
+    assert "1 wildcard quest streamer(s) discovered" in caplog.text
+
+
+def test_wildcard_quests_with_wildcard_categories_runs_the_full_pass(caplog):
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["any-game"])
+    miner = _bare_miner(twitch)
+
+    with caplog.at_level(logging.INFO):
+        _refresh_sources(
+            miner, ["preferred-game"], wildcard_categories=True, wildcard_quests=True
+        )
+
+    assert len(twitch.wildcard_calls) == 1
+    assert twitch.wildcard_calls[0]["quests_only"] is False
+    assert miner.wildcard_discovery_scope == "all"
+    assert "1 wildcard streamer(s) discovered" in caplog.text
+
+
+def test_wildcard_quests_stands_down_when_preferred_categories_find_a_channel():
+    twitch = FakeTwitch(eligible_categories=["preferred-game"], wildcard_categories=[])
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "quests"
+    quest = _tracked_in_game("quest-streamer", "Quest Game", wildcard=True)
+    miner.streamers = [quest]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    # The quest never takes capacity from a configured category: no pass,
+    # and the tracked quest channel is left alone, as the full pass does.
+    assert twitch.wildcard_calls == []
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-streamer",
+        "preferred-game-streamer",
+    ]
+    assert quest.from_wildcard_category is True
+    assert miner.ws_pool.removed == []
+    assert quest.irc_chat.stopped is False
+
+
+def test_both_wildcard_switches_off_retire_wildcard_channels():
+    twitch = FakeTwitch(eligible_categories=["preferred-game"], wildcard_categories=[])
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "quests"
+    quest = _tracked_in_game("quest-streamer", "Quest Game", wildcard=True)
+    miner.streamers = [quest]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=False
+    )
+
+    assert twitch.wildcard_calls == []
+    assert miner.ws_pool.removed == ["quest-streamer"]
+    assert [streamer.username for streamer in miner.streamers] == [
+        "preferred-game-streamer"
+    ]
+    assert miner.wildcard_discovery_scope is None
+
+
+def test_narrowing_to_quests_retires_wildcard_channels_while_the_pass_stands_down():
+    # wildcard_categories turned off with wildcard_quests on: the channels
+    # the full pass found go now, as turning the switch off retires them,
+    # even though a configured category's channel keeps the pass down.
+    twitch = FakeTwitch(eligible_categories=["preferred-game"], wildcard_categories=[])
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "all"
+    wild = _tracked_in_game("wild-streamer", "Other Game", wildcard=True)
+    miner.streamers = [wild]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert twitch.wildcard_calls == []
+    assert miner.ws_pool.removed == ["wild-streamer"]
+    assert wild.irc_chat.stopped is True
+    assert [streamer.username for streamer in miner.streamers] == [
+        "preferred-game-streamer"
+    ]
+    assert miner.wildcard_discovery_scope == "quests"
+
+    # Once narrowed, a later stand-down keeps quest channels as before.
+    quest = _tracked_in_game("quest-streamer", "Quest Game", wildcard=True)
+    miner.streamers.append(quest)
+    miner.original_streamers.append(20)
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+    assert quest in miner.streamers
+    assert miner.ws_pool.removed == ["wild-streamer"]
+
+
+def test_narrowing_to_quests_adopts_a_wildcard_channel_the_preferred_pass_found():
+    # Retired from the wildcard tier, a channel live in a configured
+    # category stays as that category's channel instead of going.
+    twitch = FakeTwitch(eligible_categories=["preferred-game"], wildcard_categories=[])
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "all"
+    both = _tracked_in_game("preferred-game-streamer", "Preferred Game", wildcard=True)
+    miner.streamers = [both]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert [streamer.username for streamer in miner.streamers] == [
+        "preferred-game-streamer"
+    ]
+    assert miner.streamers[0].from_wildcard_category is False
+
+
+def test_narrowing_to_quests_with_the_pass_running_keeps_only_quest_channels():
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["quest-game"])
+    miner = _bare_miner(twitch)
+    miner.wildcard_discovery_scope = "all"
+    wild = _tracked_in_game("wild-streamer", "Other Game", wildcard=True)
+    miner.streamers = [wild]
+    miner.original_streamers = [10]
+
+    _refresh_sources(
+        miner, ["preferred-game"], wildcard_categories=False, wildcard_quests=True
+    )
+
+    assert twitch.wildcard_calls[0]["quests_only"] is True
+    assert miner.ws_pool.removed == ["wild-streamer"]
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer"
+    ]
+
+
+def test_hot_reload_applies_wildcard_quests():
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["quest-game"])
+    miner = _bare_miner(twitch)
+
+    miner.refresh_categories({"categories": [], "wildcard_quests": True})
+
+    assert miner.wildcard_quests is True
+    assert miner.wildcard_categories is False
+    assert twitch.wildcard_calls[-1]["quests_only"] is True
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer"
+    ]
+
+    miner.refresh_categories({"categories": []})
+
+    assert miner.wildcard_quests is False
+    assert len(twitch.wildcard_calls) == 1
+    assert miner.streamers == []
+    assert miner.ws_pool.removed == ["quest-game-streamer"]
+
+
+def test_scheduled_refresh_runs_with_wildcard_quests_alone():
+    twitch = FakeTwitch(eligible_categories=[], wildcard_categories=["quest-game"])
+    miner = _bare_miner(twitch)
+    miner.categories_enabled = True
+    miner.wildcard_categories = False
+    miner.wildcard_quests = True
+    miner.wildcard_category_limit = 10
+    miner.wildcard_category_streamer_limit = 1
+    miner.wildcard_category_pin_active = True
+
+    miner._TwitchChannelPointsMiner__refresh_scheduled_categories(
+        [],
+        blacklist=[],
+        drops_enabled=True,
+        limit=2,
+        sort_by="VIEWERS_DESC",
+        campaign_order="ORDER",
+        category_chat=ChatPresence.NEVER,
+        category_log_level=logging.INFO,
+    )
+
+    assert len(twitch.wildcard_calls) == 1
+    assert twitch.wildcard_calls[0]["quests_only"] is True
+    assert [streamer.username for streamer in miner.streamers] == [
+        "quest-game-streamer"
+    ]
+
+
+@pytest.mark.parametrize(
+    "wildcard_categories, wildcard_quests, quests_only",
+    [(False, True, True), (True, True, False), (True, False, False)],
+)
+def test_startup_wildcard_pass_follows_the_wildcard_switches(
+    wildcard_categories, wildcard_quests, quests_only
+):
+    twitch = FakeTwitch(
+        eligible_categories=["overwatch-2"],
+        wildcard_categories=["gamex"],
+        empty_categories=["overwatch-2"],
+    )
+
+    streamers = _startup_streamers(
+        twitch,
+        ["overwatch-2"],
+        wildcard_categories=wildcard_categories,
+        wildcard_quests=wildcard_quests,
+    )
+
+    assert len(twitch.wildcard_calls) == 1
+    assert twitch.wildcard_calls[0]["quests_only"] is quests_only
+    assert [streamer.username for streamer in streamers] == ["gamex-streamer"]
+    assert streamers[0].from_wildcard_category is True
+
+
+def test_startup_runs_no_wildcard_pass_with_both_switches_off():
+    twitch = FakeTwitch(
+        eligible_categories=["overwatch-2"],
+        wildcard_categories=["gamex"],
+        empty_categories=["overwatch-2"],
+    )
+
+    streamers = _startup_streamers(
+        twitch, ["overwatch-2"], wildcard_categories=False, wildcard_quests=False
+    )
+
+    assert twitch.wildcard_calls == []
+    assert streamers == []
+
+
+@pytest.mark.parametrize(
+    "wildcard_categories, wildcard_quests, scope",
+    [(True, True, "all"), (False, True, "quests"), (False, False, None)],
+)
+def test_startup_records_the_wildcard_scope_for_the_first_refresh(
+    wildcard_categories, wildcard_quests, scope
+):
+    # Started with wildcard_categories on, the first refresh after it is
+    # turned off with wildcard_quests on retires what the full pass found.
+    twitch = FakeTwitch(
+        eligible_categories=["overwatch-2"],
+        wildcard_categories=["gamex"],
+        empty_categories=["overwatch-2"],
+    )
+    captured = []
+
+    def stop_after_discovery(streamers):
+        captured.append(miner.wildcard_discovery_scope)
+        raise _StartupDone()
+
+    twitch.login = lambda: None
+    twitch.initialize_streamers_context = stop_after_discovery
+    miner = _bare_miner(twitch)
+    miner.running = False
+    miner.session_id = "test-session"
+    miner.claim_drops_startup = False
+    miner.watch_streak_cache = None
+
+    with pytest.raises(_StartupDone):
+        miner.run(
+            categories=["overwatch-2"],
+            category_limit=2,
+            drop_badge_catalog=False,
+            wildcard_categories=wildcard_categories,
+            wildcard_quests=wildcard_quests,
+        )
+
+    assert captured == [scope]
+    assert miner.wildcard_quests is wildcard_quests

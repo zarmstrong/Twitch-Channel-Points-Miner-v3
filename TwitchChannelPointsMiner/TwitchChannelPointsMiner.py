@@ -240,6 +240,17 @@ def _normalize_wildcard_category_positive_int(value, name, default):
     return default
 
 
+def _wildcard_discovery_scope(wildcard_categories, wildcard_quests):
+    """What a discovery's wildcard pass looks at: None when it is off,
+    "all" with wildcard_categories, "quests" with wildcard_quests alone (the
+    categories of quests outside `categories`)."""
+    if wildcard_categories is True:
+        return "all"
+    if wildcard_quests is True:
+        return "quests"
+    return None
+
+
 def _normalize_update_check_interval(interval):
     if isinstance(interval, bool) or not isinstance(interval, (int, float)):
         raise TypeError("update_check_interval_hours must be a whole number of hours")
@@ -668,6 +679,8 @@ class TwitchChannelPointsMiner:
         "wildcard_category_limit",
         "wildcard_category_streamer_limit",
         "wildcard_category_pin_active",
+        "wildcard_quests",
+        "wildcard_discovery_scope",
         "categories_enabled",
         "followers_enabled",
         "followers_watch_streak",
@@ -880,6 +893,15 @@ class TwitchChannelPointsMiner:
         self.wildcard_category_limit = 10
         self.wildcard_category_streamer_limit = 1
         self.wildcard_category_pin_active = True
+        # MINE_CONFIG["wildcard_quests"]: run the wildcard pass for the
+        # categories of quests outside `categories` even with
+        # wildcard_categories off (see _wildcard_pass_on).
+        self.wildcard_quests = False
+        # What the latest discovery's wildcard pass looked at: None (it was
+        # off), "all" (wildcard_categories) or "quests" (wildcard_quests
+        # alone). A refresh that narrows "all" to "quests" retires the
+        # wildcard channels even when its pass stands down.
+        self.wildcard_discovery_scope = None
         self.categories_enabled = True
         self.followers_enabled = False
         # None: MINE_CONFIG has no followers_watch_streak, so the configured
@@ -1140,6 +1162,7 @@ class TwitchChannelPointsMiner:
         streamers_enabled: bool = True,
         categories_enabled: bool = True,
         followers_watch_streak: bool | None = None,
+        wildcard_quests: bool = False,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1179,6 +1202,7 @@ class TwitchChannelPointsMiner:
                 streamers_enabled=streamers_enabled,
                 categories_enabled=categories_enabled,
                 followers_watch_streak=followers_watch_streak,
+                wildcard_quests=wildcard_quests,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1273,6 +1297,7 @@ class TwitchChannelPointsMiner:
         streamers_enabled: bool = True,
         categories_enabled: bool = True,
         followers_watch_streak: bool | None = None,
+        wildcard_quests: bool = False,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1341,6 +1366,7 @@ class TwitchChannelPointsMiner:
                 str(username).lower().strip() for username in blacklist
             }
             self.wildcard_categories = wildcard_categories is True
+            self.wildcard_quests = wildcard_quests is True
             self.wildcard_category_limit = _normalize_wildcard_category_positive_int(
                 wildcard_category_limit, "wildcard_category_limit", 10
             )
@@ -1450,7 +1476,7 @@ class TwitchChannelPointsMiner:
             # category_drops_enabled is False, so this never fetches
             # something neither pass would have needed.
             discovery_inventory = None
-            if category_drops_enabled and (categories or self.wildcard_categories):
+            if category_drops_enabled and (categories or self._wildcard_pass_on()):
                 discovery_inventory = self.twitch.get_drops_inventory()
 
             eligible_categories = []
@@ -1536,9 +1562,10 @@ class TwitchChannelPointsMiner:
             # cycle (e.g. the only eligible category has zero live streamers
             # right now). This is its own opt-in, lowest-default-priority
             # StreamerSource tier -- see streamer_source_priority -- not a
-            # silent extension of CATEGORIES.
+            # silent extension of CATEGORIES. With wildcard_quests alone it
+            # looks only in the categories of quests outside `categories`.
             if (
-                self.wildcard_categories
+                self._wildcard_pass_on()
                 and not all_category_usernames
                 and not discovery_unavailable
                 and not preferred_unevaluated_slugs
@@ -1555,6 +1582,7 @@ class TwitchChannelPointsMiner:
                         pin_active=self.wildcard_category_pin_active,
                         inventory=discovery_inventory,
                         refresh_external_catalog=True,
+                        quests_only=self._wildcard_quests_only(),
                     ),
                 )
                 (
@@ -1576,6 +1604,9 @@ class TwitchChannelPointsMiner:
                     if username not in streamers_dict and username not in blacklist:
                         streamers_name.append(username)
                         streamers_dict[username] = username.lower().strip()
+            self.wildcard_discovery_scope = _wildcard_discovery_scope(
+                self.wildcard_categories, getattr(self, "wildcard_quests", False)
+            )
 
             streamers_name = _unique_streamer_names(streamers_name)
             logger.info(
@@ -1761,7 +1792,7 @@ class TwitchChannelPointsMiner:
             if at_least_one_value_in_settings_is(
                 self.streamers, "claim_drops", True
             ) is True or self.__restored_drops_need_claim_worker(
-                category_drops_enabled, categories, self.wildcard_categories
+                category_drops_enabled, categories, self._wildcard_pass_on()
             ):
                 self.sync_campaigns_thread = threading.Thread(
                     target=self.twitch.sync_campaigns,
@@ -1860,7 +1891,7 @@ class TwitchChannelPointsMiner:
             )
             self.__note_channel_listing_refresh(
                 effective_category_refresh_seconds,
-                bool(categories or self.wildcard_categories),
+                bool(categories or self._wildcard_pass_on()),
             )
             next_category_refresh_at = (
                 time.time()
@@ -1913,7 +1944,7 @@ class TwitchChannelPointsMiner:
                     # source on or off. Read again under the lock below.
                     categories = self._enabled_categories(configured_categories)
                     if (
-                        (categories or self.wildcard_categories)
+                        (categories or self._wildcard_pass_on())
                         and next_category_refresh_at is not None
                         and time.time() >= next_category_refresh_at
                     ):
@@ -1942,7 +1973,7 @@ class TwitchChannelPointsMiner:
                             )
                             self.__note_channel_listing_refresh(
                                 effective_category_refresh_seconds,
-                                bool(categories or self.wildcard_categories),
+                                bool(categories or self._wildcard_pass_on()),
                             )
                             next_category_refresh_at = (
                                 time.time()
@@ -3422,7 +3453,7 @@ class TwitchChannelPointsMiner:
             and self.__restored_drops_need_claim_worker(
                 drops_enabled,
                 self._enabled_categories(configured_categories),
-                self.wildcard_categories,
+                self._wildcard_pass_on(),
             )
         ):
             return
@@ -3433,7 +3464,7 @@ class TwitchChannelPointsMiner:
                 and self.__restored_drops_need_claim_worker(
                     drops_enabled,
                     self._enabled_categories(configured_categories),
-                    self.wildcard_categories,
+                    self._wildcard_pass_on(),
                 )
             ):
                 return
@@ -3453,11 +3484,12 @@ class TwitchChannelPointsMiner:
                 # retire a channel discovered after it.
                 return
             categories = self._enabled_categories(configured_categories)
-            if not (categories or self.wildcard_categories):
+            if not (categories or self._wildcard_pass_on()):
                 return
             self.__refresh_category_streamers(
                 categories=categories,
                 wildcard_categories=self.wildcard_categories,
+                wildcard_quests=getattr(self, "wildcard_quests", False),
                 wildcard_category_limit=self.wildcard_category_limit,
                 wildcard_category_streamer_limit=(
                     self.wildcard_category_streamer_limit
@@ -3481,13 +3513,29 @@ class TwitchChannelPointsMiner:
         wildcard_category_streamer_limit=1,
         wildcard_category_pin_active=True,
         count_failures=True,
+        wildcard_quests=False,
     ):
         """Rediscover category streamers and retire stale ones.
 
         count_failures=False for a refresh a config change triggered: its
         lookup failures do not count toward CATEGORY_LOOKUP_FAILURE_LIMIT
         (see __expire_unevaluated_slugs).
+
+        The wildcard pass runs with either wildcard_categories (every
+        category) or wildcard_quests (only the categories of quests outside
+        `categories`, when wildcard_categories is off).
         """
+        wildcard_scope = _wildcard_discovery_scope(
+            bool(wildcard_categories), wildcard_quests is True
+        )
+        wildcard_pass_on = wildcard_scope is not None
+        # Narrowed from every category to quest categories since the last
+        # discovery: like turning wildcard_categories off, it retires the
+        # wildcard channels now, also when the pass stands down below.
+        wildcard_narrowed = (
+            getattr(self, "wildcard_discovery_scope", None) == "all"
+            and wildcard_scope == "quests"
+        )
         logger.log(
             category_log_level,
             "Refreshing configured categories and drop campaigns",
@@ -3505,7 +3553,7 @@ class TwitchChannelPointsMiner:
         # function's own early return when drops_enabled is False, so this
         # never fetches something neither pass would have needed.
         discovery_inventory = None
-        if drops_enabled and (categories or wildcard_categories):
+        if drops_enabled and (categories or wildcard_pass_on):
             discovery_inventory = self.twitch.get_drops_inventory()
         # A failed inventory load comes back empty, and both discovery passes
         # then skip and return no categories. That means "not evaluated this
@@ -3577,9 +3625,10 @@ class TwitchChannelPointsMiner:
             category_chat,
             wildcard=False,
             category_slugs_by_username=category_slugs_by_username,
-            # With Wildcard off, the wildcard reconcile below retires every
-            # wildcard channel, also one this pass found.
-            adopt=not wildcard_categories,
+            # With the wildcard pass off (or narrowed to quest categories),
+            # the wildcard reconcile below retires every wildcard channel,
+            # also one this pass found.
+            adopt=not wildcard_pass_on or wildcard_narrowed,
         )
 
         # Wildcard discovery only runs once the preferred pass leaves
@@ -3612,7 +3661,7 @@ class TwitchChannelPointsMiner:
         # added meanwhile would never be reconciled once it recovers and the
         # wildcard pass stands down again.
         wildcard_discovery_ran = (
-            wildcard_categories
+            wildcard_pass_on
             and not discovered_usernames
             and not discovery_unavailable
             and not unevaluated_category_slugs
@@ -3652,6 +3701,7 @@ class TwitchChannelPointsMiner:
                     inventory=discovery_inventory,
                     refresh_external_catalog=True,
                     tracked_category_slugs=tracked_wildcard_slugs,
+                    quests_only=wildcard_scope == "quests",
                 ),
                 track_failures=True,
                 count_failures=count_failures,
@@ -3675,7 +3725,12 @@ class TwitchChannelPointsMiner:
                 unevaluated_wildcard_slugs = self.__expire_unevaluated_slugs(
                     "wildcard", unevaluated_wildcard_slugs, count=count_failures
                 )
-        wildcard_standing_down = wildcard_categories and not wildcard_discovery_ran
+        # Narrowing to quest categories doesn't stand down: like turning
+        # the switch off, the wildcard reconcile below runs against the
+        # empty list and retires every wildcard channel.
+        wildcard_standing_down = (
+            wildcard_pass_on and not wildcard_discovery_ran and not wildcard_narrowed
+        )
 
         added += self.__add_discovered_category_streamers(
             wildcard_discovered_usernames,
@@ -3710,6 +3765,7 @@ class TwitchChannelPointsMiner:
             self.__order_category_streamers(
                 wildcard_discovered_usernames, wildcard=True
             )
+        self.wildcard_discovery_scope = wildcard_scope
 
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both
@@ -3719,7 +3775,7 @@ class TwitchChannelPointsMiner:
             (
                 added > 0
                 or self.__restored_drops_need_claim_worker(
-                    drops_enabled, categories, wildcard_categories
+                    drops_enabled, categories, wildcard_pass_on
                 )
             )
             and self.sync_campaigns_thread is None
@@ -3748,7 +3804,11 @@ class TwitchChannelPointsMiner:
             # Distinct from a genuine "0 discovered": nothing was evaluated.
             "wildcard pass stood down (drop campaign lookup failed)"
             if wildcard_lookup_failed
-            else f"{unique_wildcard_discovered} wildcard streamer(s) discovered"
+            else (
+                f"{unique_wildcard_discovered} wildcard quest streamer(s) discovered"
+                if wildcard_scope == "quests"
+                else f"{unique_wildcard_discovered} wildcard streamer(s) discovered"
+            )
         )
         logger.log(
             category_log_level,
@@ -3870,6 +3930,24 @@ class TwitchChannelPointsMiner:
             return []
         return categories
 
+    def _wildcard_pass_on(self):
+        """Whether the wildcard-category pass runs at all: for every category
+        (wildcard_categories) or only for the categories of quests outside
+        `categories` (wildcard_quests alone, see _wildcard_quests_only)."""
+        return (
+            getattr(self, "wildcard_categories", False) is True
+            or getattr(self, "wildcard_quests", False) is True
+        )
+
+    def _wildcard_quests_only(self):
+        """Whether the wildcard pass is limited to quest categories:
+        wildcard_quests on and wildcard_categories off. With
+        wildcard_categories on, the full pass already includes them."""
+        return (
+            getattr(self, "wildcard_quests", False) is True
+            and getattr(self, "wildcard_categories", False) is not True
+        )
+
     def _followers_source_enabled(self):
         return _followers_get_watch_streaks(self)
 
@@ -3980,6 +4058,7 @@ class TwitchChannelPointsMiner:
             self.wildcard_categories = (
                 mine_config.get("wildcard_categories", False) is True
             )
+            self.wildcard_quests = mine_config.get("wildcard_quests", False) is True
             self.wildcard_category_limit = _normalize_wildcard_category_positive_int(
                 mine_config.get("wildcard_category_limit", 10),
                 "wildcard_category_limit",
@@ -4013,6 +4092,7 @@ class TwitchChannelPointsMiner:
                 ),
                 wildcard_category_pin_active=self.wildcard_category_pin_active,
                 count_failures=False,
+                wildcard_quests=self.wildcard_quests,
             )
 
     def refresh_followers(self, mine_config):

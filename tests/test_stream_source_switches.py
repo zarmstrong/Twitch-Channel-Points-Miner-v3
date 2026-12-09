@@ -617,6 +617,7 @@ def test_a_computed_key_elsewhere_in_mine_config_hides_no_setting(tmp_path):
             '    "categories_enabled": True,\n'
             '    "wildcard_categories": True,\n'
             '    "category_drops_override_streamers": True,\n'
+            '    "wildcard_quests": True,\n'
             '    "drop_badge_catalog": True,\n',
         ),
         ('"auto_mine_badge_drops": False,', '"auto_mine_badge_drops": True,'),
@@ -629,6 +630,7 @@ def test_a_computed_key_elsewhere_in_mine_config_hides_no_setting(tmp_path):
     assert result["sources"]["badges"] is True
     assert result["sources"]["wildcard_categories"] is True
     assert result["category_drops_override_streamers"] is True
+    assert result["wildcard_quests"] is True
     # Saving what the dashboard shows keeps every setting on.
     before = config.read_bytes()
     update_managed_web_config(
@@ -640,6 +642,7 @@ def test_a_computed_key_elsewhere_in_mine_config_hides_no_setting(tmp_path):
             "category_drops_override_streamers": result[
                 "category_drops_override_streamers"
             ],
+            "wildcard_quests": result["wildcard_quests"],
         },
     )
     assert config.read_bytes() == before
@@ -651,6 +654,7 @@ def test_a_computed_key_elsewhere_in_mine_config_hides_no_setting(tmp_path):
         "auto_mine_badge_drops",
         "wildcard_categories",
         "category_drops_override_streamers",
+        "wildcard_quests",
     ):
         assert executed[key] is True
 
@@ -1398,6 +1402,7 @@ def test_reload_turns_the_streamers_source_off_and_on(monkeypatch, caplog):
     [
         {"categories": ["rust"]},
         {"categories": [], "wildcard_categories": True},
+        {"categories": [], "wildcard_quests": True},
     ],
 )
 def test_turning_streamers_off_looks_for_them_in_the_mined_categories(
@@ -1413,6 +1418,21 @@ def test_turning_streamers_off_looks_for_them_in_the_mined_categories(
     )
 
     assert calls == [("remove", ["one", "two"]), ("refresh", True)]
+
+
+def test_turning_wildcard_quests_on_and_off_is_applied_without_a_restart(
+    monkeypatch, caplog
+):
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        calls = _watch_reloads(
+            monkeypatch,
+            _loaded({"categories": []}),
+            _loaded({"categories": [], "wildcard_quests": True}),
+            _loaded({"categories": [], "wildcard_quests": False}),
+        )
+
+    assert calls == [("refresh", True), ("refresh", True)]
+    assert "require a restart" not in caplog.text
 
 
 def test_turning_streamers_off_needs_no_refresh_without_mined_categories(
