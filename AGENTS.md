@@ -60,6 +60,7 @@ Read the scoped guide before working in these folders. Each folder's `CLAUDE.md`
 - Install dependencies with `pip install -r requirements.txt`.
 - Run the automated test suite with `python -m pytest`; prefer focused tests for the files or behavior you change.
 - The project follows Black formatting with the version pinned in `requirements-dev.txt` (see `pyproject.toml`); check with `black --check .` and format only the files you change.
+- Type checking is opt-in: `python -m mypy`, run from the repository root (mypy is pinned in `requirements-dev.txt`), checks only the modules listed in `[tool.mypy].files` in `pyproject.toml`. When you touch one of them, keep it passing. See "Type checking" in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Pull request reviews
 
