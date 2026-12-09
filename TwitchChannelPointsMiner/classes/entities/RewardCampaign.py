@@ -550,7 +550,12 @@ class TrackSelections:
     def note_groups(self, groups) -> None:
         """Note the tracks a campaign's reward groups name with a lane (see
         _laned_tracks), as seen now."""
-        tracks = _laned_tracks(groups)
+        self.note_tracks(_laned_tracks(groups))
+
+    def note_tracks(self, tracks) -> None:
+        """Note tracks (as _selection_key gives them) as seen now, so they
+        are read and not forgotten."""
+        tracks = {track for track in tracks or () if track is not None}
         if not tracks:
             return
         with self._lock:
@@ -905,6 +910,90 @@ def repeat_drop_name(group_name, repeat_number, times) -> str:
     return f"{group_name} (repeat {min(repeat_number + 1, times)} of {times})"
 
 
+def _lane_held_categories(group, choice_tracks, selections) -> list:
+    """The categories of a reward group that only the lane rule leaves out
+    (see _lane_left_out): watching them would earn it were its lane the one
+    selected. Empty for any other group."""
+    if _watch_group_exclusion(group, choice_tracks, selections) != "lane":
+        return []
+    criteria = _group_criteria(group)
+    if any(
+        applies(group, criteria, choice_tracks, selections)
+        for reason, _field, applies in _GROUP_EXCLUSION_RULES
+        if reason != "lane"
+    ):
+        return []
+    return _group_categories(criteria)
+
+
+def _drop_lane(group, choice_tracks) -> Optional[dict]:
+    """What a reward group's drop keeps of its lane (REWARD_GROUP_KEY's
+    "lane"): None for a group on no lane, else its track and lane (as
+    _selection_key gives them, None when there is no ID) and whether the
+    lane was a choice when converted (see _lane_is_a_choice). That is all
+    _lane_left_out reads, so lane_drop_selected applies the same rule to
+    the drop later, without the campaign's other groups."""
+    if group.get("lane") is None:
+        return None
+    return {
+        "track": _selection_key(group.get("track")),
+        "lane": _selection_key(group.get("lane")),
+        "choice": _lane_is_a_choice(group, choice_tracks),
+    }
+
+
+def lane_drop_selected(drop, track_selections=None) -> bool:
+    """Whether watching may count toward a converted reward drop, by its
+    lane, as the lanes selected on the account (track_selections, a
+    TrackSelections or a snapshot of one; None when not read) are now: the
+    rule campaign_from_reward_groups converted it under (see
+    _lane_left_out), applied again.
+
+    A drop stays in a stored record, and in the sync's campaigns, after the
+    lane it is on stops being the one selected: the account un-picked or
+    switched it, or the drop was converted only for its claim (see
+    _reward_group_drop). Every reader that decides whether to watch for a
+    quest drop asks this, each time it decides, so a lane picked again
+    counts again at once, with nothing to rewrite.
+
+    True for any drop that isn't on a lane, a drop stored without the
+    lane's word (converted when no choice lane was ever kept) among them.
+    Only for watching: a reward waiting to be claimed is claimed whatever
+    this says."""
+    group = drop.get(REWARD_GROUP_KEY) if isinstance(drop, dict) else None
+    return lane_is_selected(
+        group.get("lane") if isinstance(group, dict) else None, track_selections
+    )
+
+
+def lane_is_selected(lane, track_selections=None) -> bool:
+    """lane_drop_selected for a drop's lane (REWARD_GROUP_KEY's "lane", see
+    _drop_lane), as the Campaign entity keeps it."""
+    if not isinstance(lane, dict):
+        return True
+    track = lane.get("track")
+    if track is None:
+        return False
+    selections = _snapshot_of(track_selections)
+    known, selected = (
+        selections.lane_of(track) if selections is not None else (False, None)
+    )
+    if lane.get("choice") is not False:
+        return lane.get("lane") is not None and known and selected == lane["lane"]
+    return not (known and selected is not None and selected != lane.get("lane"))
+
+
+def lane_drop_tracks(drops) -> set:
+    """The tracks of the lanes converted reward drops (dicts) are on."""
+    tracks = set()
+    for drop in drops or []:
+        group = drop.get(REWARD_GROUP_KEY) if isinstance(drop, dict) else None
+        lane = group.get("lane") if isinstance(group, dict) else None
+        if isinstance(lane, dict) and lane.get("track") is not None:
+            tracks.add(lane["track"])
+    return tracks
+
+
 def _reward_group_drop(
     group, campaign, progress_known, now, choice_tracks=None, selections=None
 ) -> Optional[dict]:
@@ -915,10 +1004,20 @@ def _reward_group_drop(
 
     A repeating group becomes the drop for its current repeat, with the
     number of repeats granted so far in its ID, so each repeat is its own
-    drop to the rest of the miner."""
+    drop to the rest of the miner.
+
+    A group the lane rule alone leaves out (see _lane_held_categories) is
+    converted only when it reports a reward to claim: earned while its lane
+    was selected, it is claimed as any other, though watching never counts
+    toward it now (see lane_drop_selected). Its categories are its own, and
+    the campaign's are not taken from it (see campaign_from_reward_groups)."""
     categories = _watch_group_categories(group, choice_tracks, selections)
+    held_by_lane = False
     if not categories:
-        return None
+        categories = _lane_held_categories(group, choice_tracks, selections)
+        if not categories:
+            return None
+        held_by_lane = True
     criteria = group["progressCriteria"]
     required = _count(criteria["requirements"].get("minutesWatched"))
 
@@ -1010,6 +1109,10 @@ def _reward_group_drop(
         # earned by them, and as nothing left to watch for.
         watched = 0
 
+    if held_by_lane and not claimable:
+        # Nothing to claim, and watching can't earn it now.
+        return None
+
     # When the repeat after a claimable one opens, as far as Twitch says:
     # once claimed, the group has nothing to watch for until then. A moment
     # already past is kept too. It says the next window is open, which a
@@ -1094,6 +1197,9 @@ def _reward_group_drop(
             # drop stands for the one after it.
             "earned_before": earned_before,
             "categories": categories,
+            # The lane the group is on, for lane_drop_selected to judge
+            # again against the lanes selected when the drop is watched for.
+            "lane": _drop_lane(group, choice_tracks),
         },
     }
 
@@ -1118,9 +1224,8 @@ def campaign_from_reward_groups(
     (see _lane_left_out); the conversion reads them once. The campaign's
     laned tracks are noted in them whether or not it converts to anything,
     so that the account's selection on them is read: a quest whose groups
-    are all on lanes converts to None until it is (a channel listing's
-    lane_held_reward_campaign then says so to a record stored before).
-    Without any, no selection is known.
+    are all on lanes converts to None until it is. Without any, no
+    selection is known.
 
     Returns None when the campaign is malformed or has no group watching a
     category could earn."""
@@ -1155,7 +1260,7 @@ def campaign_from_reward_groups(
         if drop is None:
             continue
         drops.append(drop)
-        if progress_known:
+        if progress_known and lane_drop_selected(drop, selections):
             _log_unreachable_repeats(group, base, now)
     # Every category watching can count in, including those of the groups
     # left out for now: a group Twitch reports no progress on can unlock
@@ -1164,15 +1269,30 @@ def campaign_from_reward_groups(
     for group in groups:
         for category in _watch_group_categories(group, choice_tracks, selections):
             categories.setdefault(category["id"], category)
+    # A drop converted only for its claim (see _reward_group_drop) adds no
+    # category: the campaign is watched for in, and read from, those
+    # watching can count in. Its own names the game only when no group
+    # counts anywhere, so that its claim is still stored and sent.
+    watched_drops = [
+        drop for drop in drops if lane_drop_selected(drop, selections) is True
+    ]
+    if not categories:
+        for drop in drops:
+            for category in drop[REWARD_GROUP_KEY]["categories"]:
+                categories.setdefault(category["id"], category)
     if not categories:
         return None
     # The first category of a kept group names the game. A campaign whose
     # watch groups are all left out keeps its (empty) record: it says, on the
     # word of a channel listing, that nothing can be watched for right now.
-    first = (
-        drops[0][REWARD_GROUP_KEY]["categories"][0]
-        if drops
-        else next(iter(categories.values()))
+    first = next(
+        (
+            category
+            for drop in watched_drops
+            for category in drop[REWARD_GROUP_KEY]["categories"][:1]
+            if category["id"] in categories
+        ),
+        next(iter(categories.values())),
     )
     categories = [first] + [
         category for category in categories.values() if category["id"] != first["id"]
@@ -1184,13 +1304,6 @@ def campaign_from_reward_groups(
         and _watch_group_categories(group, choice_tracks, selections)
         for group in groups
     )
-    return _reward_campaign_record(base, categories, drops, progress_known, locked)
-
-
-def _reward_campaign_record(base, categories, drops, progress_known, locked) -> dict:
-    """The converted campaign: base (its id, name and dates), the categories
-    watching can count in (the first names the game), its drops, and its
-    _watch_reward details."""
     return {
         **base,
         "status": "ACTIVE",
@@ -1205,74 +1318,6 @@ def _reward_campaign_record(base, categories, drops, progress_known, locked) -> 
             "locked_groups": locked,
         },
     }
-
-
-def _lane_held_categories(group, choice_tracks, selections) -> list:
-    """The categories of a reward group that only the lane rule leaves out
-    (see _lane_left_out): watching them would earn it were its lane the one
-    selected. Empty for any other group, a lane on no track included: no
-    selection ever makes that one earn."""
-    if _watch_group_exclusion(group, choice_tracks, selections) != "lane":
-        return []
-    if _selection_key(group.get("track")) is None:
-        return []
-    criteria = _group_criteria(group)
-    if any(
-        applies(group, criteria, choice_tracks, selections)
-        for reason, _field, applies in _GROUP_EXCLUSION_RULES
-        if reason != "lane"
-    ):
-        return []
-    return _group_categories(criteria)
-
-
-def lane_held_reward_campaign(campaign, track_selections=None) -> Optional[dict]:
-    """The empty record (no drops) of a reward campaign that a channel
-    listing reports with progress, when campaign_from_reward_groups converts
-    it to nothing only because every group watching could earn is on a lane
-    that isn't the one selected (see _lane_left_out): on the word of that
-    listing, nothing can be watched for in it right now. Its categories are
-    those groups'. None for any other campaign: one that converts, one
-    without progress (the reward-group lookup's), or one left out for
-    another reason too.
-
-    Only for replacing a record stored while a lane was selected, which
-    would otherwise keep that lane's drop after the account un-picked or
-    switched it (see Twitch.__store_lane_held_rewards). A quest never stored
-    stays unconverted, so it is still evaluated as waiting for a lane to be
-    picked. Pass the track_selections (snapshot) the conversion used; this
-    logs nothing, the conversion has."""
-    if not isinstance(campaign, dict):
-        return None
-    campaign_id = campaign.get("id")
-    start_at = campaign.get("startAt")
-    end_at = campaign.get("endAt")
-    if not campaign_id or not _parse_datetime(start_at) or not _parse_datetime(end_at):
-        return None
-    raw_groups = campaign.get("rewardGroups")
-    selections = _snapshot_of(track_selections)
-    choice_tracks = lane_choice_tracks(raw_groups)
-    groups = [group for group in raw_groups or [] if isinstance(group, dict)]
-    if not any(isinstance(group.get("self"), dict) for group in groups):
-        return None
-    if any(
-        _watch_group_categories(group, choice_tracks, selections) for group in groups
-    ):
-        # Converts (see campaign_from_reward_groups).
-        return None
-    categories = {}
-    for group in groups:
-        for category in _lane_held_categories(group, choice_tracks, selections):
-            categories.setdefault(category["id"], category)
-    if not categories:
-        return None
-    base = {
-        "id": str(campaign_id),
-        "name": campaign.get("name") or str(campaign_id),
-        "startAt": start_at,
-        "endAt": end_at,
-    }
-    return _reward_campaign_record(base, list(categories.values()), [], True, False)
 
 
 def in_reward_category(campaign, category) -> dict:

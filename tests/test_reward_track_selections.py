@@ -7,7 +7,7 @@ lane itself.
 
 import copy
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +23,7 @@ from tests.test_watch_reward_campaigns import (  # noqa: F401 (fixtures)
     lane_group,
     progress,
     reward_campaign,
+    stamp,
     watch_group,
 )
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
@@ -38,10 +39,12 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     TRACK_SELECTION_REFRESH_SECONDS,
     TrackSelections,
     campaign_from_reward_groups,
+    lane_drop_selected,
     reward_group_errors_matter,
     unwatchable_reward_groups,
     waits_for_lane_selection,
 )
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes.gql.Errors import (
     InvalidJsonShapeException,
@@ -557,16 +560,25 @@ class Reads:
         return dict(answer)
 
 
-def listing_twitch(groups, reads, clock):
-    """A Twitch whose channel listing holds a quest with groups, converted
-    by the real Parser with the Twitch's own selections."""
+def listing_twitch(groups, reads, clock, **campaign):
+    """A Twitch whose channel listing holds a quest with groups (read at
+    each listing, so a test can change them) and campaign's other fields,
+    converted by the real Parser with the Twitch's own selections."""
     store = TrackSelections(clock=clock)
     parser = Parser()
     parser.track_selections = store
 
-    def progress_query(channel_id):
+    def progress_query(channel_id, before_send=None):
+        if before_send is not None:
+            before_send()
         return parser.parse_drop_channel_campaigns_progress(
-            {"data": {"channelDropCampaignsProgress": [reward_campaign(*groups)]}}
+            {
+                "data": {
+                    "channelDropCampaignsProgress": [
+                        reward_campaign(*groups) | campaign
+                    ]
+                }
+            }
         )
 
     gql = SimpleNamespace(
@@ -978,26 +990,50 @@ def stored_drop_ids(twitch):
     ]
 
 
-def offered_drop_ids(twitch):
-    """The quest drops the miner would watch for: what a channel listing
-    returns, what the stored fallback adds when the progress query fails,
-    and what the drop sync reads (and its refresh builds campaigns from)."""
-    listing = listed(twitch)
-    fallback = [
-        drop["id"]
+def view_drop_ids(campaigns):
+    """The drops of a stream's campaigns, as the sync gave them to it."""
+    return [drop.id for campaign in campaigns for drop in campaign.drops]
+
+
+def lane_sync(monkeypatch, twitch):
+    """The real campaign sync loop over twitch, whose stored quest a channel
+    listed. Its channel is one the user configured: its Drops eligibility
+    is read from the campaigns the sync gives its stream
+    (Streamer.drops_condition)."""
+    reward_tests.list_on_a_channel(twitch)
+    loop = reward_tests.CampaignSyncLoop(monkeypatch, twitch)
+    streamer = loop.streamer
+    streamer.from_category = False
+    streamer.drops_condition = lambda completed_campaign_ids=(): (
+        Streamer.drops_condition(streamer, completed_campaign_ids)
+    )
+    return loop
+
+
+def fallback_deadlines(twitch):
+    """What a channel check makes of the stored quests it adds when the
+    progress query fails (see __with_stored_watch_rewards): the deadline of
+    each, which decides whether it counts toward the channel's
+    eligibility."""
+    return [
+        twitch._Twitch__active_incomplete_drop_deadline(
+            campaign, set(), set(), set(), log_status=False
+        )
         for campaign in twitch._Twitch__with_stored_watch_rewards([])
-        for drop in campaign["timeBasedDrops"]
     ]
-    sync = [
-        drop["id"]
-        for entry in twitch._Twitch__watch_reward_progress_entries()
-        for drop in entry["timeBasedDrops"]
-    ]
-    return listing, fallback, sync
+
+
+def stored_with_lane_one(reads, clock, groups=None, **campaign):
+    """A Twitch that read lane-1 selected and stored the quest with it."""
+    twitch = listing_twitch(groups or lane_choice(), reads, clock, **campaign)
+    # Converted before the first read, then with it.
+    assert listed(twitch) == []
+    assert listed(twitch) == [POKEMON]
+    return twitch
 
 
 @pytest.mark.parametrize(
-    "later,offered",
+    "later,watched",
     [
         ({}, []),
         ({"track-1": "lane-3"}, []),
@@ -1005,49 +1041,243 @@ def offered_drop_ids(twitch):
     ],
     ids=["un-picked", "switched to a lane not listed", "switched to the other lane"],
 )
-def test_stored_quest_stops_offering_a_lane_no_longer_selected(
-    later, offered, monkeypatch
-):
+def test_sync_stops_watching_a_lane_no_longer_selected(later, watched, monkeypatch):
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, later)
-    twitch = listing_twitch(lane_choice(), reads, clock)
-    listed(twitch)
-    assert offered_drop_ids(twitch) == ([POKEMON],) * 3
-    assert stored_drop_ids(twitch) == [POKEMON]
+    twitch = stored_with_lane_one(reads, clock)
+    loop = lane_sync(monkeypatch, twitch)
 
-    clock.now += TRACK_SELECTION_REFRESH_SECONDS
-    # Converted before the read: the next listing follows it.
-    assert listed(twitch) == [POKEMON]
+    def lane_changes():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        # Converted before the read: the next listing follows it.
+        assert listed(twitch) == [POKEMON]
+        assert listed(twitch) == watched
+
+    loop.before_pass[1] = lane_changes
+    loop.run(4)
+
     assert len(reads.calls) == 2
-
-    listing, fallback, sync = offered_drop_ids(twitch)
-    assert stored_drop_ids(twitch) == offered
-    assert fallback == offered
-    assert sync == offered
-    # A quest the listing no longer converts isn't listed; the other lane is.
-    assert listing == offered
+    # One refresh, on the first pass: the passes after the change keep the
+    # campaigns they hold, and nothing new opens in them.
+    assert [what for _, what in loop.asked if what == "dashboard"] == ["dashboard"]
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [
+        [POKEMON],
+        *[watched] * 3,
+    ]
+    # The record keeps a lane no longer listed, for a pick made again.
+    assert stored_drop_ids(twitch) == (watched or [POKEMON])
+    # The configured channel is no Drops channel for it any more.
+    assert twitch._Twitch__drops_condition(loop.streamer) is bool(watched)
+    # Nor does a channel check count it from the stored record.
+    [deadline] = fallback_deadlines(twitch)
+    assert (deadline is not None) is bool(watched)
     # The account-wide evaluation, from the stored record, watches for
-    # nothing in it unless a lane listed is selected.
+    # nothing in it unless a lane listed is selected, and says why.
+    (deadlines, _), entries = reward_tests.evaluation_entries(
+        monkeypatch, twitch, [reward_tests.listing()]
+    )
+    assert bool(deadlines) is bool(watched)
+    [entry] = entries
+    assert entry["active_incomplete"] is bool(watched)
+    assert entry.get("skip_reason") == (
+        None if watched else "waiting_for_lane_selection"
+    )
+
+
+@pytest.mark.parametrize(
+    "ends_in",
+    [None, timedelta(minutes=50)],
+    ids=["campaign runs on", "campaign about to end"],
+)
+def test_lane_picked_again_is_watched_from_the_next_pass(ends_in, monkeypatch):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {}, {"track-1": "lane-1"})
+    groups = lane_choice()
+    # 30 of its 60 minutes are in: what is left fits before an end that is
+    # near.
+    groups[0]["self"]["currentMinutesWatched"] = 30
+    end = {} if ends_in is None else {"endAt": stamp(reward_tests.NOW + ends_in)}
+    twitch = stored_with_lane_one(reads, clock, groups, **end)
+    loop = lane_sync(monkeypatch, twitch)
+
+    def un_pick():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        listed(twitch)
+        assert listed(twitch) == []
+        # The categories are refreshed at once, which leaves the quest out.
+        assert twitch.take_opened_watch_reward_start() is True
+
+    def pick_again():
+        # No channel is checked: the miner left the category. The sync
+        # reads the lanes when the read is due.
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        assert twitch.take_opened_watch_reward_start() is False
+
+    loop.before_pass[1] = un_pick
+    loop.before_pass[3] = pick_again
+    loop.run(5)
+
+    assert len(reads.calls) == 3
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [
+        [POKEMON],
+        [],
+        [],
+        [POKEMON],
+        [POKEMON],
+    ]
+    assert twitch._Twitch__drops_condition(loop.streamer) is True
+    # And the categories are refreshed now, not at the ordinary refresh
+    # hours off: the evaluation watches for it again.
+    assert twitch.take_opened_watch_reward_start() is True
     deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
-    assert bool(deadlines) is bool(offered)
+    assert list(deadlines) == ["example-game"]
 
 
-def test_lane_dropped_from_a_stored_quest_is_kept_aside_as_a_group_left_out():
+def test_sync_reads_no_lanes_without_a_stored_quest_on_a_lane(monkeypatch):
+    clock = Clock()
+    reads = Reads()
+    twitch = listing_twitch([watch_group(progress())], reads, clock)
+    listed(twitch)
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+
+    lane_sync(monkeypatch, twitch).run(2)
+
+    assert reads.calls == []
+
+
+def test_sync_keeps_the_tracks_of_stored_quests_read(monkeypatch):
+    # No listing names the quest for longer than tracks are kept: the
+    # stored record's track is still read.
+    clock = Clock()
+    reads = Reads(*[{"track-1": "lane-1"}] * 3)
+    twitch = stored_with_lane_one(reads, clock)
+    loop = lane_sync(monkeypatch, twitch)
+
+    def much_later():
+        clock.now += TRACK_SELECTION_FORGET_SECONDS - 60
+
+    def forget_time():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+
+    loop.before_pass[1] = much_later
+    loop.before_pass[2] = forget_time
+    loop.run(3)
+
+    assert reads.calls == [["track-1"]] * 3
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [[POKEMON]] * 3
+
+
+def test_reward_to_claim_on_a_lane_left_is_still_claimed_and_never_watched(
+    monkeypatch,
+):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {"track-1": "lane-2"})
+    groups = lane_choice()
+    twitch = stored_with_lane_one(reads, clock, groups)
+    claims = []
+    twitch.gql.claim_drop_rewards = lambda instance_id: claims.append(
+        instance_id
+    ) or SimpleNamespace(status=None, errors=["service unavailable"])
+    claim_id = "viewer-1#quest-1#group-Pick a Pokemon"
+    # Its minutes are in, and the claim fails.
+    groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
+    listed(twitch)
+    assert claims == [claim_id]
+
+    # The account switches to lane 2.
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    listed(twitch)
+    assert len(reads.calls) == 2
+    claimed_before = len(claims)
+    assert listed(twitch) == [POKEMON, DIGIMON]
+
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert stored_drop_ids(twitch) == [POKEMON, DIGIMON]
+    pokemon = stored["timeBasedDrops"][0]
+    assert pokemon["_reward_group"]["claimable"] is True
+    assert pokemon["self"]["dropInstanceID"] == claim_id
+    # Claimed from the listing again, or queued to be.
+    assert claims[claimed_before:] == [claim_id] or reward_tests.claim_retries(twitch)
+    reward_tests.claim_again_when_due(twitch)
+    assert claims[-1] == claim_id
+
+    # Lane 1 is not watched for: the sync's views, the configured channel
+    # and a channel check see lane 2 only.
+    loop = lane_sync(monkeypatch, twitch)
+    loop.run(2)
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [[DIGIMON]] * 2
+    deadline = twitch._Twitch__active_incomplete_drop_deadline(
+        {**stored, "timeBasedDrops": [pokemon]}, set(), set(), set(), log_status=False
+    )
+    assert deadline is None
+
+
+def test_reward_to_claim_on_a_lane_un_picked_keeps_the_quest_waiting(monkeypatch):
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, {})
-    twitch = listing_twitch(lane_choice(), reads, clock)
-    listed(twitch)
+    groups = lane_choice()
+    twitch = stored_with_lane_one(reads, clock, groups)
+    twitch.gql.claim_drop_rewards = lambda instance_id: SimpleNamespace(
+        status=None, errors=["service unavailable"]
+    )
+    groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
     clock.now += TRACK_SELECTION_REFRESH_SECONDS
     listed(twitch)
 
-    listed(twitch)
+    # Only the reward to claim is listed, and the evaluation finds nothing
+    # to watch for: the quest waits for a lane to be picked.
+    assert listed(twitch) == [POKEMON]
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert stored["timeBasedDrops"][0]["_reward_group"]["claimable"] is True
+    assert stored["_watch_reward"]["locked_groups"] is False
+    deadlines, _ = reward_tests.evaluate(monkeypatch, twitch, [reward_tests.listing()])
+    assert deadlines == {}
+    loop = lane_sync(monkeypatch, twitch)
+    loop.run(1)
+    assert loop.stream_campaigns == [[]]
 
-    details = twitch.watch_reward_campaigns["quest-1"]["_watch_reward"]
-    assert details["progress_known"] is True
-    assert details["locked_groups"] is False
-    # Its categories stay known, for a lane picked again.
-    assert [category["id"] for category in details["categories"]] == ["777"]
-    assert [drop["id"] for drop in details["earlier_drops"].values()] == [POKEMON]
+
+def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = stored_with_lane_one(reads, clock)
+    reward_tests.list_on_a_channel(twitch)
+    # A channel category discovery picked for the quest.
+    loop = reward_tests.CampaignSyncLoop(monkeypatch, twitch)
+
+    def un_pick():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        listed(twitch)
+
+    loop.before_pass[1] = un_pick
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.stream_campaigns[1] == []
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching" in record.getMessage()
+    ]
+    assert "the lane it was watched for is no longer the one selected" in line
+    assert "captured" not in line
+
+
+def test_failed_channel_lookup_is_not_retried_for_a_lane_not_selected():
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = stored_with_lane_one(reads, clock)
+    twitch.watch_reward_pending_starts = set()
+    twitch.retry_failed_watch_reward_category({"example-game"})
+    # Its lane selected: retried.
+    assert twitch.watch_reward_pending_starts
+
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    listed(twitch)
+    twitch.watch_reward_pending_starts = set()
+    twitch.retry_failed_watch_reward_category({"example-game"})
+
+    assert twitch.watch_reward_pending_starts == set()
 
 
 def test_quest_never_stored_stays_unstored_while_waiting_for_a_lane():
@@ -1062,42 +1292,113 @@ def test_quest_never_stored_stays_unstored_while_waiting_for_a_lane():
     assert "quest-1" not in (getattr(twitch, "watch_reward_campaigns", None) or {})
 
 
-def test_listing_parses_lane_held_quests_apart():
-    parser = Parser()
-    parser.track_selections = known(no_pick=["track-1"])
-    others = [
-        # Left out for another reason too, or converted: none held.
+LANE_STORES = {
+    "not read": None,
+    "never read": TrackSelections(),
+    "no lane picked": known(no_pick=["track-1"]),
+    "lane-1 picked": known({"track-1": "lane-1"}),
+    "lane-2 picked": known({"track-1": "lane-2"}),
+}
+
+
+@pytest.mark.parametrize("store", list(LANE_STORES), ids=list(LANE_STORES))
+@pytest.mark.parametrize(
+    "groups",
+    [
+        lane_choice(),
+        [lane_group()],
         [lane_group() | {"track": None}],
-        [watch_group(progress()), *lane_choice()],
-        # No progress: the reward-group lookup's.
-        [group | {"self": None} for group in lane_choice()],
+        [lane_group() | {"lane": {"name": "no ID"}}],
+    ],
+    ids=["choice lane", "only lane", "lane on no track", "lane without an ID"],
+)
+def test_stored_drop_is_judged_by_the_rule_it_was_converted_under(groups, store):
+    # Converted while its lane was the one selected (when that can be),
+    # then judged later against each selection.
+    stored = convert(
+        *copy.deepcopy(groups), track_selections=known({"track-1": "lane-1"})
+    )
+    first = [
+        drop
+        for drop in (stored or {}).get("timeBasedDrops") or []
+        if drop["_reward_group"]["id"] == "group-Pick a Pokemon"
+    ]
+    now = convert(*copy.deepcopy(groups), track_selections=LANE_STORES[store])
+    converted_now = POKEMON in (drop_ids(now) if now is not None else [])
+
+    for drop in first:
+        assert lane_drop_selected(drop, LANE_STORES[store]) is converted_now
+
+
+def test_drop_on_no_lane_or_stored_without_one_is_always_watchable():
+    no_pick = known(no_pick=["track-1"])
+    [drop] = convert(watch_group(progress()))["timeBasedDrops"]
+    assert drop["_reward_group"]["lane"] is None
+    assert lane_drop_selected(drop, no_pick) is True
+    # Stored before drops kept their lane: master's rule kept no choice
+    # lane, so nothing in it is bound to one.
+    del drop["_reward_group"]["lane"]
+    assert lane_drop_selected(drop, no_pick) is True
+
+
+def test_reward_to_claim_left_out_only_by_its_lane_is_converted_for_its_claim():
+    store = known({"track-1": "lane-2"})
+    groups = lane_choice()
+    groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
+    groups[0]["progressCriteria"]["categories"] = [reward_tests.OTHER_CATEGORY]
+
+    result = convert(*groups, track_selections=store)
+
+    assert drop_ids(result) == [POKEMON, DIGIMON]
+    pokemon, digimon = result["timeBasedDrops"]
+    assert pokemon["_reward_group"]["claimable"] is True
+    assert pokemon["_reward_group"]["lane"] == {
+        "track": "track-1",
+        "lane": "lane-1",
+        "choice": True,
+    }
+    assert lane_drop_selected(pokemon, store) is False
+    assert lane_drop_selected(digimon, store) is True
+    # It is watched for nowhere: its category is not the campaign's.
+    assert result["game"]["id"] == "777"
+    assert [category["id"] for category in result["_watch_reward"]["categories"]] == [
+        "777"
     ]
 
-    response = parser.parse_drop_channel_campaigns_progress(
-        {
-            "data": {
-                "channelDropCampaignsProgress": [
-                    reward_campaign(*lane_choice()),
-                    *(
-                        reward_campaign(*groups) | {"id": f"quest-{index}"}
-                        for index, groups in enumerate(others, start=2)
-                    ),
-                ]
-            }
-        }
+
+def test_quest_with_only_a_reward_to_claim_on_a_lane_still_waits_for_one():
+    store = known(no_pick=["track-1"])
+    groups = lane_choice()
+    groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
+
+    result = convert(*groups, track_selections=store)
+
+    assert drop_ids(result) == [POKEMON]
+    assert result["_watch_reward"]["locked_groups"] is False
+    assert lane_drop_selected(result["timeBasedDrops"][0], store) is False
+    assert waits_for_lane_selection(
+        unwatchable_reward_groups(reward_campaign(*groups), store)
     )
 
-    assert [campaign["id"] for campaign in response.campaigns] == ["quest-3"]
-    assert response.ids == ["quest-3"]
-    [held] = response.lane_held_campaigns
-    assert held["id"] == "quest-1"
-    assert held["timeBasedDrops"] == []
-    assert held["game"]["id"] == "777"
-    assert held["_watch_reward"] == {
-        "categories": [held["game"]],
-        "progress_known": True,
-        "locked_groups": False,
-    }
+
+@pytest.mark.parametrize(
+    "status,criteria",
+    [
+        ("IN_PROGRESS", {}),
+        ("CLAIMED", {}),
+        # Left out for another reason too.
+        ("CLAIMABLE", {"channels": [{"id": "1"}]}),
+    ],
+    ids=["nothing to claim", "claimed", "not by its lane alone"],
+)
+def test_group_left_out_by_its_lane_is_otherwise_not_converted(status, criteria):
+    groups = lane_choice()
+    groups[0]["self"] = progress(status=status, minutes=60, grants=1)
+    groups[0]["progressCriteria"].update(criteria)
+
+    result = convert(*groups, track_selections=known(no_pick=["track-1"]))
+
+    assert result is None
 
 
 # --- Waiting for a lane to be picked -------------------------------------------

@@ -6,6 +6,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import Drop, utc_now
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     REWARD_GROUP_KEY,
     campaign_from_reward_groups,
+    lane_is_selected,
     watch_reward_categories,
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
@@ -313,6 +314,7 @@ class Campaign(object):
         "reward_categories",
         "reward_drop_category_ids",
         "reward_drop_report_categories",
+        "reward_drop_lanes",
     ]
 
     def __init__(self, dict):
@@ -355,6 +357,14 @@ class Campaign(object):
             for drop in (dict["timeBasedDrops"] if self.reward_categories else [])
             if (drop.get(REWARD_GROUP_KEY) or {}).get("categories")
         }
+        # The lane each drop is on (see RewardCampaign._drop_lane), for
+        # without_unselected_lanes; a drop on none isn't in it.
+        self.reward_drop_lanes = {
+            drop["id"]: drop[REWARD_GROUP_KEY]["lane"]
+            for drop in (dict["timeBasedDrops"] if self.reward_categories else [])
+            # ("dict" is the argument here.) A lane is None or a mapping.
+            if (drop.get(REWARD_GROUP_KEY) or {}).get("lane") is not None
+        }
 
     def __repr__(self):
         return f"Campaign(id={self.id}, name={self.name}, game={self.game}, in_inventory={self.in_inventory})"
@@ -390,13 +400,39 @@ class Campaign(object):
         both."""
         view = object.__new__(Campaign)
         for slot in Campaign.__slots__:
-            setattr(view, slot, getattr(self, slot))
+            setattr(view, slot, getattr(self, slot, None))
         view.game = category
         view.drops = [
             drop
             for drop in self.drops
             if category["id"] in self.reward_drop_category_ids.get(drop.id, ())
         ]
+        return view
+
+    def without_unselected_lanes(self, track_selections):
+        """This reward campaign without the drops on a lane that is not the
+        one selected now (see RewardCampaign.lane_drop_selected), as a view
+        sharing the drops it keeps, like in_reward_category; itself when
+        none is left out. track_selections are the account's (a
+        TrackSelections or a snapshot of one; None when not read).
+
+        Never changes this campaign: the sync keeps every drop its record
+        has, so a lane picked again is watched for from the next view."""
+        lanes = getattr(self, "reward_drop_lanes", None) or {}
+        if not lanes:
+            return self
+        selections = None if track_selections is None else track_selections.snapshot()
+        kept = [
+            drop
+            for drop in self.drops
+            if lane_is_selected(lanes.get(drop.id), selections)
+        ]
+        if len(kept) == len(self.drops):
+            return self
+        view = object.__new__(Campaign)
+        for slot in Campaign.__slots__:
+            setattr(view, slot, getattr(self, slot, None))
+        view.drops = kept
         return view
 
     def clear_drops(self):

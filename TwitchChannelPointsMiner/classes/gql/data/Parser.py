@@ -5,9 +5,6 @@ from typing import Any, Callable, ContextManager, TypeVar
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     campaign_from_channel_progress,
 )
-from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
-    lane_held_reward_campaign,
-)
 from TwitchChannelPointsMiner.classes.gql.data.response import (
     ChannelPointsContext,
     Drops,
@@ -941,37 +938,17 @@ class Parser:
                 data, "channelDropCampaignsProgress", optional_parser(expect_list)
             )
             campaigns = []
-            lane_held = []
-            # One read of the selected lanes for the whole answer, so a
-            # quest's conversion and its lane-held record agree.
-            selected = (
-                self.track_selections.snapshot()
-                if self.track_selections is not None
-                else None
-            )
             if progress_campaigns is not None:
                 for campaign in progress_campaigns:
                     converted = campaign_from_channel_progress(
-                        campaign, track_selections=selected
+                        campaign, track_selections=self.track_selections
                     )
                     if converted is not None:
                         campaigns.append(converted)
-                    elif (
-                        isinstance(campaign, dict)
-                        and "game" in campaign
-                        and not campaign["game"]
-                    ):
-                        # A quest (see campaign_from_channel_progress).
-                        held = lane_held_reward_campaign(
-                            campaign, track_selections=selected
-                        )
-                        if held is not None:
-                            lane_held.append(held)
             return DropsHighlightServiceAvailableDropsResponse(
                 [campaign["id"] for campaign in campaigns],
                 campaigns,
                 campaigns_available=progress_campaigns is not None,
-                lane_held_campaigns=lane_held,
             )
 
     def parse_drop_current_session_response(self, response: Any):
