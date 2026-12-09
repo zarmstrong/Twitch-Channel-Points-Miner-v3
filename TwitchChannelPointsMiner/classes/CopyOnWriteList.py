@@ -63,7 +63,9 @@ class CopyOnWriteList:
             return list(self._items) == list(other)
         return NotImplemented
 
-    __hash__ = None
+    # Unhashable, like list. typeshed declares object.__hash__ as a method,
+    # so mypy refuses None here, the way Python spells it.
+    __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self):
         return f"CopyOnWriteList({list(self._items)!r})"

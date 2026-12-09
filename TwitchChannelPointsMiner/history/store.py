@@ -25,6 +25,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, cast
 
 from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_CLOCK_SKEW_SECONDS,
@@ -265,7 +266,7 @@ def _merge_watch_streak_confirmations(connection):
     confirmation (keyed by journal position) into one row per broadcast,
     keeping the newest time, as the importer now stores them."""
 
-    merged = {}
+    merged: dict[str, tuple[list[Any], Any]] = {}
     for row in connection.execute("""
             SELECT id, streamer, ts, metadata FROM events
             WHERE type = 'watch_streak_confirmed' AND dedupe_key NOT LIKE 'wsc:%'
@@ -1430,7 +1431,7 @@ class HistoryStore(object):
                 """).fetchall()
             active_watch = self._active_watches(connection, now)
             live_streams = self._live_streams(connection, now)
-            last_streak = {}
+            last_streak: dict[str, Any] = {}
             for row in connection.execute("""
                     SELECT streamer, MAX(ts) AS ts FROM events
                     WHERE type = 'watch_streak' GROUP BY streamer
@@ -1441,8 +1442,8 @@ class HistoryStore(object):
                 ):
                     last_streak[name] = row["ts"]
             live = {clean_streamer(name) for name in live_streams} - {""}
-            stream_history = {}
-            streak_claims = {}
+            stream_history: dict[str, list[dict[str, Any]]] = {}
+            streak_claims: dict[str, list[tuple[float, Any]]] = {}
             if live:
                 # One stream history and one set of claims per streamer
                 # across their spellings, as in the drill-down, so a
@@ -1497,7 +1498,7 @@ class HistoryStore(object):
                 "last_seen": None,
             }
 
-        merged = {}
+        merged: dict[str, dict[str, Any]] = {}
         for row in window_rows:
             streamer = clean_streamer(row["streamer"])
             if not streamer:
@@ -1520,7 +1521,7 @@ class HistoryStore(object):
                 item["last_seen"] is None or row["last_seen"] > item["last_seen"]
             ):
                 item["last_seen"] = row["last_seen"]
-        lifetime = {}
+        lifetime: dict[str, dict[str, Any]] = {}
         for row in lifetime_rows:
             streamer = clean_streamer(row["streamer"])
             if not streamer:
@@ -1541,7 +1542,7 @@ class HistoryStore(object):
             totals["streak_count"] += int(row["streak_count"] or 0)
         # The stored names of each streamer's open watch session and live
         # stream, for _current_of.
-        spellings = {}
+        spellings: dict[str, set[Any]] = {}
         for name in set(live_streams) | set(active_watch):
             streamer = clean_streamer(name)
             if streamer:
@@ -1595,7 +1596,7 @@ class HistoryStore(object):
         records a time.  Newest first; streamers with no time last, by
         name."""
 
-        seen = {}
+        seen: dict[str, float | None] = {}
         with self._read_connection() as connection:
             for table, time_column, day_column in _STREAMER_LAST_SEEN:
                 columns = ", ".join(
@@ -1619,7 +1620,8 @@ class HistoryStore(object):
                         except (TypeError, ValueError):
                             pass
                     times = [value for value in times if value is not None]
-                    seen[streamer] = max(times) if times else None
+                    # The line above dropped the Nones.
+                    seen[streamer] = max(cast(list[float], times)) if times else None
         return [
             {"streamer": streamer, "last_seen": last_seen}
             for streamer, last_seen in sorted(
@@ -2235,7 +2237,7 @@ class HistoryStore(object):
             parameters = tuple(names)
         games = {}
         # game -> the channels with watch time, points or drops for it.
-        channels = {}
+        channels: dict[Any, set[Any]] = {}
 
         def game(name):
             if name not in games:

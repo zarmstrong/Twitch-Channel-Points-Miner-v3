@@ -357,7 +357,7 @@ class StreamSegmentWatcher(object):
         Only URIs introduced by ``#EXT-X-STREAM-INF`` (master) or ``#EXTINF``
         (media) are returned; anything malformed yields an empty list.
         """
-        urls = []
+        urls: list[str] = []
         if not text or not text.lstrip().startswith("#EXTM3U"):
             return urls
 

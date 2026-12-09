@@ -23,6 +23,35 @@ files = [
     "TwitchChannelPointsMiner/classes/Pushover.py",
     "TwitchChannelPointsMiner/classes/Telegram.py",
     "TwitchChannelPointsMiner/classes/Webhook.py",
+    "TwitchChannelPointsMiner/constants.py",
+    "TwitchChannelPointsMiner/config_requests.py",
+    "TwitchChannelPointsMiner/data_migration.py",
+    "TwitchChannelPointsMiner/logger.py",
+    "TwitchChannelPointsMiner/runner.py",
+    "TwitchChannelPointsMiner/WatchStreakCache.py",
+    "TwitchChannelPointsMiner/utils/__init__.py",
+    "TwitchChannelPointsMiner/utils/AttemptStrategy.py",
+    "TwitchChannelPointsMiner/utils/Utils.py",
+    "TwitchChannelPointsMiner/classes/ClientSession.py",
+    "TwitchChannelPointsMiner/classes/CopyOnWriteList.py",
+    "TwitchChannelPointsMiner/classes/DropBadgeCatalog.py",
+    "TwitchChannelPointsMiner/classes/Exceptions.py",
+    "TwitchChannelPointsMiner/classes/HttpSession.py",
+    "TwitchChannelPointsMiner/classes/SavedDropMarks.py",
+    "TwitchChannelPointsMiner/classes/Settings.py",
+    "TwitchChannelPointsMiner/classes/StreamSegmentWatcher.py",
+    "TwitchChannelPointsMiner/classes/entities/ChannelBanStatus.py",
+    "TwitchChannelPointsMiner/classes/entities/CommunityGoal.py",
+    "TwitchChannelPointsMiner/classes/entities/Message.py",
+    "TwitchChannelPointsMiner/classes/entities/PubsubTopic.py",
+    "TwitchChannelPointsMiner/classes/entities/Raid.py",
+    "TwitchChannelPointsMiner/history/__init__.py",
+    "TwitchChannelPointsMiner/history/backfill.py",
+    "TwitchChannelPointsMiner/history/importer.py",
+    "TwitchChannelPointsMiner/history/journal.py",
+    "TwitchChannelPointsMiner/history/recorder.py",
+    "TwitchChannelPointsMiner/history/store.py",
+    "TwitchChannelPointsMiner/history/web.py",
 ]
 # Other package modules they import are analysed for types, not reported.
 follow_imports = "silent"
@@ -32,5 +61,18 @@ warn_redundant_casts = true
 
 # Third-party packages without type information that the package imports.
 [[tool.mypy.overrides]]
-module = ["apprise", "apprise.*", "requests", "requests.*"]
+module = [
+    "apprise",
+    "apprise.*",
+    "colorama",
+    "colorama.*",
+    "dateutil",
+    "dateutil.*",
+    "millify",
+    "millify.*",
+    "pytz",
+    "pytz.*",
+    "requests",
+    "requests.*",
+]
 ignore_missing_imports = true
