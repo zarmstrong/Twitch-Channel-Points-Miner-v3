@@ -1398,6 +1398,7 @@ def test_reload_turns_the_streamers_source_off_and_on(monkeypatch, caplog):
     [
         {"categories": ["rust"]},
         {"categories": [], "wildcard_categories": True},
+        {"categories": [], "wildcard_quests": True},
     ],
 )
 def test_turning_streamers_off_looks_for_them_in_the_mined_categories(
@@ -1413,6 +1414,21 @@ def test_turning_streamers_off_looks_for_them_in_the_mined_categories(
     )
 
     assert calls == [("remove", ["one", "two"]), ("refresh", True)]
+
+
+def test_turning_wildcard_quests_on_and_off_is_applied_without_a_restart(
+    monkeypatch, caplog
+):
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        calls = _watch_reloads(
+            monkeypatch,
+            _loaded({"categories": []}),
+            _loaded({"categories": [], "wildcard_quests": True}),
+            _loaded({"categories": [], "wildcard_quests": False}),
+        )
+
+    assert calls == [("refresh", True), ("refresh", True)]
+    assert "require a restart" not in caplog.text
 
 
 def test_turning_streamers_off_needs_no_refresh_without_mined_categories(

@@ -336,6 +336,7 @@ def _watch_config(path, miner, initial_config, interval):
         "wildcard_category_limit": 10,
         "wildcard_category_streamer_limit": 1,
         "wildcard_category_pin_active": True,
+        "wildcard_quests": False,
         "category_drops_override_streamers": False,
     }
     for key, default in hot_reload_mine_defaults.items():
@@ -462,6 +463,7 @@ def _watch_config(path, miner, initial_config, interval):
                     and live_categories
                 )
                 or initial_config.MINE_CONFIG.get("wildcard_categories") is True
+                or initial_config.MINE_CONFIG.get("wildcard_quests") is True
             ):
                 # A channel that left STREAMERS, Followers or the badge
                 # campaigns (or whose source was turned off) may still be

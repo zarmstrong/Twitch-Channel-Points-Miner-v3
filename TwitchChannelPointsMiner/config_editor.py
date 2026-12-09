@@ -192,6 +192,12 @@ SOURCE_FLAG_KEYS = (
     FOLLOWERS_WATCH_STREAK_KEY,
     "category_drops_override_streamers",
 )
+# The wildcard pass for quests outside `categories`. A stream source save
+# writes it too, but it is editable on its own (wildcard_quests_editable):
+# config.py files from before it was added have no literal entry, so a
+# computed key or ** mapping in MINE_CONFIG would otherwise make every
+# switch read-only.
+WILDCARD_QUESTS_KEY = "wildcard_quests"
 # The sources the miner ran whatever the priority list said, before they had
 # their own settings. A web-config.json saved then is migrated the old way.
 LEGACY_ALWAYS_ON_SOURCES = ("streamers", "categories")
@@ -403,6 +409,22 @@ def _source_flag_unreadable(mine_node, key):
     return value is not None and not (
         isinstance(value, ast.Constant) and isinstance(value.value, bool)
     )
+
+
+def _require_source_flag_editable(mine_node, key):
+    """Refuse a stream source save that writes MINE_CONFIG[key] when the
+    dashboard can't read or change the value the miner uses."""
+    # A later ** mapping or computed key would make the miner use another
+    # value.
+    _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
+    # The dashboard shows such a switch read-only; a save must not replace a
+    # value it couldn't show.
+    if _source_flag_unreadable(mine_node, key):
+        raise ConfigEditError(
+            f"MINE_CONFIG[{key!r}] in config.py isn't True or False, so "
+            "the dashboard can't tell whether it is on. Edit it in "
+            "config.py instead."
+        )
 
 
 def _source_flag_true(mine_node, key, default=False):
@@ -733,6 +755,13 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         sources_editable = True
     except ConfigEditError:
         sources_editable = False
+    # The checks a save that sends the Wildcard quests checkbox makes for it.
+    try:
+        if sources_editable:
+            _require_source_flag_editable(mine_node, WILDCARD_QUESTS_KEY)
+        wildcard_quests_editable = sources_editable
+    except ConfigEditError:
+        wildcard_quests_editable = False
     locked_sources = _locked_sources(mine_node)
     # The miner runs each source on its own setting, listed or not, and only
     # when it is True itself (a missing one has its default).
@@ -798,6 +827,10 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         "category_drops_override_streamers": _source_flag_true(
             mine_node, "category_drops_override_streamers"
         ),
+        "wildcard_quests": _source_flag_true(mine_node, WILDCARD_QUESTS_KEY),
+        # False shows the checkbox read-only while the other switches can
+        # still be saved (see WILDCARD_QUESTS_KEY).
+        "wildcard_quests_editable": wildcard_quests_editable,
         "logging": {
             "console_level": logger_settings.get("console_level", "INFO"),
             "file_level": logger_settings.get("file_level", "DEBUG"),
@@ -3261,7 +3294,8 @@ def _require_readable_source_priority(node):
 
 
 def _source_payload(payload):
-    """The validated values, order and Category Drops override of a save."""
+    """The validated values, order, Category Drops override and Wildcard
+    quests setting of a save."""
     values = payload.get("values") or {}
     if (
         not isinstance(values, dict)
@@ -3281,7 +3315,10 @@ def _source_payload(payload):
         override_streamer_drops, bool
     ):
         raise ConfigEditError("Category Drops override must be true or false.")
-    return values, order, override_streamer_drops
+    wildcard_quests = payload.get("wildcard_quests")
+    if wildcard_quests is not None and not isinstance(wildcard_quests, bool):
+        raise ConfigEditError("Wildcard quests must be true or false.")
+    return values, order, override_streamer_drops, wildcard_quests
 
 
 def _write_source_priority(config_path, members):
@@ -3309,7 +3346,7 @@ def _update_sources(config_path, payload):
     differs from the order the miner runs now, so an unchanged save keeps
     the list as written, [] included.
     """
-    values, order, override_streamer_drops = _source_payload(payload)
+    values, order, override_streamer_drops, wildcard_quests = _source_payload(payload)
     tree = ast.parse(_read_config_source(config_path))
     miner_node = _assignment(tree, "MINER_CONFIG")
     if not isinstance(miner_node, ast.Dict):
@@ -3322,18 +3359,13 @@ def _update_sources(config_path, payload):
     written = [SOURCE_SWITCHES[name][0] for name in values]
     if override_streamer_drops is not None:
         written.append("category_drops_override_streamers")
+    if wildcard_quests is not None:
+        written.append(WILDCARD_QUESTS_KEY)
     for key in written:
-        # Even for a value the save leaves as it is: a later ** mapping or
-        # computed key would make the miner use another one.
-        _require_dict_edit_allowed(mine_node, "MINE_CONFIG", key)
-        # The dashboard shows these switches read-only; a save must not
-        # replace a value it couldn't show.
-        if _source_flag_unreadable(mine_node, key):
-            raise ConfigEditError(
-                f"MINE_CONFIG[{key!r}] in config.py isn't True or False, so "
-                "the dashboard can't tell whether it is on. Edit it in "
-                "config.py instead."
-            )
+        # Even for a value the save leaves as it is. wildcard_quests is
+        # refused here when wildcard_quests_editable is False; the dashboard
+        # then leaves it out of the save.
+        _require_source_flag_editable(mine_node, key)
     for name, (key, _, _) in SOURCE_PREREQUISITES.items():
         # Turning a source on needs its prerequisite read as the miner
         # reads it: a later ** mapping or computed key can turn it off.
@@ -3364,6 +3396,10 @@ def _update_sources(config_path, payload):
         _source_flag_true(mine_node, "category_drops_override_streamers")
     ):
         mine_values["category_drops_override_streamers"] = repr(override_streamer_drops)
+    if wildcard_quests is not None and wildcard_quests != (
+        _source_flag_true(mine_node, WILDCARD_QUESTS_KEY)
+    ):
+        mine_values[WILDCARD_QUESTS_KEY] = repr(wildcard_quests)
     followers_was_on = _source_flag_true(mine_node, "followers")
     followers_on = values.get("followers", followers_was_on) is True
     new_priority = None
@@ -3459,7 +3495,8 @@ def _migrate_legacy_sources(config_path, payload):
     The Explicit streamers and Categories sources ran whatever the list said,
     so their own settings aren't written: they keep running, as they did.
     """
-    values, order, override_streamer_drops = _source_payload(payload)
+    # web-config.json predates wildcard_quests, so a legacy save has none.
+    values, order, override_streamer_drops, _wildcard_quests = _source_payload(payload)
     for name in LEGACY_ALWAYS_ON_SOURCES:
         if values.get(name) is False:
             # It is still taken out of the list, as it always was, which

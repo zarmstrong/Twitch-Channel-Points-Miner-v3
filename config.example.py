@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 14
+CONFIG_VERSION = 15
 
 import logging
 from colorama import Fore
@@ -361,6 +361,7 @@ MINE_CONFIG = {
     "wildcard_category_limit": 10,  # Cap on distinct wildcard categories added per refresh cycle. With pinning on (below), already-tracked wildcard categories don't count against this cap, so the effective tracked total can exceed it -- that's expected, not a bug.
     "wildcard_category_streamer_limit": 1,  # Streamers pulled per wildcard category (kept small: this is best-effort filler, not a curated list).
     "wildcard_category_pin_active": True,  # Keep an already-tracked wildcard category even if it falls out of the top wildcard_category_limit on a re-sort, as long as its campaign is still active. Prevents needless streamer churn between refresh cycles.
+    "wildcard_quests": False,  # With wildcard_categories off: once the 'categories' pass leaves capacity idle, look for channels only in the categories of quests (reward campaigns earned by watching) outside 'categories', as wildcard channels with the wildcard limits above. Needs category_drops_enabled. Changes nothing while wildcard_categories is True.
 }
 
 # Leave disabled unless MINER_CONFIG['enable_analytics'] is also set to True.
