@@ -17,10 +17,9 @@ check, online refresh, ban refresh) stay in
 """
 
 import functools
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     discovery_source,
     is_drop_discovered,
@@ -265,6 +264,10 @@ class MinuteWatchedSelector:
             return max_watch_amount - len(streamers_watching)
 
         category_deadlines = getattr(drop_state, "category_campaign_deadlines", {})
+        # The campaign deadlines are naive UTC datetimes. The deadline math
+        # below measures them against this pass's ``now``, so the whole
+        # selection runs on the one clock the caller passed in.
+        now_utc = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None)
 
         def category_expiration(index):
             game_slug = hooks.slugify(
@@ -360,7 +363,7 @@ class MinuteWatchedSelector:
         def _deadline_label(deadline):
             if deadline == datetime.max:
                 return "no known deadline"
-            minutes = max((deadline - utc_now()).total_seconds() / 60, 0)
+            minutes = max((deadline - now_utc).total_seconds() / 60, 0)
             return f"{minutes:.0f}m left"
 
         (
@@ -397,7 +400,7 @@ class MinuteWatchedSelector:
                     f"holding in-progress drop '{drop_name}' "
                     f"(needs {needs_minutes:.0f}m, no campaign deadline)"
                 )
-            minutes_to_deadline = max((deadline - utc_now()).total_seconds() / 60, 0)
+            minutes_to_deadline = max((deadline - now_utc).total_seconds() / 60, 0)
             if needs_minutes > minutes_to_deadline:
                 return None
             return (

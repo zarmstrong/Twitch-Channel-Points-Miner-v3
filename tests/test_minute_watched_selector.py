@@ -6,7 +6,7 @@ hooks that have side effects in production (plus
 
 import importlib
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -301,6 +301,59 @@ def test_conflicting_drops_stream_is_reported_and_its_slot_backfilled():
         ("log_category_drop_pick", "category", None, []),
         ("log_category_drop_pick", "wildcard category", None, []),
     ]
+
+
+def test_in_progress_drop_hold_measures_the_deadline_against_now():
+    # The deadline math runs on the ``now`` select receives, not the wall
+    # clock. NOW is 1970-01-01 00:16:40 UTC: measured against the real
+    # clock, both deadlines below are long past and the hold is dropped.
+    events = []
+    now_utc = datetime(1970, 1, 1, 0, 16, 40)
+    assert now_utc == datetime.fromtimestamp(NOW, timezone.utc).replace(tzinfo=None)
+    drop_state = RecordingDropState(
+        events,
+        category_campaign_deadlines={
+            "slow-game": now_utc + timedelta(minutes=120),
+            "urgent-game": now_utc + timedelta(minutes=30),
+        },
+        last_drop_pick_streamer="later",
+    )
+    reasons = []
+    hooks = _hooks(events, drop_state, drops={"later", "sooner"})
+    log_pick = hooks.log_category_drop_pick
+
+    def log_category_drop_pick(*args, **kwargs):
+        reasons.append(kwargs.get("reason"))
+        log_pick(*args, **kwargs)
+
+    hooks.log_category_drop_pick = log_category_drop_pick
+    hooks.in_progress_drop_needs = lambda game_slug, username: (
+        (60.0, "Example drop") if username == "later" else None
+    )
+    later, sooner, _stale, points = _arbitration_streamers()
+    state = Twitch._MinuteWatchedLoopState(
+        [StreamerSource.CATEGORIES, StreamerSource.STREAMERS]
+    )
+
+    selection = MinuteWatchedSelector(hooks).select(
+        [later, sooner, points],
+        [Priority.ORDER],
+        state,
+        now=NOW,
+        drop_progress_cooldowns=frozenset(),
+        streams_watched=2,
+        drop_progress_stall_minutes=10,
+        drop_pick_stickiness_minutes=10,
+    )
+
+    # "sooner" expires 90m earlier (past the 10m margin), but "later" can
+    # still finish its 60m drop in the 120m left, so it keeps the slot.
+    assert _watched_names(selection) == ["later", "points"]
+    assert drop_state.last_drop_pick_streamer == "later"
+    assert reasons[0] == (
+        "holding in-progress drop 'Example drop' "
+        "(needs 60m, campaign deadline in 120m)"
+    )
 
 
 # Wiring: Twitch._select_minute_watched_streamers and the conflict report.
