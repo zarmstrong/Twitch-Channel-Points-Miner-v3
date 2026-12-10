@@ -2098,6 +2098,24 @@ def test_malformed_managed_notifications_fail_cleanly(tmp_path, notifications):
         migrate_web_config(config)
 
 
+@pytest.mark.parametrize("notifications", [{"unknown": {}}, {"discord": None}])
+def test_migrated_notification_provider_is_checked_before_its_secrets(
+    tmp_path, notifications
+):
+    # migrate_web_config reads a provider's schema secrets only after this
+    # check (the typing cast there relies on it).
+    config = tmp_path / "config.py"
+    write_config(config)
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"notifications": notifications}), encoding="utf-8"
+    )
+
+    with pytest.raises(ConfigEditError) as error:
+        migrate_web_config(config)
+
+    assert str(error.value) == "Invalid managed notification provider."
+
+
 def test_managed_web_config_updates_category_drops_override_streamers(tmp_path):
     config = tmp_path / "config.py"
     write_config(config)
