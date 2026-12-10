@@ -15,6 +15,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from logging.handlers import QueueHandler
 from time import monotonic, sleep
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -630,7 +631,7 @@ class TwitchLogin(object):
         """Look the account up. With raise_unavailable, a server error
         (HTTP 5xx, or GraphQL errors and no user) raises _LookupUnavailable
         so the caller can retry."""
-        json_data = copy.deepcopy(GQLOperations.GetIDFromLogin)
+        json_data: dict[str, Any] = copy.deepcopy(GQLOperations.GetIDFromLogin)
         json_data["variables"]["login"] = self.username
         response = self.session.post(GQLOperations.url, json=json_data, timeout=(5, 30))
 

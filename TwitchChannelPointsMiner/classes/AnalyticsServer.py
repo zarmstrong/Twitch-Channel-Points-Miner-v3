@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from threading import Lock, Thread, Timer
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from flask import Flask, Response, cli, g, render_template, request
@@ -583,7 +584,7 @@ def drops_by_category():
         )
 
     drops = data.get("drops", [])
-    grouped = {}
+    grouped: dict[str, list[Any]] = {}
     for drop in drops:
         category = drop.get("category", "Unknown")
         if category not in grouped:
@@ -694,7 +695,9 @@ def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         refresh=(refresh * 60 * 1000),
         daysAgo=days_ago,
         logPollInterval=(log_poll_interval * 1000),
-        dateFormat=Settings.logger.date_format,
+        # "logger" is in Settings.__slots__; open PR #536 removes that slot,
+        # after which this ignore can go.
+        dateFormat=Settings.logger.date_format,  # type: ignore[misc, unused-ignore]
         assetVersion=int(asset_version),
         currentVersion=__version__,
         latestVersion=latest_version,
@@ -814,6 +817,8 @@ def delete_streamer_analytics(streamer):
         status=503,
         mimetype="application/json",
     )
+    # Declared here so the None fallback below type-checks.
+    delete_streamer_history: Callable[..., Any] | None
     try:
         from TwitchChannelPointsMiner.history import (
             HistoryRefusedError,
@@ -955,7 +960,7 @@ def web_config():
         earlier = config_requests.CONFIG_REQUESTS.receive(request_id)
         if earlier is not None:
             return _config_request_refused(earlier)
-    payload = {}
+    payload: dict[str, Any] = {}
     try:
         if request.method == "GET":
             if request_id is None:
@@ -1098,12 +1103,12 @@ class AnalyticsServer(Thread):
         port: int = 5000,
         refresh: int = 5,
         days_ago: int = 7,
-        username: str = None,
-        password: str = None,
+        username: str | None = None,
+        password: str | None = None,
         log_poll_interval: int = 5,
-        logs_file: str = None,
+        logs_file: str | None = None,
         trust_proxy_auth: bool = False,
-        allowed_hosts: list = None,
+        allowed_hosts: list | None = None,
         on_restart=None,
     ):
         super(AnalyticsServer, self).__init__()
