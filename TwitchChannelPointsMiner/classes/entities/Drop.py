@@ -5,6 +5,11 @@ from typing import Optional, cast
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.utils import percentage
 
+# The key under which each drop of a converted watch-earned reward campaign
+# (see RewardCampaign.py, which imports it from here) keeps what the Drop
+# campaign shape cannot carry about its reward group.
+REWARD_GROUP_KEY = "_reward_group"
+
 
 def parse_datetime(datetime_str):
     for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
@@ -72,6 +77,7 @@ class Drop(object):
         "start_at",
         "dt_match",
         "is_printable",
+        "reward_lane",
     ]
 
     def __init__(self, dict):
@@ -102,6 +108,14 @@ class Drop(object):
         self.end_at = parse_datetime(dict["endAt"])
         self.start_at = parse_datetime(dict["startAt"])
         self.dt_match = self.start_at < utc_now() < self.end_at
+        # The lane a quest drop is on (see RewardCampaign._drop_lane), None
+        # for a drop on none. Carried by the drop itself, so every campaign
+        # and view that holds it judges it by its lane (see
+        # Campaign.without_unselected_lanes), however the drop got there.
+        reward_group = dict.get(REWARD_GROUP_KEY)
+        lane = reward_group.get("lane") if isinstance(reward_group, Mapping) else None
+        # ("dict" is the argument here, hence Mapping.)
+        self.reward_lane = lane if isinstance(lane, Mapping) else None
 
     def __extract_item_art_url(self, benefit_edges):
         for edge in benefit_edges:

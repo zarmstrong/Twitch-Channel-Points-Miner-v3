@@ -119,15 +119,27 @@ category for an hour on each of six days. The miner then:
 
 - watches a channel in the category until the current repeat's minutes are
   in, claims the reward, and returns when the next window opens;
-- leaves out the rewards that need a subscription, and any reward on a track
-  with two or more lanes, where your account has to pick one. The miner does
-  not read which lane you picked, so it logs once that the quest is waiting
-  for a lane to be picked. A reward on a track with a single lane is mined like
-  any other. The miner counts a track's lanes from the rewards Twitch lists
-  for the quest, so if Twitch ever left a lane out (a locked one, say), a
-  track with two lanes would look like it has one and its listed lane would
-  be mined, perhaps one your account didn't pick. That costs watch time, not
-  a wrong claim;
+- leaves out the rewards that need a subscription;
+- on a track with two or more lanes, where your account has to pick one,
+  mines only the lane you picked on Twitch. The miner reads your pick (it
+  logs `Reward track ...: following the lane selected on the account (...)`)
+  but never picks or changes a lane itself. Until you pick one, the quest's
+  rewards on that track are left out, and the miner logs once that they are
+  waiting for a lane to be picked. A lane you change, un-pick or pick
+  again on Twitch is followed within about 10 minutes, even when the miner
+  has left the quest's categories: it stops watching for the lane you left
+  and goes back to a lane you pick again. A reward you already earned on
+  the lane you left is still claimed. If reading your pick fails, the
+  miner keeps the
+  lane it last read and tries again after 30 seconds, waiting twice as long
+  after each failure in a row, up to 5 minutes. When it has never read a
+  pick for a track, that track's lanes stay left out. A reward on a track
+  with a single lane is mined like any other, unless your account picked a
+  different lane on that track. The miner counts a track's lanes from the
+  rewards Twitch lists for the quest, so if Twitch ever left a lane out (a
+  locked one, say), a track with two lanes would look like it has one. Its
+  listed lane is then mined unless the miner has read that you picked
+  another lane on the track;
 - logs when a repeating reward's open repeats can't all be earned before the
   campaign ends (each repeat needs its own window, a day for a daily reward),
   and how many still can;
