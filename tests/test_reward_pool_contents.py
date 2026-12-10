@@ -406,15 +406,17 @@ def test_details_query_asks_for_pool_contents():
 
 
 def test_single_entry_pool_is_named_after_its_entry():
-    """The Night Out Poke Ball holds one badge: the drop's reward is that
-    badge, with its own image."""
-    (drop,) = drops_of(answer(NIGHT_OUT_ID))
+    """The Night Out Poke Ball holds one badge: the drop's reward is named
+    after that badge. Its ID, image and distributionType stay Twitch's, and
+    so does the drop's (the group's) name: a quest's report row is keyed
+    and reconciled with the inventory's awards by those."""
+    campaign = answer(NIGHT_OUT_ID)
+    reward = campaign["rewardGroups"][0]["rewards"][0]
+    (drop,) = drops_of(campaign)
     benefit = benefit_of(drop)
     assert benefit["name"] == "Gastly"
-    assert benefit["imageAssetURL"] == (
-        "https://static-cdn.jtvnw.net/twitch-quests-assets/REWARD/"
-        "a2e16350-0781-437f-a3b6-11c1b3db7486.png"
-    )
+    assert benefit["imageAssetURL"] == reward["thumbnailURL"]
+    assert benefit["imageAssetURL"] != reward["pool"]["rewards"][0]["thumbnailURL"]
     # Twitch's word on how the reward is granted stays as it is.
     assert benefit["distributionType"] == "POOL"
     assert benefit["id"] == POKE_BALL_ID
@@ -438,7 +440,7 @@ def test_single_entry_pool_is_named_after_its_entry():
     assert drop[REWARD_GROUP_KEY]["name"] == "Gastly"
 
 
-def test_single_entry_without_thumbnail_keeps_the_reward_image():
+def test_single_entry_without_thumbnail():
     campaign = answer(NIGHT_OUT_ID)
     reward = campaign["rewardGroups"][0]["rewards"][0]
     del reward["pool"]["rewards"][0]["thumbnailURL"]
@@ -576,18 +578,17 @@ def test_malformed_pools_are_read_as_no_contents(pool):
     assert benefit_of(drop)["name"] == "Pokémon Night Out Themed Poke Ball"
 
 
-def test_group_without_a_name_is_named_after_its_reward():
+def test_group_without_a_name_keeps_the_campaign_name():
+    """The drop's name is the group's, else the campaign's, as before: a
+    quest's report row is reconciled with the inventory's awards by it, and
+    an award of a pool's entry under that name may be another campaign's."""
     campaign = answer(NIGHT_OUT_ID)
     campaign["rewardGroups"][0]["name"] = None
     (drop,) = drops_of(campaign)
-    assert drop[REWARD_GROUP_KEY]["name"] == "Gastly"
-    assert drop["name"] == "Gastly (repeat 1 of 3)"
-
-    # Without usable contents, the reward's own name.
-    clear_remembered_pool_contents()
-    campaign["rewardGroups"][0]["rewards"][0]["pool"] = None
-    (drop,) = drops_of(campaign)
-    assert drop[REWARD_GROUP_KEY]["name"] == "Pokémon Night Out Themed Poke Ball"
+    assert drop[REWARD_GROUP_KEY]["name"] == "Pokémon Night Out Campaign"
+    assert drop["name"] == "Pokémon Night Out Campaign (repeat 1 of 3)"
+    # Its reward is named after the pool's contents all the same.
+    assert benefit_of(drop)["name"] == "Gastly"
 
 
 def test_group_without_a_name_or_a_reward_name_takes_the_campaign_name():
@@ -702,9 +703,9 @@ def test_drop_shows_the_pool_reward_name(monkeypatch):
     (night_out,) = drops_of(answer(NIGHT_OUT_ID))
     drop = Drop(night_out)
     assert drop.benefit == "Gastly"
+    # The image is the Poke Ball's, Twitch's own for the reward.
     assert drop.item_art_url == (
-        "https://static-cdn.jtvnw.net/twitch-quests-assets/REWARD/"
-        "a2e16350-0781-437f-a3b6-11c1b3db7486.png"
+        answer(NIGHT_OUT_ID)["rewardGroups"][0]["rewards"][0]["thumbnailURL"]
     )
     assert str(drop).startswith("Gastly (repeat 1 of 3) (Gastly) ")
 
@@ -712,3 +713,26 @@ def test_drop_shows_the_pool_reward_name(monkeypatch):
     assert Drop(chest).benefit == (
         "GTA Sub Emote Chest (one of 3 items: BustedPlz, DinoBusted, SabaBusted)"
     )
+
+
+def test_report_row_of_a_pool_quest_keeps_its_name_and_image():
+    """The report row of a quest drop (Twitch.__drop_variant_entries_from_drop)
+    is named after the drop and drawn with the benefit's image, which the
+    inventory reconcile matches awards by: both stay as before. Only the
+    row's benefit text names the pool's contents."""
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    campaign = answer(NIGHT_OUT_ID)
+    ball = campaign["rewardGroups"][0]["rewards"][0]
+    converted = campaign_from_reward_groups(campaign, now=NOW)
+    twitch = Twitch.__new__(Twitch)
+    twitch.watch_reward_campaigns = {NIGHT_OUT_ID: converted}
+    drop = Drop(converted["timeBasedDrops"][0])
+
+    assert twitch._Twitch__drop_variant_entries_from_drop(drop) == [
+        {
+            "name": "Gastly (repeat 1 of 3)",
+            "benefit": "Gastly",
+            "item_art_url": ball["thumbnailURL"],
+        }
+    ]

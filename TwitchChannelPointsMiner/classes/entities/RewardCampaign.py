@@ -694,7 +694,15 @@ def _reward_benefit(reward) -> dict:
     """A reward group's reward as a drop benefit. A pool reward whose
     contents are known (see _reward_pool_contents) is named after them, as
     Twitch's generic pool name (a themed Poke Ball, a chest) says little,
-    and keeps them under "pool"."""
+    and keeps them under "pool".
+
+    Only the benefit's name changes. Its ID, image and distributionType
+    stay Twitch's, and so does the drop's name (the group's): the report
+    row of a quest drop is keyed and reconciled with the inventory's awards
+    by the drop's name and the benefit's image (see
+    Twitch.__drop_variant_entries_from_drop and
+    __reconcile_awarded_game_event_drops), and which name and image Twitch
+    gives a pool's award there is not known."""
     benefit = {
         "id": reward.get("id"),
         "name": reward.get("name") or "",
@@ -705,9 +713,6 @@ def _reward_benefit(reward) -> dict:
     if contents is None:
         return benefit
     benefit["name"] = _pool_reward_name(benefit["name"], contents)
-    entries = contents["rewards"]
-    if len(entries) == 1 and entries[0]["thumbnailURL"]:
-        benefit["imageAssetURL"] = entries[0]["thumbnailURL"]
     benefit["pool"] = contents
     return benefit
 
@@ -848,19 +853,7 @@ def _reward_group_drop(
             next_start = opens.strftime(TWITCH_DATETIME_FORMAT)
 
     drop_id = str(group["id"])
-    rewards = group.get("rewards")
-    benefits = [
-        _reward_benefit(reward)
-        for reward in (rewards if isinstance(rewards, list) else [])
-        if isinstance(reward, dict)
-    ]
-    # A group without a name of its own is named after its one reward, which
-    # says more than the campaign's name.
-    name = (
-        group.get("name")
-        or (benefits[0]["name"] if len(benefits) == 1 else "")
-        or campaign["name"]
-    )
+    name = group.get("name") or campaign["name"]
     drop_name = name
     repeat_number = None
     if times > 1:
@@ -882,6 +875,7 @@ def _reward_group_drop(
             repeat_number = max(min(grants, times) - 1, 0)
         drop_id = repeat_drop_id(group["id"], repeat_number)
         drop_name = repeat_drop_name(name, repeat_number, times)
+    rewards = group.get("rewards")
     return {
         "id": drop_id,
         "name": drop_name,
@@ -891,7 +885,11 @@ def _reward_group_drop(
         # A watch group that asks for subscriptions as well is left to the
         # checks every drop with a subscription requirement gets.
         "requiredSubs": _count(criteria["requirements"].get("subs")),
-        "benefitEdges": [{"benefit": benefit} for benefit in benefits],
+        "benefitEdges": [
+            {"benefit": _reward_benefit(reward)}
+            for reward in (rewards if isinstance(rewards, list) else [])
+            if isinstance(reward, dict)
+        ],
         "self": {
             "isClaimed": claimed,
             "hasPreconditionsMet": True,
