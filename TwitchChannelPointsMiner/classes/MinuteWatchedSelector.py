@@ -9,8 +9,10 @@ The calls into Twitch it needs, and the Twitch Drops pick state it reads and
 writes, go through ``MinuteWatchedSelectionHooks``. They happen at the same
 points as before the step moved here from ``Twitch``, so the order of side
 effects is unchanged. The selector itself neither posts, sleeps nor makes
-Twitch requests: the refreshes that come before any decision (streak
-reconcile, Drops stall check, online refresh, ban refresh) stay in
+Twitch requests directly; only a hook can (``drops_condition`` may fetch
+the account's badge inventory, see ``MinuteWatchedSelectionHooks``). The
+refreshes that come before any decision (streak reconcile, Drops stall
+check, online refresh, ban refresh) stay in
 ``Twitch._select_minute_watched_streamers``.
 """
 
@@ -74,7 +76,8 @@ class MinuteWatchedSelectionHooks:
     - ``slugify``: ``Twitch.__slugify``;
     - ``channel_ban_active``: ``Twitch.__channel_ban_active``;
     - ``drops_condition``: ``Twitch.__drops_condition``. Side effects: it can
-      prune badge campaigns and request a stream refresh;
+      prune badge campaigns (fetching the account's badge inventory from
+      Twitch first when it isn't known yet) and request a stream refresh;
     - ``previous_pick_still_farming``: ``Twitch.__previous_pick_still_farming``;
     - ``has_reached_points_limit``: ``Twitch._has_reached_points_limit``;
     - ``is_streak_only``: ``Twitch._is_streak_only``;

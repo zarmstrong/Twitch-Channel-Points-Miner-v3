@@ -1,6 +1,8 @@
 """`MinuteWatchedSelector`, the minute watcher's selection step, driven
-without a `Twitch` instance: the Drops pick state and every hook are fakes
-that record what selection reads, writes and calls, in order."""
+without a `Twitch` instance: the Drops pick state and every hook are fakes.
+They record, in order, the Drops pick state writes and the calls to the
+hooks that have side effects in production (plus
+`previous_pick_still_farming`)."""
 
 import importlib
 import logging
