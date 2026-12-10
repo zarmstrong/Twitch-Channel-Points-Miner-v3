@@ -78,7 +78,9 @@ class TwitchWebSocket(WebSocketApp):
             request = {**request, "data": {**data, "auth_token": "<redacted>"}}
         return json.dumps(request, separators=(",", ":"))
 
-    def send(self, request):
+    # Unlike WebSocketApp.send, which takes raw data, this serialises a
+    # request dict and reports whether it went out.
+    def send(self, request):  # type: ignore[override]
         """Send a request; return False when the socket can't take it."""
         try:
             request_str = json.dumps(request, separators=(",", ":"))
