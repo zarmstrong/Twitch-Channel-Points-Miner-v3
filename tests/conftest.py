@@ -9,10 +9,15 @@ from TwitchChannelPointsMiner.logger import LoggingFormat
 @pytest.fixture(autouse=True)
 def configured_logger():
     """Entities expect the application to have initialized Settings.logger."""
-    previous = getattr(Settings, "logger", None)
+    # Restore exactly: Settings.logger is unset until the miner assigns it.
+    was_set = "logger" in vars(Settings)
+    previous = vars(Settings).get("logger")
     Settings.logger = SimpleNamespace(less=False, console_format=LoggingFormat.TEXT)
     yield
-    Settings.logger = previous
+    if was_set:
+        Settings.logger = previous
+    elif "logger" in vars(Settings):
+        delattr(Settings, "logger")
 
 
 @pytest.fixture(autouse=True)
