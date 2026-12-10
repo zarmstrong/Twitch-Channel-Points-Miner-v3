@@ -142,11 +142,13 @@ def _group_minutes_watched(criteria) -> int:
 def _lane_is_a_choice(group, choice_tracks) -> bool:
     """Whether a reward group is on a lane the account has to pick among
     others. Without choice_tracks (see lane_choice_tracks) every lane is
-    taken for one, as is a lane whose track isn't named."""
+    taken for one, as is a lane whose track isn't named (no track, or an
+    object without an ID). Tracks are compared as _selection_key gives
+    them, as lane_choice_tracks keys them."""
     if group.get("lane") is None:
         return False
-    track = group.get("track")
-    return choice_tracks is None or track is None or str(track) in choice_tracks
+    track = _selection_key(group.get("track"))
+    return choice_tracks is None or track is None or track in choice_tracks
 
 
 def _lane_left_out(group, choice_tracks, selections) -> bool:
@@ -399,10 +401,13 @@ def unwatchable_reward_groups(campaign, track_selections=None) -> dict:
 
 
 def lane_choice_tracks(groups) -> Optional[frozenset]:
-    """The tracks (as str) on which the account has to pick a lane: those
-    two or more of a campaign's reward groups (all of its rewardGroups, as
-    one listing or answer sends them) name with distinct lanes. A group on
-    any other track earns like one on no track. This trusts groups to list
+    """The tracks (as _selection_key gives them) on which the account has to
+    pick a lane: those two or more of a campaign's reward groups (all of its
+    rewardGroups, as one listing or answer sends them) name with distinct
+    lanes. Tracks and lanes are keyed by _selection_key, so a track or lane
+    named as an object on one group and as its ID on another is the same
+    one. A lane object without an ID counts as a lane of its own. A group
+    on any other track earns like one on no track. This trusts groups to list
     every lane of a track: a lane Twitch leaves out of them makes a track
     with two lanes look like it has one, and its listed lane is mined.
 
@@ -415,10 +420,17 @@ def lane_choice_tracks(groups) -> Optional[frozenset]:
         return None
     lanes: dict = {}
     for group in groups:
-        track = group.get("track")
-        lane = group.get("lane")
-        if track is not None and lane is not None:
-            lanes.setdefault(str(track), set()).add(str(lane))
+        if group.get("lane") is None:
+            continue
+        # A track without an ID is never a choice track here:
+        # _lane_is_a_choice takes its lanes for choices anyway.
+        track = _selection_key(group.get("track"))
+        if track is None:
+            continue
+        lane = _selection_key(group.get("lane"))
+        # A lane without an ID can't be told apart from the others, so it
+        # counts as another lane.
+        lanes.setdefault(track, set()).add(lane if lane is not None else object())
     return frozenset(track for track, named in lanes.items() if len(named) > 1)
 
 
@@ -692,11 +704,10 @@ def _log_lane_waits(groups, campaign, choice_tracks, selections=None) -> None:
     for group in groups:
         if (
             isinstance(group, dict)
-            and group.get("track") is not None
-            and str(group["track"]) in choice_tracks
+            and _selection_key(group.get("track")) in choice_tracks
             and _watch_group_exclusion(group, choice_tracks, selections) == "lane"
         ):
-            waiting.setdefault(str(group["track"]), []).append(group)
+            waiting.setdefault(_selection_key(group["track"]), []).append(group)
     for track, on_track in waiting.items():
         known, selected = (
             selections.lane_of(on_track[0]["track"])
@@ -708,11 +719,11 @@ def _log_lane_waits(groups, campaign, choice_tracks, selections=None) -> None:
             continue
         lanes = len(
             {
-                str(group["lane"])
+                _selection_key(group["lane"]) or object()
                 for group in groups
                 if isinstance(group, dict)
                 and group.get("lane") is not None
-                and str(group.get("track")) == track
+                and _selection_key(group.get("track")) == track
             }
         )
         text = (
