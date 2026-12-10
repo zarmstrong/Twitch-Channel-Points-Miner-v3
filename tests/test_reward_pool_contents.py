@@ -533,6 +533,37 @@ def test_entry_that_does_not_say_whether_it_is_a_badge(detail):
     assert benefit["pool"]["kind"] is None
 
 
+def test_long_entry_names_are_cut():
+    """An entry name longer than _POOL_ENTRY_NAME_LIMIT is cut to that many
+    characters, ending in "...", in the reward's name and its contents, as
+    are the remembered contents a listing gets. One at the limit is kept."""
+    limit = reward_campaign_module._POOL_ENTRY_NAME_LIMIT
+    group = gta_group("GTA Sub 1 Badge")
+    entries = group["rewards"][0]["pool"]["rewards"]
+    entries[0]["name"] = "W" * (limit * 50)
+    entries[1]["name"] = "S" * limit
+    cut = "W" * (limit - 3) + "..."
+    benefit = benefit_of(drops_of(as_campaign(group))[0])
+    assert [entry["name"] for entry in benefit["pool"]["rewards"]] == [
+        cut,
+        "S" * limit,
+        "Bleed Miami",
+    ]
+    assert benefit["name"] == (
+        f"GTA Sub Badge Chest (one of 3 badges: {cut}, {'S' * limit}, " "Bleed Miami)"
+    )
+
+    listing = listing_shaped(group)
+    remembered = benefit_of(drops_of(as_campaign(listing))[0])
+    assert remembered["name"] == benefit["name"]
+
+    # A pool of one is named after its entry, cut the same way.
+    (only,) = drops_of(
+        as_campaign(listing_shaped(group, pool={"rewards": [entries[0]]}))
+    )
+    assert benefit_of(only)["name"] == cut
+
+
 def test_entry_names_are_deduplicated():
     group = gta_group("GTA Sub 1 Badge")
     entries = group["rewards"][0]["pool"]["rewards"]

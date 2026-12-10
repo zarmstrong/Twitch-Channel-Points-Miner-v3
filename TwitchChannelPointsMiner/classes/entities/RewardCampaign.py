@@ -591,6 +591,12 @@ def _log_unreachable_repeats(group, campaign, now) -> None:
 # several threads, so the cache is only read and changed under its lock. It
 # keeps the most recently used _POOL_CONTENTS_LIMIT rewards: a reward ID is
 # reused by a few groups, and a handful of quests run at a time.
+# Remembered contents are only replaced by an answer that has them again (the
+# details lookup) and are otherwise only dropped by that limit:
+# clear_remembered_pool_contents is for tests. So if Twitch changes a pool's
+# contents under the same reward ID, a listing without them keeps the old
+# names until such an answer or a restart. That only affects the name shown,
+# not which drops are mined.
 _POOL_CONTENTS_LIMIT = 512
 # A dict keeps the order keys were (re)inserted in: the first is the least
 # recently used.
@@ -600,11 +606,24 @@ _remembered_pool_contents_lock = threading.Lock()
 # How many entries of a pool its reward's name lists before "and N more".
 _POOL_NAMES_LISTED = 3
 
+# The longest a pool entry's name is kept: a longer one is cut to this many
+# characters, ending in "...", so one oversized name from Twitch can't carry
+# into logs and report rows whole.
+_POOL_ENTRY_NAME_LIMIT = 100
+
 
 def clear_remembered_pool_contents() -> None:
-    """Forget every pool's contents seen so far."""
+    """Forget every pool's contents seen so far. Nothing in the miner calls
+    this (see _POOL_CONTENTS_LIMIT); tests do."""
     with _remembered_pool_contents_lock:
         _remembered_pool_contents.clear()
+
+
+def _pool_entry_name(name: str) -> str:
+    """A pool entry's name, cut to _POOL_ENTRY_NAME_LIMIT characters."""
+    if len(name) <= _POOL_ENTRY_NAME_LIMIT:
+        return name
+    return name[: _POOL_ENTRY_NAME_LIMIT - 3] + "..."
 
 
 def _pool_contents(reward) -> Optional[dict]:
@@ -643,7 +662,7 @@ def _pool_contents(reward) -> Optional[dict]:
         rewards.append(
             {
                 "id": None if entry.get("id") is None else str(entry["id"]),
-                "name": entry["name"],
+                "name": _pool_entry_name(entry["name"]),
                 "thumbnailURL": thumbnail if isinstance(thumbnail, str) else None,
                 "badgeID": None if badge_id is None else str(badge_id),
             }
