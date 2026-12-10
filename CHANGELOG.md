@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.29.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.28.0...3.29.0) (2026-12-10)
+
+
+### Features
+
+* **quests:** mine only the lane selected on each reward track ([#535](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/535)) ([d189201](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d189201225ce7f5393b4db4b5d38a6542e86affe))
+* **quests:** name pool rewards after their contents ([#541](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/541)) ([7ede5e4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/7ede5e4a3e6c3e8493df58678d21ae18b711db6c))
+
+
+### Bug Fixes
+
+* **quests:** keep a game in quests-only mode only for a quest with something left to watch ([#537](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/537)) ([2b81673](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2b816735aa1c251b1039589a7fcaffdc651027d9))
+
 ## [3.28.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.27.0...3.28.0) (2026-12-09)
 
 
