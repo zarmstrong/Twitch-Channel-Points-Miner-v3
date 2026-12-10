@@ -372,10 +372,9 @@ class Streamer(object):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
 
     def __str__(self):
-        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"{self.username} ({_millify(self.channel_points)} points)"
-            if Settings.logger.less  # type: ignore[misc]
+            if Settings.logger.less
             else self.__repr__()
         )
 
