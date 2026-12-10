@@ -1541,13 +1541,16 @@ def test_drop_pick_hold_releases_when_drop_cannot_finish(monkeypatch):
     sooner.stream.game_name = lambda: "Sooner Game"
 
     deadline_in_minutes = 120
+    # The deadlines are measured against the pass's ``now`` below
+    # (1_700_000_000 = 2023-11-14 22:13:20 UTC), not the wall clock.
+    now_utc = datetime(2023, 11, 14, 22, 13, 20)
     posted = _run_one_watch_iteration(
         monkeypatch,
         [current, sooner],
         streams_watched=2,
         category_campaign_deadlines={
-            "current-game": utc_now() + timedelta(minutes=deadline_in_minutes),
-            "sooner-game": utc_now() + timedelta(minutes=deadline_in_minutes // 2),
+            "current-game": now_utc + timedelta(minutes=deadline_in_minutes),
+            "sooner-game": now_utc + timedelta(minutes=deadline_in_minutes // 2),
         },
         drop_pick_stickiness_minutes=15,
         last_drop_pick_streamer="current-pick",

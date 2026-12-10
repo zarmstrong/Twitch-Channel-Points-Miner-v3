@@ -41,6 +41,7 @@ files = [
     "TwitchChannelPointsMiner/classes/DropBadgeCatalog.py",
     "TwitchChannelPointsMiner/classes/Exceptions.py",
     "TwitchChannelPointsMiner/classes/HttpSession.py",
+    "TwitchChannelPointsMiner/classes/MinuteWatchedSelector.py",
     "TwitchChannelPointsMiner/classes/SavedDropMarks.py",
     "TwitchChannelPointsMiner/classes/Settings.py",
     "TwitchChannelPointsMiner/classes/StreamSegmentWatcher.py",
