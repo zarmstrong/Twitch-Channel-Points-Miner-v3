@@ -4,12 +4,23 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+import test_watch_reward_campaigns as reward_campaigns
+from test_twitch_drop_claim import campaign_data as drop_campaign_data
 
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
+from TwitchChannelPointsMiner.classes import Twitch as twitch_module
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.Exceptions import CategoryLookupFailedException
 from TwitchChannelPointsMiner.classes.Settings import Settings
-from TwitchChannelPointsMiner.classes.Twitch import Twitch, _drops_dashboard_state
+from TwitchChannelPointsMiner.classes.Twitch import (
+    WATCH_REWARD_UNLISTED_SECONDS,
+    Twitch,
+    _drops_dashboard_state,
+)
+from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
+from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    campaign_from_reward_groups,
+)
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
     StreamerSettings,
@@ -204,11 +215,45 @@ def test_get_wildcard_categories_pinned_slug_no_longer_eligible_is_dropped(monke
     assert result == ["still-open"]
 
 
+def _game(game_id, name):
+    return {"id": game_id, "displayName": name, "__typename": "Game"}
+
+
+def _stored_quest(quest_id, *groups):
+    """A quest as the channel listing stores it (see
+    Twitch.__remember_watch_reward_campaign), converted from its reward
+    groups."""
+    campaign = reward_campaigns.reward_campaign(*groups) | {"id": quest_id}
+    stored = campaign_from_reward_groups(campaign, now=utc_now())
+    assert stored is not None
+    return stored
+
+
+def _watchable_quest(quest_id, game):
+    """A quest with 12 of its 60 minutes watched in `game`."""
+    return _stored_quest(
+        quest_id,
+        reward_campaigns.watch_group(
+            reward_campaigns.progress(minutes=12), categories=[game]
+        ),
+    )
+
+
+def _finished_group(game):
+    """A one-time watch group whose reward was claimed."""
+    return reward_campaigns.watch_group(
+        reward_campaigns.progress(status="CLAIMED", minutes=60, grants=1),
+        times=1,
+        categories=[game],
+    )
+
+
 def _quest_twitch(monkeypatch):
     """A bare Twitch whose evaluation found four games: a quest alone
     ("quest-game"), a quest and a Drop campaign ("mixed-game"), a Drop
     campaign alone ("drop-game", the soonest to end) and another quest
-    ("late-quest-game", the latest to end)."""
+    ("late-quest-game", the latest to end). Each quest has minutes left to
+    watch in its game."""
     deadlines = {
         "drop-game": datetime(2020, 1, 1),
         "quest-game": datetime(2030, 1, 1),
@@ -217,9 +262,9 @@ def _quest_twitch(monkeypatch):
     }
     twitch = _bare_twitch(monkeypatch, deadlines)
     twitch.watch_reward_campaigns = {
-        "quest-1": {"id": "quest-1"},
-        "quest-2": {"id": "quest-2"},
-        "quest-3": {"id": "quest-3"},
+        "quest-1": _watchable_quest("quest-1", _game("1", "Quest Game")),
+        "quest-2": _watchable_quest("quest-2", _game("2", "Mixed Game")),
+        "quest-3": _watchable_quest("quest-3", _game("3", "Late Quest Game")),
     }
     twitch.active_drop_campaigns = {
         "drop-game": [{"id": "drop-1", "name": "Drops"}],
@@ -309,6 +354,225 @@ def test_quests_only_says_so_in_the_candidate_log(monkeypatch, caplog):
         "Wildcard candidate catalog (quests only, 3 quest categories): "
     )
     assert catalog_lines[1].startswith("Wildcard candidate catalog: 4 Twitch, ")
+
+
+def test_quests_only_leaves_out_a_game_whose_quest_is_finished(monkeypatch):
+    # The quest is still listed in its game (the evaluation of an outage
+    # carries it, see the next tests), but has nothing left to watch.
+    twitch, _ = _quest_twitch(monkeypatch)
+    twitch.watch_reward_campaigns["quest-2"] = _stored_quest(
+        "quest-2", _finished_group(_game("2", "Mixed Game"))
+    )
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["quest-game", "late-quest-game"]
+    # Ordinary wildcard mode still counts the game, for its Drop campaign.
+    assert twitch.get_wildcard_categories_with_active_drops() == [
+        "drop-game",
+        "quest-game",
+        "mixed-game",
+        "late-quest-game",
+    ]
+
+
+def test_quests_only_judges_a_quest_by_its_drops_in_that_game(monkeypatch):
+    # Its only unfinished drop counts in another category: listed in
+    # "quest-game", it has nothing to watch for there, but it does in
+    # "other-game".
+    twitch, deadlines = _quest_twitch(monkeypatch)
+    other = reward_campaigns.watch_group(
+        reward_campaigns.progress(minutes=5), categories=[_game("9", "Other Game")]
+    )
+    other["id"] = "group-other"
+    twitch.watch_reward_campaigns["quest-1"] = _stored_quest(
+        "quest-1", _finished_group(_game("1", "Quest Game")), other
+    )
+    deadlines["other-game"] = datetime(2050, 1, 1)
+    twitch.active_drop_campaigns["other-game"] = [{"id": "quest-1", "name": "Quest"}]
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "other-game", "late-quest-game"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        "quest-1",
+        {"id": "quest-1"},
+        {"id": "quest-1", "_watch_reward": "junk"},
+        {"id": "quest-1", "_watch_reward": {"categories": [{"id": "1"}]}},
+        {
+            "id": "quest-1",
+            "_watch_reward": {"categories": [_game("1", "Quest Game")]},
+            "timeBasedDrops": [{"id": "drop", "requiredMinutesWatched": 60}],
+        },
+    ],
+)
+def test_quests_only_skips_a_malformed_quest_record(monkeypatch, record):
+    twitch, _ = _quest_twitch(monkeypatch)
+    twitch.watch_reward_campaigns["quest-1"] = record
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "late-quest-game"]
+
+
+@pytest.fixture
+def outage_evaluation(monkeypatch):
+    """Run the real evaluation for two cycles: the first with the drops
+    dashboard up, listing a quest of Example Game with 12 of its 60 minutes
+    watched and a Drop campaign of the same game; the second with the
+    dashboard down, the inventory still reporting the Drop campaign in
+    progress and no listing or channel reporting the quest any more. The
+    fixture takes the first and returns a function that runs the second,
+    given whether the quest was finished in between."""
+    monkeypatch.setattr(reward_campaigns, "NOW", utc_now().replace(microsecond=0))
+    monkeypatch.setattr(twitch_module, "Thread", reward_campaigns.InlineThread)
+    monkeypatch.setattr(reward_campaigns.InlineThread, "started", [])
+    twitch, _, _ = reward_campaigns.evaluation_twitch(
+        reward_campaigns.watch_group(
+            reward_campaigns.progress(minutes=12, window=reward_campaigns.open_window())
+        )
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_campaigns_details",
+        lambda self, campaigns, campaign_channel_id_by_id=None, **kwargs: campaigns,
+    )
+    reward_campaigns.evaluate(
+        monkeypatch,
+        twitch,
+        [reward_campaigns.listing(), drop_campaign_data()],
+        requested=None,
+    )
+    assert [
+        campaign["id"] for campaign in twitch.active_drop_campaigns["example-game"]
+    ] == ["quest-1", "campaign-1"]
+
+    def second_cycle(finished, quests_only=True):
+        stored = twitch.watch_reward_campaigns["quest-1"]
+        if finished:
+            for drop in stored["timeBasedDrops"]:
+                drop["self"]["currentMinutesWatched"] = 60
+                drop["self"]["isClaimed"] = True
+        # Neither the listings nor any channel name it any more (Twitch may
+        # have withdrawn it): the evaluation drops it, and the outage
+        # carry-over puts last cycle's entry back.
+        stored["_watch_reward"]["read_at"] -= WATCH_REWARD_UNLISTED_SECONDS + 1
+        twitch.gql.get_channel_drop_campaigns_progress = lambda channel_id: (
+            SimpleNamespace(campaigns=[], campaigns_available=True)
+        )
+        monkeypatch.setattr(
+            Twitch, "_Twitch__get_drops_dashboard", lambda self, status=None: []
+        )
+        monkeypatch.setattr(_drops_dashboard_state, "unavailable", True, raising=False)
+        monkeypatch.setattr(
+            Twitch,
+            "_Twitch__twitchdrops_app_fallback",
+            lambda self, categories, known_slugs, inventory=None: {},
+        )
+        twitch.twitchdrops_app_catalog_complete = True
+        twitch.twitchdrops_app_deadlines = {}
+        twitch.category_campaign_deadlines = {}
+        result = twitch.get_wildcard_categories_with_active_drops(
+            inventory={"dropCampaignsInProgress": [drop_campaign_data()]},
+            quests_only=quests_only,
+        )
+        assert twitch.campaign_lookup_unavailable is True
+        # Carried beside the Drop campaign the inventory reported.
+        assert sorted(
+            campaign["id"] for campaign in twitch.active_drop_campaigns["example-game"]
+        ) == ["campaign-1", "quest-1"]
+        assert "quest-1" in twitch.active_drop_campaign_deadlines
+        return result
+
+    return second_cycle
+
+
+def test_quests_only_drops_a_carried_quest_with_nothing_left_to_watch(
+    outage_evaluation,
+):
+    # The game's deadline comes from its Drop campaign; the quest is only
+    # listed there because the outage carried it.
+    assert outage_evaluation(finished=True) == []
+
+
+def test_quests_only_keeps_a_carried_quest_with_minutes_left(outage_evaluation):
+    assert outage_evaluation(finished=False) == ["example-game"]
+
+
+def test_wildcard_mode_keeps_the_game_of_a_carried_finished_quest(
+    outage_evaluation,
+):
+    # Its Drop campaign still runs.
+    assert outage_evaluation(finished=True, quests_only=False) == ["example-game"]
+
+
+def test_quests_only_leaves_out_a_quest_no_channel_reported(monkeypatch):
+    # The live channel of Example Game doesn't list the quest, so only the
+    # reward-group lookup answered: the quest is stored for its categories,
+    # without drops, and quests-only mode doesn't look for a channel for it.
+    monkeypatch.setattr(reward_campaigns, "NOW", utc_now().replace(microsecond=0))
+    monkeypatch.setattr(twitch_module, "Thread", reward_campaigns.InlineThread)
+    monkeypatch.setattr(reward_campaigns.InlineThread, "started", [])
+    twitch, _, listing_calls = reward_campaigns.evaluation_twitch(
+        reward_campaigns.watch_group(
+            reward_campaigns.progress(minutes=12, window=reward_campaigns.open_window())
+        ),
+        silent_channels={"4242"},
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_campaigns_details",
+        lambda self, campaigns, campaign_channel_id_by_id=None, **kwargs: campaigns,
+    )
+    reward_campaigns.evaluate(
+        monkeypatch, twitch, [reward_campaigns.listing()], requested=None
+    )
+    assert listing_calls == ["4242"]
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert stored["_watch_reward"].get("progress_known") is not True
+    assert stored["timeBasedDrops"] == []
+    assert [category["id"] for category in stored["_watch_reward"]["categories"]] == [
+        reward_campaigns.CATEGORY["id"]
+    ]
+
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__twitchdrops_app_fallback",
+        lambda self, categories, known_slugs, inventory=None: {},
+    )
+    twitch.twitchdrops_app_catalog_complete = True
+    twitch.twitchdrops_app_deadlines = {}
+    twitch.category_campaign_deadlines = {}
+
+    assert (
+        twitch.get_wildcard_categories_with_active_drops(inventory={}, quests_only=True)
+        == []
+    )
+    assert "quest-1" in twitch.watch_reward_campaigns
+
+
+def test_quests_only_leaves_out_a_listed_quest_whose_progress_is_unknown(
+    monkeypatch,
+):
+    # Stored from the reward-group lookup alone, as
+    # __remember_watch_reward_campaign keeps it: no drops. Even listed in
+    # its game, it has nothing known to watch for there.
+    twitch, _ = _quest_twitch(monkeypatch)
+    stored = _stored_quest(
+        "quest-1", reward_campaigns.watch_group(categories=[_game("1", "Quest Game")])
+    )
+    assert stored["_watch_reward"]["progress_known"] is False
+    stored["timeBasedDrops"] = []
+    twitch.watch_reward_campaigns["quest-1"] = stored
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "late-quest-game"]
 
 
 def test_get_wildcard_categories_replaces_rather_than_merges_deadlines(monkeypatch):
