@@ -175,6 +175,55 @@ def test_managed_web_config_refuses_unhashable_choices(tmp_path, payload):
     assert config.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            {"action": "update_notification", "provider": "slack", "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "provider": ["discord"], "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "provider": "discord", "values": [1]},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one"},
+            "Unsupported per-streamer setting.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one", "settings": []},
+            "Unsupported per-streamer setting.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one", "settings": "favorite"},
+            "Unsupported per-streamer setting.",
+        ),
+    ],
+)
+def test_managed_web_config_refuses_malformed_payload_with_message(
+    tmp_path, payload, message
+):
+    # The provider and settings are checked before they are used, with
+    # these messages (typing casts after the checks rely on that).
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError) as error:
+        update_managed_web_config(config, payload)
+
+    assert str(error.value) == message
+    assert config.read_text(encoding="utf-8") == before
+
+
 def test_managed_web_config_updates_release_check_settings(tmp_path):
     config = tmp_path / "config.py"
     write_config(config)
