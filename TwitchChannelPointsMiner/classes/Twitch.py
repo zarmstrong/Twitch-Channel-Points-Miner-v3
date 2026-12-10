@@ -6009,25 +6009,61 @@ class Twitch(object):
 
         return filtered_categories
 
+    def __quest_watchable_in(self, stored, slug: str) -> bool:
+        """Whether a stored quest record still has something to watch for in
+        the game `slug`: an unfinished drop that counts in that category,
+        has started and has time left. The evaluation's own rule (quest
+        drops carry a "self" built from the group's progress, so the
+        inventory sets it takes don't apply). A malformed record doesn't
+        count."""
+        if not isinstance(stored, dict):
+            return False
+        try:
+            views = reward_category_views(stored, {slug}, self.__slugify)
+            return any(
+                self.__active_incomplete_drop_deadline(
+                    view, set(), set(), set(), log_status=False
+                )
+                is not None
+                for view in views
+            )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+
     def __quest_category_slugs(self) -> set:
         """The games of active_drop_campaigns that list a stored quest (a
         reward campaign earned by watching, see watch_reward_campaigns), as
-        the latest evaluation left them. The quest IDs are read under
+        the latest evaluation left them, where that quest still has
+        something to watch for: one of its own drops counting in that game
+        is unfinished and has time left. Being listed is not enough: when
+        the drops dashboard is unavailable the evaluation puts back last
+        cycle's campaigns that no source reported, a quest finished since
+        included, and the game's deadline may come from one of its Drop
+        campaigns rather than the quest. The quest records are copied under
         watch_reward_lock, held only for that copy."""
         with _watch_reward_lock(self):
-            quest_ids = {str(key) for key in self.__watch_reward_campaigns()}
-        if not quest_ids:
+            quests = {
+                str(key): copy.deepcopy(record)
+                for key, record in self.__watch_reward_campaigns().items()
+            }
+        if not quests:
             return set()
-        return {
-            slug
-            for slug, campaigns in (
-                getattr(self, "active_drop_campaigns", None) or {}
-            ).items()
-            if any(
-                isinstance(campaign, dict) and str(campaign.get("id")) in quest_ids
+        slugs = set()
+        for slug, campaigns in (
+            getattr(self, "active_drop_campaigns", None) or {}
+        ).items():
+            listed_ids = {
+                str(campaign.get("id"))
                 for campaign in campaigns or ()
-            )
-        }
+                if isinstance(campaign, dict)
+            }
+            if any(
+                self.__quest_watchable_in(quests[quest_id], slug)
+                for quest_id in listed_ids
+                if quest_id in quests
+            ):
+                slugs.add(slug)
+        return slugs
 
     def get_wildcard_categories_with_active_drops(
         self,
@@ -6049,9 +6085,15 @@ class Twitch(object):
         `quests_only` (MINE_CONFIG["wildcard_quests"] with
         wildcard_categories off): evaluate and record deadlines exactly as
         without it, but return only the games in which the evaluation found
-        a stored quest (a reward campaign earned by watching). A game with
-        only Drop campaigns is left out; one with a quest and a Drop
-        campaign is kept. Pinned games that run no quest are left out too.
+        a stored quest (a reward campaign earned by watching) that still has
+        something to watch for there: one of the quest's own drops counting
+        in that game is unfinished and has time left. A game with only Drop
+        campaigns is left out; one with such a quest and a Drop campaign is
+        kept. A quest that is merely listed is not enough, since the game's
+        deadline may come from its Drop campaign and a dashboard outage puts
+        back last cycle's campaigns, a quest finished since included (see
+        __quest_category_slugs). Pinned games that run no such quest are
+        left out too.
 
         pinned_category_slugs (when pin_active is True) are kept regardless
         of the expiration sort/limit as long as they're still eligible --
