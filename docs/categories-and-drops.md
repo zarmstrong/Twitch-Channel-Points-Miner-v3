@@ -132,6 +132,9 @@ category for an hour on each of six days. The miner then:
   campaign ends (each repeat needs its own window, a day for a daily reward),
   and how many still can;
 - shows each repeat as its own drop, for example `Daily Chest (repeat 3 of 6)`.
+- names a reward that grants one of several things by what it can hold, for
+  example `Sub Badge Chest (one of 3 badges: Welcome 2 Miami, Scored Big,
+  Bleed Miami)`, and one that holds a single thing by that thing's name;
 - logs the minutes when they start and at each quarter of the way, for
   example `Launch Celebration - Daily Chest (repeat 3 of 6): 31/60 minutes
   watched`, and `Reward earned: ...` when Twitch counts a reward without a

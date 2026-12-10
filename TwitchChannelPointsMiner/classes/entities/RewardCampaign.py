@@ -14,6 +14,7 @@ The functions here turn such a campaign into the Drop campaign shape the rest
 of the miner reads, with one time-based drop per watchable reward group.
 """
 
+import copy
 import logging
 import threading
 from datetime import datetime, timedelta
@@ -581,6 +582,136 @@ def _log_unreachable_repeats(group, campaign, now) -> None:
     )
 
 
+# The pool contents last seen for each reward ID (see _pool_contents), so a
+# pool reward that comes without them still gets its real name. The channel
+# listing (DropChannelCampaignsProgress) is a persisted query: its fields are
+# fixed by its hash, and which of a pool's subfields it sends is not known.
+# The campaign details lookup (RewardCampaignDetails) asks for them, and its
+# answer goes through campaign_from_reward_groups too. Conversions run on
+# several threads, so the cache is only read and changed under its lock. It
+# keeps the most recently used _POOL_CONTENTS_LIMIT rewards: a reward ID is
+# reused by a few groups, and a handful of quests run at a time.
+_POOL_CONTENTS_LIMIT = 512
+# A dict keeps the order keys were (re)inserted in: the first is the least
+# recently used.
+_remembered_pool_contents: dict = {}
+_remembered_pool_contents_lock = threading.Lock()
+
+# How many entries of a pool its reward's name lists before "and N more".
+_POOL_NAMES_LISTED = 3
+
+
+def clear_remembered_pool_contents() -> None:
+    """Forget every pool's contents seen so far."""
+    with _remembered_pool_contents_lock:
+        _remembered_pool_contents.clear()
+
+
+def _pool_contents(reward) -> Optional[dict]:
+    """What a pool reward can hold, as {"kind", "rewards"}, or None when its
+    answer does not say: no pool, an empty one, or an entry without a name.
+
+    The kind is "BADGE" when every entry is a badge, "ITEM" when an entry
+    says it is none (its dropDetail or its badge is null; an emote, say),
+    and None when an entry leaves dropDetail out, as an answer that asks
+    for fewer of its fields would."""
+    pool = reward.get("pool")
+    entries = pool.get("rewards") if isinstance(pool, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    if not all(
+        isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]
+        for entry in entries
+    ):
+        return None
+    kind: Optional[str] = "BADGE"
+    rewards = []
+    for entry in entries:
+        detail = entry.get("dropDetail")
+        badge = detail.get("badge") if isinstance(detail, dict) else None
+        if not isinstance(badge, dict):
+            if "dropDetail" in entry:
+                kind = "ITEM"
+            elif kind == "BADGE":
+                kind = None
+        badge_id = badge.get("id") if isinstance(badge, dict) else None
+        thumbnail = entry.get("thumbnailURL")
+        rewards.append(
+            {
+                "id": None if entry.get("id") is None else str(entry["id"]),
+                "name": entry["name"],
+                "thumbnailURL": thumbnail if isinstance(thumbnail, str) else None,
+                "badgeID": None if badge_id is None else str(badge_id),
+            }
+        )
+    return {"kind": kind, "rewards": rewards}
+
+
+def _reward_pool_contents(reward) -> Optional[dict]:
+    """A reward's pool contents (see _pool_contents): those in its answer,
+    remembered under its ID, or else, for a pool reward that comes without
+    them, the ones last seen for the same reward ID."""
+    contents = _pool_contents(reward)
+    reward_id = reward.get("id")
+    if reward_id is None or str(reward_id) == "":
+        return contents
+    key = str(reward_id)
+    with _remembered_pool_contents_lock:
+        if contents is not None:
+            _remembered_pool_contents.pop(key, None)
+            _remembered_pool_contents[key] = copy.deepcopy(contents)
+            while len(_remembered_pool_contents) > _POOL_CONTENTS_LIMIT:
+                del _remembered_pool_contents[next(iter(_remembered_pool_contents))]
+            return contents
+        if reward.get("distributionType") != "POOL":
+            return None
+        remembered = _remembered_pool_contents.pop(key, None)
+        if remembered is None:
+            return None
+        _remembered_pool_contents[key] = remembered
+        return copy.deepcopy(remembered)
+
+
+def _pool_reward_name(name, contents) -> str:
+    """The name of a pool reward with known contents: the one thing it
+    holds, or its own name followed by what it can hold, such as "Sub Badge
+    Chest (one of 3 badges: A, B, C)"."""
+    names = []
+    for entry in contents["rewards"]:
+        if entry["name"] not in names:
+            names.append(entry["name"])
+    if len(names) == 1:
+        return names[0]
+    kind = {"BADGE": " badges", "ITEM": " items"}.get(contents["kind"], "")
+    listed = ", ".join(names[:_POOL_NAMES_LISTED])
+    if len(names) > _POOL_NAMES_LISTED:
+        listed += f" and {len(names) - _POOL_NAMES_LISTED} more"
+    held = f"one of {len(names)}{kind}: {listed}"
+    return f"{name} ({held})" if name else held
+
+
+def _reward_benefit(reward) -> dict:
+    """A reward group's reward as a drop benefit. A pool reward whose
+    contents are known (see _reward_pool_contents) is named after them, as
+    Twitch's generic pool name (a themed Poke Ball, a chest) says little,
+    and keeps them under "pool"."""
+    benefit = {
+        "id": reward.get("id"),
+        "name": reward.get("name") or "",
+        "distributionType": reward.get("distributionType"),
+        "imageAssetURL": reward.get("thumbnailURL"),
+    }
+    contents = _reward_pool_contents(reward)
+    if contents is None:
+        return benefit
+    benefit["name"] = _pool_reward_name(benefit["name"], contents)
+    entries = contents["rewards"]
+    if len(entries) == 1 and entries[0]["thumbnailURL"]:
+        benefit["imageAssetURL"] = entries[0]["thumbnailURL"]
+    benefit["pool"] = contents
+    return benefit
+
+
 def repeat_drop_id(group_id, repeat_number) -> str:
     """The drop ID of one repeat of a repeating reward group."""
     return f"{group_id}#{repeat_number}"
@@ -717,7 +848,19 @@ def _reward_group_drop(
             next_start = opens.strftime(TWITCH_DATETIME_FORMAT)
 
     drop_id = str(group["id"])
-    name = group.get("name") or campaign["name"]
+    rewards = group.get("rewards")
+    benefits = [
+        _reward_benefit(reward)
+        for reward in (rewards if isinstance(rewards, list) else [])
+        if isinstance(reward, dict)
+    ]
+    # A group without a name of its own is named after its one reward, which
+    # says more than the campaign's name.
+    name = (
+        group.get("name")
+        or (benefits[0]["name"] if len(benefits) == 1 else "")
+        or campaign["name"]
+    )
     drop_name = name
     repeat_number = None
     if times > 1:
@@ -739,7 +882,6 @@ def _reward_group_drop(
             repeat_number = max(min(grants, times) - 1, 0)
         drop_id = repeat_drop_id(group["id"], repeat_number)
         drop_name = repeat_drop_name(name, repeat_number, times)
-    rewards = group.get("rewards")
     return {
         "id": drop_id,
         "name": drop_name,
@@ -749,18 +891,7 @@ def _reward_group_drop(
         # A watch group that asks for subscriptions as well is left to the
         # checks every drop with a subscription requirement gets.
         "requiredSubs": _count(criteria["requirements"].get("subs")),
-        "benefitEdges": [
-            {
-                "benefit": {
-                    "id": reward.get("id"),
-                    "name": reward.get("name") or "",
-                    "distributionType": reward.get("distributionType"),
-                    "imageAssetURL": reward.get("thumbnailURL"),
-                }
-            }
-            for reward in (rewards if isinstance(rewards, list) else [])
-            if isinstance(reward, dict)
-        ],
+        "benefitEdges": [{"benefit": benefit} for benefit in benefits],
         "self": {
             "isClaimed": claimed,
             "hasPreconditionsMet": True,
