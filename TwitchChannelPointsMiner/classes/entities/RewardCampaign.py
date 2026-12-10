@@ -613,8 +613,9 @@ def _pool_contents(reward) -> Optional[dict]:
 
     The kind is "BADGE" when every entry is a badge, "ITEM" when an entry
     says it is none (its dropDetail or its badge is null; an emote, say),
-    and None when an entry leaves dropDetail out, as an answer that asks
-    for fewer of its fields would."""
+    and None when an entry doesn't say (it leaves dropDetail or its badge
+    out, as an answer that asks for fewer of its fields would, or sends
+    something else there)."""
     pool = reward.get("pool")
     entries = pool.get("rewards") if isinstance(pool, dict) else None
     if not isinstance(entries, list) or not entries:
@@ -624,16 +625,19 @@ def _pool_contents(reward) -> Optional[dict]:
         for entry in entries
     ):
         return None
-    kind: Optional[str] = "BADGE"
+    kinds = set()
     rewards = []
     for entry in entries:
         detail = entry.get("dropDetail")
         badge = detail.get("badge") if isinstance(detail, dict) else None
-        if not isinstance(badge, dict):
-            if "dropDetail" in entry:
-                kind = "ITEM"
-            elif kind == "BADGE":
-                kind = None
+        if isinstance(badge, dict):
+            kinds.add("BADGE")
+        elif ("dropDetail" in entry and detail is None) or (
+            isinstance(detail, dict) and "badge" in detail and badge is None
+        ):
+            kinds.add("ITEM")
+        else:
+            kinds.add(None)
         badge_id = badge.get("id") if isinstance(badge, dict) else None
         thumbnail = entry.get("thumbnailURL")
         rewards.append(
@@ -644,6 +648,11 @@ def _pool_contents(reward) -> Optional[dict]:
                 "badgeID": None if badge_id is None else str(badge_id),
             }
         )
+    # One entry that is no badge makes the pool an item pool, whatever the
+    # others leave out.
+    kind: Optional[str] = (
+        "ITEM" if "ITEM" in kinds else "BADGE" if kinds == {"BADGE"} else None
+    )
     return {"kind": kind, "rewards": rewards}
 
 

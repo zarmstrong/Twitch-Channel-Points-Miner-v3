@@ -508,6 +508,31 @@ def test_pool_without_drop_details_is_of_unknown_kind():
     assert benefit["pool"]["kind"] == "ITEM"
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {},  # dropDetail asked for without its badge
+        {"badge": "Z2FzdGx5OzE7"},  # something other than an object
+        "detail",
+        [],
+    ],
+)
+def test_entry_that_does_not_say_whether_it_is_a_badge(detail):
+    """Only an explicit null dropDetail or badge makes an entry no badge: one
+    whose badge is left out, or isn't an object, makes the kind unknown, in
+    the answer and as remembered."""
+    group = gta_group("GTA Sub 1 Badge")
+    group["rewards"][0]["pool"]["rewards"][1]["dropDetail"] = detail
+    benefit = benefit_of(drops_of(as_campaign(group))[0])
+    assert benefit["pool"]["kind"] is None
+    assert "(one of 3: " in benefit["name"]
+    assert benefit["pool"]["rewards"][1]["badgeID"] is None
+
+    listing = listing_shaped(group)
+    benefit = benefit_of(drops_of(as_campaign(listing))[0])
+    assert benefit["pool"]["kind"] is None
+
+
 def test_entry_names_are_deduplicated():
     group = gta_group("GTA Sub 1 Badge")
     entries = group["rewards"][0]["pool"]["rewards"]
