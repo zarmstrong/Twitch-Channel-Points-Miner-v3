@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.28.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.27.0...3.28.0) (2026-12-09)
+
+
+### Features
+
+* **quests:** optionally mine watch-earned quests outside configured categories ([#533](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/533)) ([aeeace8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/aeeace8cc8eedbe4f2b27b713398fa9f16cbbdf0))
+
+
+### Bug Fixes
+
+* **quests:** keep a repeat's ID across a restart whichever way Twitch counts it ([#527](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/527)) ([70610e8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/70610e8dd2f6dfa247a6ce646cf108870bf58f45))
+* **quests:** mine single-lane tracks and log lane waits and unreachable repeats ([#526](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/526)) ([f799773](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f7997735245f83b292628f51b4f39a4cc47802c3))
+* **quests:** run the claim pass a listing asked for when the pass it waited on fails ([#517](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/517)) ([1ba618f](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/1ba618fc07004cbe4e99df3cea3735deb3683a93)), closes [#512](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/512)
+* **quests:** send the next waiting claim without waiting for an accepted claim's report rows ([#518](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/518)) ([ce0215a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ce0215a0d64ab5d9f8e7a77f885181ffce3edde2))
+
+
+### Performance Improvements
+
+* **drops:** index saved drop marks by drop ID ([#519](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/519)) ([e62cd5d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/e62cd5d0d1252a18f13e60cc689c038862d28338))
+
+
+### Documentation
+
+* **agents:** describe the claim report writer and the opt-in mypy check ([#522](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/522)) ([a756786](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a75678619476d09794957e5711d3ce16c77cd740))
+* **agents:** list the claim report writer and its leaf lock, and say where the dashboard's settings live ([#523](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/523)) ([ac91034](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ac91034e2c97b8b74a9dcb3605860d24df59b070))
+* **drops:** say repeat numbering is saved across restarts when it fits ([#529](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/529)) ([0203b7a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0203b7a59825f4a621853aaf6fa38df33ca4a332)), closes [#528](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/528)
+
 ## [3.27.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.26.0...3.27.0) (2026-12-08)
 
 
