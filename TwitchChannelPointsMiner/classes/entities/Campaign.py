@@ -6,6 +6,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import Drop, utc_now
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     REWARD_GROUP_KEY,
     campaign_from_reward_groups,
+    lane_is_selected,
     watch_reward_categories,
 )
 from TwitchChannelPointsMiner.classes.Settings import Settings
@@ -147,7 +148,7 @@ def _int_or_zero(value) -> int:
     return 0
 
 
-def campaign_from_channel_progress(campaign) -> Optional[dict]:
+def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[dict]:
     """Convert one item of Twitch's DropChannelCampaignsProgress
     data.channelDropCampaignsProgress list into the DropCampaignDetails /
     listing shape the rest of the miner reads.
@@ -168,11 +169,14 @@ def campaign_from_channel_progress(campaign) -> Optional[dict]:
     A campaign without a game that watching a category can earn is a sitewide
     reward campaign (a quest), which campaign_from_reward_groups converts
     instead: its repeatable groups are kept, and "self" is its only source of
-    progress."""
+    progress. track_selections, the lanes selected on the account (a
+    RewardCampaign.TrackSelections), are passed on to it."""
     if not isinstance(campaign, dict):
         return None
     if "game" in campaign and not campaign["game"]:
-        reward_campaign = campaign_from_reward_groups(campaign)
+        reward_campaign = campaign_from_reward_groups(
+            campaign, track_selections=track_selections
+        )
         if reward_campaign is not None:
             return reward_campaign
     campaign_id = campaign.get("id")
@@ -387,13 +391,43 @@ class Campaign(object):
         both."""
         view = object.__new__(Campaign)
         for slot in Campaign.__slots__:
-            setattr(view, slot, getattr(self, slot))
+            setattr(view, slot, getattr(self, slot, None))
         view.game = category
         view.drops = [
             drop
             for drop in self.drops
             if category["id"] in self.reward_drop_category_ids.get(drop.id, ())
         ]
+        return view
+
+    def without_unselected_lanes(self, track_selections):
+        """This reward campaign without the drops on a lane that is not the
+        one selected now (see RewardCampaign.lane_drop_selected), as a view
+        sharing the drops it keeps, like in_reward_category; itself when
+        none is left out. track_selections are the account's (a
+        TrackSelections or a snapshot of one; None when not read).
+
+        Never changes this campaign: the sync keeps every drop its record
+        has, so a lane picked again is watched for from the next view.
+
+        Each drop's lane is the one the drop carries (Drop.reward_lane), not
+        a map of the campaign's: a drop added to a campaign later (a repeat
+        opened between refreshes, say) is judged by its own lane, with
+        nothing to copy along with it."""
+        if not any(getattr(drop, "reward_lane", None) for drop in self.drops):
+            return self
+        selections = None if track_selections is None else track_selections.snapshot()
+        kept = [
+            drop
+            for drop in self.drops
+            if lane_is_selected(getattr(drop, "reward_lane", None), selections)
+        ]
+        if len(kept) == len(self.drops):
+            return self
+        view = object.__new__(Campaign)
+        for slot in Campaign.__slots__:
+            setattr(view, slot, getattr(self, slot, None))
+        view.drops = kept
         return view
 
     def clear_drops(self):

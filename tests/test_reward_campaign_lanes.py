@@ -18,6 +18,7 @@ from tests import test_watch_reward_campaigns as reward_tests
 # Its clock and inline claim threads, which its builders rely on.
 from tests.test_watch_reward_campaigns import (  # noqa: F401 (fixtures)
     CATEGORY,
+    LANE_CHOICE_NAMES,
     claims_run_inline,
     clock_at_test_start,
     lane_choice,
@@ -157,6 +158,46 @@ def test_only_the_track_with_two_lanes_is_a_choice():
     assert drop_ids(result) == ["group-Gastly#0"]
     groups = reward_campaign(single, *lane_choice())["rewardGroups"]
     assert lane_choice_tracks(groups) == frozenset(["track-1"])
+
+
+def test_track_named_as_an_object_and_as_its_id_is_one_choice_track(caplog):
+    # DropChannelCampaignsProgress can send a track as {"id": ...}: named that
+    # way on one group and as its ID on the other, it is still one track with
+    # two lanes, and neither lane is mined without a known selection.
+    first, second = lane_choice()
+    first = first | {"track": {"id": "track-1"}, "lane": {"id": "lane-1"}}
+    campaign = reward_campaign(first, second)
+
+    assert lane_choice_tracks(campaign["rewardGroups"]) == frozenset(["track-1"])
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        assert campaign_from_reward_groups(campaign, now=NOW) is None
+    assert unwatchable_reward_groups(campaign) == {"lane": LANE_CHOICE_NAMES}
+    assert lane_logs(caplog) == [
+        'Reward campaign "Launch Celebration" (quest-1): 2 reward groups on '
+        "track track-1, which has 2 lanes; waiting for a lane to be picked - "
+        "the lane selected on the account is not known here, so it leaves "
+        "them out"
+    ]
+
+
+def test_lane_named_as_an_object_and_as_its_id_is_one_lane():
+    first = lane_group("First") | {"track": {"id": "track-1"}, "lane": {"id": "lane-1"}}
+    second = lane_group("Second")
+
+    assert lane_choice_tracks([first, second]) == frozenset()
+    assert drop_ids(convert(first, second)) == ["group-First#0", "group-Second#0"]
+
+
+def test_track_or_lane_object_without_an_id_is_never_mined_as_single_lane():
+    # A track without an ID can't be read, so its lanes are choices; a lane
+    # without an ID counts as another lane of its track.
+    no_track_id = lane_group() | {"track": {}}
+    assert lane_choice_tracks([no_track_id]) == frozenset()
+    assert campaign_from_reward_groups(reward_campaign(no_track_id), now=NOW) is None
+
+    no_lane_id = lane_group("Second") | {"lane": {}}
+    assert lane_choice_tracks([lane_group(), no_lane_id]) == frozenset(["track-1"])
+    assert convert(lane_group(), no_lane_id) is None
 
 
 def test_lane_without_a_track_is_left_out():
@@ -313,11 +354,12 @@ def test_lane_wait_is_logged_once_per_campaign_and_track(caplog):
         for _ in range(3):
             assert convert(*lane_choice()) is None
 
+    # Converted without the account's selections (outside Twitch).
     assert lane_logs(caplog) == [
         'Reward campaign "Launch Celebration" (quest-1): 2 reward groups on '
         "track track-1, which has 2 lanes; waiting for a lane to be picked - "
-        "the miner does not read which lane the account selected, so it "
-        "leaves them out"
+        "the lane selected on the account is not known here, so it leaves "
+        "them out"
     ]
     record = next(r for r in caplog.records if "waiting for a lane" in r.getMessage())
     assert record.levelno == logging.INFO

@@ -1298,7 +1298,7 @@ LANE_CHOICE_NAMES = ["Pick a Pokemon", "Pick a Digimon"]
 
 def lane_choice():
     """Two groups on the two lanes of one track: the account picks one, and
-    the miner, which doesn't read which, leaves both out."""
+    the miner, with no selection known, leaves both out."""
     return [lane_group(), lane_group(LANE_CHOICE_NAMES[1], lane="lane-2")]
 
 
