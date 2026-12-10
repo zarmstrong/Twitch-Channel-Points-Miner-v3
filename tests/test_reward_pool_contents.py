@@ -792,3 +792,106 @@ def test_report_row_of_a_pool_quest_keeps_its_name_and_image():
             "item_art_url": ball["thumbnailURL"],
         }
     ]
+
+
+def catalog_badge(game_slug, game, badge) -> dict:
+    """A badge reward as DropBadgeCatalog.confirmed_badge_rewards gives it."""
+    return {
+        "game_slug": game_slug,
+        "game": game,
+        "campaign": "",
+        "reward_name": badge,
+        "badge_names": [badge],
+        "watch_eligible": True,
+    }
+
+
+NIGHT_OUT_GASTLY = catalog_badge(
+    "pokemon-firered-leafgreen", "Pokémon FireRed/LeafGreen", "Gastly"
+)
+
+
+def badge_filtered(converted, catalog, owned):
+    """Run a converted quest, as the campaign entity the miner keeps, through
+    the Drop badge catalog's filter. Returns each drop's skip reason before
+    the filter ran, and the drops it kept."""
+    from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+    from TwitchChannelPointsMiner.classes.Twitch import Twitch
+
+    twitch = Twitch.__new__(Twitch)
+    twitch.drop_badge_rewards = catalog
+    twitch.available_badge_names = set(owned)
+    campaign = Campaign(converted)
+    assert campaign.drops, "the quest has no drop to filter"
+    # The catalog entries are scoped to the quest's game (its first category).
+    game_slug = twitch._Twitch__slugify(campaign.game["displayName"])
+    assert {entry["game_slug"] for entry in catalog} == {game_slug}
+    reasons = [
+        twitch._Twitch__drop_badge_skip_reason(campaign, drop)
+        for drop in campaign.drops
+    ]
+    twitch._Twitch__remove_ineligible_badge_drops([campaign])
+    return reasons, campaign.drops
+
+
+def test_single_badge_pool_is_checked_as_that_badge():
+    """A Poke Ball that holds only the Gastly badge is named "Gastly", so the
+    badge catalog recognises it: owned, it is not mined; not owned, it is.
+    The drop's own name (with its repeat) matches no badge by itself."""
+    converted = campaign_from_reward_groups(answer(NIGHT_OUT_ID), now=NOW)
+    (drop,) = converted["timeBasedDrops"]
+    assert drop["name"] == "Gastly (repeat 1 of 3)"
+
+    reasons, kept = badge_filtered(
+        copy.deepcopy(converted), [NIGHT_OUT_GASTLY], owned={"Gastly"}
+    )
+    # Recognised by the reward's name, which is the badge's.
+    assert reasons == ["owned badge"]
+    assert kept == []
+    assert benefit_of(drop)["name"] == "Gastly"
+
+    reasons, kept = badge_filtered(
+        copy.deepcopy(converted), [NIGHT_OUT_GASTLY], owned={"Haunter"}
+    )
+    assert reasons == [None]
+    assert [kept_drop.id for kept_drop in kept] == [drop["id"]]
+
+
+def test_several_badge_pool_is_not_checked_as_one_of_its_badges():
+    """A chest that can give one of three badges is kept when the account
+    owns one of them: its name lists them all and matches none."""
+    converted = campaign_from_reward_groups(
+        as_campaign(gta_group("GTA Sub 1 Badge")), now=NOW
+    )
+    (drop,) = converted["timeBasedDrops"]
+    assert benefit_of(drop)["pool"]["kind"] == "BADGE"
+    assert "Scored Big" in benefit_of(drop)["name"]
+
+    catalog = [
+        catalog_badge("grand-theft-auto-vi", "Grand Theft Auto VI", "Scored Big")
+    ]
+    reasons, kept = badge_filtered(converted, catalog, owned={"Scored Big"})
+    assert reasons == [None]
+    assert [kept_drop.id for kept_drop in kept] == [drop["id"]]
+
+
+def test_remembered_contents_feed_the_badge_filter():
+    """A listing without pool contents is named from those of the details
+    answer, and the badge filter goes by that name: an owned badge is
+    skipped though the listing itself only names the Poke Ball. Stale
+    remembered contents would decide this too (see _POOL_CONTENTS_LIMIT)."""
+    details = answer(NIGHT_OUT_ID)
+    drops_of(details)
+
+    group = listing_shaped(details["rewardGroups"][0], pool=None)
+    assert group["rewards"][0]["pool"] is None
+    assert group["rewards"][0]["name"] == "Pokémon Night Out Themed Poke Ball"
+    converted = campaign_from_reward_groups(
+        as_campaign(group, campaign_id=NIGHT_OUT_ID), now=NOW
+    )
+    (drop,) = converted["timeBasedDrops"]
+    assert benefit_of(drop)["name"] == "Gastly"
+
+    reasons, kept = badge_filtered(converted, [NIGHT_OUT_GASTLY], owned={"Gastly"})
+    assert reasons == ["owned badge"]
+    assert kept == []

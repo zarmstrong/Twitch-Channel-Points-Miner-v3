@@ -595,8 +595,10 @@ def _log_unreachable_repeats(group, campaign, now) -> None:
 # details lookup) and are otherwise only dropped by that limit:
 # clear_remembered_pool_contents is for tests. So if Twitch changes a pool's
 # contents under the same reward ID, a listing without them keeps the old
-# names until such an answer or a restart. That only affects the name shown,
-# not which drops are mined.
+# names until such an answer or a restart. The name is not only shown: the
+# Drop badge catalog's filter matches it too (Twitch.__drop_badge_skip_reason,
+# through __drop_reward_names), so a pool named after an old single badge
+# can be skipped, or kept, by that old badge until then.
 _POOL_CONTENTS_LIMIT = 512
 # A dict keeps the order keys were (re)inserted in: the first is the least
 # recently used.
@@ -723,6 +725,12 @@ def _reward_benefit(reward) -> dict:
     contents are known (see _reward_pool_contents) is named after them, as
     Twitch's generic pool name (a themed Poke Ball, a chest) says little,
     and keeps them under "pool".
+
+    The name is what logs and report rows show, and what the Drop badge
+    catalog's filter matches against the badges it knows
+    (Twitch.__drop_badge_skip_reason): a pool that holds one badge is
+    checked as that badge, so one the account owns, or one the catalog
+    says is not earned by watching, is not mined.
 
     Only the benefit's name changes. Its ID, image and distributionType
     stay Twitch's, and so does the drop's name (the group's): the report

@@ -135,6 +135,10 @@ category for an hour on each of six days. The miner then:
 - names a reward that grants one of several things by what it can hold, for
   example `Sub Badge Chest (one of 3 badges: Welcome 2 Miami, Scored Big,
   Bleed Miami)`, and one that holds a single thing by that thing's name;
+- with `drop_badge_catalog` on, checks a reward that holds a single badge
+  against the catalog under that badge's name, like any other badge reward,
+  so a quest reward that can only give a badge your account already has is
+  not mined;
 - logs the minutes when they start and at each quarter of the way, for
   example `Launch Celebration - Daily Chest (repeat 3 of 6): 31/60 minutes
   watched`, and `Reward earned: ...` when Twitch counts a reward without a
