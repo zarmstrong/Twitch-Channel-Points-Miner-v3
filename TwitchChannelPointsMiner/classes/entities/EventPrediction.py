@@ -94,10 +94,9 @@ class EventPrediction(object):
         return f"EventPrediction(event_id={self.event_id}, streamer={self.streamer}, title={self.title})"
 
     def __str__(self):
-        # Settings lists logger in __slots__ but sets it on the class.
         return (
             f"EventPrediction: {self.streamer} - {self.title}"
-            if Settings.logger.less  # type: ignore[misc]
+            if Settings.logger.less
             else self.__repr__()
         )
 

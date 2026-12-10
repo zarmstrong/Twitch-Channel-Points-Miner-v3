@@ -64,7 +64,6 @@ class CategoryCampaignOrder(str, Enum):
 # Empty object shared between class
 class Settings(object):
     __slots__ = [
-        "logger",
         "streamer_settings",
         "enable_analytics",
         "disable_ssl_cert_verification",
@@ -74,8 +73,9 @@ class Settings(object):
     # Set on the class by the runner and the miner; read by other modules.
     # Declared without a value, so they stay unset until then.
     config_path: ClassVar[str]
-    # Also in __slots__, so mypy reports each Settings.logger read
-    # ([misc] "conflicts with class variable access").
+    # Deliberately not a slot: a slot would leave a member_descriptor on the
+    # class and make mypy flag each class-level read. Unset until the miner
+    # assigns it, so a read before then raises AttributeError.
     logger: ClassVar["LoggerSettings"]
     # Set only when analytics are on.
     analytics_path: ClassVar[str]

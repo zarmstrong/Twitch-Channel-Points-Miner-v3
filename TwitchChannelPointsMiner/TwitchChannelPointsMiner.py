@@ -2302,8 +2302,9 @@ class TwitchChannelPointsMiner:
     @staticmethod
     def _daily_report_enabled():
         # These run on every add, retirement and shutdown, including from
-        # callers that configure only part of the logger settings.
-        return getattr(Settings.logger, "daily_report", False) is True
+        # callers that configure only part of the logger settings, or none:
+        # Settings.logger is unset until __init__ assigns it.
+        return getattr(getattr(Settings, "logger", None), "daily_report", False) is True
 
     def _save_daily_report_state_if_changed(self):
         """Persist what changed since the last save, so a restart keeps it."""
