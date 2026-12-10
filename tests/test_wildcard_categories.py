@@ -511,6 +511,70 @@ def test_wildcard_mode_keeps_the_game_of_a_carried_finished_quest(
     assert outage_evaluation(finished=True, quests_only=False) == ["example-game"]
 
 
+def test_quests_only_leaves_out_a_quest_no_channel_reported(monkeypatch):
+    # The live channel of Example Game doesn't list the quest, so only the
+    # reward-group lookup answered: the quest is stored for its categories,
+    # without drops, and quests-only mode doesn't look for a channel for it.
+    monkeypatch.setattr(reward_campaigns, "NOW", utc_now().replace(microsecond=0))
+    monkeypatch.setattr(twitch_module, "Thread", reward_campaigns.InlineThread)
+    monkeypatch.setattr(reward_campaigns.InlineThread, "started", [])
+    twitch, _, listing_calls = reward_campaigns.evaluation_twitch(
+        reward_campaigns.watch_group(
+            reward_campaigns.progress(minutes=12, window=reward_campaigns.open_window())
+        ),
+        silent_channels={"4242"},
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_campaigns_details",
+        lambda self, campaigns, campaign_channel_id_by_id=None, **kwargs: campaigns,
+    )
+    reward_campaigns.evaluate(
+        monkeypatch, twitch, [reward_campaigns.listing()], requested=None
+    )
+    assert listing_calls == ["4242"]
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert stored["_watch_reward"].get("progress_known") is not True
+    assert stored["timeBasedDrops"] == []
+    assert [category["id"] for category in stored["_watch_reward"]["categories"]] == [
+        reward_campaigns.CATEGORY["id"]
+    ]
+
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__twitchdrops_app_fallback",
+        lambda self, categories, known_slugs, inventory=None: {},
+    )
+    twitch.twitchdrops_app_catalog_complete = True
+    twitch.twitchdrops_app_deadlines = {}
+    twitch.category_campaign_deadlines = {}
+
+    assert (
+        twitch.get_wildcard_categories_with_active_drops(inventory={}, quests_only=True)
+        == []
+    )
+    assert "quest-1" in twitch.watch_reward_campaigns
+
+
+def test_quests_only_leaves_out_a_listed_quest_whose_progress_is_unknown(
+    monkeypatch,
+):
+    # Stored from the reward-group lookup alone, as
+    # __remember_watch_reward_campaign keeps it: no drops. Even listed in
+    # its game, it has nothing known to watch for there.
+    twitch, _ = _quest_twitch(monkeypatch)
+    stored = _stored_quest(
+        "quest-1", reward_campaigns.watch_group(categories=[_game("1", "Quest Game")])
+    )
+    assert stored["_watch_reward"]["progress_known"] is False
+    stored["timeBasedDrops"] = []
+    twitch.watch_reward_campaigns["quest-1"] = stored
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "late-quest-game"]
+
+
 def test_get_wildcard_categories_replaces_rather_than_merges_deadlines(monkeypatch):
     # The unfiltered fetch is always a superset of what a same-cycle preferred
     # pass could have found (wildcard only triggers once that pass found
