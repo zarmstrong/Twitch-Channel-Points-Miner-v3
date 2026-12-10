@@ -166,8 +166,10 @@ class MinuteWatchedSelector:
         or worth watching for a streak, not in ``drop_progress_cooldowns``),
         applies ``priority`` and the source order, Drops stickiness and the
         one-Drops-slot arbitration, and backfills freed slots with
-        points-only streams. ``state`` is the minute watcher's loop state:
-        its ``source_priority`` is normalized and stored back on it.
+        streams that are not discovered (a Drops stream only when no
+        Drops stream is kept yet, or when it may share the Drops slot with
+        the kept one). ``state`` is the minute watcher's loop state: its
+        ``source_priority`` is normalized and stored back on it.
 
         These side effects are still interleaved with the decisions, all
         made through ``self.hooks`` at the same points as before:
