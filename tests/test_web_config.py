@@ -175,6 +175,55 @@ def test_managed_web_config_refuses_unhashable_choices(tmp_path, payload):
     assert config.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            {"action": "update_notification", "provider": "slack", "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "provider": ["discord"], "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "values": {}},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_notification", "provider": "discord", "values": [1]},
+            "Invalid notification provider.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one"},
+            "Unsupported per-streamer setting.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one", "settings": []},
+            "Unsupported per-streamer setting.",
+        ),
+        (
+            {"action": "update_streamer", "username": "one", "settings": "favorite"},
+            "Unsupported per-streamer setting.",
+        ),
+    ],
+)
+def test_managed_web_config_refuses_malformed_payload_with_message(
+    tmp_path, payload, message
+):
+    # The provider and settings are checked before they are used, with
+    # these messages (typing casts after the checks rely on that).
+    config = tmp_path / "config.py"
+    write_config(config)
+    before = config.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigEditError) as error:
+        update_managed_web_config(config, payload)
+
+    assert str(error.value) == message
+    assert config.read_text(encoding="utf-8") == before
+
+
 def test_managed_web_config_updates_release_check_settings(tmp_path):
     config = tmp_path / "config.py"
     write_config(config)
@@ -2047,6 +2096,24 @@ def test_malformed_managed_notifications_fail_cleanly(tmp_path, notifications):
 
     with pytest.raises(ConfigEditError, match="(?i)notification"):
         migrate_web_config(config)
+
+
+@pytest.mark.parametrize("notifications", [{"unknown": {}}, {"discord": None}])
+def test_migrated_notification_provider_is_checked_before_its_secrets(
+    tmp_path, notifications
+):
+    # migrate_web_config reads a provider's schema secrets only after this
+    # check (the typing cast there relies on it).
+    config = tmp_path / "config.py"
+    write_config(config)
+    (tmp_path / "web-config.json").write_text(
+        json.dumps({"notifications": notifications}), encoding="utf-8"
+    )
+
+    with pytest.raises(ConfigEditError) as error:
+        migrate_web_config(config)
+
+    assert str(error.value) == "Invalid managed notification provider."
 
 
 def test_managed_web_config_updates_category_drops_override_streamers(tmp_path):

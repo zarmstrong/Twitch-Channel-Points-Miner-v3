@@ -20,7 +20,7 @@ import threading
 import tokenize
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from TwitchChannelPointsMiner.config_migration import (
     WEB_CONFIG_FILENAME,
@@ -30,7 +30,14 @@ from TwitchChannelPointsMiner.config_migration import (
     read_followers_flag,
     rebound_names,
 )
-from TwitchChannelPointsMiner.config_types import ManagedWebConfig
+from TwitchChannelPointsMiner.config_types import (
+    ManagedNotification,
+    ManagedStreamer,
+    ManagedWebConfig,
+    NotificationProvider,
+    NotificationSchema,
+    SourceName,
+)
 from TwitchChannelPointsMiner.history import (
     DEFAULT_RETENTION_DAYS,
     RETENTION_ENV_VAR,
@@ -58,7 +65,7 @@ STREAMER_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
 # doesn't load the miner's classes; tests check they match.
 DEFAULT_GIFT_SUB_MESSAGE = "Thanks for the sub!"
 MAX_GIFT_SUB_MESSAGE_LENGTH = 500
-BET_SETTING_DEFAULTS = {
+BET_SETTING_DEFAULTS: dict[str, Any] = {
     "strategy": "SMART",
     "percentage": 5,
     "percentage_gap": 20,
@@ -86,7 +93,7 @@ BET_POSITIONAL_FIELDS = (
     "delay",
     "delay_mode",
 )
-STREAMER_SETTING_DEFAULTS = {
+STREAMER_SETTING_DEFAULTS: dict[str, Any] = {
     "favorite": False,
     "make_predictions": True,
     "follow_raid": True,
@@ -174,7 +181,7 @@ SOURCE_ENUM_BY_NAME = {
 }
 # Each source's own on/off setting in MINE_CONFIG, and its value when the key
 # is missing. streamer_source_priority sets only the order.
-SOURCE_SWITCHES = {
+SOURCE_SWITCHES: dict[SourceName, tuple[str, bool]] = {
     "streamers": ("streamers_enabled", True),
     "followers": ("followers", False),
     "categories": ("categories_enabled", True),
@@ -200,7 +207,7 @@ SOURCE_FLAG_KEYS = (
 WILDCARD_QUESTS_KEY = "wildcard_quests"
 # The sources the miner ran whatever the priority list said, before they had
 # their own settings. A web-config.json saved then is migrated the old way.
-LEGACY_ALWAYS_ON_SOURCES = ("streamers", "categories")
+LEGACY_ALWAYS_ON_SOURCES: tuple[SourceName, ...] = ("streamers", "categories")
 # Sources that find nothing while another MINE_CONFIG setting is off: the
 # setting, its default, and what the dashboard says about it. Badge campaigns
 # are found only by the badge catalog's worker, and wildcard categories only
@@ -219,7 +226,7 @@ SOURCE_PREREQUISITES = {
     ),
 }
 DEFAULT_SOURCE_ORDER = tuple(SOURCE_ENUM_BY_NAME)
-NOTIFICATION_SCHEMAS = {
+NOTIFICATION_SCHEMAS: dict[NotificationProvider, NotificationSchema] = {
     "telegram": {
         "fields": ("chat_id", "message_thread_id", "disable_notification", "events"),
         "secrets": ("token",),
@@ -676,7 +683,7 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         and update_interval.get("__args__") == ["inf"]
     )
 
-    streamers = []
+    streamers: list[ManagedStreamer] = []
     for node in streamer_nodes.elts:
         username = _streamer_value(node)
         if username is None:
@@ -770,7 +777,7 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         for name, (key, default) in SOURCE_SWITCHES.items()
     }
     source_order = _source_order(priority_node)
-    notifications = {}
+    notifications: dict[NotificationProvider, ManagedNotification] = {}
     for provider, schema in NOTIFICATION_SCHEMAS.items():
         configured = logger_settings.get(provider)
         if not isinstance(configured, dict):
@@ -789,22 +796,18 @@ def _base_web_config(config_path: str | os.PathLike[str]) -> ManagedWebConfig:
         }
         for name, default in NOTIFICATION_FIELD_DEFAULTS.get(provider, {}).items():
             fields.setdefault(name, default)
-        notifications[provider] = {
-            "enabled": bool(configured),
-            "fields": fields,
-            "secrets": {name: bool(configured.get(name)) for name in schema["secrets"]},
-        }
+        secrets = {name: bool(configured.get(name)) for name in schema["secrets"]}
         available = {
             name for name, value in fields.items() if value not in (None, "", [])
         }
-        available.update(
-            name
-            for name, present in notifications[provider]["secrets"].items()
-            if present
-        )
-        notifications[provider]["test_available"] = bool(configured) and (
-            NOTIFICATION_REQUIRED[provider].issubset(available)
-        )
+        available.update(name for name, present in secrets.items() if present)
+        notifications[provider] = {
+            "enabled": bool(configured),
+            "fields": fields,
+            "secrets": secrets,
+            "test_available": bool(configured)
+            and NOTIFICATION_REQUIRED[provider].issubset(available),
+        }
 
     return {
         "streamers": streamers,
@@ -883,7 +886,8 @@ def _analytics_literal(analytics_node, key):
     if node is _UNREADABLE:
         return _UNREADABLE
     try:
-        return ast.literal_eval(node)
+        # Not None or _UNREADABLE (returned above): a value node.
+        return ast.literal_eval(cast(ast.expr, node))
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         return _UNREADABLE
 
@@ -1064,7 +1068,11 @@ def migrate_web_config(config_path: str | os.PathLike[str]) -> bool:
                 {
                     name: value
                     for name, value in update.get("secrets", {}).items()
-                    if name in NOTIFICATION_SCHEMAS.get(provider, {}).get("secrets", ())
+                    # provider is a key of NOTIFICATION_SCHEMAS (checked above).
+                    if name
+                    in cast(
+                        NotificationSchema, NOTIFICATION_SCHEMAS.get(provider, {})
+                    ).get("secrets", ())
                 }
             )
             if "enabled" in update:
@@ -1660,13 +1668,13 @@ def _write_streamers(
         raise ConfigEditError(f"{duplicate} can be listed only once.")
     base = _base_web_config(config_path)
     # With a duplicated username, the first entry is the one that is edited.
-    current = {}
+    current: dict[str, dict[str, Any]] = {}
     for item in base["streamers"]:
         current.setdefault(_username_key(item["username"]), item["settings"])
     # always_write maps a username to settings whose current value can't be
     # read, so they're written even when they look unchanged.
     always_write = always_write or {}
-    nodes = {}
+    nodes: dict[str | None, ast.expr] = {}
     for node in _streamers_list(original).elts:
         nodes.setdefault(_streamer_key(node), node)
     settings_changes = {}
@@ -1686,7 +1694,7 @@ def _write_streamers(
         for name, value in (record.get("settings") or {}).items():
             if name == "bet":
                 effective_bet = effective.get("bet") or {}
-                bet_changes = {}
+                bet_changes: dict[str, Any] = {}
                 for field, field_value in (value or {}).items():
                     if field_value is None and field in BET_INHERITABLE_FIELDS:
                         if field in (own_bet or ()):
@@ -1767,7 +1775,7 @@ def _write_streamers(
     ]
     # Duplicate usernames each keep their own entry: the first wanted
     # occurrence takes the first remaining slot with that name.
-    slots_by_key = {}
+    slots_by_key: dict[str, list[int]] = {}
     for index in slots:
         slots_by_key.setdefault(_streamer_key(streamers.elts[index]), []).append(index)
     desired = [slots_by_key[key].pop(0) for key in wanted_keys if slots_by_key.get(key)]
@@ -1777,7 +1785,7 @@ def _write_streamers(
             order[slot] = source_index
         encoded = _reorder_list_items(encoded, streamers, order)
 
-    bet_names = set()
+    bet_names: set[str] = set()
     for key, changed in settings_changes.items():
         encoded = _set_streamer_settings(encoded, key, changed, bet_names)
 
@@ -1915,7 +1923,9 @@ def _own_lines_span(encoded, start, end, closing, is_last, has_comma):
     if encoded[line_start:start].strip(b" \t"):
         return None
     line_end = end + len(_line_tail(encoded, end))
-    line_end += len(_LINE_BREAK_RE.match(encoded, line_end)[0])
+    # line_end is at a line break or the end of the file (see _line_tail),
+    # so the pattern matches there.
+    line_end += len(cast("re.Match[bytes]", _LINE_BREAK_RE.match(encoded, line_end))[0])
     if closing < line_end:
         if not is_last:
             return None
@@ -2009,7 +2019,11 @@ def _remove_list_item(encoded, container, index):
                     # The comma's line held only this entry: drop the line.
                     cut = line_start
                     end += len(rest)
-                    end += len(_LINE_BREAK_RE.match(encoded, end)[0])
+                    # end is at a line break or the end of the file (see
+                    # _line_tail), so the pattern matches there.
+                    end += len(
+                        cast("re.Match[bytes]", _LINE_BREAK_RE.match(encoded, end))[0]
+                    )
         start = cut
     elif has_comma:
         end = _next_comma(encoded, end) + 1
@@ -2368,7 +2382,10 @@ def _miner_config_readable(tree):
         for key in miner.keys
     ):
         return False
-    if [key.value for key in miner.keys].count("streamer_settings") > 1:
+    # Every key is a string constant (checked above).
+    if [key.value for key in cast("list[ast.Constant]", miner.keys)].count(
+        "streamer_settings"
+    ) > 1:
         return False
     # MINER_CONFIG = ALIAS = {...} or a walrus inside the dict gives another
     # name to the dict or its defaults.
@@ -2422,11 +2439,12 @@ def _miner_config_readable(tree):
             isinstance(parent, ast.Attribute)
             and parent.attr == "get"
             and isinstance(parents.get(parent), ast.Call)
-            and parents[parent].func is parent
-            and parents[parent].args
+            # parents[parent] is that ast.Call (checked on the line above).
+            and cast(ast.Call, parents[parent]).func is parent
+            and cast(ast.Call, parents[parent]).args
         ):
             # MINER_CONFIG.get("username")
-            key = parents[parent].args[0]
+            key = cast(ast.Call, parents[parent]).args[0]
         else:
             return False
         if not (
@@ -2477,7 +2495,8 @@ def _streamers_readable(tree):
         if (
             isinstance(node, ast.alias)
             and node.name == "*"
-            and parents[node].lineno > statement.lineno
+            # An alias's parent is its Import or ImportFrom statement.
+            and cast(ast.stmt, parents[node]).lineno > statement.lineno
         ):
             # A star import after STREAMERS = [...] may bind it again.
             return False
@@ -2743,7 +2762,7 @@ def _require_editable_settings(config_path, username, names):
     )
     explicit = set()
     explicit_bet = set()
-    forced = set()
+    forced: set[str] = set()
     if isinstance(settings, ast.Call):
         for name in names:
             keyword = _call_keyword(settings, name)
@@ -3523,7 +3542,8 @@ def _migrate_legacy_sources(config_path, payload):
         isinstance(priority_node, (ast.List, ast.Tuple)) and not priority_node.elts
     )
     priority = (
-        [item.attr for item in priority_node.elts]
+        # Only StreamerSource attributes (_require_readable_source_priority).
+        [item.attr for item in cast("list[ast.Attribute]", priority_node.elts)]
         if isinstance(priority_node, (ast.List, ast.Tuple)) and not stored_empty
         else list(default_priority)
     )
@@ -4183,6 +4203,8 @@ def _validate_bet_combination(
             )
             other = "delay mode" if unread == "delay" else "delay"
             if unread in handed_back:
+                # handed_back holds field names only, so unread isn't None.
+                unread = cast(str, unread)
                 # Handed back to streamer_settings, which the dashboard
                 # can't read there.
                 raise ConfigEditError(
@@ -4378,6 +4400,8 @@ def _update_managed_web_config(config_path, payload, migrating=False):
         username = str(payload.get("username", "")).lower().strip()
         settings = payload.get("settings")
         _validate_streamer_settings(settings, partial_filter=True, inherit=True)
+        # _validate_streamer_settings refused anything but a dict.
+        settings = cast("dict[str, Any]", settings)
         _require_streamers_readable(ast.parse(_read_config_bytes(config_path)))
         unknown = _require_editable_settings(config_path, username, settings)
         defaults_unknown = set(current.get("streamer_defaults_unknown", ()))
@@ -4535,11 +4559,16 @@ def _update_managed_web_config(config_path, payload, migrating=False):
     elif action == "update_notification":
         provider = payload.get("provider")
         schema = (
-            NOTIFICATION_SCHEMAS.get(provider) if isinstance(provider, str) else None
+            # Any string: .get gives None for one that isn't a provider.
+            NOTIFICATION_SCHEMAS.get(cast(NotificationProvider, provider))
+            if isinstance(provider, str)
+            else None
         )
         values = payload.get("values") or {}
         if schema is None or not isinstance(values, dict):
             raise ConfigEditError("Invalid notification provider.")
+        # A key of NOTIFICATION_SCHEMAS, since its schema was found.
+        provider = cast(NotificationProvider, provider)
         values = dict(values)
         allowed = {"enabled", *schema["fields"], *schema["secrets"]}
         if set(values) - allowed or (
