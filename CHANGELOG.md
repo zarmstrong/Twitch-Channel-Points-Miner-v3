@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.29.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.0...3.29.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** bump apprise from 2.3.0 to 2.4.0 ([#547](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/547)) ([bfcf1ac](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/bfcf1acae1127688ff616ff304f6741348af8999))
+* **quests:** skip owned-badge drops in the quests-only wildcard pass ([#550](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/550)) ([ad92042](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ad9204295cc55f31551e392cbc369ce415e5ec32)), closes [#544](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/544)
+
+
+### Documentation
+
+* **agents:** list the selected-lanes store's lock as a leaf lock ([#553](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/553)) ([42136a5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/42136a526697b858cff13d5918617b4357a3bec8))
+* **agents:** say quest repeat numbers start over after a restart only when nothing saved fits ([#545](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/545)) ([9997528](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9997528f572429686cbc850a4a5a9ce353baaa19))
+
 ## [3.29.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.28.0...3.29.0) (2026-12-10)
 
 
