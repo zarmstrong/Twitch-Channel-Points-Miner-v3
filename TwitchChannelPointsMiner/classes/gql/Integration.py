@@ -364,7 +364,10 @@ class GQL:
 
         def convert(operation: Any) -> dict | None:
             query = (
-                GQLOperations.raw_queries.get(operation.get("operationName"))
+                # A missing or non-string name just finds no raw query.
+                GQLOperations.raw_queries.get(
+                    operation.get("operationName")  # type: ignore[arg-type]
+                )
                 if isinstance(operation, dict)
                 else None
             )
@@ -436,7 +439,9 @@ class GQL:
         :return: The parsed response, either a single object or a list if the request was a list.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
-        stop = {} if should_stop is None else {"should_stop": should_stop}
+        stop: dict[str, Any] = (
+            {} if should_stop is None else {"should_stop": should_stop}
+        )
         if wait is not None:
             stop["wait"] = wait
         result = (attempt_strategy or self.attempt_strategy).make_attempts(

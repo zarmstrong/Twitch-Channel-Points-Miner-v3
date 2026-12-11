@@ -80,8 +80,10 @@ def _campaign_channel_entries(campaign: dict) -> list:
 def campaign_channel_logins(campaign: dict) -> list:
     """The campaign's allow-listed logins, lowercased and in allow-list order,
     from its own "channels" list or Twitch's allow block."""
-    logins = {}
+    logins: dict[str, None] = {}
     for channel in _campaign_channel_entries(campaign):
+        # Whatever the record holds until str() below.
+        login: object
         if isinstance(channel, str):
             login = channel
         elif isinstance(channel, dict):
@@ -192,7 +194,7 @@ def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[
     campaign_name = campaign.get("name")
 
     drops = []
-    allow_channels = {}
+    allow_channels: dict[str, None] = {}
     groups = campaign.get("rewardGroups")
     for group in groups if isinstance(groups, list) else []:
         if not isinstance(group, dict):

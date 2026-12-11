@@ -2,7 +2,7 @@ from datetime import datetime
 
 
 class LiveStream:
-    def __init__(self, _id: str, created_at: datetime):
+    def __init__(self, _id: str, created_at: datetime | None):
         self.id = _id
         self.created_at = created_at
 

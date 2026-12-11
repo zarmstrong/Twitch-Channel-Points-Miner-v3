@@ -86,7 +86,7 @@ def _epoch(timestamp):
 # the predictions the miner tracks: it doesn't track every prediction (it
 # skips some it won't bet on), and the two topics can arrive on different
 # websockets in either order.
-_prediction_credits = {}
+_prediction_credits: dict[str | None, dict] = {}
 _prediction_credits_lock = Lock()
 # How far apart a credit and its result may have been sent.
 CREDIT_MATCH_SECONDS = 15

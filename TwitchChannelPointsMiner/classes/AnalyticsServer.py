@@ -695,9 +695,7 @@ def index(refresh=5, days_ago=7, log_poll_interval=5, miner_instance=None):
         refresh=(refresh * 60 * 1000),
         daysAgo=days_ago,
         logPollInterval=(log_poll_interval * 1000),
-        # "logger" is in Settings.__slots__; open PR #536 removes that slot,
-        # after which this ignore can go.
-        dateFormat=Settings.logger.date_format,  # type: ignore[misc, unused-ignore]
+        dateFormat=Settings.logger.date_format,
         assetVersion=int(asset_version),
         currentVersion=__version__,
         latestVersion=latest_version,

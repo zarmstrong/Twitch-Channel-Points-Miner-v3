@@ -3,7 +3,8 @@ from threading import Lock
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
-    # logger.py imports this module.
+    # entities/Streamer.py and logger.py import this module.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
     from TwitchChannelPointsMiner.logger import LoggerSettings
 
 ANALYTICS_FILE_MUTEX = Lock()
@@ -63,13 +64,27 @@ class CategoryCampaignOrder(str, Enum):
 
 # Empty object shared between class
 class Settings(object):
-    __slots__ = [
-        "streamer_settings",
-        "enable_analytics",
-        "disable_ssl_cert_verification",
-        "disable_at_in_nickname",
-        "track_category_streamer_points",
-    ]
+    # Hidden from mypy only: it reports a slot that is also a ClassVar at
+    # every class-level read and write. At runtime the slots are unchanged,
+    # and each still leaves a member_descriptor on the class until assigned.
+    if not TYPE_CHECKING:
+        __slots__ = [
+            "streamer_settings",
+            "enable_analytics",
+            "disable_ssl_cert_verification",
+            "disable_at_in_nickname",
+            "track_category_streamer_points",
+        ]
+    # Assigned on the class by the miner.
+    streamer_settings: ClassVar["StreamerSettings"]
+    enable_analytics: ClassVar[bool]
+    disable_ssl_cert_verification: ClassVar[bool]
+    disable_at_in_nickname: ClassVar[bool]
+    track_category_streamer_points: ClassVar[bool]
+    # Not slots, and declared without a value: unset until the miner assigns
+    # them, so a read before then raises AttributeError.
+    latest_release_version: ClassVar[str | None]
+    update_instructions: ClassVar[str | None]
     # Set on the class by the runner and the miner; read by other modules.
     # Declared without a value, so they stay unset until then.
     config_path: ClassVar[str]
