@@ -1,6 +1,6 @@
 import copy
 import datetime
-from typing import Any, Callable, ContextManager, TypeVar
+from typing import Any, Callable, ContextManager, TypeVar, cast
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     campaign_from_channel_progress,
@@ -683,11 +683,18 @@ class Parser:
         response_dict = expect_dict(response)
         if response_dict == {}:
             raise InvalidJsonShapeException([], "response was empty")
-        errors = parse_value(response_dict, "errors", list_parser(error_parser), [])
-        extensions = parse_value(response_dict, "extensions", expect_dict, {}) or {}
+        # The cast only types the empty default for mypy, which can't infer it.
+        errors = parse_value(
+            response_dict, "errors", list_parser(error_parser), cast("list[Error]", [])
+        )
+        extensions: dict = (
+            parse_value(response_dict, "extensions", expect_dict, {}) or {}
+        )
         with JsonParentContext("extensions"):
-            operation_name = parse_value(
-                extensions, "operationName", expect_str, "unknown"
+            # Never None: a missing name gives the default, any other
+            # non-string raises.
+            operation_name = cast(
+                str, parse_value(extensions, "operationName", expect_str, "unknown")
             )
         if expect_no_errors and errors is not None and len(errors) > 0:
             raise GQLResponseErrors(operation_name, errors)
