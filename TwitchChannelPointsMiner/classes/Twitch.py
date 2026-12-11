@@ -6012,17 +6012,39 @@ class Twitch(object):
 
         return filtered_categories
 
+    def __without_badge_skipped_drops(self, view: dict) -> dict:
+        """A quest's category view less the drops the campaign sync takes
+        out with the badge catalog (__drop_badge_skip_reason: a badge the
+        account owns, or one not earned by watching), judged on the entities
+        the sync builds, with the view's category as their game. Reads only
+        the cached badge inventory and catalog, never Twitch."""
+        entity = Campaign(view)
+        return {
+            **view,
+            "timeBasedDrops": [
+                drop
+                for drop, drop_entity in zip(view["timeBasedDrops"], entity.drops)
+                if self.__drop_badge_skip_reason(entity, drop_entity) is None
+            ],
+        }
+
     def __quest_watchable_in(self, stored, slug: str) -> bool:
         """Whether a stored quest record still has something to watch for in
         the game `slug`: an unfinished drop that counts in that category,
         has started and has time left. The evaluation's own rule (quest
         drops carry a "self" built from the group's progress, so the
-        inventory sets it takes don't apply). A malformed record doesn't
-        count."""
+        inventory sets it takes don't apply). With the badge catalog on, a
+        drop the campaign sync takes out (a badge the account owns, or one
+        not earned by watching, see __drop_badge_skip_reason) doesn't count
+        either. Only the cached badge inventory is read, so before it has
+        been read an owned badge isn't recognised and its drop still
+        counts. A malformed record doesn't count."""
         if not isinstance(stored, dict):
             return False
         try:
             views = reward_category_views(stored, {slug}, self.__slugify)
+            if getattr(self, "drop_badge_rewards", None):
+                views = [self.__without_badge_skipped_drops(view) for view in views]
             return any(
                 self.__active_incomplete_drop_deadline(
                     view, set(), set(), set(), log_status=False
@@ -6038,12 +6060,14 @@ class Twitch(object):
         reward campaign earned by watching, see watch_reward_campaigns), as
         the latest evaluation left them, where that quest still has
         something to watch for: one of its own drops counting in that game
-        is unfinished and has time left. Being listed is not enough: when
-        the drops dashboard is unavailable the evaluation puts back last
-        cycle's campaigns that no source reported, a quest finished since
-        included, and the game's deadline may come from one of its Drop
-        campaigns rather than the quest. The quest records are copied under
-        watch_reward_lock, held only for that copy."""
+        is unfinished and has time left, and isn't a badge reward the badge
+        catalog filter skips (owned, or not earned by watching). Being
+        listed is not enough: when the drops dashboard is unavailable the
+        evaluation puts back last cycle's campaigns that no source reported,
+        a quest finished since included, and the game's deadline may come
+        from one of its Drop campaigns rather than the quest. The quest
+        records are copied under watch_reward_lock, held only for that
+        copy."""
         with _watch_reward_lock(self):
             quests = {
                 str(key): copy.deepcopy(record)
