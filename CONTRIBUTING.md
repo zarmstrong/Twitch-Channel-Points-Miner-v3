@@ -147,6 +147,8 @@ Type checking is opt-in, one module at a time. [mypy](https://mypy-lang.org/), p
 python -m mypy
 ```
 
+`requirements-dev.txt` also pins the `types-requests` stubs, so local runs type-check `requests` calls. CI currently installs only mypy and sees `requests` as untyped, so the code must type-check with and without the stubs.
+
 CI runs the same command in the "Type check" workflow, which skips its steps on documentation-only pull requests. The other modules are read for their types but not reported, so a module that isn't listed can't fail the check.
 
 The contracts that most often drift between modules have their own types:
@@ -155,7 +157,7 @@ The contracts that most often drift between modules have their own types:
 
 To add a module to the check:
 1. Annotate its public and boundary functions. Reuse or extend the `TypedDict` and `NamedTuple` contracts above instead of passing loose dicts and tuples.
-2. Add its path to `files` in `pyproject.toml`. If mypy then reports a third-party package without type information, add the package to the `ignore_missing_imports` override there instead of installing a stub package.
+2. Add its path to `files` in `pyproject.toml`. If mypy then reports a third-party package without type information, add the package to the `ignore_missing_imports` override there instead of installing a stub package (`requests` is listed there too, for runs without the `types-requests` stubs).
 3. Run `python -m mypy` until it reports no issues. Keep the fixes behaviour-neutral: annotations, not rewrites. If a module needs more than a few small fixes, leave it for its own pull request.
 4. Avoid `# type: ignore`. When one can't be avoided, name the error code (`# type: ignore[attr-defined]`) and say why in a comment.
 

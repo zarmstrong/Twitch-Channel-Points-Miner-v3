@@ -43,7 +43,10 @@ def _streamer(name, online=True):
 
 @pytest.fixture
 def now():
-    return time.time()
+    # Mid-day UTC: windows end at the next 00:00 UTC (_window_end) and the
+    # routes take "today" from the wall clock, so carol's event, recorded
+    # 20 s after `now`, fell on tomorrow just before midnight (#538).
+    return day_start(utc_day(time.time())) + DAY / 2
 
 
 @pytest.fixture
