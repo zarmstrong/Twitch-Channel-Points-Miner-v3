@@ -18,6 +18,7 @@ from TwitchChannelPointsMiner.history.store import (
     _STREAMER_INDEXED_TABLES,
     _STREAMER_TABLES,
     HistoryStore,
+    day_start,
     utc_day,
 )
 
@@ -371,7 +372,12 @@ def test_detail_streaks_merge_every_spelling(store, now):
     ]
 
 
-def test_detail_streaks_list_the_newest_twenty(store, now):
+def test_detail_streaks_list_the_newest_twenty(store):
+    # days=1 is today only, from 00:00 UTC, so seed at mid-day: just after
+    # midnight, wall-clock events seeded 1000 s back fall on yesterday
+    # (#538).  Only this test: the route test below needs the fixture's
+    # `now` near the wall clock, as the web route reads time.time().
+    now = day_start(utc_day(time.time())) + DAY / 2
     spellings = ("alice", "Alice", " alice ")
     with store.transaction() as connection:
         for index in range(25):

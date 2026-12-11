@@ -537,7 +537,8 @@ class TwitchLogin(object):
 
     def save_cookies(self, cookies_file):
         logger.info("Saving cookies to your computer..")
-        cookies_dict = self.session.cookies.get_dict()
+        # The token and user id can still be None here; they are saved as null.
+        cookies_dict: dict[str, str | None] = dict(self.session.cookies.get_dict())
         # print(f"cookies_dict2pickle: {cookies_dict}")
         cookies_dict["auth-token"] = self.token
         if "persistent" not in cookies_dict:  # saving user id cookies

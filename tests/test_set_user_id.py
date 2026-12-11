@@ -905,3 +905,53 @@ def test_lookup_during_the_run_does_not_retry_a_graphql_error(monkeypatch, caplo
     assert len(posts) == 1
     assert login.stop_event.waits == []
     assert "Twitch returned an error. Try again later." in caplog.text
+
+
+def saved_cookie_list(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_save_cookies_writes_an_unset_token_and_user_id_as_null(tmp_path):
+    login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
+    login.session.cookies.set("unique_id", "device")
+    path = tmp_path / "miner.pkl"
+
+    login.save_cookies(str(path))
+
+    assert saved_cookie_list(path) == [
+        {"name": "unique_id", "value": "device"},
+        {"name": "auth-token", "value": None},
+        {"name": "persistent", "value": None},
+    ]
+    assert '"value": null' in path.read_text(encoding="utf-8")
+    # The session's own cookies are left as they were.
+    assert login.session.cookies.get_dict() == {"unique_id": "device"}
+
+
+def test_save_cookies_writes_the_token_and_user_id_unchanged(tmp_path):
+    login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
+    login.set_token("t" * 30)
+    login.user_id = "12345"
+    path = tmp_path / "miner.pkl"
+
+    login.save_cookies(str(path))
+
+    assert saved_cookie_list(path) == [
+        {"name": "auth-token", "value": "t" * 30},
+        {"name": "persistent", "value": "12345"},
+    ]
+
+
+def test_save_cookies_keeps_an_existing_persistent_session_cookie(tmp_path):
+    login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
+    login.set_token("t" * 30)
+    login.user_id = "12345"
+    login.session.cookies.set("persistent", "67890%3A%3Asaved")
+    path = tmp_path / "miner.pkl"
+
+    login.save_cookies(str(path))
+
+    assert saved_cookie_list(path) == [
+        {"name": "persistent", "value": "67890%3A%3Asaved"},
+        {"name": "auth-token", "value": "t" * 30},
+    ]
