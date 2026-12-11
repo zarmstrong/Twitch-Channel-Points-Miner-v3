@@ -184,7 +184,9 @@ narrow [wildcard category fallback](#wildcard-category-fallback):
   already includes quest categories;
 - a category counts only while a quest still has something to watch for in
   it (an unfinished quest reward that counts there). A finished quest
-  doesn't keep it, even when the category also runs a Drop campaign;
+  doesn't keep it, even when the category also runs a Drop campaign. With
+  `drop_badge_catalog` on, a badge reward the miner skips (one you already
+  own, or one not earned by watching) doesn't count either;
 - a quest whose progress no channel has reported yet (only Twitch's
   reward-group lookup answered for it) doesn't count either, so this pass
   doesn't look for a channel for it. It counts once a channel the miner

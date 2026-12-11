@@ -575,6 +575,136 @@ def test_quests_only_leaves_out_a_listed_quest_whose_progress_is_unknown(
     assert result == ["mixed-game", "late-quest-game"]
 
 
+def _badge_group(game, group_id="group-badge"):
+    """A one-time watch group, 12 of its 60 minutes watched in `game`,
+    whose reward is the badge "Quest Badge"."""
+    group = reward_campaigns.watch_group(
+        reward_campaigns.progress(minutes=12), times=1, categories=[game]
+    )
+    group["id"] = group_id
+    group["name"] = "Quest Badge"
+    group["rewards"] = [{"id": "reward-badge", "name": "Quest Badge"}]
+    return group
+
+
+def _badge_catalog(watch_eligible=True):
+    """The Drop badge catalog, as confirmed_badge_rewards() gives it, naming
+    "Quest Badge" a badge of Quest Game."""
+    return [
+        {
+            "game_slug": "quest-game",
+            "game": "Quest Game",
+            "campaign": "",
+            "reward_name": "Quest Badge",
+            "badge_names": ["Quest Badge"],
+            "watch_eligible": watch_eligible,
+        }
+    ]
+
+
+def _badge_quest_twitch(monkeypatch, *extra_groups):
+    """_quest_twitch with quest-1 holding a claimed chest and an unfinished
+    "Quest Badge" in Quest Game (plus extra_groups), the badge catalog on,
+    and the badge inventory read and holding that badge. A request for the
+    inventory fails the test."""
+    twitch, _ = _quest_twitch(monkeypatch)
+    game = _game("1", "Quest Game")
+    twitch.watch_reward_campaigns["quest-1"] = _stored_quest(
+        "quest-1", _finished_group(game), _badge_group(game), *extra_groups
+    )
+    twitch.drop_badge_rewards = _badge_catalog()
+    twitch.available_badge_names = {"Quest Badge"}
+    # The catalog entry names the category the quest is listed in, or the
+    # tests below would pass whatever the filter did.
+    assert twitch.get_game_name_slug(game["displayName"]) == "quest-game"
+    assert twitch.drop_badge_rewards[0]["game_slug"] == "quest-game"
+
+    def no_request(self):
+        raise AssertionError("the quests-only pass must not read badges")
+
+    monkeypatch.setattr(Twitch, "get_earned_badge_names", no_request)
+    return twitch
+
+
+def test_quests_only_leaves_out_a_quest_whose_only_reward_left_is_an_owned_badge(
+    monkeypatch,
+):
+    # Issue #544: the campaign sync takes the badge out, so nothing in the
+    # quest is left to watch for in Quest Game.
+    twitch = _badge_quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "late-quest-game"]
+
+
+def test_quests_only_keeps_a_quest_whose_badge_is_not_owned(monkeypatch):
+    twitch = _badge_quest_twitch(monkeypatch)
+    twitch.available_badge_names = {"Some Other Badge"}
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_quests_only_keeps_a_quest_with_another_reward_beside_an_owned_badge(
+    monkeypatch,
+):
+    chest = reward_campaigns.watch_group(
+        reward_campaigns.progress(minutes=5), categories=[_game("1", "Quest Game")]
+    )
+    chest["id"] = "group-chest"
+    twitch = _badge_quest_twitch(monkeypatch, chest)
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_quests_only_leaves_out_a_quest_whose_only_reward_left_is_a_non_watch_badge(
+    monkeypatch,
+):
+    twitch = _badge_quest_twitch(monkeypatch)
+    twitch.drop_badge_rewards = _badge_catalog(watch_eligible=False)
+    twitch.available_badge_names = set()
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["mixed-game", "late-quest-game"]
+
+
+def test_quests_only_keeps_an_owned_badge_quest_without_the_badge_catalog(
+    monkeypatch,
+):
+    twitch = _badge_quest_twitch(monkeypatch)
+    twitch.drop_badge_rewards = []
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_wildcard_mode_keeps_the_game_of_an_owned_badge_quest(monkeypatch):
+    twitch = _badge_quest_twitch(monkeypatch)
+
+    result = twitch.get_wildcard_categories_with_active_drops()
+
+    assert result == ["drop-game", "quest-game", "mixed-game", "late-quest-game"]
+
+
+def test_quests_only_reads_no_badges_and_keeps_the_quest_before_they_are_read(
+    monkeypatch,
+):
+    # The badge inventory hasn't been read: get_earned_badge_names would
+    # fail the test, and the owned badge can't be recognised yet.
+    twitch = _badge_quest_twitch(monkeypatch)
+    twitch.available_badge_names = None
+
+    result = twitch.get_wildcard_categories_with_active_drops(quests_only=True)
+
+    assert result == ["quest-game", "mixed-game", "late-quest-game"]
+
+
 def test_get_wildcard_categories_replaces_rather_than_merges_deadlines(monkeypatch):
     # The unfiltered fetch is always a superset of what a same-cycle preferred
     # pass could have found (wildcard only triggers once that pass found
