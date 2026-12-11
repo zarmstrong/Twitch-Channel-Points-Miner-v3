@@ -8,7 +8,7 @@ from flask import Flask
 from TwitchChannelPointsMiner.history import web as history_web
 from TwitchChannelPointsMiner.history.importer import JournalImporter
 from TwitchChannelPointsMiner.history.journal import Journal
-from TwitchChannelPointsMiner.history.store import HistoryStore
+from TwitchChannelPointsMiner.history.store import HistoryStore, day_start, utc_day
 
 
 def _alice():
@@ -28,8 +28,12 @@ def _alice():
 def now():
     # Taken when the test starts, not when the module is collected: the
     # endpoints judge what is still active against the real clock, and a
-    # slow run can reach a test minutes after collection.
-    return time.time()
+    # slow run can reach a test minutes after collection.  Not after
+    # 23:59:00 UTC, though: the store records alice's event 20 s after
+    # `now`, and windows end at the next 00:00 UTC (#538).  60 s back stays
+    # well inside the 180 s that keep a session active.
+    wall = time.time()
+    return min(wall, day_start(utc_day(wall)) + 86400 - 60)
 
 
 @pytest.fixture
