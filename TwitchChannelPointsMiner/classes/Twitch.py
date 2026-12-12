@@ -66,6 +66,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     TrackSelections,
     asks_for_no_watch_time,
     campaign_from_reward_groups,
+    in_reward_category,
     is_repeat_drop_id,
     is_watch_reward_campaign,
     is_watch_reward_listing,
@@ -6591,6 +6592,32 @@ class Twitch(object):
             waiting = True
         return waiting
 
+    def __badge_skipped_drop_ids(self, record, counts_in_category) -> set:
+        """The id()s of a stored quest record's drops that the badge catalog
+        filter (see __without_badge_skipped_drops) takes out of every view
+        of the record holding them for its categories that
+        counts_in_category accepts (see in_reward_category), each judged
+        with that category as the campaign's game. A drop no such view holds
+        isn't judged, and a record too malformed to build or judge the views
+        of has none skipped: its drops count as they would without the
+        filter."""
+        try:
+            judged, kept = set(), set()
+            for category in watch_reward_categories(record):
+                if not counts_in_category(category):
+                    continue
+                view = in_reward_category(record, category)
+                judged.update(id(drop) for drop in view["timeBasedDrops"])
+                kept.update(
+                    id(drop)
+                    for drop in self.__without_badge_skipped_drops(view)[
+                        "timeBasedDrops"
+                    ]
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return set()
+        return judged - kept
+
     def __quest_waits_for_lane(self, record, category_id, category_slug, lanes):
         """Whether a stored quest record, one with a lane (see
         __stored_quest_lane_tracks), has no unfinished drop that counts in
@@ -6602,33 +6629,52 @@ class Twitch(object):
         or one a listing has left out (earlier_drops), is no reason to watch
         a channel of this one. A quest on no lane is never waiting for one,
         and neither is a record without progress (from the reward-group
-        lookup alone, with no drops): it says nothing of what is left. Read
-        without a lock: a stored record is replaced, not changed in place."""
+        lookup alone, with no drops): it says nothing of what is left.
+
+        With the badge catalog on, a drop the campaign sync takes out (a
+        badge the account owns, or one not earned by watching, see
+        __drop_badge_skip_reason), judged with the channel's category as
+        its game, doesn't count either, a reward waiting to be claimed
+        included: a repeat that may follow its claim is the same badge, and
+        the claim isn't decided here (a reward waiting to be claimed is
+        claimed whatever this says). Only the cached badge inventory is
+        read, never Twitch, so before it has been read an owned badge isn't
+        recognised and its drop still counts. A record too malformed for
+        that filter is judged without it. Read without a lock: a stored
+        record is replaced, not changed in place."""
         details = record.get("_watch_reward") or {}
         if details.get("progress_known") is not True:
             return False
         if not Twitch.__stored_quest_lane_tracks(record):
             return False
 
-        def counts_here(drop):
-            for category in (drop.get("_reward_group") or {}).get("categories") or []:
-                if not isinstance(category, dict):
-                    continue
-                if category_id is not None and str(category.get("id")) == category_id:
-                    return True
-                name = (
-                    category.get("displayName") or category.get("name") or ""
-                ).strip()
-                if name and category_slug and self.__slugify(name) == category_slug:
-                    return True
-            return False
+        def counts_in_category(category):
+            if not isinstance(category, dict):
+                return False
+            if category_id is not None and str(category.get("id")) == category_id:
+                return True
+            name = (category.get("displayName") or category.get("name") or "").strip()
+            return bool(
+                name and category_slug and self.__slugify(name) == category_slug
+            )
 
+        def counts_here(drop):
+            return any(
+                counts_in_category(category)
+                for category in (drop.get("_reward_group") or {}).get("categories")
+                or []
+            )
+
+        drops = list(record.get("timeBasedDrops") or [])
+        if getattr(self, "drop_badge_rewards", None):
+            skipped = self.__badge_skipped_drop_ids(record, counts_in_category)
+            drops = [drop for drop in drops if id(drop) not in skipped]
         return not any(
             isinstance(drop, dict)
             and (drop.get("_reward_group") or {}).get("finished") is not True
             and counts_here(drop)
             and lane_drop_selected(drop, lanes)
-            for drop in list(record.get("timeBasedDrops") or [])
+            for drop in drops
         )
 
     def __closed_quests_counting_in(self, game_slug) -> frozenset:
