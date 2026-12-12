@@ -147,7 +147,7 @@ Type checking is opt-in, one module at a time. [mypy](https://mypy-lang.org/), p
 python -m mypy
 ```
 
-`requirements-dev.txt` also pins the `types-requests` stubs, so local runs type-check `requests` calls. CI currently installs only mypy and sees `requests` as untyped, so the code must type-check with and without the stubs.
+`requirements-dev.txt` also pins the `types-requests` stubs, so `requests` calls are type-checked. CI installs the runtime requirements plus every `mypy==` and `types-*==` line of `requirements-dev.txt` (not the rest of the dev set), so install `requirements-dev.txt` to match it. A new stub package pinned there as `types-<name>==` is picked up by CI automatically.
 
 CI runs the same command in the "Type check" workflow, which skips its steps on documentation-only pull requests. The other modules are read for their types but not reported, so a module that isn't listed can't fail the check.
 
