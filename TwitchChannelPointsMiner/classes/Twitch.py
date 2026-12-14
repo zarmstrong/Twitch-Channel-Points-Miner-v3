@@ -9447,10 +9447,10 @@ class Twitch(object):
         if isinstance(record(broadcast_id), (int, float)):
             self.__warn_watch_not_credited(streamer, transport)
 
-    def __check_paused_watch_credit(self, streamer, transport):
-        """Warn for a stream whose lost slot (or going offline) added the
-        step that reached WATCH_CREDIT_CHECK_MINUTES: no accepted post may
-        follow it on this broadcast to warn."""
+    def __take_due_watch_credit_warning(self, streamer, transport):
+        """Warn for a stream whose unpaid watch time reached
+        WATCH_CREDIT_CHECK_MINUTES outside an accepted post (a lost slot,
+        going offline), when no accepted post may follow to warn."""
         take = getattr(
             getattr(streamer, "stream", None), "take_watch_credit_warning", None
         )
@@ -9520,9 +9520,10 @@ class Twitch(object):
                 )
                 if callable(pause):
                     pause()
-                    # The time up to the lost slot counted: it may have
-                    # reached the unpaid-watch limit with no post to come.
-                    self.__check_paused_watch_credit(streamer, watch_event_transport)
+            # Every stream, every cycle: a lost slot or going offline can
+            # make a warning due with no accepted post to come, and a new
+            # broadcast keeps the last one's due warning until it is taken.
+            self.__take_due_watch_credit_warning(streamer, watch_event_transport)
 
         self._forget_idle_stream_segment_watchers()
 

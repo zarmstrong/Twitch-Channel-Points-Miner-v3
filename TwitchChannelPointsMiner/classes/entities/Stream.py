@@ -53,6 +53,7 @@ class Stream(object):
         "watch_credit_broadcast_id",
         "watch_credit_unpaid_seconds",
         "watch_credit_warned",
+        "watch_credit_warning_due",
         "__watch_credit_accepted_at",
         "payload",
         "watch_streak_missing",
@@ -101,6 +102,9 @@ class Stream(object):
         self.watch_credit_broadcast_id = None
         self.watch_credit_unpaid_seconds: float = 0
         self.watch_credit_warned = False
+        # The unpaid seconds of a broadcast that reached the limit, until a
+        # take_watch_credit_warning() logs it (a new broadcast keeps it).
+        self.watch_credit_warning_due: float | None = None
         self.__watch_credit_accepted_at: float | None = None
         self.payload = None
         self.live_seen_at: float = 0
@@ -437,10 +441,8 @@ class Stream(object):
         broadcast_id is the broadcast the post named; another broadcast than
         the last one starts the count over and may warn again.
 
-        Returns the unpaid seconds when this post reaches
-        WATCH_CREDIT_CHECK_MINUTES and takes this broadcast's one warning,
-        otherwise None. The check and the take are one locked step, so two
-        posts can never both warn.
+        Returns take_watch_credit_warning()'s answer, taken in the same
+        locked step, so two posts can never both warn.
 
         A reply that arrives after stop_watch_timers() (the stream went
         offline) counts nothing and leaves the chain broken, so the first
@@ -457,32 +459,39 @@ class Stream(object):
             if broadcast_id != self.watch_credit_broadcast_id:
                 self.__reset_watch_credit_locked(broadcast_id)
             elif self.__watch_credit_accepted_at is not None:
-                self.watch_credit_unpaid_seconds += min(
-                    max(now - self.__watch_credit_accepted_at, 0),
-                    MINUTE_WATCHED_MAX_STEP_SECONDS,
-                )
+                self.__add_unpaid_locked(now - self.__watch_credit_accepted_at)
             self.__watch_credit_accepted_at = now
             return self.__take_watch_credit_warning_locked()
 
     def take_watch_credit_warning(self):
-        """The unpaid seconds when they have reached WATCH_CREDIT_CHECK_MINUTES
-        and this broadcast's one warning hasn't been taken yet (it is taken
-        now), otherwise None.
+        """The unpaid seconds of a broadcast whose unpaid watch time reached
+        WATCH_CREDIT_CHECK_MINUTES and hasn't been warned about yet (taken
+        now, once per broadcast), otherwise None.
 
-        For the step a lost slot or going offline adds
-        (pause_minute_watched, stop_watch_timers): it can cross the limit
-        with no accepted post after it to take the warning."""
+        Every addition to the unpaid time checks the limit (an accepted
+        post, a lost slot, going offline), and a warning due stays due
+        through a new broadcast until it is taken, so the minute watcher
+        taking it for every stream each cycle never misses one."""
         with _WATCH_CREDIT_LOCK:
             return self.__take_watch_credit_warning_locked()
 
     def __take_watch_credit_warning_locked(self):
+        due = self.watch_credit_warning_due
+        self.watch_credit_warning_due = None
+        return due
+
+    def __add_unpaid_locked(self, seconds):
+        # The one place unpaid time grows: at most one step, and the
+        # broadcast's warning becomes due as it reaches the limit.
+        self.watch_credit_unpaid_seconds += min(
+            max(seconds, 0), MINUTE_WATCHED_MAX_STEP_SECONDS
+        )
         if (
             self.watch_credit_warned is False
             and self.watch_credit_unpaid_seconds >= WATCH_CREDIT_CHECK_MINUTES * 60
         ):
             self.watch_credit_warned = True
-            return self.watch_credit_unpaid_seconds
-        return None
+            self.watch_credit_warning_due = self.watch_credit_unpaid_seconds
 
     def note_watch_payout(self):
         """Twitch paid WATCH or WATCH_STREAK points: the watched time so far
@@ -504,13 +513,11 @@ class Stream(object):
         now = time.monotonic()
         with _WATCH_CREDIT_LOCK:
             if self.__watch_credit_accepted_at is not None:
-                self.watch_credit_unpaid_seconds += min(
-                    max(now - self.__watch_credit_accepted_at, 0),
-                    MINUTE_WATCHED_MAX_STEP_SECONDS,
-                )
+                self.__add_unpaid_locked(now - self.__watch_credit_accepted_at)
             self.__watch_credit_accepted_at = None
 
     def __reset_watch_credit_locked(self, broadcast_id):
+        # watch_credit_warning_due is kept: it is the last broadcast's.
         self.watch_credit_broadcast_id = broadcast_id
         self.watch_credit_unpaid_seconds = 0
         self.watch_credit_warned = False

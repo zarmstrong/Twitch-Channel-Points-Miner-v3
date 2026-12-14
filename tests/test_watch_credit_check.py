@@ -409,3 +409,44 @@ def test_a_channel_that_loses_its_slot_at_the_limit_warns(
     assert f'try watch_event_transport="{other}"' in warning.getMessage()
     assert real.watch_credit_warned is True
     assert spade_posts == []
+
+
+def test_a_warning_due_when_going_offline_survives_the_next_broadcast(mono):
+    stream = Stream()
+    stream.broadcast_id = "b1"
+    stream.init_watch_streak()
+    _post_every_20_seconds(stream, 0, LIMIT - 20)
+
+    # Offline 20 s after the last accepted post: b1 reaches the limit.
+    mono["now"] = LIMIT
+    stream.stop_watch_timers()
+    # The next broadcast starts before anything took b1's warning, and its
+    # first accepted post starts the count over.
+    stream.broadcast_id = "b2"
+    stream.init_watch_streak()
+    assert stream.record_accepted_watch("b2", now=LIMIT + 100) == LIMIT
+
+    assert stream.watch_credit_broadcast_id == "b2"
+    assert stream.watch_credit_unpaid_seconds == 0
+    assert stream.take_watch_credit_warning() is None
+
+
+def test_a_due_warning_is_taken_while_the_channel_keeps_its_slot(
+    journal, spade_posts, caplog
+):
+    # The warning became due outside a post (here a lost slot), and the
+    # channel's next post is rejected, so no accepted post takes it.
+    alice = _streamer("alice")
+    real = _nearly_unpaid(alice)
+    real.pause_minute_watched()
+    alice.stream.take_watch_credit_warning = getattr(
+        real, "take_watch_credit_warning", None
+    )
+
+    _cycle(
+        _twitch(FakeGQL({"data": {"sendSpadeEvents": {"statusCode": 400}}})),
+        [alice],
+        "gql",
+    )
+
+    assert len(_credit_warnings(caplog)) == 1
