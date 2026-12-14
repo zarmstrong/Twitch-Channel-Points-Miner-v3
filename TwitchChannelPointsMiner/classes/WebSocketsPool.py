@@ -183,7 +183,13 @@ def _note_watch_payout(streamer, data):
     """A WATCH or WATCH_STREAK payout clears the stream's unpaid watch time
     (see Stream.record_accepted_watch), whether or not the channel's points
     are tracked: a channel the miner watches only for Drops is still paid."""
-    point_gain = (data or {}).get("point_gain") or {}
+    if streamer is None or not isinstance(data, dict):
+        return
+    # Runs outside the handler's error guard: a malformed message is
+    # skipped here and left to the handler below.
+    point_gain = data.get("point_gain")
+    if not isinstance(point_gain, dict):
+        return
     if point_gain.get("reason_code") not in ("WATCH", "WATCH_STREAK"):
         return
     note = getattr(getattr(streamer, "stream", None), "note_watch_payout", None)
@@ -817,6 +823,19 @@ class WebSocketsPool:
             # timestamp with the previous one.
             WebSocketsPool._record_history(ws, message)
 
+            # Before the same filter: a WATCH payout sharing its timestamp
+            # with a CLAIM on the channel must still clear the unpaid watch
+            # time. Also before the tracking check further down, which
+            # returns for untracked discovered channels. A duplicate only
+            # clears it again.
+            if (
+                message.topic == "community-points-user-v1"
+                and message.type == "points-earned"
+            ):
+                _note_watch_payout(
+                    get_streamer(ws.streamers, message.channel_id), message.data
+                )
+
             # If we have more than one PubSub connection, messages may be duplicated
             # Check the concatenation between message_type.top.channel_id
             if (
@@ -858,11 +877,6 @@ class WebSocketsPool:
                             or streamer.explicitly_configured is True
                             or Settings.track_category_streamer_points is True
                         )
-
-                        if message.type == "points-earned":
-                            # Before the tracking check below, which
-                            # returns for untracked discovered channels.
-                            _note_watch_payout(streamer, message.data)
 
                         if message.type in ["points-earned", "points-spent"]:
                             if track_points_for_streamer is not True:

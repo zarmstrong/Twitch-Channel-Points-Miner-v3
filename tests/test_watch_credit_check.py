@@ -9,7 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from TwitchChannelPointsMiner.classes.Settings import Events
-from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+from TwitchChannelPointsMiner.classes.WebSocketsPool import (
+    WebSocketsPool,
+    _note_watch_payout,
+)
 from TwitchChannelPointsMiner.classes.entities.Stream import (
     WATCH_CREDIT_CHECK_MINUTES,
     Stream,
@@ -89,6 +92,24 @@ def test_going_offline_does_not_count():
     stream.record_accepted_watch("b1", now=630)
 
     assert stream.watch_credit_unpaid_seconds == 600
+
+
+def test_a_reply_after_going_offline_does_not_restart_the_count():
+    stream = Stream()
+    stream.broadcast_id = "b1"
+    stream.init_watch_streak()
+    _post_every_20_seconds(stream, 0, 600)
+
+    stream.stop_watch_timers()
+    # A post sent before the stream went offline, answered after it.
+    assert stream.record_accepted_watch("b1", now=610) is None
+    # Back online on the same broadcast: the first post counts nothing for
+    # the time offline, the next one its 20 s.
+    assert stream.resume_watch_streak() is True
+    stream.record_accepted_watch("b1", now=640)
+    assert stream.watch_credit_unpaid_seconds == 600
+    stream.record_accepted_watch("b1", now=660)
+    assert stream.watch_credit_unpaid_seconds == 620
 
 
 def test_a_gap_between_posts_counts_at_most_sixty_seconds():
@@ -196,6 +217,36 @@ def test_a_payout_on_a_channel_whose_points_are_not_tracked_still_counts(
     # The points themselves were not tracked.
     assert streamer.calls == []
     assert streamer.channel_points == 1000
+
+
+@pytest.mark.parametrize("discovered", [False, True], ids=["tracked", "untracked"])
+def test_a_watch_payout_right_after_a_claim_payout_still_counts(
+    monkeypatch, discovered
+):
+    # Twitch can send a CLAIM and a WATCH payout for one channel with the
+    # same timestamp; the duplicate filter then drops the second message.
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.track_category_streamer_points", False)
+    monkeypatch.setattr(
+        f"{POOL_MODULE}.is_drop_discovered", lambda streamer: discovered
+    )
+    streamer = _unpaid_streamer()
+    ws = _websocket([streamer])
+
+    WebSocketsPool.on_message(ws, _points_earned("2", "CLAIM"))
+    assert streamer.stream.watch_credit_unpaid_seconds == 600
+    WebSocketsPool.on_message(ws, _points_earned("2", "WATCH"))
+
+    assert streamer.stream.watch_credit_unpaid_seconds == 0
+
+
+@pytest.mark.parametrize("data", [None, [], {"point_gain": None}, {"point_gain": []}])
+def test_a_malformed_payout_is_left_to_the_handler(data):
+    streamer = _unpaid_streamer()
+
+    _note_watch_payout(streamer, data)
+
+    assert streamer.stream.watch_credit_unpaid_seconds == 600
 
 
 # -- the warning from the minute watcher ---------------------------------------

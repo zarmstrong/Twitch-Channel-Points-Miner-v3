@@ -31,7 +31,8 @@ WATCH_CREDIT_CHECK_MINUTES = 20
 
 # Guards a stream's watch-credit state (see record_accepted_watch): the
 # minute watcher adds accepted time, the PubSub thread clears it on a payout.
-# A leaf lock: nothing else is taken while it is held.
+# A leaf lock: nothing else is taken while it is held. It is taken alone or
+# inside _WATCH_STREAK_LOCK (record_accepted_watch), never the other way.
 _WATCH_CREDIT_LOCK = threading.Lock()
 
 
@@ -440,10 +441,19 @@ class Stream(object):
         WATCH_CREDIT_CHECK_MINUTES and takes this broadcast's one warning,
         otherwise None. The check and the take are one locked step, so two
         posts can never both warn.
+
+        A reply that arrives after stop_watch_timers() (the stream went
+        offline) counts nothing and leaves the chain broken, so the first
+        post after the stream is back online adds nothing for the time
+        offline either.
         """
         if now is None:
             now = time.monotonic()
-        with _WATCH_CREDIT_LOCK:
+        # Inside the lock stop_watch_timers() sets the flag under, so a
+        # reply can't restart the chain between the stop and its break.
+        with _WATCH_STREAK_LOCK, _WATCH_CREDIT_LOCK:
+            if self.__timers_stopped:
+                return None
             if broadcast_id != self.watch_credit_broadcast_id:
                 self.__reset_watch_credit_locked(broadcast_id)
             elif self.__watch_credit_accepted_at is not None:
