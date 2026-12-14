@@ -9178,7 +9178,7 @@ def test_opened_window_is_acted_on_again_when_its_evaluation_fails_part_way(
     twitch.watch_reward_pending_starts = {utc_now() - timedelta(seconds=10)}
     assert twitch.take_opened_watch_reward_start() is True
 
-    def broken(self, campaign, preferred_slugs=None, tray_budget=None):
+    def broken(self, campaign, preferred_slugs=None, **_):
         raise OSError("disk full")
 
     monkeypatch.setattr(Twitch, "_Twitch__refresh_watch_reward_progress", broken)

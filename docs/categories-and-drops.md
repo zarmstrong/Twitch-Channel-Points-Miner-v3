@@ -188,13 +188,22 @@ quest only where it counts, so the miner goes by the tray:
   listed there, even while the quest's progress is still under way (the
   hold that otherwise keeps the current Drops pick for an unfinished drop
   doesn't count a quest the channel no longer takes part in);
-- each category refresh reads at most 4 trays in all for these quests. That
-  covers both the reads that bring a quest's progress up to date and the
-  search for channels taking part, and the reads are shared in turn between
-  all the game-tied quests that need one, so a quest no channel takes part
-  in can't use them all. A quest's progress is read only from such trays,
-  not from any channel of its category, and no tray is read for a quest
-  whose tray listing from the last 5 minutes already brought its progress.
+- each evaluation of categories reads at most 4 trays in all for these
+  quests. That covers both the reads that bring a quest's progress up to
+  date and the search for channels taking part. The miner first collects
+  every game-tied quest that needs a read, then shares the 4 reads between
+  them in turn, one each per round, so a quest no channel takes part in
+  can't use them all. Which quest goes first moves on with every evaluation,
+  so with more such quests than reads each still gets a turn within a few
+  evaluations. A category refresh evaluates your listed categories, then,
+  when the wildcard fallback runs, every category in a second evaluation.
+  Each evaluation has its own 4 reads, so one refresh can read up to 8 trays;
+- a quest's progress is read only from such trays, not from any channel of
+  its category. No tray is read for a quest whose tray listing from the last
+  5 minutes already brought its progress, and that is not counted as a
+  failed read: when the quest's progress is due meanwhile (the next window
+  of a repeat opened, say), the categories are refreshed again as soon as
+  that listing is 5 minutes old, and the tray is read then.
   Channels known to have listed the quest come first, when they are live in
   the game's Drops-enabled directory (anywhere in it) or are the current
   Drops pick; then the first 30 channels of that directory, in Twitch's

@@ -16,6 +16,8 @@ taken from the capture.
 
 import copy
 import logging
+import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -1043,3 +1045,191 @@ def test_channel_listings_forget_expired_observations_without_an_evaluation():
     twitch._Twitch__get_campaigns_from_channel_id("2", login="two")
 
     assert set(participation._seen) == {("2", WORLD_PETS_ID)}
+
+
+# --- Round 2 review follow-ups ---
+
+OTHER_GAME = {"id": "999", "slug": "other-game", "name": "Other Game"}
+
+
+class WallClock:
+    """Moves Twitch's wall clock (time.time and utc_now) and the store's
+    clock together, from the moment the test starts."""
+
+    def __init__(self, monkeypatch, clock):
+        self.clock = clock
+        self.base = time.time()
+        self.base_utc = twitch_module.utc_now()
+        self.offset = 0.0
+        monkeypatch.setattr(twitch_module.time, "time", lambda: self.base + self.offset)
+        monkeypatch.setattr(
+            twitch_module,
+            "utc_now",
+            lambda: self.base_utc + timedelta(seconds=self.offset),
+        )
+
+    def advance(self, seconds):
+        self.offset += seconds
+        self.clock.now += seconds
+
+
+def games_directory(monkeypatch, directories):
+    """Each game's Drops-enabled directory, by game ID, complete."""
+
+    def drops_directory(self, game_slug, game_id=None, channels=None):
+        directory = directories.get(str(game_id), [])
+        if channels is not None:
+            channels.extend(directory)
+        return {login for _, login in directory}, True
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_enabled_directory", drops_directory)
+
+
+def test_every_due_game_tied_quest_gets_a_read_in_each_evaluation(monkeypatch):
+    # Quest A (Fallout 76): 30 Drops-enabled candidates, none taking part.
+    # Quest B (another game): one participant. Both progress reads are due.
+    # Planned together, B's participant is read in the first evaluation,
+    # though A comes first and alone could use every read.
+    fallout = [(str(5000 + index), f"fallout-{index}") for index in range(30)]
+    other_game_category = [{"id": "999", "displayName": "Other Game"}]
+    trays = {channel_id: [] for channel_id, _ in fallout}
+    trays["7000"] = [
+        {
+            **world_pets_tray("IN_PROGRESS", 20, categories=other_game_category),
+            "id": "quest-b",
+            "name": "B",
+            "game": {"id": "999", "name": "Other Game"},
+        }
+    ]
+    calls = []
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    wall = WallClock(monkeypatch, clock)
+    participation = twitch.quest_participation
+    participation.prune(())
+    participation.note_game_tied("quest-a", FALLOUT_76)
+    participation.note_game_tied("quest-b", OTHER_GAME)
+    for campaign_id, game, category in (
+        ("quest-a", FALLOUT_76, "unset"),
+        ("quest-b", OTHER_GAME, other_game_category),
+    ):
+        stored = twitch._Twitch__remember_watch_reward_campaign(
+            campaign_from_reward_groups(
+                {
+                    **world_pets_tray("IN_PROGRESS", 20, categories=category),
+                    "id": campaign_id,
+                },
+                game_tied=game,
+            )
+        )
+        # Its categories were looked up just now; its progress was read an
+        # hour ago.
+        details = stored["_watch_reward"]
+        details["categories_checked_at"] = details["read_at"]
+        details["read_at"] -= 3600
+    games_directory(monkeypatch, {"506246": fallout, "999": [("7000", "participant")]})
+
+    def lookup(operation_name, payload):
+        # The categories' recheck of a quest no channel reported for a while.
+        campaign_id = payload["variables"]["id"]
+        game = (
+            {"id": "999", "name": "Other Game"}
+            if campaign_id == "quest-b"
+            else {"id": "506246", "name": "Fallout 76"}
+        )
+        categories = other_game_category if campaign_id == "quest-b" else "unset"
+        details = {
+            **world_pets_tray(categories=categories),
+            "id": campaign_id,
+            "status": "ACTIVE",
+            "game": game,
+        }
+        details["rewardGroups"][0]["self"] = None
+        return {"data": {"dropsCampaign": details}}
+
+    twitch.gql.post_gql_request_raw = lookup
+    listings = [
+        world_pets_listing(id="quest-a", name="A"),
+        world_pets_listing(id="quest-b", name="B", game=dict(OTHER_GAME)),
+    ]
+
+    # Evaluations at minutes 0, 30, 60 and 90.
+    for minute in (0, 30, 60, 90):
+        if minute:
+            wall.advance(30 * 60)
+        calls.clear()
+        (_, _), entries = reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            copy.deepcopy(listings),
+            requested=("fallout-76", "other-game"),
+            channels=(),
+        )
+
+        assert len(calls) <= QUEST_TRAY_READS_PER_REFRESH, minute
+        assert "7000" in calls, minute
+        assert twitch.active_drop_campaigns["other-game"] == [
+            {
+                "id": "quest-b",
+                "name": "B",
+                "all_channels": False,
+                "channels": ["participant"],
+            }
+        ], minute
+        skip = {entry["campaign_id"]: entry.get("skip_reason") for entry in entries}
+        assert skip == {"quest-a": "no_participating_channel", "quest-b": None}
+        # A still had reads of its own.
+        assert set(calls) - {"7000"}, minute
+
+
+def test_a_fresh_listing_puts_a_due_read_off_until_it_is_stale_not_for_the_backoff(
+    monkeypatch,
+):
+    # A repeat claim Twitch accepted, whose next window opened two minutes
+    # after the tray listed it: the record says nothing of that window, and
+    # the listing is fresh for five minutes. No read is made then, nor
+    # counted as tried: the refresh is asked for as the listing goes stale,
+    # and its read is made.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    opens = (wall.base_utc + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    group = world_pets_group("CLAIMABLE", 60)
+    group["progressCriteria"]["isRepeatable"] = True
+    group["progressCriteria"]["repeatableConfig"] = {"repeatableTimes": 3}
+    group["self"]["nextEligibleAt"] = opens
+    tray = {**world_pets_tray(), "rewardGroups": [group]}
+    twitch, _ = game_tied_twitch({TOONIVERSAL_ID: [tray]}, wall.clock, calls)
+    twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    assert twitch.gql.claims == [f"viewer-1#{WORLD_PETS_ID}#world-pets-group"]
+    stored = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    stored["_watch_reward"]["categories_checked_at"] = wall.base
+    fallout_directory(monkeypatch, [(TOONIVERSAL_ID, TOONIVERSAL)])
+
+    def run():
+        calls.clear()
+        return reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [world_pets_listing()],
+            requested=("fallout-76",),
+            channels=(),
+        )
+
+    # Two and a half minutes on: the window is open, the listing still
+    # fresh. The opening is what has the categories refreshed.
+    wall.advance(150)
+    assert twitch.take_opened_watch_reward_start() is True
+    run()
+
+    assert calls == []
+    record = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    assert not record["_watch_reward"].get("refresh_attempted_at")
+    # The next refresh comes as the listing goes stale, not 600 s on.
+    stale_at = wall.base_utc + timedelta(seconds=QUEST_TRAY_LISTED_FRESH_SECONDS)
+    pending = sorted(twitch.watch_reward_pending_starts)
+    assert pending and stale_at < pending[0] <= stale_at + timedelta(seconds=2)
+
+    wall.advance(QUEST_TRAY_LISTED_FRESH_SECONDS - 150 + 2)
+    assert twitch.take_opened_watch_reward_start() is True
+    run()
+
+    assert calls == [TOONIVERSAL_ID]

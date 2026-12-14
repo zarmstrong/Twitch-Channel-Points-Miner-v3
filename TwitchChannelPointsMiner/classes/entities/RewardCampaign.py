@@ -1672,10 +1672,14 @@ QUEST_TRAY_KEEP_SECONDS = 60 * 60
 # channel listings keep recording after category evaluation, the other
 # pruner, stops running.
 QUEST_TRAY_EXPIRY_SWEEP_SECONDS = 60
-# The most trays read per refresh (category evaluation) for the game-tied
-# quests, to bring their progress up to date and to find channels taking part
-# alike (see TrayReadBudget). The search shares them round-robin between the
-# quests that have none: a quest no tray lists can't use up every read.
+# The most trays read per category evaluation for the game-tied quests, to
+# bring their progress up to date and to find channels taking part alike (see
+# TrayReadBudget). They are planned once per evaluation, round-robin over
+# every quest due a read (QuestParticipation.plan_reads): a quest no tray
+# lists can't use up every read. A discovery cycle evaluates the configured
+# categories, then, with the wildcard fallback on, every category in a second
+# evaluation, each with its own reads, so up to twice this many trays are
+# read in one cycle.
 QUEST_TRAY_READS_PER_REFRESH = 4
 # How many channels of the game's Drops-enabled directory, in its order, are
 # candidates for those reads (after the channels known to list the quest).
@@ -1877,6 +1881,23 @@ class QuestParticipation:
         found.sort(key=lambda entry: entry[0], reverse=True)
         return [(channel_id, login, fresh) for _, channel_id, login, fresh in found]
 
+    def fresh_listing_seconds(self, campaign_id) -> Optional[float]:
+        """How long, in seconds, until no tray answer taken under a login
+        lists the quest within QUEST_TRAY_LISTED_FRESH_SECONDS any more, or
+        None when none does now: while one does, it holds the quest's
+        progress and its channel, and no tray is read for it."""
+        campaign_id = str(campaign_id)
+        with self._lock:
+            now = self._clock()
+            left = [
+                QUEST_TRAY_LISTED_FRESH_SECONDS - (now - seen[1])
+                for key, seen in self._seen.items()
+                if key[1] == campaign_id
+                and seen[3]
+                and self._state(key, now) == TRAY_LISTED
+            ]
+        return max(left) if left else None
+
     def prune(self, keep_campaign_ids) -> None:
         """Forget the quests not in keep_campaign_ids, every observation of
         them, and every observation older than QUEST_TRAY_KEEP_SECONDS."""
@@ -1889,16 +1910,36 @@ class QuestParticipation:
                 del self._seen[key]
             self._forget_expired(now)
 
-    def plan_reads(self, candidates, budget=QUEST_TRAY_READS_PER_REFRESH) -> list:
+    def plan_reads(
+        self, candidates, budget=QUEST_TRAY_READS_PER_REFRESH, starved=None
+    ) -> list:
         """The trays to read now, at most budget: [(channel ID, login)].
-        candidates are {quest ID: [(channel ID, login)]}, the due quests'
-        candidates in the order to try them. The quests take turns, one
-        read each per round, starting one quest later than the last plan,
-        so no quest can use up the reads of a refresh. A channel whose tray
+        candidates are {quest ID: [(channel ID, login)]}, every due quest's
+        candidates in the order to try them, planned together: the quests
+        take turns, one read each per round, starting one quest later than
+        the last plan (a cursor kept here, under the lock), so no quest can
+        use up the reads of a refresh, and with more due quests than reads
+        each still gets a turn within a few plans. A channel whose tray
         listed the quest freshly, or freshly left it out, is passed over. A
         channel already planned for another quest answers for this one too
-        (a tray lists all of its campaigns): that is this quest's turn."""
+        (a tray lists all of its campaigns): that is this quest's turn.
+
+        starved, a set when given, gets the quests that had a channel to
+        read and got no read because the budget ran out first."""
         if budget <= 0:
+            if starved is not None:
+                with self._lock:
+                    now = self._clock()
+                    starved.update(
+                        str(campaign_id)
+                        for campaign_id, channels in candidates.items()
+                        if any(
+                            channel_id not in [None, ""]
+                            and self._state((str(channel_id), str(campaign_id)), now)
+                            not in (TRAY_LISTED, TRAY_ABSENT)
+                            for channel_id, _ in channels or ()
+                        )
+                    )
             return []
         with self._lock:
             now = self._clock()
@@ -1935,6 +1976,18 @@ class QuestParticipation:
                         planned.append((channel_id, login))
                         planned_ids.add(channel_id)
                         break
+            if starved is not None:
+                for campaign_id in order:
+                    served = {
+                        str(channel_id)
+                        for channel_id, _ in candidates.get(campaign_id) or ()
+                    } & planned_ids
+                    if not served and any(
+                        self._state((channel_id, campaign_id), now)
+                        not in (TRAY_LISTED, TRAY_ABSENT)
+                        for channel_id, _ in queues[campaign_id]
+                    ):
+                        starved.add(campaign_id)
         return planned
 
 
@@ -1942,7 +1995,10 @@ class TrayReadBudget:
     """One category evaluation's share of tray reads for the game-tied
     quests (#563): QUEST_TRAY_READS_PER_REFRESH reads in all, whether a read
     brings a quest's progress up to date or looks for a channel taking part,
-    and each game's Drops-enabled directory read at most once.
+    and each game's Drops-enabled directory read at most once. Each
+    evaluation has its own: the configured categories' and the wildcard
+    pass's in one discovery cycle are two evaluations, so that cycle can
+    read up to twice QUEST_TRAY_READS_PER_REFRESH trays.
 
     remaining is the reads left; directories maps a game ID to its
     directory as [(channel ID, login)], or to None when it did not load.
