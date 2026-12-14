@@ -63,12 +63,15 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
-    QUEST_SCAN_CONTINUE_SECONDS,
+    QUEST_DIRECTORY_FRESH_SECONDS,
+    QUEST_SEARCH_INTERVAL_SECONDS,
     QUEST_TRAY_DIRECTORY_CANDIDATES,
+    QUEST_TRAY_READS_PER_REFRESH,
+    QUEST_TRAY_RETRY_SECONDS,
     TRAY_LISTED,
     QuestParticipation,
+    QuestSearch,
     TrackSelections,
-    TrayReadBudget,
     asks_for_no_watch_time,
     campaign_from_reward_groups,
     game_tied_listing_game,
@@ -569,7 +572,6 @@ class Twitch(object):
         "last_drop_conflict_key",
         "drop_slot_covering_streamer",
         "drops_slot_streamers",
-        "quest_scan_queued",
         "drop_cover_revoked",
         "configured_category_slugs",
         "category_drops_override_streamers",
@@ -618,6 +620,8 @@ class Twitch(object):
         "reward_track_selections",
         "quest_participation",
         "quest_participation_logged",
+        "quest_search",
+        "quest_search_excluded_logins",
         "accepted_claim_drop_ids",
         "campaign_names",
         "reward_campaign_ids",
@@ -676,9 +680,13 @@ class Twitch(object):
         # The quests tied to one game and which channels' trays list them
         # (#563); the parser converts those quests in channel listings by it.
         self.quest_participation = QuestParticipation()
-        # {quest ID: whether the last probe pass found a channel taking
+        # {quest ID: whether the last evaluation found a channel taking
         # part}, so a quest with none is logged once per change.
         self.quest_participation_logged = {}
+        # The search for those channels (see run_game_tied_quest_search),
+        # and the logins it and the evaluation leave out (the blacklist).
+        self.quest_search = QuestSearch()
+        self.quest_search_excluded_logins = frozenset()
         if getattr(self.gql, "parser", None) is not None:
             self.gql.parser.track_selections = self.reward_track_selections
             self.gql.parser.game_tied_quests = self.quest_participation
@@ -824,10 +832,6 @@ class Twitch(object):
         # The usernames of every channel the last minute-watcher cycle
         # watched for Drops, whatever its source (see __watched_for_drops).
         self.drops_slot_streamers = frozenset()
-        # {game-tied quest ID: the category refresh queued to go on with
-        # its search for a channel taking part} (see
-        # __continue_game_tied_scans).
-        self.quest_scan_queued = {}
         # (game slug, username, broadcast id) of covering streams Twitch
         # did not credit: they no longer replace a discovered pick for the
         # rest of that broadcast.
@@ -4092,76 +4096,19 @@ class Twitch(object):
             details["game_tied"] = True
             details["game"] = game
 
-    def __directory_tray_candidates(self, game) -> Optional[list]:
-        """Every channel of a game's Drops-enabled directory that loaded, in
-        its order, as [(channel ID, login)]; None when it did not load. game
-        is a category ({"id", "displayName", "name"}). The whole list is the
-        game's live channels as far as is known; only its first
-        QUEST_TRAY_DIRECTORY_CANDIDATES are new channels to try (see
-        __game_tied_tray_candidates)."""
-        name = game.get("displayName") or game.get("name") or ""
-        if not name or game.get("id") in [None, ""]:
-            return None
-        channels: list = []
-        try:
-            self.__get_drops_enabled_directory(
-                self.__slugify(name), game_id=game["id"], channels=channels
-            )
-        except CategoryLookupFailedException:
-            return None
-        return channels
+    def __quest_search(self) -> QuestSearch:
+        # Absent in tests that build Twitch with object.__new__.
+        search = getattr(self, "quest_search", None)
+        if search is None:
+            search = self.quest_search = QuestSearch()
+        return search
 
-    def __game_tied_tray_candidates(
-        self, quest, budget, after_order=None
-    ) -> Tuple[Optional[list], bool]:
-        """The channels whose tray to read for a game-tied quest (#563), in
-        the order to try them, and whether its game's Drops-enabled
-        directory failed to load: ([(channel ID, login)], failed), or
-        (None, failed) when a tray read within
-        QUEST_TRAY_LISTED_FRESH_SECONDS lists it already on a channel live
-        in the game (see __live_listing), so that no read is needed. A
-        fresh listing whose channel has gone offline since doesn't: the
-        search goes on past it.
-
-        The channels known to list it come first, whether or not the game's
-        directory as loaded names them (it can be a partial sample), then
-        the directory's first QUEST_TRAY_DIRECTORY_CANDIDATES channels. The
-        directory is loaded once per budget (a TrayReadBudget, one per
-        evaluation).
-
-        after_order, the request order of a lane read due for the quest (see
-        __lane_read_order), makes only a listing requested after it hold the
-        quest's progress: one from before the lane was picked holds the
-        groups of the lane selected then, so its channel is read again."""
-        participation = self.__quest_participation()
-        campaign_id = str(quest.get("id") or "")
-        if not campaign_id:
-            return None, False
-        game = self.__quest_game(quest)
-        game_id = str(game.get("id") or "")
-        if game_id not in budget.directories:
-            budget.directories[game_id] = self.__directory_tray_candidates(game)
-            participation.note_logins(budget.directories[game_id])
-        listing = participation.listing_channels(campaign_id, after_order)
-        directory = budget.directories[game_id]
-        # A fresh listing ends the search only while its channel is live in
-        # the game, as this evaluation's directory says (see __live_listing):
-        # one that went offline since leaves the quest with no channel to
-        # watch, even while it still holds the Drops slot the minute watcher
-        # gave it before.
-        if self.__live_listing(listing, directory):
-            return None, False
-        ordered = {}
-        # Every channel known to list it, whether or not the directory as
-        # loaded names it: the loader returns what it got of an incomplete,
-        # capped or interrupted listing, so a channel it left out may well
-        # be live. Its tray says whether it still takes part; watching it
-        # still needs it live in the game (the online and Drops checks).
-        for channel_id, login in [
-            (channel_id, login) for channel_id, login, _ in listing
-        ] + list(directory or [])[:QUEST_TRAY_DIRECTORY_CANDIDATES]:
-            ordered.setdefault(str(channel_id), login)
-        return list(ordered.items()), directory is None
+    def __quest_search_excluded(self) -> frozenset:
+        """The logins never counted as taking part in a game-tied quest
+        (#563): the blacklist the main loop last gave the search (see
+        run_game_tied_quest_search). Discovery leaves those channels out of
+        what it tracks, so one of them would end the search for nothing."""
+        return getattr(self, "quest_search_excluded_logins", None) or frozenset()
 
     def __quest_game(self, quest) -> dict:
         """A game-tied quest's game (#563) as a category: the registry's
@@ -4171,45 +4118,342 @@ class Twitch(object):
         details = quest.get("_watch_reward") or {}
         return game or details.get("game") or quest.get("game") or {}
 
-    def __live_listing(self, listing, directory, fresh_only=True) -> bool:
-        """Whether a channel taking part in a game-tied quest (#563) is live
-        in its game in this evaluation. listing is what the trays said
-        ([(channel ID, login, fresh)], see
-        QuestParticipation.listing_channels); directory is the game's
-        Drops-enabled directory as this evaluation loaded it ([(channel ID,
-        login)]), or None when it failed to load.
+    def __live_participants(self, campaign_id, game) -> list:
+        """The channels taking part in a game-tied quest (#563) that are
+        live in its game, as [(channel ID, login)], newest tray answer
+        first: those whose tray listed the quest under their login within
+        QUEST_TRAY_LISTED_FRESH_SECONDS and that the game's Drops-enabled
+        directory, as the search last loaded it, names. A directory that
+        failed to load says nothing of who is live: a fresh listing is
+        taken at its word then, as for a game with no ID to load one by.
+        Before the search first loads it, no channel is known live. A
+        blacklisted login (see __quest_search_excluded) never counts."""
+        excluded = self.__quest_search_excluded()
+        game_id = str(game.get("id") or "")
+        live = None
+        if game_id:
+            entry = self.__quest_search().directory(game_id)
+            if entry is None:
+                return []
+            if entry[1] is not None:
+                live = {str(channel_id) for channel_id, _ in entry[1]}
+        return [
+            (channel_id, login)
+            for channel_id, login, fresh in (
+                self.__quest_participation().listing_channels(campaign_id)
+            )
+            if fresh
+            and login
+            and login not in excluded
+            and (live is None or str(channel_id) in live)
+        ]
 
-        A channel takes part when its tray listed the quest under its login
-        freshly, or, without fresh_only, last while it is the channel
-        watched for Drops (the keep rule of __quest_participant_logins, see
-        __watched_for_drops). It is live when the directory has it: holding
-        the Drops slot is no proof, as the slot is what the minute watcher
-        gave out at its last cycle, and the channel may have gone offline
-        since. With no directory to tell (it failed to load), a channel
-        taking part is taken at its word, as before the directory was read.
-        A listing taken without the channel's login (a progress read of a
-        directory page without it) names no one to allow."""
-        directory_ids = (
-            None
-            if directory is None
-            else {str(channel_id) for channel_id, _ in directory}
+    def __quest_participant_logins(self, campaign_id, game) -> list:
+        """The logins a game-tied quest's allow-list names (#563): its live
+        participants (see __live_participants), then a channel watched for
+        Drops whose tray listed the quest last, however long ago that is
+        kept (the keep rule, see __watched_for_drops)."""
+        excluded = self.__quest_search_excluded()
+        logins = [login for _, login in self.__live_participants(campaign_id, game)]
+        for _, login, _ in self.__quest_participation().listing_channels(campaign_id):
+            if (
+                login
+                and login not in logins
+                and login not in excluded
+                and self.__watched_for_drops(login)
+            ):
+                logins.append(login)
+        return logins
+
+    def __published_quest_logins(self, campaign) -> list:
+        """The allow-list the category evaluation publishes for a game-tied
+        quest (#563, campaign its record or view): __quest_participant_logins,
+        from what the trays and the search said, with no request of its own.
+        Noted for the search (see QuestSearch.take_refresh). A quest left
+        with no channel is logged at INFO once, until one is found again."""
+        campaign_id = str(campaign.get("id") or "")
+        game = self.__quest_game(campaign)
+        logins = self.__quest_participant_logins(campaign_id, game)
+        self.__quest_search().note_published(campaign_id, logins)
+        logged = getattr(self, "quest_participation_logged", None)
+        if logged is None:
+            logged = self.quest_participation_logged = {}
+        # Only quests still known as game-tied keep their last word.
+        for key in [key for key in logged if not self.__game_tied_quest(key)]:
+            del logged[key]
+        if logins or logged.get(campaign_id) is False:
+            logged[campaign_id] = bool(logins)
+            return logins
+        logged[campaign_id] = False
+        logger.info(
+            f'Reward campaign "{campaign.get("name") or campaign_id}" is tied '
+            f"to {game.get('displayName') or game.get('name') or 'one game'}"
+            " and no live channel found takes part in it (no Drops tray "
+            "read lists it); not watching for it until one does",
+            extra={"emoji": ":mag:"},
         )
-        for channel_id, login, fresh in listing:
-            if not login:
+        return logins
+
+    def __game_tied_progress_due(self, record) -> bool:
+        """Whether a game-tied quest's progress is to be read (#563), from
+        its stored record: a lane picked on it waits for a tray answer
+        requested after the pick (see __order_lane_reads), or, with none,
+        the record holds no progress, is older than
+        __watch_reward_read_after allows, or a window of it opened since.
+        These are __refresh_watch_reward_progress's rules, which reads no
+        game-tied quest itself. Not while a tray answer that holds what is
+        needed lists the quest within QUEST_TRAY_LISTED_FRESH_SECONDS (see
+        QuestParticipation.fresh_listing_seconds)."""
+        campaign_id = str(record["id"])
+        participation = self.__quest_participation()
+        lane_read = self.__lane_read(campaign_id)
+        if lane_read is not None:
+            return (
+                participation.fresh_listing_seconds(campaign_id, lane_read["order"])
+                is None
+            )
+        details = record["_watch_reward"]
+        if (
+            details.get("progress_known") is True
+            and (time.time() - (details.get("read_at") or 0))
+            < self.__watch_reward_read_after(record)
+            and not self.__watch_reward_windows_opened(record)
+        ):
+            return False
+        return participation.fresh_listing_seconds(campaign_id) is None
+
+    def __game_tied_search_quests(self, any_category) -> dict:
+        """{quest ID: (its stored record (a copy), whether it has something
+        left to watch for)} for every game-tied quest (#563, see
+        __game_tied_campaign) the search serves: open, not named closed, in
+        a category the miner covers (a configured one,
+        configured_category_slugs, or any with any_category: the wildcard
+        pass on, for every category or for quests), and either with
+        something left to watch for there (see __quest_watchable_in) or due
+        a progress read (see __game_tied_progress_due: a lane switched on
+        it, say, leaves its record nothing to watch for until a tray is
+        read again). The records are copied under watch_reward_lock, held
+        only for that."""
+        with _watch_reward_lock(self):
+            records = {
+                str(campaign_id): copy.deepcopy(record)
+                for campaign_id, record in self.__watch_reward_campaigns().items()
+                if self.__game_tied_campaign(record)
+            }
+        configured = set(getattr(self, "configured_category_slugs", None) or ())
+        quests = {}
+        for campaign_id, record in records.items():
+            if (
+                self.__quest_named_closed(campaign_id)
+                or self.__is_open_drop_campaign(record) is not True
+            ):
                 continue
-            if not fresh and (fresh_only or not self.__watched_for_drops(login)):
+            slugs = {
+                self.__slugify(category["displayName"] or category["name"])
+                for category in watch_reward_categories(record)
+            }
+            if not any_category:
+                slugs &= configured
+            if not slugs:
                 continue
-            if directory_ids is None or str(channel_id) in directory_ids:
+            watchable = any(self.__quest_watchable_in(record, slug) for slug in slugs)
+            if watchable or self.__game_tied_progress_due(record):
+                quests[campaign_id] = (record, watchable)
+        return quests
+
+    def __quest_directory(self, game, now) -> Tuple[Optional[list], bool]:
+        """The game's Drops-enabled directory for the search (#563), as
+        [(channel ID, login)] in its order, and whether it failed to load:
+        the one loaded within QUEST_DIRECTORY_FRESH_SECONDS of now, else
+        loaded now and kept (see QuestSearch.note_directory). It fails when
+        the request fails, when Twitch's page is not the game's (its slug
+        could not be resolved, see __get_drops_enabled_directory), and for
+        a game with no name or ID to load it by: (None, True)."""
+        name = game.get("displayName") or game.get("name") or ""
+        game_id = str(game.get("id") or "")
+        if not name or not game_id:
+            return None, True
+        search = self.__quest_search()
+        entry = search.directory(game_id)
+        if entry is not None and now - entry[0] < QUEST_DIRECTORY_FRESH_SECONDS:
+            return entry[1], entry[1] is None
+        channels: Optional[list] = []
+        try:
+            self.__get_drops_enabled_directory(
+                self.__slugify(name), game_id=game_id, channels=channels
+            )
+        except Exception as error:
+            # Only the error's type: a request error's text can hold its URL.
+            self.__log_drop_check(
+                f"game-tied quest search: the Drops directory of '{name}' did "
+                f"not load ({type(error).__name__})",
+                level=logging.DEBUG,
+            )
+            channels = None
+        search.note_directory(game_id, now, channels)
+        if channels is not None:
+            self.__quest_participation().note_logins(channels)
+        return channels, channels is None
+
+    def run_game_tied_quest_search(
+        self, now=None, any_category=False, excluded_logins=()
+    ):
+        """One run of the search for the channels taking part in the quests
+        tied to one game (#563). The miner's main loop makes one at each of
+        its passes, which come 20 to 60 seconds apart (see
+        TwitchChannelPointsMiner.__search_game_tied_quests). now is the
+        search's clock time (QuestSearch.now when None); any_category and
+        the quests served are as for __game_tied_search_quests;
+        excluded_logins is the blacklist, whose channels never count (see
+        __quest_search_excluded). Nothing is done once the miner stops.
+
+        A quest is due unless a run set a later time for it, and then only
+        when it has something left to watch for and no live participant
+        (see __live_participants), or its progress is to be read (see
+        __game_tied_progress_due). With none due, no request is made.
+
+        For the due quests, each game's directory is loaded (see
+        __quest_directory) and at most QUEST_TRAY_READS_PER_REFRESH trays
+        are read, planned round-robin over the quests (see
+        QuestParticipation.plan_reads): each quest's candidates are the
+        channels known to list it, then the directory's first
+        QUEST_TRAY_DIRECTORY_CANDIDATES channels, less the blacklisted ones
+        and those whose read for it failed lately (see
+        QuestSearch.skipped_channels). A read is skipped once every
+        quest it was planned for has what it needs. Each read records what
+        the tray says (see __read_quest_tray).
+
+        Each due quest is then served again: QUEST_TRAY_RETRY_SECONDS on
+        when a read for it failed (its directory, or a tray), or when it has
+        no live participant and no candidate left to read; else
+        QUEST_SEARCH_INTERVAL_SECONDS on, when it is due again only as said
+        above. A quest whose live participants were not all published by
+        the last category evaluation asks for one category refresh per new
+        set of them (see QuestSearch.take_refresh)."""
+        if getattr(self, "running", True) is not True:
+            return
+        search = self.__quest_search()
+        now = search.now() if now is None else now
+        excluded = frozenset(
+            str(login).strip().lower() for login in excluded_logins or ()
+        )
+        self.quest_search_excluded_logins = excluded
+        participation = self.__quest_participation()
+        quests = self.__game_tied_search_quests(any_category)
+        search.forget_others(quests)
+
+        def needs_read(campaign_id):
+            game, watchable = due.get(campaign_id) or games[campaign_id]
+            if watchable and not self.__live_participants(campaign_id, game):
                 return True
-        return False
+            # The stored record as it is now: a read may have just replaced
+            # it.
+            record = self.__watch_reward_campaigns().get(campaign_id)
+            return record is not None and self.__game_tied_progress_due(record)
+
+        games = {
+            campaign_id: (self.__quest_game(record), watchable)
+            for campaign_id, (record, watchable) in quests.items()
+        }
+        due: dict = {}
+        for campaign_id in games:
+            if not search.waiting(campaign_id, now) and needs_read(campaign_id):
+                due[campaign_id] = games[campaign_id]
+        if not due:
+            return
+        directories: dict = {}
+        failed = set()
+        candidates = {}
+        for campaign_id, (game, _) in due.items():
+            game_id = str(game.get("id") or "")
+            if game_id not in directories:
+                directories[game_id] = self.__quest_directory(game, now)
+            directory, directory_failed = directories[game_id]
+            if directory_failed:
+                failed.add(campaign_id)
+            # Once per serving (see QuestSearch.skipped_channels).
+            skipped = search.skipped_channels(campaign_id, now)
+            ordered: dict = {}
+            # The channels known to list it first, whether or not the
+            # directory names them: the loader returns what it got of a
+            # capped or interrupted listing, so a channel it left out may
+            # well be live.
+            for channel_id, login in [
+                (channel_id, login)
+                for channel_id, login, _ in participation.listing_channels(campaign_id)
+            ] + list(directory or [])[:QUEST_TRAY_DIRECTORY_CANDIDATES]:
+                ordered.setdefault(str(channel_id), login)
+            candidates[campaign_id] = [
+                (channel_id, login)
+                for channel_id, login in ordered.items()
+                if channel_id not in skipped
+                and str(login or "").strip().lower() not in excluded
+            ]
+        # A lane picked on a quest needs a tray answer requested after it: a
+        # fresh listing from before holds only the lane selected then.
+        after_orders = {}
+        for campaign_id in due:
+            lane_read = self.__lane_read(campaign_id)
+            if lane_read is not None:
+                after_orders[campaign_id] = lane_read["order"]
+        planned = participation.plan_reads(
+            candidates, QUEST_TRAY_READS_PER_REFRESH, after_orders
+        )
+        reads = 0
+        for channel_id, login in planned:
+            if getattr(self, "running", True) is not True:
+                return
+            served = [
+                campaign_id
+                for campaign_id, channels in candidates.items()
+                if any(candidate == channel_id for candidate, _ in channels)
+            ]
+            if not any(needs_read(campaign_id) for campaign_id in served):
+                # An earlier read of this run answered for them.
+                continue
+            reads += 1
+            if not self.__read_quest_tray(channel_id, login, list(due)):
+                for campaign_id in served:
+                    failed.add(campaign_id)
+                    search.note_failed_read(campaign_id, channel_id, now)
+        refresh = False
+        for campaign_id, (game, _) in due.items():
+            live = self.__live_participants(campaign_id, game)
+            if campaign_id in failed:
+                wait = QUEST_TRAY_RETRY_SECONDS
+            elif live or participation.has_unread(campaign_id, candidates[campaign_id]):
+                wait = QUEST_SEARCH_INTERVAL_SECONDS
+            else:
+                # No channel left to read: the absences found are kept for an
+                # hour, and a game nobody streams costs one directory load
+                # per wait.
+                wait = QUEST_TRAY_RETRY_SECONDS
+            search.schedule(campaign_id, now + wait)
+            self.__log_drop_check(
+                f"game-tied quest search: quest {campaign_id}: "
+                f"{len(live)} live channel(s) taking part; served again in "
+                f"{wait} s",
+                level=logging.DEBUG,
+            )
+            if live and search.take_refresh(campaign_id, [login for _, login in live]):
+                refresh = True
+        self.__log_drop_check(
+            f"game-tied quest search: {len(due)} quest(s) due, {reads} tray(s) read",
+            level=logging.DEBUG,
+        )
+        if refresh:
+            # The next pass of the main loop refreshes the categories, so the
+            # evaluation publishes the channels found (see
+            # take_opened_watch_reward_start).
+            with _watch_reward_lock(self):
+                self.__note_watch_reward_starts({utc_now()})
 
     def __read_quest_tray(self, channel_id, login, campaign_ids) -> bool:
         """Read one channel's tray for the game-tied quests campaign_ids
         (see __get_campaigns_from_channel_id, which records what it says),
         log what it said of each, and return whether it answered. A read
         that raises is a failed read: it is logged and records nothing more,
-        so the evaluation's other reads, and the quests already read, still
-        go ahead."""
+        so the search's other reads still go ahead."""
         label = login or channel_id
         try:
             _, _, answered = self.__get_campaigns_from_channel_id(
@@ -4240,433 +4484,6 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
         return True
-
-    def __find_game_tied_quest_channels(self, quests, budget=None) -> dict:
-        """The channels taking part in each game-tied quest (#563), after
-        reading the trays due for quests (see __read_game_tied_trays; budget
-        a TrayReadBudget, a new one when None): see
-        __game_tied_quest_logins."""
-        own = budget is None
-        budget = TrayReadBudget() if own else budget
-        self.__read_game_tied_trays({}, quests, budget)
-        if own:
-            # No evaluation follows its own budget's reads up: a failed one
-            # has its refresh asked for here.
-            self.__continue_game_tied_scans(budget)
-        return self.__game_tied_quest_logins(quests)
-
-    def __read_game_tied_trays(self, progress, quests, budget, outcomes=None) -> dict:
-        """Read the trays one evaluation has due for the game-tied quests
-        (#563), at most the reads left in budget (its TrayReadBudget):
-        those of progress, {quest ID: (record, lane read or None)} for the
-        quests whose progress read is due (see
-        __refresh_watch_reward_progress), and those of quests, the records
-        (or category views) of the quests to find channels taking part for.
-        A quest in both is one quest.
-
-        Every quest's candidates (see __game_tied_tray_candidates; none
-        while a tray read within QUEST_TRAY_LISTED_FRESH_SECONDS lists it on
-        a channel live in the game)
-        are collected first and planned together, once, round-robin (see
-        QuestParticipation.plan_reads), and only then read: no quest can use
-        up the reads the others are due, and the quest the round starts
-        with moves on from one plan to the next. Each read is a channel
-        listing, which records what the tray said; a failed one, or one
-        that raises (see __read_quest_tray), records nothing, and the reads
-        after it are still made. A read is skipped once every quest it was
-        planned for has what it was read for: its record stored anew, or a
-        fresh listing naming the login of a channel live in the game (see
-        __live_listing).
-
-        Returns {quest ID: outcome} for the quests of progress, for
-        __finish_game_tied_progress: "fresh" when a fresh listing holds its
-        progress (nothing read, nor tried), "starved" when other quests had
-        the reads (not tried either), else (trays read for it, whether a
-        read for it failed: its game's Drops-enabled directory, or a tray
-        read made for it; its refresh_attempted_at before this attempt), an
-        attempt. A quest is stamped as tried (refresh_attempted_at, and its
-        lane read's progress part) as it is: right after planning when its
-        directory failed or no read was planned for it, else as the first
-        read planned for it is made, or skipped because another read
-        answered it. A quest of quests only (no progress read due) is left
-        out while its stored record is backing off (see
-        __tray_read_backing_off), and is stamped as tried when its game's
-        directory fails to load or a tray read made for it fails, so a
-        failed read waits out the same backoff whichever read it was. Given
-        outcomes (a dict), each quest's outcome is put there as soon as it
-        is known, so the caller keeps those of the quests already tried
-        when an error that is not an Exception stops the reads."""
-        participation = self.__quest_participation()
-        records = {
-            str(campaign_id): record for campaign_id, (record, _) in progress.items()
-        }
-        lane_reads = {
-            str(campaign_id): lane_read
-            for campaign_id, (_, lane_read) in progress.items()
-        }
-        # The quests whose progress must be read after a lane was picked:
-        # a fresh listing from before the pick doesn't hold it.
-        after_orders = {
-            campaign_id: Twitch.__lane_read_order(lane_read)
-            for campaign_id, lane_read in lane_reads.items()
-            if lane_read is not None
-        }
-        known = self.__watch_reward_campaigns()
-        # The stored record of each quest searched for only, as it is before
-        # the reads: a failed read of it is stamped there (a read that lists
-        # it stores a new record, which starts unstamped).
-        searched_records = {}
-        for quest in quests:
-            campaign_id = str(quest.get("id") or "")
-            if not campaign_id or campaign_id in records:
-                continue
-            stored = known.get(campaign_id) or quest
-            if self.__tray_read_backing_off(stored):
-                # A read for it failed, or it had no channel left to try:
-                # not tried again until the backoff is over.
-                continue
-            records[campaign_id] = quest
-            searched_records[campaign_id] = stored
-        if outcomes is None:
-            outcomes = {}
-        candidates = {}
-        failed = {}
-
-        def read_failed(campaign_id):
-            # A read for the quest failed (its tray, or its game's
-            # Drops-enabled directory): the next evaluations wait out the
-            # backoff. A quest searched for only is stamped as tried now; a
-            # progress read keeps the stamp it got as its read was made (see
-            # __finish_game_tied_progress).
-            outcome = outcomes.get(campaign_id)
-            if isinstance(outcome, tuple):
-                outcomes[campaign_id] = (outcome[0], True, outcome[2])
-            if campaign_id in searched_records:
-                details = searched_records[campaign_id].get("_watch_reward")
-                if isinstance(details, dict):
-                    details["refresh_attempted_at"] = time.time()
-
-        for campaign_id, record in records.items():
-            if budget.remaining <= 0:
-                # With no read left, no directory is worth loading either.
-                outcomes[campaign_id] = "starved"
-                continue
-            channels, failed[campaign_id] = self.__game_tied_tray_candidates(
-                record, budget, after_orders.get(campaign_id)
-            )
-            if failed[campaign_id]:
-                read_failed(campaign_id)
-            if channels is None:
-                outcomes[campaign_id] = "fresh"
-                continue
-            candidates[campaign_id] = channels
-            # The record a failed read stamps (see read_failed and tried).
-            budget.scans[campaign_id] = (
-                searched_records.get(campaign_id, record),
-                channels,
-            )
-        starved: set = set()
-        planned = participation.plan_reads(
-            candidates, budget.remaining, starved, after_orders
-        )
-        planned_ids = {channel_id for channel_id, _ in planned}
-
-        def served_by(channel_ids):
-            # The quests a read of one of these channels answers for.
-            return [
-                campaign_id
-                for campaign_id, channels in candidates.items()
-                if any(str(candidate) in channel_ids for candidate, _ in channels)
-            ]
-
-        def tried(campaign_id, queried):
-            # A progress read made for the quest: stamped as tried now, not
-            # before, so a quest whose read was never made (an error that
-            # stopped the reads first) is read at the next evaluation.
-            outcome = outcomes.get(campaign_id)
-            if isinstance(outcome, tuple):
-                outcomes[campaign_id] = (outcome[0] + queried,) + outcome[1:]
-                return
-            if campaign_id not in lane_reads or outcome is not None:
-                return
-            details = records[campaign_id]["_watch_reward"]
-            outcomes[campaign_id] = (
-                queried,
-                bool(failed.get(campaign_id)),
-                details.get("refresh_attempted_at"),
-            )
-            details["refresh_attempted_at"] = time.time()
-            if lane_reads[campaign_id] is not None:
-                with _watch_reward_lock(self):
-                    self.__note_lane_read_tried(
-                        campaign_id, lane_reads[campaign_id], "progress"
-                    )
-
-        with_reads = set(served_by(planned_ids))
-        for campaign_id in lane_reads:
-            if campaign_id in outcomes or campaign_id in with_reads:
-                continue
-            if campaign_id in starved and not failed.get(campaign_id):
-                # Other quests had this evaluation's reads: not an attempt.
-                outcomes[campaign_id] = "starved"
-                continue
-            # Its directory failed to load, or it had no channel to read:
-            # tried, with nothing to read.
-            tried(campaign_id, 0)
-
-        def answered(campaign_id):
-            refreshed = known.get(campaign_id)
-            if (
-                campaign_id in progress
-                and refreshed is not None
-                and refreshed is not records[campaign_id]
-                and refreshed["_watch_reward"].get("progress_known") is True
-            ):
-                return True
-            # A fresh listing of a channel that is live in the game: one
-            # whose channel went offline still leaves the search to go on.
-            return self.__live_listing(
-                participation.listing_channels(
-                    campaign_id, after_orders.get(campaign_id)
-                ),
-                budget.directories.get(
-                    str(self.__quest_game(records[campaign_id]).get("id") or ""), []
-                ),
-            )
-
-        for channel_id, login in planned:
-            served = served_by({channel_id})
-            if served and all(answered(campaign_id) for campaign_id in served):
-                # Another read answered them: tried, as that read was made.
-                for campaign_id in served:
-                    tried(campaign_id, 0)
-                continue
-            for campaign_id in served:
-                tried(campaign_id, 1)
-            budget.spend(1)
-            tray_answered = False
-            try:
-                tray_answered = self.__read_quest_tray(
-                    channel_id, login, list(candidates)
-                )
-            finally:
-                # A read stopped before it answered (KeyboardInterrupt,
-                # SystemExit) did not answer either.
-                if not tray_answered:
-                    for campaign_id in served:
-                        read_failed(campaign_id)
-        return {campaign_id: outcomes[campaign_id] for campaign_id in lane_reads}
-
-    @staticmethod
-    def __tray_read_backing_off(record) -> bool:
-        """Whether a game-tied quest's stored record (#563) was stamped as
-        tried within WATCH_REWARD_PROGRESS_REFRESH_SECONDS: a read for it
-        failed, its game's directory failed to load, or its progress read
-        had no channel left to try (see __read_game_tied_trays). A progress
-        read whose trays all answered without the quest leaves no stamp (see
-        __finish_game_tied_progress): those channels are fresh absences,
-        passed over for an hour, and the next evaluation tries the others. A
-        read that lists the quest stores a new record, which starts
-        unstamped."""
-        return Twitch.__tray_backoff_left(record) > 0
-
-    @staticmethod
-    def __tray_backoff_left(record) -> float:
-        """The seconds left before a game-tied quest's stored record (#563)
-        stops backing off (see __tray_read_backing_off); 0 or less when it
-        isn't backing off."""
-        details = record.get("_watch_reward") if isinstance(record, dict) else None
-        attempted_at = (details or {}).get("refresh_attempted_at") or 0
-        return WATCH_REWARD_PROGRESS_REFRESH_SECONDS - (time.time() - attempted_at)
-
-    def __finish_game_tied_progress(self, campaign, lane_read, outcome):
-        """The record of a game-tied quest whose progress read was due
-        (#563), once __read_game_tied_trays made this evaluation's reads,
-        outcome being what it returned for the quest; see
-        __refresh_watch_reward_progress.
-
-        A fresh listing that held its progress put the read off until that
-        listing is stale, without counting as an attempt: the refresh is
-        asked for then (see __read_when_listing_stale), not
-        WATCH_REWARD_PROGRESS_REFRESH_SECONDS after the last attempt.
-
-        Only a failed read (or a directory that failed to load, or no
-        channel left to try) backs off: when every tray read for the quest
-        answered without it, its stamps as tried are put back as they were,
-        so the next evaluation reads the channels not tried yet (those that
-        answered are fresh absences, passed over for an hour)."""
-        if outcome == "fresh":
-            self.__read_when_listing_stale(campaign, lane_read)
-            return campaign
-        if outcome == "starved":
-            self.__retry_read_for_opened_window(campaign)
-            return campaign
-        queried, read_failed, attempted_before = outcome
-        refreshed = self.__watch_reward_campaigns().get(campaign["id"])
-        if (
-            refreshed is not None
-            and refreshed is not campaign
-            and refreshed["_watch_reward"].get("progress_known") is True
-        ):
-            return refreshed
-        current = self.__note_unanswered_progress_read(
-            campaign, lane_read, queried, read_failed
-        )
-        if queried and not read_failed:
-            # Answered, not listed: no backoff. Put back after the retries
-            # above were scheduled from the stamp.
-            campaign["_watch_reward"]["refresh_attempted_at"] = attempted_before
-            if lane_read is not None:
-                with _watch_reward_lock(self):
-                    self.__forget_lane_read_try(
-                        str(campaign["id"]), lane_read, "progress"
-                    )
-        return current
-
-    def __read_when_listing_stale(self, campaign, lane_read=None):
-        """Have the categories refreshed once no tray read lists the
-        game-tied quest within QUEST_TRAY_LISTED_FRESH_SECONDS any more
-        (#563): its progress read is due, and a fresh listing put it off.
-        With a lane read due (lane_read), only listings requested after it
-        count (see __lane_read_order)."""
-        left = self.__quest_participation().fresh_listing_seconds(
-            campaign["id"], Twitch.__lane_read_order(lane_read)
-        )
-        if left is None:
-            return
-        with _watch_reward_lock(self):
-            self.__note_watch_reward_starts({utc_now() + timedelta(seconds=left + 1)})
-
-    def __quest_participant_logins(self, campaign_id) -> list:
-        """The logins of the channels taking part in a game-tied quest
-        (#563), newest tray answer first: those whose tray listed it within
-        QUEST_TRAY_LISTED_FRESH_SECONDS, and a channel watched for Drops
-        (see __watched_for_drops) whose tray listed it last."""
-        logins: list = []
-        for _, login, fresh in self.__quest_participation().listing_channels(
-            campaign_id
-        ):
-            if (
-                login
-                and (fresh or self.__watched_for_drops(login))
-                and login not in logins
-            ):
-                logins.append(login)
-        return logins
-
-    def __continue_game_tied_scans(self, budget):
-        """After an evaluation's tray reads (budget, its TrayReadBudget):
-        have the categories refreshed again QUEST_SCAN_CONTINUE_SECONDS
-        from now for each game-tied quest (#563) it planned reads for that
-        no channel live in the game takes part in yet (see __live_listing:
-        a channel whose tray listed it but that went offline since is no
-        participant here) while
-        some of its candidates' trays are still to be read (no fresh
-        answer; see QuestParticipation.has_unread), or its game's
-        Drops-enabled directory failed to load (its candidates are unknown,
-        so maybe unread). A quest whose read failed within the backoff (see
-        __tray_read_backing_off; a tray or its directory) is not read
-        before the backoff is over: its refresh is asked for the moment the
-        backoff ends instead (see __tray_backoff_left), and one queued
-        sooner is moved there, as it would find the quest backing off. So a
-        failed read holds the search back for the backoff, not until the
-        ordinary refresh. Every read that stamps a quest's backoff (see
-        __read_game_tied_trays) is followed by this step.
-
-        Each refresh reads at most QUEST_TRAY_READS_PER_REFRESH trays, and
-        the ordinary refresh can be hours off, by when the absences found
-        (kept QUEST_TRAY_ABSENT_FRESH_SECONDS) have expired and the search
-        would start over at the top of the directory: this way it goes on
-        through every candidate within that hour. Once none is left to
-        read, nothing more is asked for: the quest is left to the ordinary
-        refresh. A quest has at most one such refresh waiting
-        (quest_scan_queued)."""
-        participation = self.__quest_participation()
-        queued = getattr(self, "quest_scan_queued", None)
-        if queued is None:
-            queued = self.quest_scan_queued = {}
-        now = utc_now()
-        # Only the moments still to come are kept: the quests' own.
-        for campaign_id in [key for key, due in queued.items() if due <= now]:
-            del queued[campaign_id]
-        moments = set()
-        for campaign_id, (record, channels) in budget.scans.items():
-            directory = budget.directories.get(
-                str(self.__quest_game(record).get("id") or ""), []
-            )
-            if self.__live_listing(
-                participation.listing_channels(campaign_id),
-                directory,
-                fresh_only=False,
-            ):
-                # A channel taking part that is live in the game; one that
-                # went offline is no participant to stop the search for.
-                continue
-            # Its game's directory failed to load: the candidates are
-            # unknown, so some may well be unread.
-            unread = directory is None or participation.has_unread(
-                campaign_id, channels
-            )
-            if not unread:
-                continue
-            backoff_left = Twitch.__tray_backoff_left(record)
-            # A read for it failed (a tray, or its game's directory): not
-            # read again before the backoff ends, and asked for then rather
-            # than left to the ordinary refresh.
-            due = now + timedelta(
-                seconds=(
-                    backoff_left + 1
-                    if backoff_left > 0
-                    else QUEST_SCAN_CONTINUE_SECONDS
-                )
-            )
-            if campaign_id in queued and queued[campaign_id] >= due:
-                continue
-            # A refresh queued sooner (the search going on) would find the
-            # quest still backing off and pass it over, so it is moved to
-            # the backoff's end; the sooner one still runs, for the others.
-            queued[campaign_id] = due
-            moments.add(due)
-        if moments:
-            with _watch_reward_lock(self):
-                self.__note_watch_reward_starts(moments)
-
-    def __game_tied_quest_logins(self, quests) -> dict:
-        """The channels taking part in each game-tied quest (#563), as
-        {quest ID: [login]}: those whose tray listed it within
-        QUEST_TRAY_LISTED_FRESH_SECONDS, and a channel watched for Drops
-        (see __watched_for_drops) while its tray listed it last (see
-        QuestParticipation.eligible). quests are the
-        records (or category views) of those with something to watch for in
-        the categories evaluated. A quest that is left with no channel is
-        logged at INFO once, until one is found again."""
-        logged = getattr(self, "quest_participation_logged", None)
-        if logged is None:
-            logged = self.quest_participation_logged = {}
-        found = {}
-        for quest in quests:
-            campaign_id = str(quest.get("id") or "")
-            if not campaign_id:
-                continue
-            logins = self.__quest_participant_logins(campaign_id)
-            found[campaign_id] = logins
-            if logins or logged.get(campaign_id) is False:
-                logged[campaign_id] = bool(logins)
-                continue
-            logged[campaign_id] = False
-            game = self.__quest_game(quest)
-            logger.info(
-                f'Reward campaign "{quest.get("name") or campaign_id}" is tied '
-                f"to {game.get('displayName') or game.get('name') or 'one game'}"
-                " and no live channel found takes part in it (no Drops tray "
-                "read lists it); not watching for it until one does",
-                extra={"emoji": ":mag:"},
-            )
-        # Only quests still known as game-tied keep their last word: the
-        # configured and wildcard passes search different ones.
-        for campaign_id in [key for key in logged if not self.__game_tied_quest(key)]:
-            del logged[campaign_id]
-        return found
 
     def __active_drop_category_slugs_from_campaigns(
         self,
@@ -4943,72 +4760,11 @@ class Twitch(object):
         # the repeats of its rewards is not known, and nothing else would see
         # the next repeat open.
         unlisted_reward_ids = set()
-        # The quests with something to watch for in a category evaluated.
-        requested_reward_ids = set()
-        # This evaluation's tray reads for game-tied quests (#563), shared by
-        # their progress reads and the search for channels taking part, and
-        # planned for all of them at once (see __read_game_tied_trays).
-        tray_budget = TrayReadBudget()
-        # {quest ID: lane read or None} for the game-tied quests whose
-        # progress read is due (see __refresh_watch_reward_progress), and
-        # {quest ID: (record, views)} of each, finished after the tray reads.
-        game_tied_due: dict = {}
-        game_tied_deferred: dict = {}
         reward_claims_tried = set()
         # The stored campaigns as this evaluation converts them: one a
         # channel listing on another thread stores after this is met again
         # only as resolved details below.
         stored_at_conversion = dict(self.__watch_reward_campaigns())
-
-        def finish_reward(campaign_id, stored, views):
-            """Evaluate a stored quest once its progress read, if due, is
-            made: stored is the record after it, views its views in the
-            categories evaluated before it."""
-            if views:
-                # A channel listing claims what it finds claimable. This
-                # covers a claim that failed then, when no later listing or
-                # campaign sync comes along to try it again: a reward waiting
-                # to be claimed gives no reason to load a streamer. Every
-                # stored campaign's, the least time left first, and each once
-                # an evaluation. What is refused here too is sent again by
-                # the claim thread.
-                self.__claim_waiting_watch_rewards_by_deadline(reward_claims_tried)
-                self.__retry_unaccepted_reward_claims(campaign_id)
-                views = reward_category_views(
-                    stored, requested_category_slugs, self.__slugify
-                )
-            if campaign_id in unlisted_reward_ids and (
-                not views
-                or (time.time() - (stored["_watch_reward"].get("read_at") or 0))
-                > WATCH_REWARD_UNLISTED_SECONDS
-            ):
-                # Not configured, or no channel has reported it for a while
-                # either: Twitch may have withdrawn it, so what is stored is
-                # no ground to watch.
-                del campaigns_by_id[campaign_id]
-                return
-            if views:
-                requested_reward_ids.add(campaign_id)
-            else:
-                # None of its categories is configured: evaluated under its
-                # first, which the loop below then reports as not configured.
-                views = reward_category_views(stored)[:1]
-            if stored["_watch_reward"].get("progress_known") is not True:
-                # Stored without drops (see __remember_watch_reward_campaign).
-                self.__log_drop_check(
-                    f"reward campaign '{stored.get('name')}': no live channel "
-                    "in its categories reported its progress; not watching "
-                    "for it until one does",
-                    level=logging.DEBUG,
-                )
-            campaigns_by_id[campaign_id] = copy.deepcopy(views[0])
-            # A group earns in every category it names, so each configured
-            # one is evaluated; campaigns_by_id holds one record per ID.
-            extra_reward_views.extend(
-                (campaign_id, copy.deepcopy(view)) for view in views[1:]
-            )
-            completed_campaign_ids.discard(campaign_id)
-
         for campaign_id, stored in stored_at_conversion.items():
             if campaign_id in closed_quests:
                 # Named as not open is not the same as not named: closed
@@ -5066,90 +4822,50 @@ class Twitch(object):
             if views:
                 # Only a campaign the miner could watch for is worth a
                 # channel listing to bring its progress up to date.
-                # A game-tied quest's read (#563) is only noted as due here:
-                # it is planned with the other game-tied quests' below.
                 stored = self.__refresh_watch_reward_progress(
-                    stored,
-                    requested_category_slugs,
-                    tray_budget=tray_budget,
-                    game_tied_reads=game_tied_due,
+                    stored, requested_category_slugs
                 )
-                if campaign_id in game_tied_due:
-                    game_tied_deferred[campaign_id] = (stored, views)
-                    continue
-            finish_reward(campaign_id, stored, views)
-
-        def searched_quests():
-            # Only a quest with something to watch for in a category
-            # evaluated is searched for (in the wildcard pass, every
-            # category is).
-            return [
-                campaign
-                for campaign_id, campaign in campaigns_by_id.items()
-                if campaign_id in requested_reward_ids
-                # The registry's word, the record's mark only without one.
-                and self.__game_tied_campaign(campaign)
-                and self.__active_incomplete_drop_deadline(
-                    campaign, set(), set(), set(), log_status=False
+                # A channel listing claims what it finds claimable. This
+                # covers a claim that failed then, when no later listing or
+                # campaign sync comes along to try it again: a reward waiting
+                # to be claimed gives no reason to load a streamer. Every
+                # stored campaign's, the least time left first, and each once
+                # an evaluation. What is refused here too is sent again by
+                # the claim thread.
+                self.__claim_waiting_watch_rewards_by_deadline(reward_claims_tried)
+                self.__retry_unaccepted_reward_claims(campaign_id)
+                views = reward_category_views(
+                    stored, requested_category_slugs, self.__slugify
                 )
-                is not None
-            ]
-
-        # A game-tied quest counts only on the channels taking part (#563):
-        # those whose tray lists it, read now when none did recently. Every
-        # game-tied quest due a read, for its progress or to find channels
-        # taking part, is planned at once and shares this evaluation's reads
-        # round-robin; the quests whose progress read was due are then
-        # evaluated with what their reads brought. Each gets the channels
-        # taking part as its allow-list below.
-        game_tied_outcomes: dict = {}
-
-        def finish_game_tied(campaign_id, stored, views):
-            stored = self.__finish_game_tied_progress(
-                stored, game_tied_due[campaign_id], game_tied_outcomes[campaign_id]
+            if campaign_id in unlisted_reward_ids and (
+                not views
+                or (time.time() - (stored["_watch_reward"].get("read_at") or 0))
+                > WATCH_REWARD_UNLISTED_SECONDS
+            ):
+                # Not configured, or no channel has reported it for a while
+                # either: Twitch may have withdrawn it, so what is stored is
+                # no ground to watch.
+                del campaigns_by_id[campaign_id]
+                continue
+            if not views:
+                # None of its categories is configured: evaluated under its
+                # first, which the loop below then reports as not configured.
+                views = reward_category_views(stored)[:1]
+            if stored["_watch_reward"].get("progress_known") is not True:
+                # Stored without drops (see __remember_watch_reward_campaign).
+                self.__log_drop_check(
+                    f"reward campaign '{stored.get('name')}': no live channel "
+                    "in its categories reported its progress; not watching "
+                    "for it until one does",
+                    level=logging.DEBUG,
+                )
+            campaigns_by_id[campaign_id] = copy.deepcopy(views[0])
+            # A group earns in every category it names, so each configured
+            # one is evaluated; campaigns_by_id holds one record per ID.
+            extra_reward_views.extend(
+                (campaign_id, copy.deepcopy(view)) for view in views[1:]
             )
-            finish_reward(campaign_id, stored, views)
-
-        try:
-            self.__read_game_tied_trays(
-                {
-                    campaign_id: (stored, game_tied_due[campaign_id])
-                    for campaign_id, (stored, _) in game_tied_deferred.items()
-                },
-                searched_quests(),
-                tray_budget,
-                game_tied_outcomes,
-            )
-        except BaseException:
-            # A read that raises an Exception is only a failed read (see
-            # __read_quest_tray). Anything else (KeyboardInterrupt,
-            # SystemExit) is left to stop the evaluation, as it is meant to,
-            # but the quests already tried are finished first: a claim their
-            # reads found waiting is still sent. The others are not stamped
-            # as tried, so the next evaluation reads them. Each is finished
-            # on its own: one that fails is logged and the others still
-            # finish, and the stop is what is raised.
-            for campaign_id, (stored, views) in game_tied_deferred.items():
-                if campaign_id not in game_tied_outcomes:
-                    continue
-                try:
-                    finish_game_tied(campaign_id, stored, views)
-                except Exception as error:
-                    # Only the error's type: its text can hold a URL.
-                    name = stored.get("name") or campaign_id
-                    logger.warning(
-                        f"Finishing reward campaign '{name}' while stopping "
-                        f"failed ({type(error).__name__})",
-                        extra={"emoji": ":warning:"},
-                    )
-            raise
-        for campaign_id, (stored, views) in game_tied_deferred.items():
-            finish_game_tied(campaign_id, stored, views)
-        game_tied_logins = self.__game_tied_quest_logins(searched_quests())
-        # A quest still unfound with candidates left to read: the next
-        # refresh goes on with the search soon (see
-        # __continue_game_tied_scans).
-        self.__continue_game_tied_scans(tray_budget)
+            completed_campaign_ids.discard(campaign_id)
 
         # Campaigns can be extended after Twitch has already returned a populated
         # dashboard summary. Always refresh their details so a newly appended drop
@@ -5465,10 +5181,11 @@ class Twitch(object):
             if deadline is None:
                 continue
 
-            if self.__game_tied_campaign(campaign) or campaign_id in game_tied_logins:
+            if self.__game_tied_campaign(campaign):
                 # Only the channels taking part count (#563): they are its
-                # allow-list, as found this pass, never remembered.
-                channel_logins = list(game_tied_logins.get(campaign_id) or [])
+                # allow-list, as the trays and the search say now (see
+                # __published_quest_logins), never remembered.
+                channel_logins = self.__published_quest_logins(campaign)
                 if not channel_logins:
                     evaluation["active_incomplete"] = None
                     evaluation["skip_reason"] = "no_participating_channel"
@@ -9494,8 +9211,12 @@ class Twitch(object):
         for the game's own slug, and the directory is loaded again under it.
         game_slug stays the key failures are reported under.
 
-        channels, a list when given, gets (channel ID, login) for each
-        channel listed with both, once each, in the directory's order."""
+        channels, a list when given (by the game-tied quest search, #563),
+        gets (channel ID, login) for each channel listed with both, once
+        each, in the directory's order. With it, a first page that is not
+        the game's, or lists no channels (its slug could not be resolved,
+        say), raises CategoryLookupFailedException: that says nothing of
+        which of the game's channels are live."""
 
         def note_channels(page_edges):
             if channels is None:
@@ -9594,9 +9315,13 @@ class Twitch(object):
             and not response.get("errors")
             and has_next_page is False
         )
+        if channels is not None and not (game_matches and edges_listed):
+            raise CategoryLookupFailedException(
+                f"Twitch Drops directory for '{game_slug}' is not the game's",
+                game_slug=game_slug,
+            )
         found = {login for login in logins if login}
-        if game_matches:
-            note_channels(edges)
+        note_channels(edges)
 
         # A busy game lists more Drops-enabled channels than one page holds.
         # Follow Twitch's cursor for a few more pages so discovery can pick
@@ -12047,14 +11772,6 @@ class Twitch(object):
         return (getattr(self, "watch_reward_lane_reads", None) or {}).get(campaign_id)
 
     @staticmethod
-    def __lane_read_order(lane_read) -> Optional[int]:
-        """The request order a lane read (or None) needs progress read
-        after: a tray answer requested before the lane was picked holds only
-        the groups of the lane selected then (see
-        QuestParticipation._holds_progress). None without a lane read."""
-        return None if lane_read is None else lane_read["order"]
-
-    @staticmethod
     def __lane_read_due(lane_read, part) -> bool:
         """Whether a lane read's part ("lookup" or "progress") is to be
         made now: never tried since it was ordered, or tried
@@ -12072,20 +11789,6 @@ class Twitch(object):
         reads = getattr(self, "watch_reward_lane_reads", None) or {}
         if reads.get(campaign_id) is lane_read:
             reads[campaign_id] = {**lane_read, f"{part}_tried_at": time.time()}
-
-    def __forget_lane_read_try(self, campaign_id, lane_read, part):
-        """Put the part ("lookup" or "progress") of a lane read back as
-        tried when lane_read (the entry as it was before the try) says,
-        unless a newer lane read replaced it: a try that is not to back off
-        (see __finish_game_tied_progress). Called with watch_reward_lock
-        held."""
-        reads = getattr(self, "watch_reward_lane_reads", None) or {}
-        current = reads.get(campaign_id)
-        if current is not None and current["order"] == lane_read["order"]:
-            reads[campaign_id] = {
-                **current,
-                f"{part}_tried_at": lane_read[f"{part}_tried_at"],
-            }
 
     def __lane_lookup_answered(self, campaign_id, request_order):
         """A reward-group lookup requested as request_order answered: the
@@ -14413,9 +14116,28 @@ class Twitch(object):
                 }
             )
 
-    def __refresh_watch_reward_progress(
-        self, campaign, preferred_slugs=None, tray_budget=None, game_tied_reads=None
-    ):
+    def __watch_reward_read_after(self, campaign) -> float:
+        """How long after its last read a stored quest's progress is read
+        again (see __refresh_watch_reward_progress).
+
+        A campaign whose groups are all finished is still read, less often:
+        a group Twitch reported no progress on (one unlocked by earning the
+        others, say) is left out until it does, and Twitch can add groups."""
+        details = campaign["_watch_reward"]
+        finished = all(
+            drop["_reward_group"].get("finished") is True
+            for drop in campaign.get("timeBasedDrops") or []
+        )
+        if finished and details.get("locked_groups") is True:
+            # Sooner when the campaign ends before the hour is up.
+            return self.__locked_group_read_seconds(
+                campaign, details.get("read_at") or 0
+            )
+        if finished:
+            return WATCH_REWARD_FINISHED_REFRESH_SECONDS
+        return WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+
+    def __refresh_watch_reward_progress(self, campaign, preferred_slugs=None):
         """The stored record, read again from a live channel in one of its
         categories when its progress is unknown or older than
         WATCH_REWARD_PROGRESS_REFRESH_SECONDS.
@@ -14431,37 +14153,15 @@ class Twitch(object):
         last attempt's, and then every WATCH_REWARD_PROGRESS_REFRESH_SECONDS
         until a listing answers.
 
-        A quest tied to one game (#563) is read only from the channels that
-        could take part, through the same planner and the same reads as the
-        search for them (see __read_game_tied_trays): tray_budget, the
-        evaluation's TrayReadBudget (a new one when None), caps both. Given
-        game_tied_reads (a dict, the evaluation's), its due read is only
-        noted there ({quest ID: lane read or None}) and the record returned
-        as it is: the evaluation plans it with the other game-tied quests'
-        reads and finishes it (see __finish_game_tied_progress), and only a
-        failed read backs off: trays that answer without it don't. With no
-        read left for it, the read waits for the next evaluation, and is no
-        attempt. Nor is it one while a tray read within
-        QUEST_TRAY_LISTED_FRESH_SECONDS lists the quest, which brought its
-        progress: nothing is read until that listing is stale, when the
-        categories are refreshed again (see __read_when_listing_stale)."""
+        A quest tied to one game (#563) is returned as it is: it counts only
+        on the channels taking part, which no category directory tells, and
+        its progress comes from their trays, read by the search for them
+        (see run_game_tied_quest_search) and by the Drops checks of the
+        channels watched."""
+        if self.__game_tied_campaign(campaign):
+            return campaign
         details = campaign["_watch_reward"]
-        # A campaign whose groups are all finished is still read, less often:
-        # a group Twitch reported no progress on (one unlocked by earning the
-        # others, say) is left out until it does, and Twitch can add groups.
-        finished = all(
-            drop["_reward_group"].get("finished") is True
-            for drop in campaign.get("timeBasedDrops") or []
-        )
-        if finished and details.get("locked_groups") is True:
-            # Sooner when the campaign ends before the hour is up.
-            read_after = self.__locked_group_read_seconds(
-                campaign, details.get("read_at") or 0
-            )
-        elif finished:
-            read_after = WATCH_REWARD_FINISHED_REFRESH_SECONDS
-        else:
-            read_after = WATCH_REWARD_PROGRESS_REFRESH_SECONDS
+        read_after = self.__watch_reward_read_after(campaign)
         campaign_id = campaign["id"]
         # A lane picked orders a read (see __order_lane_reads), however
         # recent the record or the last attempt: read before, it holds
@@ -14471,6 +14171,8 @@ class Twitch(object):
             if not Twitch.__lane_read_due(lane_read, "progress"):
                 self.__retry_read_for_opened_window(campaign)
                 return campaign
+            with _watch_reward_lock(self):
+                self.__note_lane_read_tried(str(campaign_id), lane_read, "progress")
         elif (
             details.get("progress_known") is True
             and (time.time() - (details.get("read_at") or 0)) < read_after
@@ -14492,44 +14194,8 @@ class Twitch(object):
             # still backing off.
             self.__retry_read_for_opened_window(campaign)
             return campaign
-        if self.__game_tied_campaign(campaign):
-            # Its channels are not taken from its categories' directories:
-            # any channel there may not take part (#563).
-            if (
-                self.__quest_participation().fresh_listing_seconds(
-                    campaign_id, Twitch.__lane_read_order(lane_read)
-                )
-                is not None
-            ):
-                # A tray read that fresh brought its progress: nothing is
-                # read, nor tried, until it is stale, when the categories are
-                # refreshed again. With a lane picked, only a read requested
-                # after the pick did: one from before holds the groups of
-                # the lane selected then, and the lane's read is made now.
-                self.__read_when_listing_stale(campaign, lane_read)
-                return campaign
-            if game_tied_reads is not None:
-                # Planned with the evaluation's other tray reads.
-                game_tied_reads[str(campaign_id)] = lane_read
-                return campaign
-            progress = {str(campaign_id): (campaign, lane_read)}
-            budget = TrayReadBudget() if tray_budget is None else tray_budget
-            outcomes = self.__read_game_tied_trays(progress, [], budget)
-            finished = self.__finish_game_tied_progress(
-                campaign, lane_read, outcomes[str(campaign_id)]
-            )
-            if tray_budget is None:
-                # Its own budget: no evaluation follows the reads up, so a
-                # failed one has its refresh asked for here.
-                self.__continue_game_tied_scans(budget)
-            return finished
-        if lane_read is not None:
-            with _watch_reward_lock(self):
-                self.__note_lane_read_tried(str(campaign_id), lane_read, "progress")
         details["refresh_attempted_at"] = time.time()
         known = self.__watch_reward_campaigns()
-        queried = 0
-        lookup_failed = False
         categories = sorted(
             details.get("categories") or [],
             # False sorts first, and the sort keeps Twitch's order otherwise.
@@ -14543,6 +14209,8 @@ class Twitch(object):
         # channels may be in a category far down the list.
         offset = (details.get("refresh_offset") or 0) % max(len(categories), 1)
         categories = categories[offset:] + categories[:offset]
+        queried = 0
+        lookup_failed = False
         for tried, category in enumerate(
             categories[:WATCH_REWARD_REFRESH_CHANNEL_LIMIT], start=1
         ):
@@ -14572,7 +14240,6 @@ class Twitch(object):
             )
             streams = game.get("streams") if isinstance(game, dict) else None
             channel_ids = []
-            logins = {}
             for edge in (
                 streams.get("edges") if isinstance(streams, dict) else []
             ) or []:
@@ -14585,8 +14252,6 @@ class Twitch(object):
                 )
                 if channel_id:
                     channel_ids.append(str(channel_id))
-                    login = str(broadcaster.get("login") or "").lower().strip()
-                    logins[str(channel_id)] = login or None
             # The directory keeps its order from one read to the next, so
             # the channels that answered nothing before are passed over for
             # the ones after them, and asked again once every channel on the
@@ -14611,9 +14276,7 @@ class Twitch(object):
                 # The listing itself stores what it finds, as a new record:
                 # the same one still being stored means this channel's
                 # listing failed or left the campaign out.
-                self.__get_campaigns_from_channel_id(
-                    channel_id, login=logins.get(channel_id)
-                )
+                self.__get_campaigns_from_channel_id(channel_id)
                 refreshed = known.get(campaign_id)
                 if (
                     refreshed is not None
@@ -14621,20 +14284,6 @@ class Twitch(object):
                     and refreshed["_watch_reward"].get("progress_known") is True
                 ):
                     return refreshed
-        return self.__note_unanswered_progress_read(
-            campaign, lane_read, queried, lookup_failed
-        )
-
-    def __note_unanswered_progress_read(
-        self, campaign, lane_read, queried, lookup_failed
-    ):
-        """After a progress read of the stored campaign that no channel
-        answered (see __refresh_watch_reward_progress, whose lane read it
-        made, if any): the trays queried and whether a directory failed to
-        load decide when it is tried again. Returns the record stored now."""
-        details = campaign["_watch_reward"]
-        campaign_id = campaign["id"]
-        known = self.__watch_reward_campaigns()
         self.__retry_read_for_opened_window(campaign)
         current = known.get(campaign_id, campaign)
         with _watch_reward_lock(self):

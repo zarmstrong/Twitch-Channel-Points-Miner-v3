@@ -181,14 +181,13 @@ def campaign_from_channel_progress(
     does. game_tied_quests (a RewardCampaign.QuestParticipation, or None)
     knows those by ID; one it knows is converted as a game-tied quest, or
     left out (None) when nothing in it can be earned by watching, and never
-    read as a Drop campaign of its game."""
+    read as a Drop campaign of its game. So is one the newest listing calls
+    sitewide while the tray still names a game (a quest Twitch turned
+    sitewide): converted as a sitewide quest, keeping its progress."""
     if not isinstance(campaign, dict):
         return None
-    game_tied = (
-        game_tied_quests.game_tied(campaign.get("id"))
-        if game_tied_quests is not None and campaign.get("id") not in [None, ""]
-        else None
-    )
+    known = game_tied_quests is not None and campaign.get("id") not in [None, ""]
+    game_tied = game_tied_quests.game_tied(campaign["id"]) if known else None
     if game_tied is not None:
         return campaign_from_reward_groups(
             campaign,
@@ -196,6 +195,8 @@ def campaign_from_channel_progress(
             # The listing's game, else the tray's own.
             game_tied=game_tied or campaign.get("game") or {},
         )
+    if known and campaign.get("game") and game_tied_quests.sitewide(campaign["id"]):
+        return campaign_from_reward_groups(campaign, track_selections=track_selections)
     if "game" in campaign and not campaign["game"]:
         reward_campaign = campaign_from_reward_groups(
             campaign, track_selections=track_selections

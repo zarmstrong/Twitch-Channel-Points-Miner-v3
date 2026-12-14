@@ -1944,6 +1944,7 @@ class TwitchChannelPointsMiner:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
                     self.__check_websockets()
+                    self.__search_game_tied_quests(category_drops_enabled, blacklist)
 
                     if ((time.time() - refresh_context) // 60) >= 30:
                         refresh_context = time.time()
@@ -2024,6 +2025,31 @@ class TwitchChannelPointsMiner:
             if evaluates_categories and refresh_seconds > 0
             else None
         )
+
+    def __search_game_tied_quests(self, drops_enabled, blacklist):
+        """The main loop's step for the quests tied to one game (#563): a run
+        of the search for the channels taking part in them (see
+        Twitch.run_game_tied_quest_search), at every pass. It covers the
+        configured categories, or every category while the wildcard pass
+        runs (for every category or for quests, see _wildcard_pass_on), and
+        leaves the blacklisted channels out, as category discovery does.
+        Each quest is served at most once a minute, and a run with no quest
+        due makes no request. Nothing runs with category Drops off, which
+        evaluates no campaign, nor once the miner stops. A run that fails is
+        logged and tried at the next pass: it must not keep the rest of the
+        pass (the scheduled category refresh) from running."""
+        if drops_enabled is False or not self.running:
+            return
+        try:
+            self.twitch.run_game_tied_quest_search(
+                any_category=self._wildcard_pass_on(), excluded_logins=blacklist
+            )
+        except Exception:
+            logger.error(
+                "Error in the search for channels taking part in game-tied "
+                "quests, retrying on the next pass",
+                exc_info=True,
+            )
 
     def __wait_for_next_pass(self) -> bool:
         """Wait for the main loop's next pass, 20 to 60 seconds away.

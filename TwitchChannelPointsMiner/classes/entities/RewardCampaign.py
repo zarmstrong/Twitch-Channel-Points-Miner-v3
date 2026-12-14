@@ -1674,19 +1674,20 @@ QUEST_TRAY_EXPIRY_SWEEP_SECONDS = 60
 # kept (see QuestParticipation.forget_ended). A listing that leaves a quest
 # out says nothing of it: the word is kept until the quest has ended.
 QUEST_WORD_GRACE_SECONDS = 24 * 60 * 60
-# While a game-tied quest no tray lists still has candidates whose trays
-# were not read, the evaluation asks for the next category refresh this many
-# seconds later (see Twitch.__continue_game_tied_scans), so the search goes
-# on through every candidate within the hour its absences are kept.
-QUEST_SCAN_CONTINUE_SECONDS = 60
-# The most trays read per category evaluation for the game-tied quests, to
-# bring their progress up to date and to find channels taking part alike (see
-# TrayReadBudget). They are planned once per evaluation, round-robin over
-# every quest due a read (QuestParticipation.plan_reads): a quest no tray
-# lists can't use up every read. A discovery cycle evaluates the configured
-# categories, then, with the wildcard fallback on, every category in a second
-# evaluation, each with its own reads, so up to twice this many trays are
-# read in one cycle.
+# The search for the channels taking part in each game-tied quest
+# (Twitch.run_game_tied_quest_search) runs from the miner's main loop, and
+# serves a quest again no sooner than this after it last did.
+QUEST_SEARCH_INTERVAL_SECONDS = 60
+# How long the search leaves a quest alone after a read for it failed (a
+# tray, or its game's Drops-enabled directory), or when it had no channel
+# left to read; and how long it passes over a channel whose tray read failed
+# for a quest, so the next run reads the channels after it.
+QUEST_TRAY_RETRY_SECONDS = 10 * 60
+# How long the search reuses a game's Drops-enabled directory it loaded.
+QUEST_DIRECTORY_FRESH_SECONDS = 60
+# The most trays one run of the search reads, planned round-robin over the
+# quests due a read (QuestParticipation.plan_reads): a quest no tray lists
+# can't use up every read.
 QUEST_TRAY_READS_PER_REFRESH = 4
 # How many channels of the game's Drops-enabled directory, in its order, are
 # candidates for those reads (after the channels known to list the quest).
@@ -2037,7 +2038,6 @@ class QuestParticipation:
         self,
         candidates,
         budget=QUEST_TRAY_READS_PER_REFRESH,
-        starved=None,
         after_orders=None,
     ) -> list:
         """The trays to read now, at most budget: [(channel ID, login)].
@@ -2045,14 +2045,11 @@ class QuestParticipation:
         candidates in the order to try them, planned together: the quests
         take turns, one read each per round, starting one quest later than
         the last plan (a cursor kept here, under the lock), so no quest can
-        use up the reads of a refresh, and with more due quests than reads
+        use up the reads of a run, and with more due quests than reads
         each still gets a turn within a few plans. A channel whose tray
         listed the quest freshly, or freshly left it out, is passed over. A
         channel already planned for another quest answers for this one too
         (a tray lists all of its campaigns): that is this quest's turn.
-
-        starved, a set when given, gets the quests that had a channel to
-        read and got no read because the budget ran out first.
 
         after_orders, {quest ID: request order} when given, names the
         quests whose progress must be read after that order (a lane was
@@ -2063,22 +2060,6 @@ class QuestParticipation:
             for campaign_id, order in (after_orders or {}).items()
         }
         if budget <= 0:
-            if starved is not None:
-                with self._lock:
-                    now = self._clock()
-                    starved.update(
-                        str(campaign_id)
-                        for campaign_id, channels in candidates.items()
-                        if any(
-                            channel_id not in [None, ""]
-                            and not self._passed_over(
-                                (str(channel_id), str(campaign_id)),
-                                now,
-                                after_orders.get(str(campaign_id)),
-                            )
-                            for channel_id, _ in channels or ()
-                        )
-                    )
             return []
         with self._lock:
             now = self._clock()
@@ -2116,46 +2097,132 @@ class QuestParticipation:
                         planned.append((channel_id, login))
                         planned_ids.add(channel_id)
                         break
-            if starved is not None:
-                for campaign_id in order:
-                    served = {
-                        str(channel_id)
-                        for channel_id, _ in candidates.get(campaign_id) or ()
-                    } & planned_ids
-                    if not served and any(
-                        not self._passed_over(
-                            (channel_id, campaign_id),
-                            now,
-                            after_orders.get(campaign_id),
-                        )
-                        for channel_id, _ in queues[campaign_id]
-                    ):
-                        starved.add(campaign_id)
         return planned
 
 
-class TrayReadBudget:
-    """One category evaluation's share of tray reads for the game-tied
-    quests (#563): QUEST_TRAY_READS_PER_REFRESH reads in all, whether a read
-    brings a quest's progress up to date or looks for a channel taking part,
-    and each game's Drops-enabled directory read at most once. Each
-    evaluation has its own: the configured categories' and the wildcard
-    pass's in one discovery cycle are two evaluations, so that cycle can
-    read up to twice QUEST_TRAY_READS_PER_REFRESH trays.
+class QuestSearch:
+    """What the search for the channels taking part in the game-tied quests
+    (#563, Twitch.run_game_tied_quest_search) keeps from one run to the
+    next, and what the category evaluation tells it:
 
-    remaining is the reads left; directories maps a game ID to its
-    directory as [(channel ID, login)], or to None when it did not load;
-    scans maps each quest whose trays the evaluation planned reads over to
-    (its record, its candidates as [(channel ID, login)]), for the search
-    to go on at the next refresh (see Twitch.__continue_game_tied_scans).
-    Used by one thread, the evaluation's: it has no lock."""
+    - when each quest is next served (clock time; a quest with none is
+      served at the next run it is due);
+    - when a tray read made for a quest failed, by (quest ID, channel ID):
+      that channel is passed over for the quest for QUEST_TRAY_RETRY_SECONDS
+      and at the quest's next serving, however late that comes (see
+      skipped_channels), so that serving reads the channels after it;
+    - each game's Drops-enabled directory as last loaded, by game ID:
+      (loaded at, [(channel ID, login)]), the list None when it failed to
+      load, which says nothing of which channels are live;
+    - the logins the last category evaluation published for each quest, and
+      the logins a run last asked a category refresh for, so a refresh is
+      asked once per new set of channels found.
 
-    __slots__ = ("remaining", "directories", "scans")
+    Each Twitch owns one. Every field is read and changed under its lock, a
+    leaf lock: only the clock is called under it, so pass it only
+    time.monotonic (or a test clock), and plain strings, numbers, lists and
+    frozensets."""
 
-    def __init__(self, reads=QUEST_TRAY_READS_PER_REFRESH):
-        self.remaining = reads
-        self.directories: dict = {}
-        self.scans: dict = {}
+    __slots__ = (
+        "_lock",
+        "_clock",
+        "_next",
+        "_failed",
+        "_directories",
+        "_published",
+        "_asked",
+    )
 
-    def spend(self, reads) -> None:
-        self.remaining = max(self.remaining - reads, 0)
+    def __init__(self, clock=time.monotonic):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._next: dict = {}
+        self._failed: dict = {}
+        self._directories: dict = {}
+        self._published: dict = {}
+        self._asked: dict = {}
+
+    def now(self) -> float:
+        return self._clock()
+
+    def waiting(self, campaign_id, now) -> bool:
+        """Whether the quest is not to be served before a later run."""
+        with self._lock:
+            next_at = self._next.get(str(campaign_id))
+        return next_at is not None and now < next_at
+
+    def schedule(self, campaign_id, at) -> None:
+        with self._lock:
+            self._next[str(campaign_id)] = at
+
+    def note_failed_read(self, campaign_id, channel_id, now) -> None:
+        with self._lock:
+            # (failed at, whether a serving of the quest passed it over yet)
+            self._failed[(str(campaign_id), str(channel_id))] = (now, False)
+
+    def skipped_channels(self, campaign_id, now) -> set:
+        """The channels a serving of the quest now passes over: those whose
+        tray read for it failed within QUEST_TRAY_RETRY_SECONDS of now, or
+        that no serving has passed over since their read failed. A quest
+        whose reads failed waits QUEST_TRAY_RETRY_SECONDS itself, so a
+        failure is passed over at its next serving even when that comes
+        after the failure's own wait: else the same failing channels would
+        take every read of it. Call once per serving."""
+        campaign_id = str(campaign_id)
+        with self._lock:
+            skipped = set()
+            for key, (failed_at, passed_over) in list(self._failed.items()):
+                if now - failed_at >= QUEST_TRAY_RETRY_SECONDS and passed_over:
+                    del self._failed[key]
+                elif key[0] == campaign_id:
+                    skipped.add(key[1])
+                    self._failed[key] = (failed_at, True)
+            return skipped
+
+    def directory(self, game_id) -> Optional[tuple]:
+        """(loaded at, [(channel ID, login)] or None) as the game's
+        directory was last loaded, or None when it never was."""
+        with self._lock:
+            entry = self._directories.get(str(game_id))
+            if entry is None:
+                return None
+            return entry[0], None if entry[1] is None else list(entry[1])
+
+    def note_directory(self, game_id, now, channels) -> None:
+        """The game's directory as loaded now: [(channel ID, login)], or
+        None when it failed to load."""
+        with self._lock:
+            self._directories[str(game_id)] = (
+                now,
+                None if channels is None else list(channels),
+            )
+
+    def note_published(self, campaign_id, logins) -> None:
+        with self._lock:
+            self._published[str(campaign_id)] = frozenset(logins)
+
+    def take_refresh(self, campaign_id, logins) -> bool:
+        """Whether a run that found logins (the quest's live channels taking
+        part) is to ask for a category refresh: some of them were not
+        published by the last evaluation, and no refresh was asked for this
+        same set yet. Taken: it is not asked again for this set."""
+        found = frozenset(logins)
+        campaign_id = str(campaign_id)
+        with self._lock:
+            if not found or found <= self._published.get(campaign_id, frozenset()):
+                return False
+            if self._asked.get(campaign_id) == found:
+                return False
+            self._asked[campaign_id] = found
+            return True
+
+    def forget_others(self, campaign_ids) -> None:
+        """Forget the quests that are not in campaign_ids (those the search
+        still serves): ended, finished or no longer covered."""
+        keep = {str(campaign_id) for campaign_id in campaign_ids}
+        with self._lock:
+            for store in (self._next, self._published, self._asked):
+                for key in [key for key in store if key not in keep]:
+                    del store[key]
+            for key in [key for key in self._failed if key[0] not in keep]:
+                del self._failed[key]
