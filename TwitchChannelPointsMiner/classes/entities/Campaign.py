@@ -150,7 +150,9 @@ def _int_or_zero(value) -> int:
     return 0
 
 
-def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[dict]:
+def campaign_from_channel_progress(
+    campaign, track_selections=None, game_tied_quests=None
+) -> Optional[dict]:
     """Convert one item of Twitch's DropChannelCampaignsProgress
     data.channelDropCampaignsProgress list into the DropCampaignDetails /
     listing shape the rest of the miner reads.
@@ -172,9 +174,28 @@ def campaign_from_channel_progress(campaign, track_selections=None) -> Optional[
     reward campaign (a quest), which campaign_from_reward_groups converts
     instead: its repeatable groups are kept, and "self" is its only source of
     progress. track_selections, the lanes selected on the account (a
-    RewardCampaign.TrackSelections), are passed on to it."""
+    RewardCampaign.TrackSelections), are passed on to it.
+
+    So is a quest tied to one game (#563): it has a game, and the tray does
+    not say it is a quest (no isSitewide there), but the account's listing
+    does. game_tied_quests (a RewardCampaign.QuestParticipation, or None)
+    knows those by ID; one it knows is converted as a game-tied quest, or
+    left out (None) when nothing in it can be earned by watching, and never
+    read as a Drop campaign of its game."""
     if not isinstance(campaign, dict):
         return None
+    game_tied = (
+        game_tied_quests.game_tied(campaign.get("id"))
+        if game_tied_quests is not None and campaign.get("id") not in [None, ""]
+        else None
+    )
+    if game_tied is not None:
+        return campaign_from_reward_groups(
+            campaign,
+            track_selections=track_selections,
+            # The listing's game, else the tray's own.
+            game_tied=game_tied or campaign.get("game") or {},
+        )
     if "game" in campaign and not campaign["game"]:
         reward_campaign = campaign_from_reward_groups(
             campaign, track_selections=track_selections

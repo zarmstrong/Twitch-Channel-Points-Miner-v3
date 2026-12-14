@@ -1,9 +1,15 @@
 """Twitch reward campaigns (quests) that are earned by watching.
 
 Twitch lists these apart from Drop campaigns, in the dashboard's
-rewardCampaignsAvailableToUser. They are sitewide and carry no game: each
+rewardCampaignsAvailableToUser. Most are sitewide and carry no game: each
 reward group names the categories whose channels count instead, and a group
 can repeat, earning once per window (a day, say) a set number of times.
+
+Some are tied to one game instead (isSitewide false, with the listing's
+"game"; #563). A reward group of such a quest that names no category counts
+in that game, and the quest counts only on the channels that take part in
+it: those whose own Drops tray (DropChannelCampaignsProgress) lists it.
+QuestParticipation keeps what the trays read said of that.
 
 The account's progress on a reward group comes only from a channel's
 DropChannelCampaignsProgress listing ("self" on each group). The inventory
@@ -88,16 +94,39 @@ def _count(value) -> int:
 
 def is_watch_reward_listing(listing) -> bool:
     """Whether a rewardCampaignsAvailableToUser entry can be earned, at least
-    in part, by watching: it is sitewide and asks for watch time.
+    in part, by watching: it asks for watch time. A sitewide quest and one
+    tied to a game (isSitewide false, see game_tied_listing_game) both can.
 
     An entry that asks only for subscriptions is not, and neither is one that
     does not say what it asks for."""
-    if not isinstance(listing, dict) or listing.get("isSitewide") is False:
+    if not isinstance(listing, dict):
         return False
     requirements = listing.get("unlockRequirements")
     if not isinstance(requirements, dict):
         return False
     return _count(requirements.get("minuteWatchedGoal")) > 0
+
+
+def _game_category(game) -> Optional[dict]:
+    """A listing's or campaign's game in the shape of a reward group's
+    category ({"id", "displayName", "name"}), or None without an ID."""
+    if not isinstance(game, dict) or game.get("id") in [None, ""]:
+        return None
+    return {
+        "id": str(game["id"]),
+        "displayName": game.get("displayName") or game.get("name") or "",
+        "name": game.get("name") or game.get("displayName") or "",
+    }
+
+
+def game_tied_listing_game(listing) -> Optional[dict]:
+    """For a rewardCampaignsAvailableToUser entry Twitch says is tied to a
+    game (isSitewide false), that game as a category (see _game_category),
+    or {} when the entry names none. None for any other entry: a sitewide
+    one, or one that does not say."""
+    if not isinstance(listing, dict) or listing.get("isSitewide") is not False:
+        return None
+    return _game_category(listing.get("game")) or {}
 
 
 def asks_for_no_watch_time(listing) -> bool:
@@ -122,6 +151,16 @@ def reward_drop_instance_id(user_id, campaign_id, group_id) -> str:
 def is_watch_reward_campaign(campaign) -> bool:
     return isinstance(campaign, dict) and isinstance(
         campaign.get(WATCH_REWARD_KEY), dict
+    )
+
+
+def is_game_tied_campaign(campaign) -> bool:
+    """Whether a converted campaign is a quest tied to one game (see
+    campaign_from_reward_groups's game_tied): it counts only on the channels
+    whose tray lists it."""
+    return (
+        is_watch_reward_campaign(campaign)
+        and campaign[WATCH_REWARD_KEY].get("game_tied") is True
     )
 
 
@@ -368,11 +407,11 @@ def _watch_group_categories(group, choice_tracks=None, selections=None) -> list:
     return _group_categories(group["progressCriteria"])
 
 
-def unwatchable_reward_groups(campaign, track_selections=None) -> dict:
+def unwatchable_reward_groups(campaign, track_selections=None, game_tied=None) -> dict:
     """Why campaign_from_reward_groups found nothing to watch for in a
     reward campaign: each reason (see _watch_group_exclusion) with the names
     of the groups it left out, in Twitch's order. Pass the track_selections
-    (snapshot) the conversion used.
+    (snapshot) and game_tied the conversion used.
 
     "malformed_campaign" means the campaign itself could not be read, and
     "no_reward_groups" that Twitch listed no group in it. Empty when the
@@ -387,6 +426,7 @@ def unwatchable_reward_groups(campaign, track_selections=None) -> dict:
     groups = campaign.get("rewardGroups")
     if not isinstance(groups, list) or not groups:
         return {"no_reward_groups": []}
+    groups = _with_game_category(groups, game_tied)
     choice_tracks = lane_choice_tracks(groups)
     selections = _snapshot_of(track_selections)
     excluded = {}
@@ -1380,12 +1420,43 @@ def _reward_group_drop(
     }
 
 
+def _with_game_category(groups, game_tied) -> list:
+    """A game-tied quest's reward groups (see campaign_from_reward_groups's
+    game_tied), each group that names no category given the quest's game as
+    its one category. A group whose criteria are no dict is left as it is,
+    and so is every group of a sitewide quest (game_tied None) or of one
+    whose game is not known ({}): for those, the "no_category" rule still
+    applies. Copies only the groups it changes."""
+    category = _game_category(game_tied)
+    if category is None or not isinstance(groups, list):
+        return groups
+    filled = []
+    for group in groups:
+        criteria = group.get("progressCriteria") if isinstance(group, dict) else None
+        if isinstance(criteria, dict) and not _group_categories(criteria):
+            group = {
+                **group,
+                "progressCriteria": {**criteria, "categories": [dict(category)]},
+            }
+        filled.append(group)
+    return filled
+
+
 def campaign_from_reward_groups(
-    campaign, now: Optional[datetime] = None, track_selections=None
+    campaign, now: Optional[datetime] = None, track_selections=None, game_tied=None
 ):
-    """Convert a sitewide reward campaign, as DropChannelCampaignsProgress or
-    the dropsCampaign query sends it, into the Drop campaign shape, keeping
-    only the reward groups watching can earn.
+    """Convert a reward campaign, as DropChannelCampaignsProgress or the
+    dropsCampaign query sends it, into the Drop campaign shape, keeping only
+    the reward groups watching can earn.
+
+    game_tied is None for a sitewide quest. For one tied to a game (see
+    game_tied_listing_game) it is that game as a category ({} when the
+    listing names none): a group that names no category counts in that game
+    (see _with_game_category), and the result's WATCH_REWARD_KEY carries
+    "game_tied" (True) and "game" (the category, or None). Readers take that
+    to mean the quest counts only on the channels taking part (see
+    QuestParticipation). In the trays seen so far Twitch's own groups name
+    the game already, so the game is only a fallback.
 
     The result holds every watchable group, whatever category it counts in,
     and names the first category as its game. Readers that watch for it take
@@ -1413,7 +1484,7 @@ def campaign_from_reward_groups(
     if not campaign_id or not _parse_datetime(start_at) or not _parse_datetime(end_at):
         return None
     now = now or utc_now()
-    groups = campaign.get("rewardGroups")
+    groups = _with_game_category(campaign.get("rewardGroups"), game_tied)
     selections = _snapshot_of(track_selections)
     if selections is not None:
         selections.note_groups(groups)
@@ -1480,11 +1551,19 @@ def campaign_from_reward_groups(
         and _watch_group_categories(group, choice_tracks, selections)
         for group in groups
     )
+    # Only on a game-tied quest's record, so a sitewide one's is as before.
+    game_tied_marks = (
+        {}
+        if game_tied is None
+        else {"game_tied": True, "game": _game_category(game_tied)}
+    )
     return {
         **base,
         "status": "ACTIVE",
         "game": dict(categories[0]),
-        # Any channel in the category counts.
+        # Any channel in the category counts toward a sitewide quest. Which
+        # channels count toward a game-tied one is QuestParticipation's to
+        # say, which this shape can't carry: readers check "game_tied".
         "allow": {"channels": None, "isEnabled": False},
         "summary": {"includesMWRequirement": True, "includesSubRequirement": False},
         "timeBasedDrops": drops,
@@ -1508,6 +1587,7 @@ def campaign_from_reward_groups(
                     for track in sorted(laned_tracks(groups))
                 }
             ),
+            **game_tied_marks,
         },
     }
 
@@ -1570,3 +1650,237 @@ def with_claim_instance_ids(campaign, user_id):
                 user_id, campaign["id"], group["id"]
             )
     return campaign
+
+
+# Which channels take part in a game-tied quest (#563), as their trays
+# (DropChannelCampaignsProgress) said. A quest tied to one game counts only on
+# some of its channels: lurkloot saw the top Drops-enabled Fallout 76 stream's
+# tray leave out a quest another channel's tray listed.
+#
+# A tray that lists the quest is trusted this long: only a listing this fresh
+# makes a channel a new pick for the quest.
+QUEST_TRAY_LISTED_FRESH_SECONDS = 5 * 60
+# A tray that answered without the quest is trusted this long: the channel is
+# neither watched for the quest nor read again for it until then.
+QUEST_TRAY_ABSENT_FRESH_SECONDS = 60 * 60
+# How long any tray observation is kept. A listing past
+# QUEST_TRAY_LISTED_FRESH_SECONDS keeps the channel already watched for the
+# quest (its re-read is pending, or failed) until then, and no longer.
+QUEST_TRAY_KEEP_SECONDS = 60 * 60
+# The most trays read per refresh to find channels taking part, shared
+# round-robin between the game-tied quests that have none: a quest no tray
+# lists can't use up every read.
+QUEST_TRAY_READS_PER_REFRESH = 4
+# How many channels of the game's Drops-enabled directory, in its order, are
+# candidates for those reads (after the channels known to list the quest).
+QUEST_TRAY_DIRECTORY_CANDIDATES = 30
+
+# What QuestParticipation.state says of a (channel, quest) pair.
+TRAY_LISTED = "listed"  # listed within QUEST_TRAY_LISTED_FRESH_SECONDS
+TRAY_LISTED_STALE = "listed_stale"  # listed, longer ago (kept, see above)
+TRAY_ABSENT = "absent"  # left out within QUEST_TRAY_ABSENT_FRESH_SECONDS
+
+
+class QuestParticipation:
+    """The game-tied quests the account's listings named (by campaign ID,
+    with their game) and, for each (channel ID, quest ID), what the newest
+    tray answer of the channel said: listed or not, when that was taken (the
+    clock's time) and the request order of the answer, so an older answer
+    that lands later never replaces a newer one, a listing or an absence. A
+    tray read that failed is recorded nowhere.
+
+    Each Twitch (account) owns one, and the channel-listing parser reads the
+    quests from it. Every field is read and changed under its lock, a leaf
+    lock: it calls only the clock under it, so pass it only time.monotonic
+    (or a test clock) and plain strings, ints and dicts."""
+
+    __slots__ = ("_lock", "_clock", "_games", "_seen", "_turn")
+
+    def __init__(self, clock=time.monotonic):
+        self._lock = threading.Lock()
+        self._clock = clock
+        # {quest ID: its game as a category, or {} when not named}.
+        self._games: dict = {}
+        # {(channel ID, quest ID): (listed, taken at, request order, login)}.
+        self._seen: dict = {}
+        # Which due quest the next plan_reads starts its round with.
+        self._turn = 0
+
+    def note_game_tied(self, campaign_id, game=None) -> None:
+        """Note a quest as tied to a game (game as a category, or {} or
+        None when not known; a known game is not replaced by none)."""
+        if campaign_id in [None, ""]:
+            return
+        category = _game_category(game) or {}
+        with self._lock:
+            current = self._games.get(str(campaign_id))
+            if current and not category:
+                return
+            self._games[str(campaign_id)] = category
+
+    def note_sitewide(self, campaign_id) -> None:
+        """A listing says the quest is sitewide: forget it was game-tied,
+        with what its channels' trays said."""
+        key = str(campaign_id)
+        with self._lock:
+            self._games.pop(key, None)
+            for seen in [seen for seen in self._seen if seen[1] == key]:
+                del self._seen[seen]
+
+    def game_tied(self, campaign_id) -> Optional[dict]:
+        """The quest's game (a copy; {} when not known) when it is noted as
+        game-tied, else None."""
+        with self._lock:
+            game = self._games.get(str(campaign_id))
+            return None if game is None else dict(game)
+
+    def game_tied_ids(self) -> frozenset:
+        with self._lock:
+            return frozenset(self._games)
+
+    def record_tray(self, channel_id, login, listed_ids, order) -> list:
+        """Take a tray answer from channel_id (its login, or None),
+        requested as order: every game-tied quest noted is listed there when
+        its ID is in listed_ids and absent otherwise. An answer requested
+        before the one already taken for a pair changes nothing for it.
+        Returns the [(quest ID, listed)] it took."""
+        if channel_id in [None, ""]:
+            return []
+        channel_id = str(channel_id)
+        listed_ids = {str(campaign_id) for campaign_id in listed_ids or ()}
+        taken = []
+        with self._lock:
+            now = self._clock()
+            for campaign_id in sorted(self._games):
+                key = (channel_id, campaign_id)
+                current = self._seen.get(key)
+                if current is not None and current[2] >= order:
+                    continue
+                listed = campaign_id in listed_ids
+                self._seen[key] = (
+                    listed,
+                    now,
+                    order,
+                    login or (current[3] if current is not None else None),
+                )
+                taken.append((campaign_id, listed))
+        return taken
+
+    def note_logins(self, channels) -> None:
+        """Fill in the login of the channels ([(channel ID, login)]) whose
+        observations were taken without one: a login is what an allow-list
+        names."""
+        logins = {
+            str(channel_id): login for channel_id, login in channels or () if login
+        }
+        if not logins:
+            return
+        with self._lock:
+            for key, seen in list(self._seen.items()):
+                if seen[3] is None and key[0] in logins:
+                    self._seen[key] = seen[:3] + (logins[key[0]],)
+
+    def _state(self, key, now) -> Optional[str]:
+        seen = self._seen.get(key)
+        if seen is None:
+            return None
+        age = now - seen[1]
+        if seen[0]:
+            if age < QUEST_TRAY_LISTED_FRESH_SECONDS:
+                return TRAY_LISTED
+            return TRAY_LISTED_STALE if age < QUEST_TRAY_KEEP_SECONDS else None
+        return TRAY_ABSENT if age < QUEST_TRAY_ABSENT_FRESH_SECONDS else None
+
+    def state(self, channel_id, campaign_id) -> Optional[str]:
+        """TRAY_LISTED, TRAY_LISTED_STALE or TRAY_ABSENT for what the newest
+        tray answer of the channel said of the quest, or None when nothing
+        known is recent enough to count."""
+        with self._lock:
+            return self._state((str(channel_id), str(campaign_id)), self._clock())
+
+    def eligible(self, channel_id, campaign_id, current=False) -> bool:
+        """Whether watching the channel counts toward the game-tied quest:
+        its tray listed the quest within QUEST_TRAY_LISTED_FRESH_SECONDS,
+        or, for the channel already watched for it (current), listed it
+        last, however long ago that is kept. A fresh absence ends that."""
+        state = self.state(channel_id, campaign_id)
+        return state == TRAY_LISTED or (current and state == TRAY_LISTED_STALE)
+
+    def listing_channels(self, campaign_id) -> list:
+        """[(channel ID, login, fresh)] for the channels whose newest tray
+        answer listed the quest, newest answer first; fresh says whether it
+        is within QUEST_TRAY_LISTED_FRESH_SECONDS."""
+        campaign_id = str(campaign_id)
+        with self._lock:
+            now = self._clock()
+            found = [
+                (seen[2], key[0], seen[3], self._state(key, now) == TRAY_LISTED)
+                for key, seen in self._seen.items()
+                if key[1] == campaign_id
+                and self._state(key, now) in (TRAY_LISTED, TRAY_LISTED_STALE)
+            ]
+        found.sort(key=lambda entry: entry[0], reverse=True)
+        return [(channel_id, login, fresh) for _, channel_id, login, fresh in found]
+
+    def prune(self, keep_campaign_ids) -> None:
+        """Forget the quests not in keep_campaign_ids, every observation of
+        them, and every observation older than QUEST_TRAY_KEEP_SECONDS."""
+        keep = {str(campaign_id) for campaign_id in keep_campaign_ids or ()}
+        with self._lock:
+            now = self._clock()
+            for campaign_id in [key for key in self._games if key not in keep]:
+                del self._games[campaign_id]
+            for key in [
+                key
+                for key, seen in self._seen.items()
+                if key[1] not in self._games or now - seen[1] >= QUEST_TRAY_KEEP_SECONDS
+            ]:
+                del self._seen[key]
+
+    def plan_reads(self, candidates, budget=QUEST_TRAY_READS_PER_REFRESH) -> list:
+        """The trays to read now, at most budget: [(channel ID, login)].
+        candidates are {quest ID: [(channel ID, login)]}, the due quests'
+        candidates in the order to try them. The quests take turns, one
+        read each per round, starting one quest later than the last plan,
+        so no quest can use up the reads of a refresh. A channel whose tray
+        listed the quest freshly, or freshly left it out, is passed over. A
+        channel already planned for another quest answers for this one too
+        (a tray lists all of its campaigns): that is this quest's turn."""
+        if budget <= 0:
+            return []
+        with self._lock:
+            now = self._clock()
+            ids = sorted(str(campaign_id) for campaign_id in candidates)
+            if not ids:
+                return []
+            start = self._turn % len(ids)
+            self._turn += 1
+            order = ids[start:] + ids[:start]
+            queues = {
+                campaign_id: [
+                    (str(channel_id), login)
+                    for channel_id, login in candidates.get(campaign_id) or ()
+                    if channel_id not in [None, ""]
+                ]
+                for campaign_id in order
+            }
+            planned: list = []
+            planned_ids: set = set()
+            while len(planned) < budget and any(queues.values()):
+                for campaign_id in order:
+                    if len(planned) >= budget:
+                        break
+                    queue = queues[campaign_id]
+                    while queue:
+                        channel_id, login = queue.pop(0)
+                        if channel_id in planned_ids:
+                            break
+                        if self._state((channel_id, campaign_id), now) in (
+                            TRAY_LISTED,
+                            TRAY_ABSENT,
+                        ):
+                            continue
+                        planned.append((channel_id, login))
+                        planned_ids.add(channel_id)
+                        break
+        return planned

@@ -111,8 +111,10 @@ settings.
 
 ### Reward campaigns earned by watching
 
-Twitch also runs sitewide reward campaigns (quests), such as a game's launch
-celebration, which it lists apart from Drop campaigns. A category counts as
+Twitch also runs reward campaigns (quests), such as a game's launch
+celebration, which it lists apart from Drop campaigns. Most are sitewide;
+some are tied to one game (see [Quests tied to one
+game](#quests-tied-to-one-game)). A category counts as
 active for one of these when part of the campaign is earned by watch time in
 that category. For example, a campaign may award a badge for watching the
 category for an hour on each of six days. The miner then:
@@ -156,13 +158,51 @@ category for an hour on each of six days. The miner then:
   watched`, and `Reward earned: ...` when Twitch counts a reward without a
   claim. The progress bar printed for Drops is not shown for these.
 
-Any live channel in the category counts, with the Drops tag or without. When
-the category also has a Drop campaign, Drops-enabled channels are picked
-first, because they earn both; the others are used when none is live.
+For a sitewide quest, any live channel in the category counts, with the
+Drops tag or without. When the category also has a Drop campaign,
+Drops-enabled channels are picked first, because they earn both; the others
+are used when none is live.
 
 For a quest in a category you list, nothing has to be configured beyond
 listing the category. A reward campaign that only asks for subscriptions is
 still skipped.
+
+#### Quests tied to one game
+
+Some quests are tied to one game instead of being sitewide. Fallout 76's
+World Pets is one: Twitch lists it with `isSitewide: false` and the game.
+Such a quest counts only on the channels that take part in it, and not every
+channel of the game does. Twitch's own Drops tray for a channel lists the
+quest only where it counts, so the miner goes by the tray:
+
+- a channel is picked for the quest only when its tray listed the quest in
+  the last 5 minutes. The miner already reads the tray of each live channel
+  it tracks about every 2 minutes, and every tray it reads counts, so this
+  usually costs no extra request;
+- the channel being watched for the quest is kept when a re-read of its tray
+  fails, or when its last listing is older than 5 minutes and a re-read is
+  still due. It is dropped as soon as a tray read says the quest is no longer
+  listed there;
+- when no channel's tray listed the quest in the last 5 minutes, each
+  category refresh reads up to 4 more trays to find one. Those reads are
+  shared in turn between all the game-tied quests that need one, so a quest
+  no channel takes part in can't use them all. Channels known to have listed
+  the quest come first, then the first 30 channels of the game's
+  Drops-enabled directory, in Twitch's order. A channel whose tray answered
+  without the quest is not read again for it for an hour. A tray read that
+  fails counts for nothing;
+- when no live channel taking part is found, the miner logs once that it
+  isn't watching for the quest (`Reward campaign "World Pets" is tied to
+  Fallout 76 and no live channel found takes part in it ...`), and tries
+  again on the
+  next category refresh. The campaign evaluation log gives the quest the
+  skip reason `no_participating_channel`;
+- a reward of the quest that names no category counts in the quest's game.
+  Twitch has so far named the game on these rewards itself;
+- a reward waiting to be claimed is claimed like any other quest reward. A
+  game code reward of such a quest (World Pets' is one) was seen claimed on
+  Twitch while the tray still said no game account was linked, so the miner
+  neither asks you to link one nor holds the claim for it.
 
 #### Quests outside your categories
 

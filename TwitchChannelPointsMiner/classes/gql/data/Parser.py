@@ -668,6 +668,10 @@ class Parser:
     # that quests in channel listings are converted with. Twitch sets it on
     # its own GQL's parser; None decides lanes as if no selection were known.
     track_selections = None
+    # The quests tied to one game (a RewardCampaign.QuestParticipation),
+    # which channel listings convert as quests, not as Drop campaigns of
+    # their game. Twitch sets it like track_selections; None knows none.
+    game_tied_quests = None
 
     def parse_base_response(
         self, response: Any, expect_no_errors: bool
@@ -948,7 +952,9 @@ class Parser:
             if progress_campaigns is not None:
                 for campaign in progress_campaigns:
                     converted = campaign_from_channel_progress(
-                        campaign, track_selections=self.track_selections
+                        campaign,
+                        track_selections=self.track_selections,
+                        game_tied_quests=self.game_tied_quests,
                     )
                     if converted is not None:
                         campaigns.append(converted)

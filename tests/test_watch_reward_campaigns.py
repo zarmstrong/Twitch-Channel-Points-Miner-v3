@@ -432,7 +432,16 @@ def test_exclusion_and_its_error_rule_agree(reason, field):
         (listing(unlockRequirements={"subsGoal": 3, "minuteWatchedGoal": 60}), True),
         (listing(unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0}), False),
         (listing(unlockRequirements=None), False),
-        (listing(isSitewide=False), False),
+        # Tied to one game (#563): earned by watching too.
+        (listing(isSitewide=False), True),
+        (
+            listing(
+                isSitewide=False,
+                unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0},
+            ),
+            False,
+        ),
+        (listing(isSitewide=False, unlockRequirements=None), False),
         (None, False),
     ],
 )
@@ -4192,7 +4201,14 @@ def test_quest_stored_during_an_evaluation_without_requirements_stays_eligible(
             {},
             "missing_game_metadata",
         ),
-        ({"isSitewide": False}, {}, "missing_game_metadata"),
+        # Tied to one game (#563) and asking only for subscriptions: still
+        # not watched for. One that asks for watch time is (see
+        # test_game_tied_listing_is_looked_up_and_stored_game_tied).
+        (
+            {"isSitewide": False, "unlockRequirements": SUB_ONLY},
+            {},
+            "requires_subscription_or_purchase",
+        ),
     ],
 )
 def test_evaluation_says_a_quest_that_watching_does_not_earn_is_not_minable(
