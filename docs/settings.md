@@ -59,7 +59,8 @@ minute-watched event for each watched stream about every 20 seconds.
 - `"spade"` (default): posted to the channel's spade URL, as in earlier
   releases. A stream is skipped until its spade URL has loaded.
 - `"gql"`: sent through Twitch's `sendSpadeEvents` GQL mutation, the way
-  Twitch's web client sends them. It doesn't need the spade URL. A failed
+  Twitch's web client sends them. It doesn't need the spade URL, so the
+  channel page isn't fetched for one. A failed
   request isn't retried; the next one goes out with the next event. Like every
   GQL request, an HTTP 401 answer is taken as an expired login and starts a
   new sign-in.
@@ -206,7 +207,7 @@ of these values in each provider's `events` list.
 | `CHAT_MENTION` | The configured username is mentioned in joined chat. Chat presence must be enabled. |
 | `GIFTED_SUB` | Someone gifts this account a sub in a joined chat. Chat presence must be enabled. Anonymous gifts are reported as "An Anonymous Gifter". |
 | `CONFIGURATION` | Startup, reload, authentication, or other configuration information requires attention. Critical authentication alerts may be forced through configured providers. |
-| `WATCH_NOT_CREDITED` | Twitch accepted 20 minutes of a channel's minute-watched events on one broadcast without paying any `WATCH` or `WATCH_STREAK` points. Sent once per channel per broadcast. See [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time). |
+| `WATCH_NOT_CREDITED` | Twitch accepted 15 minutes of a channel's minute-watched events on one broadcast without paying any `WATCH` or `WATCH_STREAK` points. Sent once per channel per broadcast. See [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time). |
 | `WATCH_STATUS` | Never sent. It only names the *Watching for points* status line for `ColorPalette`; adding it to a notifier's `events` has no effect. |
 
 ## StreamerSettings

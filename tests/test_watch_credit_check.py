@@ -13,6 +13,7 @@ from TwitchChannelPointsMiner.classes.WebSocketsPool import (
     WebSocketsPool,
     _note_watch_payout,
 )
+from TwitchChannelPointsMiner.classes.entities import Stream as stream_module
 from TwitchChannelPointsMiner.classes.entities.Stream import (
     WATCH_CREDIT_CHECK_MINUTES,
     Stream,
@@ -46,11 +47,13 @@ def _post_every_20_seconds(stream, start, end, broadcast_id="b1"):
     return warned
 
 
-def test_the_limit_is_twenty_minutes():
-    assert WATCH_CREDIT_CHECK_MINUTES == 20
+def test_the_limit_is_fifteen_minutes():
+    # Below the default watch_streak_max_minutes (20), so a channel watched
+    # only for its streak is still checked before it gives up its slot.
+    assert WATCH_CREDIT_CHECK_MINUTES == 15
 
 
-def test_warns_once_after_twenty_unpaid_minutes():
+def test_warns_once_after_fifteen_unpaid_minutes():
     stream = Stream()
 
     # The first post counts nothing, each later one its 20 s.
@@ -73,43 +76,83 @@ def test_a_payout_starts_the_unpaid_time_over():
     assert stream.record_accepted_watch("b1", now=2 * LIMIT - 20) == LIMIT
 
 
-def test_time_out_of_a_watch_slot_does_not_count():
+@pytest.fixture
+def mono(monkeypatch):
+    """Stream's monotonic clock, set by the test (pause/stop read it)."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr(
+        stream_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock["now"], time=time.time),
+    )
+    return clock
+
+
+def test_time_out_of_a_watch_slot_does_not_count(mono):
     stream = Stream()
     _post_every_20_seconds(stream, 0, 600)
     assert stream.watch_credit_unpaid_seconds == 600
 
+    # The slot is lost 10 s after the last accepted post: those 10 s count.
+    mono["now"] = 610
     stream.pause_minute_watched()
-    stream.record_accepted_watch("b1", now=630)
+    assert stream.watch_credit_unpaid_seconds == 610
+    # A second pause (every cycle without a slot) adds nothing more.
+    mono["now"] = 700
+    stream.pause_minute_watched()
+    stream.record_accepted_watch("b1", now=730)
 
-    assert stream.watch_credit_unpaid_seconds == 600
+    assert stream.watch_credit_unpaid_seconds == 610
 
 
-def test_going_offline_does_not_count():
+def test_single_cycle_slots_still_add_up_and_warn(mono):
+    # A channel that keeps getting a slot for one cycle at a time: each
+    # accepted post is followed by the loss of the slot 20 s later.
+    stream = Stream()
+    warned = []
+    now = 0
+    while now < 4 * LIMIT:
+        result = stream.record_accepted_watch("b1", now=now)
+        if result is not None:
+            warned.append(now)
+        mono["now"] = now + 20
+        stream.pause_minute_watched()
+        now += 60
+
+    assert len(warned) == 1
+    # 20 s counted per slot: the warning comes with the slot after LIMIT s.
+    assert warned[0] == (LIMIT // 20) * 60
+
+
+def test_going_offline_does_not_count(mono):
     stream = Stream()
     _post_every_20_seconds(stream, 0, 600)
 
+    mono["now"] = 605
     stream.stop_watch_timers()
     stream.record_accepted_watch("b1", now=630)
 
-    assert stream.watch_credit_unpaid_seconds == 600
+    assert stream.watch_credit_unpaid_seconds == 605
 
 
-def test_a_reply_after_going_offline_does_not_restart_the_count():
+def test_a_reply_after_going_offline_does_not_restart_the_count(mono):
     stream = Stream()
     stream.broadcast_id = "b1"
     stream.init_watch_streak()
     _post_every_20_seconds(stream, 0, 600)
 
+    mono["now"] = 605
     stream.stop_watch_timers()
+    assert stream.watch_credit_unpaid_seconds == 605
     # A post sent before the stream went offline, answered after it.
     assert stream.record_accepted_watch("b1", now=610) is None
     # Back online on the same broadcast: the first post counts nothing for
     # the time offline, the next one its 20 s.
     assert stream.resume_watch_streak() is True
     stream.record_accepted_watch("b1", now=640)
-    assert stream.watch_credit_unpaid_seconds == 600
+    assert stream.watch_credit_unpaid_seconds == 605
     stream.record_accepted_watch("b1", now=660)
-    assert stream.watch_credit_unpaid_seconds == 620
+    assert stream.watch_credit_unpaid_seconds == 625
 
 
 def test_a_gap_between_posts_counts_at_most_sixty_seconds():

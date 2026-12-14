@@ -27,7 +27,7 @@ _ANY_BROADCAST = object()
 # WATCH_STREAK points payout, after which the minute watcher warns that
 # Twitch may have stopped crediting its watch_event_transport. Twitch pays
 # WATCH points about every 5 minutes of watching.
-WATCH_CREDIT_CHECK_MINUTES = 20
+WATCH_CREDIT_CHECK_MINUTES = 15
 
 # Guards a stream's watch-credit state (see record_accepted_watch): the
 # minute watcher adds accepted time, the PubSub thread clears it on a payout.
@@ -383,8 +383,8 @@ class Stream(object):
         first. Otherwise a channel that only gets single-cycle slots would
         never count any time at all.
 
-        The unpaid watch time (record_accepted_watch) counts none of the
-        time out of the slot.
+        The unpaid watch time (record_accepted_watch) counts the same way:
+        the time up to the loss of the slot, none of the time out of it.
         """
         with _WATCH_STREAK_LOCK:
             self.__pause_locked()
@@ -482,8 +482,18 @@ class Stream(object):
             self.watch_credit_unpaid_seconds = 0
 
     def __break_watch_credit_chain(self):
+        # Like the minute counter on a pause: the time from the last
+        # accepted post until the slot was lost (or the stream went offline)
+        # was still watched, so it counts, at most one step. Otherwise a
+        # channel that only gets single-cycle slots never adds any time.
         # The next accepted post adds nothing for the time before it.
+        now = time.monotonic()
         with _WATCH_CREDIT_LOCK:
+            if self.__watch_credit_accepted_at is not None:
+                self.watch_credit_unpaid_seconds += min(
+                    max(now - self.__watch_credit_accepted_at, 0),
+                    MINUTE_WATCHED_MAX_STEP_SECONDS,
+                )
             self.__watch_credit_accepted_at = None
 
     def __reset_watch_credit_locked(self, broadcast_id):

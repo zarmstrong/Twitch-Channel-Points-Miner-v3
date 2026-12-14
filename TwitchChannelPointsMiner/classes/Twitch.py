@@ -575,6 +575,7 @@ class Twitch(object):
         "reward_group_latest_status",
         "reward_group_prune_at",
         "drop_watch_health",
+        "watch_event_transport",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
         "log_drop_checks",
@@ -795,6 +796,9 @@ class Twitch(object):
         # REWARD_GROUP_LINK_WAIT_SECONDS.
         self.channel_listing_refresh_seconds = None
         self.drop_watch_health = {}
+        # How minute-watched events are sent (run() sets it): with "gql" the
+        # spade URL is never used, so it isn't scraped either.
+        self.watch_event_transport = WATCH_EVENT_TRANSPORT_DEFAULT
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
         self.log_drop_checks = False
@@ -2668,6 +2672,17 @@ class Twitch(object):
                 streamer
             )
 
+    def _spade_url_needed(self):
+        """Whether minute-watched events are posted to the spade URL. With
+        watch_event_transport="gql" they aren't, so the channel page and
+        settings script aren't fetched for it: those requests run on the
+        refreshing thread (the minute watcher's included) and log an error
+        whenever the URL can't be found."""
+        return (
+            getattr(self, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT)
+            != "gql"
+        )
+
     def get_spade_url(self, streamer):
         try:
             # fixes AttributeError: 'NoneType' object has no attribute 'group'
@@ -2777,7 +2792,8 @@ class Twitch(object):
         generation = self._streamer_state_generation(streamer)
         if streamer.is_online is False:
             try:
-                self.get_spade_url(streamer)
+                if self._spade_url_needed():
+                    self.get_spade_url(streamer)
                 fetched = self._fetch_stream_update(streamer)
             except StreamerIsOfflineException:
                 with self._streamer_state_lock(streamer):
@@ -2820,7 +2836,7 @@ class Twitch(object):
             self._update_stream_campaigns(streamer)
         # A failed extraction while going online is otherwise never
         # retried for this broadcast, and minute-watched events need it.
-        if streamer.stream.spade_url is None:
+        if streamer.stream.spade_url is None and self._spade_url_needed():
             self.get_spade_url(streamer)
         return False
 

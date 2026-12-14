@@ -481,6 +481,59 @@ def test_run_normalizes_the_transport_and_hands_it_to_the_minute_watcher():
         "            )"
     ) in source
     assert '"watch_event_transport": watch_event_transport,' in source
+    # Set on Twitch before the streamers load (initialize_streamers_context
+    # checks them online), so check_streamer_online() knows whether to scrape spade URLs from the first check on.
+    set_at = source.index("self.twitch.watch_event_transport = watch_event_transport")
+    assert set_at < source.index("self.twitch.initialize_streamers_context(")
+
+
+class _TwitchWithTransport(Twitch):
+    """Twitch whose instances take any attribute (no __slots__), so a test
+    can set watch_event_transport whether or not Twitch has that slot."""
+
+
+def _offline_streamer():
+    from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+
+    streamer = Streamer("example")
+    streamer.channel_id = "1"
+    return streamer
+
+
+@pytest.mark.parametrize("online", [False, True], ids=["going-online", "online"])
+def test_gql_transport_does_not_scrape_the_spade_url(monkeypatch, online):
+    twitch = object.__new__(_TwitchWithTransport)
+    twitch.watch_event_transport = "gql"
+    streamer = _offline_streamer()
+    streamer.is_online = online
+    calls = []
+    monkeypatch.setattr(
+        Twitch, "get_spade_url", lambda self, s: calls.append(s.username)
+    )
+    monkeypatch.setattr(Twitch, "get_stream_info", lambda self, s: None)
+    monkeypatch.setattr(Twitch, "_fetch_stream_update", lambda self, s: None)
+
+    twitch.check_streamer_online(streamer)
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("online", [False, True], ids=["going-online", "online"])
+def test_spade_transport_still_scrapes_the_spade_url(monkeypatch, online):
+    twitch = object.__new__(_TwitchWithTransport)
+    twitch.watch_event_transport = "spade"
+    streamer = _offline_streamer()
+    streamer.is_online = online
+    calls = []
+    monkeypatch.setattr(
+        Twitch, "get_spade_url", lambda self, s: calls.append(s.username)
+    )
+    monkeypatch.setattr(Twitch, "get_stream_info", lambda self, s: None)
+    monkeypatch.setattr(Twitch, "_fetch_stream_update", lambda self, s: None)
+
+    twitch.check_streamer_online(streamer)
+
+    assert calls == ["example"]
 
 
 def test_minute_watcher_carries_the_transport_to_the_post_step(monkeypatch):

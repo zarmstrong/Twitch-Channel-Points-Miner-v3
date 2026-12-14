@@ -106,13 +106,16 @@ nothing for it, so a successful post alone doesn't prove that watch time
 counts. The miner therefore also counts, per channel and broadcast, how long
 its accepted events have gone without a `WATCH` or `WATCH_STREAK` points
 payout. Twitch pays `WATCH` points about every 5 minutes. Time out of a watch
-slot doesn't count, and neither does more than one minute between two
-accepted events.
+slot doesn't count (the time from the last accepted event until the slot
+was lost does), and neither does more than one minute between two accepted
+events.
 
-After 20 minutes without a payout it logs a warning such as:
+After 15 minutes without a payout (about three missed payouts, so a
+channel capped by `watch_streak_max_minutes` is still checked) it logs a
+warning such as:
 
 ```
-some-channel: 20 minutes of accepted minute-watched posts (spade) but no WATCH points from Twitch. Twitch may have stopped crediting this path; try watch_event_transport="gql"
+some-channel: 15 minutes of accepted minute-watched posts (spade) but no WATCH points from Twitch. Twitch may have stopped crediting this path; try watch_event_transport="gql"
 ```
 
 The warning is sent once per channel per broadcast, with the

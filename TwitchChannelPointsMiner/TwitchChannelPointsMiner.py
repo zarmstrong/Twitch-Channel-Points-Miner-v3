@@ -1365,6 +1365,9 @@ class TwitchChannelPointsMiner:
             watch_event_transport = _normalize_watch_event_transport(
                 watch_event_transport
             )
+            # Before the streamers load: with "gql" their spade URLs aren't
+            # scraped.
+            self.twitch.watch_event_transport = watch_event_transport
             Settings.track_category_streamer_points = track_category_streamer_points
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
