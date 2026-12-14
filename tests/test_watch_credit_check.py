@@ -450,3 +450,22 @@ def test_a_due_warning_is_taken_while_the_channel_keeps_its_slot(
     )
 
     assert len(_credit_warnings(caplog)) == 1
+
+
+def test_a_payout_before_a_due_warning_is_taken_drops_it(monkeypatch, mono):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
+    streamer = FakeStreamer("alice", "2")
+    streamer.explicitly_configured = False
+    streamer.stream = Stream()
+    _post_every_20_seconds(streamer.stream, 0, LIMIT - 20)
+    # The lost slot makes the warning due ...
+    mono["now"] = LIMIT
+    streamer.stream.pause_minute_watched()
+    # ... but a WATCH payout arrives before the minute watcher takes it.
+    WebSocketsPool.on_message(_websocket([streamer]), _points_earned("2", "WATCH"))
+
+    assert streamer.stream.take_watch_credit_warning() is None
+    # The broadcast can still warn if payouts stop again.
+    _post_every_20_seconds(streamer.stream, LIMIT + 100, 2 * LIMIT + 100)
+    assert streamer.stream.watch_credit_warned is True

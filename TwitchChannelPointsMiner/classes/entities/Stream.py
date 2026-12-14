@@ -500,9 +500,17 @@ class Stream(object):
         Zeroing on a payout that arrives late (or a second copy of one)
         also drops the time accrued since Twitch sent it, which only
         delays a warning by that delivery delay: everything before the
-        send was paid."""
+        send was paid.
+
+        A warning that is due but not taken yet is dropped too: the payout
+        shows Twitch still credits this path, which is what the warning
+        would deny. This broadcast may then warn later if payouts stop
+        again."""
         with _WATCH_CREDIT_LOCK:
             self.watch_credit_unpaid_seconds = 0
+            if self.watch_credit_warning_due is not None:
+                self.watch_credit_warning_due = None
+                self.watch_credit_warned = False
 
     def __break_watch_credit_chain(self):
         # Like the minute counter on a pause: the time from the last
