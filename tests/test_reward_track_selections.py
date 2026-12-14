@@ -1979,6 +1979,196 @@ def test_cached_eligibility_through_a_quest_waiting_for_a_lane_is_no_reason():
     )
 
 
+# --- ... and the badge catalog filter (#549) ----------------------------------
+
+QUEST_BADGE = "Quest Badge"
+
+
+def lane_badge_catalog(watch_eligible=True):
+    """The Drop badge catalog, as confirmed_badge_rewards() gives it, naming
+    QUEST_BADGE a badge of the quest's category."""
+    return [
+        {
+            "game_slug": "example-game",
+            "game": "Example Game",
+            "campaign": "",
+            "reward_name": QUEST_BADGE,
+            "badge_names": [QUEST_BADGE],
+            "watch_eligible": watch_eligible,
+        }
+    ]
+
+
+def badge_on_lane_one(groups):
+    """groups (lane_choice's) with lane-1's reward the badge QUEST_BADGE."""
+    groups[0]["rewards"] = [{"id": "reward-badge", "name": QUEST_BADGE}]
+    return groups
+
+
+def badge_lane_twitch(monkeypatch, groups, owned, catalog=None, before_catalog=None):
+    """A Twitch that stored the quest of groups with lane-1 selected, whose
+    channel's cached eligibility rests on it alone, and counts it before the
+    badge catalog is set (catalog, lane_badge_catalog() by default) with
+    the badge inventory read as owned. before_catalog runs before that check.
+    A request for the inventory fails the test. Returns the Twitch, its
+    clock and the channel."""
+    clock = Clock()
+    reads = Reads(*[{"track-1": "lane-1"}] * 3)
+    twitch = listing_twitch(groups, reads, clock)
+    # Converted before the first read, then with it (stored_with_lane_one,
+    # for any lane-1 groups).
+    assert listed(twitch) == []
+    assert POKEMON in listed(twitch)
+    if before_catalog is not None:
+        before_catalog(twitch)
+    eligible_through(twitch, 1)
+    streamer = discovered_streamer(["quest-1"])
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    def no_request(self):
+        raise AssertionError("the lane-wait check must not read badges")
+
+    monkeypatch.setattr(Twitch, "get_earned_badge_names", no_request)
+    twitch.drop_badge_rewards = lane_badge_catalog() if catalog is None else catalog
+    twitch.available_badge_names = owned
+    # The catalog names the channel's category, or the tests would pass
+    # whatever the filter did.
+    assert (
+        twitch.get_game_name_slug(reward_tests.CATEGORY["displayName"])
+        == "example-game"
+        == lane_badge_catalog()[0]["game_slug"]
+    )
+    return twitch, clock, streamer, reads
+
+
+def lane_one_drop(twitch):
+    (drop,) = [
+        drop
+        for drop in twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+        if drop["id"] == POKEMON
+    ]
+    return drop
+
+
+@pytest.mark.parametrize(
+    "watch_eligible,owned",
+    [(True, {QUEST_BADGE}), (False, set())],
+    ids=["owned badge", "non-watch badge"],
+)
+def test_cached_eligibility_on_a_lane_whose_only_reward_left_is_a_skipped_badge(
+    watch_eligible, owned, monkeypatch
+):
+    # Issue #549: the campaign sync takes the badge out, so nothing on the
+    # lane selected is left to watch for in the channel's category.
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch,
+        badge_on_lane_one(lane_choice()),
+        owned,
+        catalog=lane_badge_catalog(watch_eligible),
+    )
+    drop = lane_one_drop(twitch)
+    assert drop["_reward_group"]["finished"] is not True
+    assert lane_drop_selected(drop, twitch.reward_track_selections.snapshot())
+    assert stored_drop_ids(twitch) == [POKEMON]
+
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+
+@pytest.mark.parametrize(
+    "badge,owned",
+    [(True, {"Some Other Badge"}), (False, {QUEST_BADGE})],
+    ids=["unowned badge", "no badge"],
+)
+def test_cached_eligibility_follows_the_lane_beside_a_badge_kept(
+    badge, owned, monkeypatch
+):
+    groups = lane_choice()
+    if badge:
+        badge_on_lane_one(groups)
+    twitch, clock, streamer, reads = badge_lane_twitch(monkeypatch, groups, owned)
+
+    # On the lane selected: the channel is still counted, as without the
+    # catalog.
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+    # Un-picked: the quest waits for a lane, as without the catalog.
+    reads.answers = [{}]
+    clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    twitch._Twitch__follow_quest_lanes()
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+
+def test_cached_eligibility_counts_an_owned_badge_without_the_badge_catalog(
+    monkeypatch,
+):
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch, badge_on_lane_one(lane_choice()), {QUEST_BADGE}, catalog=[]
+    )
+
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+
+def test_cached_eligibility_counts_an_owned_badge_before_badges_are_read(
+    monkeypatch,
+):
+    # Only the cached inventory is read: before it is, an owned badge isn't
+    # recognised, and no request is sent for it.
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch, badge_on_lane_one(lane_choice()), None
+    )
+
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+
+def test_cached_eligibility_on_a_lane_with_only_an_owned_badge_to_claim(
+    monkeypatch,
+):
+    # Its claim isn't decided here, and a repeat after it is the same badge,
+    # which the sync skips too: no reason to watch the channel.
+    groups = badge_on_lane_one(lane_choice())
+
+    def claimable(twitch):
+        twitch.gql.claim_drop_rewards = lambda instance_id: SimpleNamespace(
+            status=None, errors=["service unavailable"]
+        )
+        groups[0]["self"] = progress(status="CLAIMABLE", minutes=60, grants=1)
+        listed(twitch)
+
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch, groups, {QUEST_BADGE}, before_catalog=claimable
+    )
+    assert lane_one_drop(twitch)["_reward_group"]["claimable"] is True
+
+    assert twitch._Twitch__drops_condition(streamer) is False
+
+
+def test_cached_eligibility_on_a_lane_with_an_owned_badge_and_another_reward(
+    monkeypatch,
+):
+    chest = lane_group("Pick a Chest")
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch, [*badge_on_lane_one(lane_choice()), chest], {QUEST_BADGE}
+    )
+    assert sorted(stored_drop_ids(twitch)) == sorted([POKEMON, "group-Pick a Chest#0"])
+
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+
+def test_cached_eligibility_counts_a_record_the_badge_filter_cannot_judge(
+    monkeypatch,
+):
+    # A category without its ID can't be made a view of: the record is
+    # judged as without the catalog, and the channel stays counted.
+    twitch, _, streamer, _ = badge_lane_twitch(
+        monkeypatch, badge_on_lane_one(lane_choice()), {QUEST_BADGE}
+    )
+    record = copy.deepcopy(twitch.watch_reward_campaigns["quest-1"])
+    record["_watch_reward"]["categories"] = [{"displayName": "Example Game"}]
+    twitch.watch_reward_campaigns["quest-1"] = record
+
+    assert twitch._Twitch__drops_condition(streamer) is True
+
+
 # --- A lane wake and a lookup on its way ---------------------------------------
 
 
