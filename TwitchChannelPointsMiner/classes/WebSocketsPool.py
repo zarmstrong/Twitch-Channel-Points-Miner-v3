@@ -819,15 +819,13 @@ class WebSocketsPool:
 
             # History dedupes points messages and redemptions itself, so it
             # sees them (and drop-progress channels) before the coarse filter
-            # below, which also drops a distinct message that shares a
-            # timestamp with the previous one.
+            # below, which drops a message that repeats the previous one's
+            # timestamp and identifier.
             WebSocketsPool._record_history(ws, message)
 
-            # Before the same filter: a WATCH payout sharing its timestamp
-            # with a CLAIM on the channel must still clear the unpaid watch
-            # time. Also before the tracking check further down, which
-            # returns for untracked discovered channels. A duplicate only
-            # clears it again.
+            # Before the tracking check further down, which returns for
+            # untracked discovered channels: their WATCH payouts must still
+            # clear the unpaid watch time. A duplicate only clears it again.
             if (
                 message.topic == "community-points-user-v1"
                 and message.type == "points-earned"
@@ -838,6 +836,7 @@ class WebSocketsPool:
 
             # If we have more than one PubSub connection, messages may be duplicated
             # Check the concatenation between message_type.top.channel_id
+            # (plus the drop or the payout, see Message.identifier)
             if (
                 ws.last_message_type_channel is not None
                 and ws.last_message_timestamp is not None

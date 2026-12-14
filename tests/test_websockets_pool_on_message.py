@@ -713,3 +713,99 @@ def test_on_message_passes_a_payloadless_drop_claim_to_twitch_without_raising(
 
     websocket.twitch.claim_drops_from_event.assert_called_once_with(None)
     assert streamers[0].calls == []
+
+
+def _points_earned(reason_code, total_points, timestamp="2026-12-14T19:00:00.123456Z"):
+    return _pubsub(
+        "community-points-user-v1",
+        "2",
+        {
+            "type": "points-earned",
+            "data": {
+                "timestamp": timestamp,
+                "channel_id": "2",
+                "balance": {"balance": 1000 + total_points, "channel_id": "2"},
+                "point_gain": {
+                    "channel_id": "2",
+                    "total_points": total_points,
+                    "reason_code": reason_code,
+                },
+            },
+        },
+    )
+
+
+def _payout_streamer(monkeypatch):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
+    target = FakeStreamer("payout-target", "2")
+    awards = []
+    target.update_history = lambda *args, **kwargs: awards.append(args)
+    return target, awards
+
+
+def test_on_message_handles_two_payouts_sent_together(logger, monkeypatch):
+    # #567: a bonus CLAIM and a WATCH payout on one channel can share a
+    # timestamp; the second one was dropped as a duplicate of the first.
+    target, awards = _payout_streamer(monkeypatch)
+    websocket = _websocket([target])
+
+    WebSocketsPool.on_message(websocket, _points_earned("CLAIM", 50))
+    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10))
+
+    assert awards == [("CLAIM", 50), ("WATCH", 10)]
+    assert target.channel_points == 1010
+
+
+def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
+    # The same payout from a second PubSub connection is still a duplicate.
+    target, awards = _payout_streamer(monkeypatch)
+    websocket = _websocket([target])
+    message = _points_earned("WATCH", 10)
+
+    WebSocketsPool.on_message(websocket, message)
+    WebSocketsPool.on_message(websocket, message)
+
+    assert awards == [("WATCH", 10)]
+
+
+@pytest.mark.parametrize(
+    "point_gain, suffix",
+    [
+        pytest.param(
+            {"reason_code": "WATCH", "total_points": 10}, ".gain:WATCH:10", id="gain"
+        ),
+        pytest.param({"reason_code": "CLAIM"}, ".gain:CLAIM:None", id="no-points"),
+        pytest.param(None, "", id="no-gain"),
+        pytest.param("WATCH", "", id="not-a-dict"),
+        pytest.param({}, "", id="empty"),
+    ],
+)
+def test_message_identifier_names_the_payout(point_gain, suffix):
+    data = {"channel_id": "2", "timestamp": "2026-12-14T19:00:00Z"}
+    if point_gain is not None:
+        data["point_gain"] = point_gain
+    message = Message(
+        {
+            "topic": "community-points-user-v1.1",
+            "message": json.dumps({"type": "points-earned", "data": data}),
+        }
+    )
+
+    assert message.identifier == f"points-earned.community-points-user-v1.2{suffix}"
+
+
+def test_message_identifier_of_a_points_spent_message_is_unchanged():
+    data = {
+        "channel_id": "2",
+        "timestamp": "2026-12-14T19:00:00Z",
+        "point_gain": {"reason_code": "WATCH", "total_points": 10},
+    }
+    message = Message(
+        {
+            "topic": "community-points-user-v1.1",
+            "message": json.dumps({"type": "points-spent", "data": data}),
+        }
+    )
+
+    assert message.identifier == "points-spent.community-points-user-v1.2"

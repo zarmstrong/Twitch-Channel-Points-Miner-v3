@@ -42,6 +42,21 @@ class Message(object):
                 self.identifier += f".drop:{drop_id}"
             elif drop_instance_id:
                 self.identifier += f".instance:{drop_instance_id}"
+        elif (
+            self.topic == "community-points-user-v1"
+            and self.type == "points-earned"
+            and isinstance(self.data, dict)
+        ):
+            # Different payouts on one channel can share a timestamp (a
+            # bonus CLAIM and a WATCH): the payout's reason and points tell
+            # them apart for WebSocketsPool's duplicate check, while a copy
+            # from a second PubSub connection still matches.
+            point_gain = self.data.get("point_gain")
+            if isinstance(point_gain, dict):
+                reason_code = self.__id_text(point_gain.get("reason_code"))
+                total_points = self.__id_text(point_gain.get("total_points"))
+                if reason_code or total_points:
+                    self.identifier += f".gain:{reason_code}:{total_points}"
 
     @staticmethod
     def __id_text(value):
