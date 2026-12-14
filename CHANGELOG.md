@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.29.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.1...3.29.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* **quests:** skip badge-filtered drops in the lane-wait check ([#556](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/556)) ([4fa5015](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4fa50158d162bfd3fe677ba937aeb7bb2c0d046f)), closes [#549](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/549) [#358](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/358)
+
 ## [3.29.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.0...3.29.1) (2026-12-11)
 
 
