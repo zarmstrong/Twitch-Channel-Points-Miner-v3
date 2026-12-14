@@ -211,7 +211,8 @@ def registry(clock=None):
 
 def tray_gql(participation, trays, calls=None):
     """A gql whose channel listings go through the real parser: trays maps
-    a channel ID to its tray's campaigns, or to an exception to raise."""
+    a channel ID to its tray's campaigns, or to an exception (any
+    BaseException) to raise."""
     parser = Parser()
     parser.game_tied_quests = participation
 
@@ -219,7 +220,7 @@ def tray_gql(participation, trays, calls=None):
         if calls is not None:
             calls.append(channel_id)
         tray = trays.get(channel_id, [])
-        if isinstance(tray, Exception):
+        if isinstance(tray, BaseException):
             raise tray
         return parser.parse_drop_channel_campaigns_progress(
             tray_answer(*copy.deepcopy(tray))
@@ -1233,3 +1234,189 @@ def test_a_fresh_listing_puts_a_due_read_off_until_it_is_stale_not_for_the_backo
     run()
 
     assert calls == [TOONIVERSAL_ID]
+
+
+# --- Round 3 review follow-ups ---
+
+THIRD_GAME = {"id": "998", "slug": "third-game", "name": "Third Game"}
+
+
+def three_due_quests(monkeypatch, trays, calls):
+    """Quests A (Fallout 76), B (Other Game) and C (Third Game), each read
+    an hour ago and due a progress read, each with one live channel in its
+    game's directory: chan-a (6001), chan-b (6002) and chan-c (6003). One
+    evaluation plans a read of each, in that order."""
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    wall = WallClock(monkeypatch, clock)
+    participation = twitch.quest_participation
+    participation.prune(())
+    quests = {
+        "quest-a": (FALLOUT_76, {"id": "506246", "name": "Fallout 76"}),
+        "quest-b": (OTHER_GAME, {"id": "999", "name": "Other Game"}),
+        "quest-c": (THIRD_GAME, {"id": "998", "name": "Third Game"}),
+    }
+
+    def categories(campaign_id):
+        game, tray_game = quests[campaign_id]
+        return [{"id": tray_game["id"], "displayName": game["name"]}]
+
+    for campaign_id, (game, tray_game) in quests.items():
+        participation.note_game_tied(campaign_id, game)
+        stored = twitch._Twitch__remember_watch_reward_campaign(
+            campaign_from_reward_groups(
+                {
+                    **world_pets_tray(
+                        "IN_PROGRESS", 20, categories=categories(campaign_id)
+                    ),
+                    "id": campaign_id,
+                    "game": tray_game,
+                },
+                game_tied=game,
+            )
+        )
+        # Its categories were looked up just now; its progress was read an
+        # hour ago.
+        details = stored["_watch_reward"]
+        details["categories_checked_at"] = details["read_at"]
+        details["read_at"] -= 3600
+    games_directory(
+        monkeypatch,
+        {
+            "506246": [("6001", "chan-a")],
+            "999": [("6002", "chan-b")],
+            "998": [("6003", "chan-c")],
+        },
+    )
+
+    def lookup(operation_name, payload):
+        # The categories' recheck of a quest no channel reported for a while.
+        campaign_id = payload["variables"]["id"]
+        details = {
+            **world_pets_tray(categories=categories(campaign_id)),
+            "id": campaign_id,
+            "status": "ACTIVE",
+            "game": quests[campaign_id][1],
+        }
+        details["rewardGroups"][0]["self"] = None
+        return {"data": {"dropsCampaign": details}}
+
+    twitch.gql.post_gql_request_raw = lookup
+    listings = [
+        world_pets_listing(id=campaign_id, name=campaign_id, game=dict(game))
+        for campaign_id, (game, _) in quests.items()
+    ]
+
+    def run():
+        calls.clear()
+        return reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            copy.deepcopy(listings),
+            requested=("fallout-76", "other-game", "third-game"),
+            channels=(),
+        )
+
+    return twitch, wall, run
+
+
+def claimable_quest_a_tray():
+    return [
+        {
+            **world_pets_tray("CLAIMABLE", 60),
+            "id": "quest-a",
+            "game": {"id": "506246", "name": "Fallout 76"},
+        }
+    ]
+
+
+def refuse_the_first_claim(twitch):
+    """The claim the listing of chan-a sends is refused; any later one is
+    accepted. Only the evaluation's pass over the waiting claims (see
+    __claim_waiting_watch_rewards_by_deadline) sends it again."""
+    claims = twitch.gql.claims
+
+    def claim(instance_id):
+        claims.append(instance_id)
+        if len(claims) == 1:
+            return SimpleNamespace(status="UNKNOWN", errors=["service error"])
+        return SimpleNamespace(status="ELIGIBLE_FOR_ALL", errors=[])
+
+    twitch.gql.claim_drop_rewards = claim
+    return claims
+
+
+A_CLAIM = "viewer-1#quest-a#world-pets-group"
+
+
+def test_a_tray_read_that_raises_leaves_the_other_quests_read_and_finished(
+    monkeypatch, caplog
+):
+    # A's read finds its reward claimable (the listing's claim is refused,
+    # so it waits), B's read raises, C's is still made, and A's waiting claim
+    # is still sent in that evaluation.
+    calls = []
+    trays = {
+        "6001": claimable_quest_a_tray(),
+        "6002": RuntimeError("tray answer could not be parsed"),
+        "6003": [],
+    }
+    twitch, _, run = three_due_quests(monkeypatch, trays, calls)
+    claims = refuse_the_first_claim(twitch)
+
+    with caplog.at_level(logging.WARNING):
+        run()
+
+    assert calls == ["6001", "6002", "6003"]
+    assert claims == [A_CLAIM, A_CLAIM]
+    assert "Reading the Drops tray of 'chan-b' for game-tied quests failed" in (
+        caplog.text
+    )
+    # The failed read recorded nothing for B.
+    assert twitch.quest_participation.listing_channels("quest-b") == []
+
+
+def test_a_stop_during_the_tray_reads_still_finishes_the_quests_already_read(
+    monkeypatch,
+):
+    # B's read is stopped (Ctrl+C): the stop ends the evaluation, but A,
+    # read before it, is finished first and its waiting claim sent.
+    calls = []
+    trays = {
+        "6001": claimable_quest_a_tray(),
+        "6002": KeyboardInterrupt(),
+        "6003": [],
+    }
+    twitch, _, run = three_due_quests(monkeypatch, trays, calls)
+    claims = refuse_the_first_claim(twitch)
+
+    with pytest.raises(KeyboardInterrupt):
+        run()
+
+    assert calls == ["6001", "6002"]
+    assert claims == [A_CLAIM, A_CLAIM]
+
+
+def test_a_quest_whose_tray_read_was_never_made_is_not_stamped_as_tried(
+    monkeypatch,
+):
+    # B's read raises past the evaluation before C's read is made. C was not
+    # read, so it is not stamped as tried: the next evaluation reads it
+    # rather than waiting out the retry backoff.
+    calls = []
+    trays = {"6001": [], "6002": KeyboardInterrupt(), "6003": []}
+    twitch, wall, run = three_due_quests(monkeypatch, trays, calls)
+
+    with pytest.raises(KeyboardInterrupt):
+        run()
+
+    assert calls == ["6001", "6002"]
+    records = twitch.watch_reward_campaigns
+    assert records["quest-a"]["_watch_reward"].get("refresh_attempted_at")
+    assert records["quest-b"]["_watch_reward"].get("refresh_attempted_at")
+    assert not records["quest-c"]["_watch_reward"].get("refresh_attempted_at")
+
+    trays["6002"] = []
+    wall.advance(60)
+    run()
+
+    assert "6003" in calls

@@ -208,7 +208,13 @@ quest only where it counts, so the miner goes by the tray:
   the game's Drops-enabled directory (anywhere in it) or are the current
   Drops pick; then the first 30 channels of that directory, in Twitch's
   order. A channel whose tray answered without the quest is not read again
-  for it for an hour. A tray read that fails counts for nothing;
+  for it for an hour. A tray read that fails counts for nothing, and one
+  that fails with an unexpected error is logged as a warning: either way the
+  evaluation's other reads are still made, and a reward found waiting to be
+  claimed is still claimed. A quest's progress read counts as tried, and
+  waits before it is tried again, only once a tray is read for it (or its
+  game's Drops-enabled directory fails to load, or it has no channel left to
+  try): a quest whose read was never reached is read at the next evaluation;
 - only a quest with something left to watch for in a category the refresh
   evaluates is searched for: one in a category you list, or, when the
   wildcard fallback runs (`wildcard_categories` or `wildcard_quests`, see

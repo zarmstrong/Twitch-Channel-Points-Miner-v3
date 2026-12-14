@@ -4063,11 +4063,23 @@ class Twitch(object):
     def __read_quest_tray(self, channel_id, login, campaign_ids) -> bool:
         """Read one channel's tray for the game-tied quests campaign_ids
         (see __get_campaigns_from_channel_id, which records what it says),
-        log what it said of each, and return whether it answered."""
-        _, _, answered = self.__get_campaigns_from_channel_id(
-            channel_id, login=login, fallback=False
-        )
+        log what it said of each, and return whether it answered. A read
+        that raises is a failed read: it is logged and records nothing more,
+        so the evaluation's other reads, and the quests already read, still
+        go ahead."""
         label = login or channel_id
+        try:
+            _, _, answered = self.__get_campaigns_from_channel_id(
+                channel_id, login=login, fallback=False
+            )
+        except Exception as error:
+            # Only the error's type: a request error's text can hold its URL.
+            logger.warning(
+                f"Reading the Drops tray of '{label}' for game-tied quests "
+                f"failed ({type(error).__name__}); nothing recorded",
+                extra={"emoji": ":warning:"},
+            )
+            return False
         if not answered:
             self.__log_drop_check(
                 f"game-tied quest search: the tray of '{label}' did not "
@@ -4096,7 +4108,7 @@ class Twitch(object):
         )
         return self.__game_tied_quest_logins(quests)
 
-    def __read_game_tied_trays(self, progress, quests, budget) -> dict:
+    def __read_game_tied_trays(self, progress, quests, budget, outcomes=None) -> dict:
         """Read the trays one evaluation has due for the game-tied quests
         (#563), at most the reads left in budget (its TrayReadBudget):
         those of progress, {quest ID: (record, lane read or None)} for the
@@ -4111,26 +4123,37 @@ class Twitch(object):
         QuestParticipation.plan_reads), and only then read: no quest can use
         up the reads the others are due, and the quest the round starts
         with moves on from one plan to the next. Each read is a channel
-        listing, which records what the tray said; a failed one records
-        nothing. A read is skipped once every quest it was planned for has
-        what it was read for: its record stored anew, or a fresh listing
-        naming the channel's login.
+        listing, which records what the tray said; a failed one, or one
+        that raises (see __read_quest_tray), records nothing, and the reads
+        after it are still made. A read is skipped once every quest it was
+        planned for has what it was read for: its record stored anew, or a
+        fresh listing naming the channel's login.
 
         Returns {quest ID: outcome} for the quests of progress, for
         __finish_game_tied_progress: "fresh" when a fresh listing holds its
         progress (nothing read, nor tried), "starved" when other quests had
         the reads (not tried either), else (trays read for it, whether its
-        game's Drops-enabled directory failed to load), an attempt, stamped
-        as one (refresh_attempted_at, and its lane read's progress part)
-        before the reads are made."""
+        game's Drops-enabled directory failed to load), an attempt. A quest
+        is stamped as tried (refresh_attempted_at, and its lane read's
+        progress part) as it is: right after planning when its directory
+        failed or no read was planned for it, else as the first read planned
+        for it is made, or skipped because another read answered it. Given
+        outcomes (a dict), each quest's outcome is put there as soon as it
+        is known, so the caller keeps those of the quests already tried
+        when an error that is not an Exception stops the reads."""
         participation = self.__quest_participation()
         records = {
             str(campaign_id): record for campaign_id, (record, _) in progress.items()
         }
+        lane_reads = {
+            str(campaign_id): lane_read
+            for campaign_id, (_, lane_read) in progress.items()
+        }
         for quest in quests:
             records.setdefault(str(quest.get("id") or ""), quest)
         records.pop("", None)
-        outcomes: dict = {}
+        if outcomes is None:
+            outcomes = {}
         candidates = {}
         failed = {}
         for campaign_id, record in records.items():
@@ -4147,20 +4170,45 @@ class Twitch(object):
             candidates[campaign_id] = channels
         starved: set = set()
         planned = participation.plan_reads(candidates, budget.remaining, starved)
-        attempted_at = time.time()
-        for campaign_id, (record, lane_read) in progress.items():
-            campaign_id = str(campaign_id)
-            if campaign_id in outcomes:
+        planned_ids = {channel_id for channel_id, _ in planned}
+
+        def served_by(channel_ids):
+            # The quests a read of one of these channels answers for.
+            return [
+                campaign_id
+                for campaign_id, channels in candidates.items()
+                if any(str(candidate) in channel_ids for candidate, _ in channels)
+            ]
+
+        def tried(campaign_id, queried):
+            # A progress read made for the quest: stamped as tried now, not
+            # before, so a quest whose read was never made (an error that
+            # stopped the reads first) is read at the next evaluation.
+            outcome = outcomes.get(campaign_id)
+            if isinstance(outcome, tuple):
+                outcomes[campaign_id] = (outcome[0] + queried, outcome[1])
+                return
+            if campaign_id not in lane_reads or outcome is not None:
+                return
+            outcomes[campaign_id] = (queried, bool(failed.get(campaign_id)))
+            records[campaign_id]["_watch_reward"]["refresh_attempted_at"] = time.time()
+            if lane_reads[campaign_id] is not None:
+                with _watch_reward_lock(self):
+                    self.__note_lane_read_tried(
+                        campaign_id, lane_reads[campaign_id], "progress"
+                    )
+
+        with_reads = set(served_by(planned_ids))
+        for campaign_id in lane_reads:
+            if campaign_id in outcomes or campaign_id in with_reads:
                 continue
             if campaign_id in starved and not failed.get(campaign_id):
                 # Other quests had this evaluation's reads: not an attempt.
                 outcomes[campaign_id] = "starved"
                 continue
-            outcomes[campaign_id] = (0, bool(failed.get(campaign_id)))
-            record["_watch_reward"]["refresh_attempted_at"] = attempted_at
-            if lane_read is not None:
-                with _watch_reward_lock(self):
-                    self.__note_lane_read_tried(campaign_id, lane_read, "progress")
+            # Its directory failed to load, or it had no channel to read:
+            # tried, with nothing to read.
+            tried(campaign_id, 0)
         known = self.__watch_reward_campaigns()
 
         def answered(campaign_id):
@@ -4178,23 +4226,17 @@ class Twitch(object):
             )
 
         for channel_id, login in planned:
-            served = [
-                campaign_id
-                for campaign_id, channels in candidates.items()
-                if any(str(candidate) == channel_id for candidate, _ in channels)
-            ]
+            served = served_by({channel_id})
             if served and all(answered(campaign_id) for campaign_id in served):
+                # Another read answered them: tried, as that read was made.
+                for campaign_id in served:
+                    tried(campaign_id, 0)
                 continue
+            for campaign_id in served:
+                tried(campaign_id, 1)
             budget.spend(1)
             self.__read_quest_tray(channel_id, login, list(candidates))
-            for campaign_id in served:
-                outcome = outcomes.get(campaign_id)
-                if isinstance(outcome, tuple):
-                    outcomes[campaign_id] = (outcome[0] + 1, outcome[1])
-        return {
-            campaign_id: outcomes[campaign_id]
-            for campaign_id in (str(key) for key in progress)
-        }
+        return {campaign_id: outcomes[campaign_id] for campaign_id in lane_reads}
 
     def __finish_game_tied_progress(self, campaign, lane_read, outcome):
         """The record of a game-tied quest whose progress read was due
@@ -4690,19 +4732,31 @@ class Twitch(object):
         # round-robin; the quests whose progress read was due are then
         # evaluated with what their reads brought. Each gets the channels
         # taking part as its allow-list below.
-        game_tied_outcomes = self.__read_game_tied_trays(
-            {
-                campaign_id: (stored, game_tied_due[campaign_id])
-                for campaign_id, (stored, _) in game_tied_deferred.items()
-            },
-            searched_quests(),
-            tray_budget,
-        )
-        for campaign_id, (stored, views) in game_tied_deferred.items():
-            stored = self.__finish_game_tied_progress(
-                stored, game_tied_due[campaign_id], game_tied_outcomes[campaign_id]
+        game_tied_outcomes: dict = {}
+        try:
+            self.__read_game_tied_trays(
+                {
+                    campaign_id: (stored, game_tied_due[campaign_id])
+                    for campaign_id, (stored, _) in game_tied_deferred.items()
+                },
+                searched_quests(),
+                tray_budget,
+                game_tied_outcomes,
             )
-            finish_reward(campaign_id, stored, views)
+        finally:
+            # A read that raises an Exception is only a failed read (see
+            # __read_quest_tray). Anything else (KeyboardInterrupt,
+            # SystemExit) is left to stop the evaluation, as it is meant to,
+            # but the quests already tried are finished first: a claim their
+            # reads found waiting is still sent. The others are not stamped
+            # as tried, so the next evaluation reads them.
+            for campaign_id, (stored, views) in game_tied_deferred.items():
+                if campaign_id not in game_tied_outcomes:
+                    continue
+                stored = self.__finish_game_tied_progress(
+                    stored, game_tied_due[campaign_id], game_tied_outcomes[campaign_id]
+                )
+                finish_reward(campaign_id, stored, views)
         game_tied_logins = self.__game_tied_quest_logins(searched_quests())
 
         # Campaigns can be extended after Twitch has already returned a populated
