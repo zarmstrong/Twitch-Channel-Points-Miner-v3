@@ -134,6 +134,18 @@ def test_sync_keeps_a_drop_that_does_not_count_in_the_catalog_category():
     assert synced(converted, [catalog_entry(SECOND)], {BADGE}) == ["first"]
 
 
+def test_sync_keeps_a_drop_of_the_second_category_from_a_first_category_badge():
+    # The entity's game is the first category, which the second group
+    # doesn't count in: a badge listed there is no badge of it. The first
+    # group's same-named reward is.
+    converted = quest(
+        badge_group("first", [FIRST]),
+        badge_group("second", [SECOND]),
+    )
+
+    assert synced(converted, [catalog_entry(FIRST)], {BADGE}) == ["second"]
+
+
 def test_sync_keeps_an_unowned_badge_of_the_second_category():
     converted = quest(badge_group("both", [FIRST, SECOND]))
 

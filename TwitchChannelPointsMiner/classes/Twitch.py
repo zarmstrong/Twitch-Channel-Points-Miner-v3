@@ -14934,29 +14934,42 @@ class Twitch(object):
     @staticmethod
     def __drop_badge_games(campaign, drop) -> list:
         """The game names a drop's badge catalog entries are looked up under
-        (see __drop_badge_skip_reason): the campaign's game first, then, for
-        a watch-reward campaign (a quest), every other category the drop
-        counts in (Campaign.reward_drop_category_ids), in the quest's order.
-        A quest can count in several categories while its entity, or a view
-        of it, names only one as its game, and a badge reward's catalog entry
-        names the category it was listed under, which may be another of
-        them. Names are deduplicated; empty ones are left out."""
+        (see __drop_badge_skip_reason). For a watch-reward campaign (a
+        quest), every category the drop counts in
+        (Campaign.reward_drop_category_ids), in the quest's order, with the
+        campaign's game first when it is one of them: a quest can count in
+        several categories while its entity, or a view of it, names only one
+        as its game, and a badge reward's catalog entry names the category it
+        was listed under, which may be another of them. A category the drop
+        doesn't count in isn't one, the entity's game included (the quest's
+        first category, which a drop of another category doesn't count in).
+        Otherwise (a Drop campaign, or a drop whose categories aren't known)
+        the campaign's game alone. Names are deduplicated; empty ones are
+        left out."""
         campaign_game = getattr(campaign, "game", None) or {}
-        names = [campaign_game.get("displayName") or campaign_game.get("name") or ""]
+        game_name = campaign_game.get("displayName") or campaign_game.get("name") or ""
         counted_ids = (getattr(campaign, "reward_drop_category_ids", None) or {}).get(
             getattr(drop, "id", None), ()
         )
-        for category in getattr(campaign, "reward_categories", None) or []:
-            if isinstance(category, dict) and category.get("id") in counted_ids:
-                names.append(category.get("displayName") or category.get("name") or "")
+        counted = [
+            category.get("displayName") or category.get("name") or ""
+            for category in getattr(campaign, "reward_categories", None) or []
+            if isinstance(category, dict) and category.get("id") in counted_ids
+        ]
+        if not any(counted):
+            names = [game_name]
+        elif campaign_game.get("id") in counted_ids:
+            names = [game_name, *counted]
+        else:
+            names = counted
         return list(dict.fromkeys(name for name in names if name))
 
     def __drop_badge_skip_reason(self, campaign, drop):
         """Why the Drop badge catalog takes a drop out ("non-watch badge" or
         "owned badge"), or None when it doesn't. A catalog entry applies when
         it names the campaign, or one of the drop's games (see
-        __drop_badge_games: for a quest, any category the drop counts in, not
-        only the one the entity or view names as its game), and its badge
+        __drop_badge_games: for a quest, the categories the drop counts in,
+        whichever the entity or view names as its game), and its badge
         names match the drop's reward names. The game whose entry matched
         is the one the names are compared under."""
         owned_badges = getattr(self, "available_badge_names", None)
