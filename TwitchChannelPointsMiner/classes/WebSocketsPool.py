@@ -179,6 +179,18 @@ def _note_prediction_credit(streamer, reason_code, points, sent_at):
     return None
 
 
+def _note_watch_payout(streamer, data):
+    """A WATCH or WATCH_STREAK payout clears the stream's unpaid watch time
+    (see Stream.record_accepted_watch), whether or not the channel's points
+    are tracked: a channel the miner watches only for Drops is still paid."""
+    point_gain = (data or {}).get("point_gain") or {}
+    if point_gain.get("reason_code") not in ("WATCH", "WATCH_STREAK"):
+        return
+    note = getattr(getattr(streamer, "stream", None), "note_watch_payout", None)
+    if callable(note):
+        note()
+
+
 def _apply_stream_down(message, streamer, received_at):
     """Handle a stream-down; called under the streamer's state lock, maybe
     later than it arrived (received_at, local time)."""
@@ -846,6 +858,11 @@ class WebSocketsPool:
                             or streamer.explicitly_configured is True
                             or Settings.track_category_streamer_points is True
                         )
+
+                        if message.type == "points-earned":
+                            # Before the tracking check below, which
+                            # returns for untracked discovered channels.
+                            _note_watch_payout(streamer, message.data)
 
                         if message.type in ["points-earned", "points-spent"]:
                             if track_points_for_streamer is not True:

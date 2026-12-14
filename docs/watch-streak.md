@@ -98,3 +98,27 @@ settings there keeps it. Emptying the box sets `streak_only=True` (the default
 window), and unticking **Streak only** turns the option off.
 
 `streak_only` defaults to `False`.
+
+## When Twitch stops crediting watch time
+
+Twitch accepts a minute-watched event with status 204 even when it credits
+nothing for it, so a successful post alone doesn't prove that watch time
+counts. The miner therefore also counts, per channel and broadcast, how long
+its accepted events have gone without a `WATCH` or `WATCH_STREAK` points
+payout. Twitch pays `WATCH` points about every 5 minutes. Time out of a watch
+slot doesn't count, and neither does more than one minute between two
+accepted events.
+
+After 20 minutes without a payout it logs a warning such as:
+
+```
+some-channel: 20 minutes of accepted minute-watched posts (spade) but no WATCH points from Twitch. Twitch may have stopped crediting this path; try watch_event_transport="gql"
+```
+
+The warning is sent once per channel per broadcast, with the
+`WATCH_NOT_CREDITED` event, so a notifier can be set up for it. When it fires
+for every watched channel, set `MINE_CONFIG["watch_event_transport"]` to the
+other value it names (see
+[Watch event transport](settings.md#watch-event-transport)) and restart. When
+it fires for one channel only, that channel may have channel points turned off,
+or the PubSub connection may have missed the payout.

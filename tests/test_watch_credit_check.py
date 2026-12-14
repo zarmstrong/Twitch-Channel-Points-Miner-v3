@@ -1,0 +1,257 @@
+"""The silent-crediting check (#564): accepted minute-watched posts that earn
+no WATCH points for WATCH_CREDIT_CHECK_MINUTES warn once per broadcast."""
+
+import logging
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from TwitchChannelPointsMiner.classes.Settings import Events
+from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+from TwitchChannelPointsMiner.classes.entities.Stream import (
+    WATCH_CREDIT_CHECK_MINUTES,
+    Stream,
+)
+
+from tests.test_watch_event_transport import (  # noqa: F401 (fixtures)
+    ACCEPTED,
+    FakeGQL,
+    _cycle,
+    _streamer,
+    _twitch,
+    journal,
+    no_analytics,
+    spade_posts,
+)
+from tests.test_websockets_pool_on_message import FakeStreamer, _pubsub, _websocket
+
+POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
+LIMIT = WATCH_CREDIT_CHECK_MINUTES * 60
+
+
+def _post_every_20_seconds(stream, start, end, broadcast_id="b1"):
+    """Accepted posts from start to end (inclusive); the warnings taken."""
+    warned = []
+    now = start
+    while now <= end:
+        result = stream.record_accepted_watch(broadcast_id, now=now)
+        if result is not None:
+            warned.append((now, result))
+        now += 20
+    return warned
+
+
+def test_the_limit_is_twenty_minutes():
+    assert WATCH_CREDIT_CHECK_MINUTES == 20
+
+
+def test_warns_once_after_twenty_unpaid_minutes():
+    stream = Stream()
+
+    # The first post counts nothing, each later one its 20 s.
+    assert _post_every_20_seconds(stream, 0, LIMIT - 20) == []
+    assert stream.watch_credit_unpaid_seconds == LIMIT - 20
+    assert stream.record_accepted_watch("b1", now=LIMIT) == LIMIT
+    # Taken once per broadcast.
+    assert _post_every_20_seconds(stream, LIMIT + 20, 3 * LIMIT) == []
+    assert stream.watch_credit_warned is True
+
+
+def test_a_payout_starts_the_unpaid_time_over():
+    stream = Stream()
+
+    assert _post_every_20_seconds(stream, 0, LIMIT - 20) == []
+    stream.note_watch_payout()
+    assert stream.watch_credit_unpaid_seconds == 0
+    # The post right after the payout counts the 20 s since the last one.
+    assert _post_every_20_seconds(stream, LIMIT, 2 * LIMIT - 40) == []
+    assert stream.record_accepted_watch("b1", now=2 * LIMIT - 20) == LIMIT
+
+
+def test_time_out_of_a_watch_slot_does_not_count():
+    stream = Stream()
+    _post_every_20_seconds(stream, 0, 600)
+    assert stream.watch_credit_unpaid_seconds == 600
+
+    stream.pause_minute_watched()
+    stream.record_accepted_watch("b1", now=630)
+
+    assert stream.watch_credit_unpaid_seconds == 600
+
+
+def test_going_offline_does_not_count():
+    stream = Stream()
+    _post_every_20_seconds(stream, 0, 600)
+
+    stream.stop_watch_timers()
+    stream.record_accepted_watch("b1", now=630)
+
+    assert stream.watch_credit_unpaid_seconds == 600
+
+
+def test_a_gap_between_posts_counts_at_most_sixty_seconds():
+    stream = Stream()
+    stream.record_accepted_watch("b1", now=0)
+    stream.record_accepted_watch("b1", now=45)
+    assert stream.watch_credit_unpaid_seconds == 45
+
+    stream.record_accepted_watch("b1", now=1000)
+
+    assert stream.watch_credit_unpaid_seconds == 105
+
+
+def test_a_new_broadcast_starts_over_and_may_warn_again():
+    stream = Stream()
+    assert [at for at, _ in _post_every_20_seconds(stream, 0, LIMIT)] == [LIMIT]
+
+    stream.record_accepted_watch("b2", now=LIMIT + 20)
+
+    assert stream.watch_credit_broadcast_id == "b2"
+    assert stream.watch_credit_unpaid_seconds == 0
+    assert stream.watch_credit_warned is False
+    warned = _post_every_20_seconds(stream, LIMIT + 40, 3 * LIMIT, "b2")
+    assert [at for at, _ in warned] == [2 * LIMIT + 20]
+
+
+def test_only_one_of_two_racing_posts_takes_the_warning():
+    stream = Stream()
+    _post_every_20_seconds(stream, 0, LIMIT - 20)
+    barrier = threading.Barrier(8)
+    results = []
+
+    def post():
+        barrier.wait(timeout=5)
+        results.append(stream.record_accepted_watch("b1", now=LIMIT))
+
+    threads = [threading.Thread(target=post) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert sorted(results, key=lambda value: value is None) == [LIMIT] + [None] * 7
+
+
+# -- payouts from PubSub -------------------------------------------------------
+def _points_earned(channel_id, reason_code):
+    return _pubsub(
+        "community-points-user-v1",
+        channel_id,
+        {
+            "type": "points-earned",
+            "data": {
+                "timestamp": "2026-12-14T12:00:00Z",
+                "balance": {"balance": 1450, "channel_id": channel_id},
+                "point_gain": {"total_points": 10, "reason_code": reason_code},
+            },
+        },
+    )
+
+
+def _unpaid_streamer(channel_id="2"):
+    streamer = FakeStreamer("alice", channel_id)
+    streamer.explicitly_configured = False
+    streamer.stream = Stream()
+    _post_every_20_seconds(streamer.stream, 0, 600)
+    assert streamer.stream.watch_credit_unpaid_seconds == 600
+    return streamer
+
+
+@pytest.mark.parametrize("reason_code", ["WATCH", "WATCH_STREAK"])
+def test_a_watch_payout_message_clears_the_unpaid_time(monkeypatch, reason_code):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
+    streamer = _unpaid_streamer()
+
+    WebSocketsPool.on_message(_websocket([streamer]), _points_earned("2", reason_code))
+
+    assert streamer.stream.watch_credit_unpaid_seconds == 0
+    assert streamer.calls == ["update_history"]
+
+
+def test_other_payouts_leave_the_unpaid_time(monkeypatch):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
+    streamer = _unpaid_streamer()
+
+    WebSocketsPool.on_message(_websocket([streamer]), _points_earned("2", "CLAIM"))
+
+    assert streamer.stream.watch_credit_unpaid_seconds == 600
+
+
+def test_a_payout_on_a_channel_whose_points_are_not_tracked_still_counts(
+    monkeypatch,
+):
+    # A channel found for Drops: its points aren't tracked, but it is paid.
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.track_category_streamer_points", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: True)
+    streamer = _unpaid_streamer()
+
+    WebSocketsPool.on_message(_websocket([streamer]), _points_earned("2", "WATCH"))
+
+    assert streamer.stream.watch_credit_unpaid_seconds == 0
+    # The points themselves were not tracked.
+    assert streamer.calls == []
+    assert streamer.channel_points == 1000
+
+
+# -- the warning from the minute watcher ---------------------------------------
+def _nearly_unpaid(streamer):
+    """Give the fake stream a real Stream's check, 1 s short of the limit."""
+    real = Stream()
+    real.record_accepted_watch("b1", now=time.monotonic() - 20)
+    real.watch_credit_unpaid_seconds = LIMIT - 1
+    streamer.stream.record_accepted_watch = real.record_accepted_watch
+    return real
+
+
+def _credit_warnings(caplog):
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == Events.WATCH_NOT_CREDITED
+    ]
+
+
+@pytest.mark.parametrize(
+    "transport, other", [("spade", "gql"), ("gql", "spade")], ids=["spade", "gql"]
+)
+def test_an_unpaid_watch_warns_with_its_event_and_the_other_transport(
+    journal, spade_posts, caplog, transport, other
+):
+    caplog.set_level(logging.DEBUG)
+    alice = _streamer("alice")
+    real = _nearly_unpaid(alice)
+
+    _cycle(_twitch(FakeGQL(ACCEPTED)), [alice], transport)
+
+    [warning] = _credit_warnings(caplog)
+    assert warning.levelno == logging.WARNING
+    assert (
+        f"{WATCH_CREDIT_CHECK_MINUTES} minutes of accepted minute-watched posts "
+        f"({transport}) but no WATCH points from Twitch"
+    ) in warning.getMessage()
+    assert f'try watch_event_transport="{other}"' in warning.getMessage()
+    assert real.watch_credit_warned is True
+
+    # The next accepted post on the broadcast doesn't warn again.
+    caplog.clear()
+    _cycle(_twitch(FakeGQL(ACCEPTED)), [alice], transport)
+    assert _credit_warnings(caplog) == []
+
+
+def test_a_rejected_post_adds_no_unpaid_time(journal, spade_posts, caplog):
+    alice = _streamer("alice")
+    real = _nearly_unpaid(alice)
+
+    _cycle(
+        _twitch(FakeGQL({"data": {"sendSpadeEvents": {"statusCode": 400}}})),
+        [alice],
+        "gql",
+    )
+
+    assert _credit_warnings(caplog) == []
+    assert real.watch_credit_unpaid_seconds == LIMIT - 1

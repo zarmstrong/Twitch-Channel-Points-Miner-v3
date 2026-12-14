@@ -23,6 +23,17 @@ _WATCH_STREAK_LOCK = threading.Lock()
 # Stream.update_minute_watched() without a broadcast to check.
 _ANY_BROADCAST = object()
 
+# Accepted minute-watched time on one broadcast without a WATCH or
+# WATCH_STREAK points payout, after which the minute watcher warns that
+# Twitch may have stopped crediting its watch_event_transport. Twitch pays
+# WATCH points about every 5 minutes of watching.
+WATCH_CREDIT_CHECK_MINUTES = 20
+
+# Guards a stream's watch-credit state (see record_accepted_watch): the
+# minute watcher adds accepted time, the PubSub thread clears it on a payout.
+# A leaf lock: nothing else is taken while it is held.
+_WATCH_CREDIT_LOCK = threading.Lock()
+
 
 class Stream(object):
     __slots__ = [
@@ -38,6 +49,10 @@ class Stream(object):
         "closed_quest_refresh_ids",
         "viewers_count",
         "spade_url",
+        "watch_credit_broadcast_id",
+        "watch_credit_unpaid_seconds",
+        "watch_credit_warned",
+        "__watch_credit_accepted_at",
         "payload",
         "watch_streak_missing",
         "watch_streak_checked_at",
@@ -80,6 +95,12 @@ class Stream(object):
         self.__refresh_requested = False
 
         self.spade_url = None
+        # Accepted minute-watched time Twitch hasn't paid WATCH points for
+        # yet (see record_accepted_watch), and the broadcast it belongs to.
+        self.watch_credit_broadcast_id = None
+        self.watch_credit_unpaid_seconds: float = 0
+        self.watch_credit_warned = False
+        self.__watch_credit_accepted_at: float | None = None
         self.payload = None
         self.live_seen_at: float = 0
         # The broadcast a missed-offline transition was last claimed for.
@@ -351,6 +372,7 @@ class Stream(object):
         with _WATCH_STREAK_LOCK:
             self.__pause_locked()
             self.__timers_stopped = True
+        self.__break_watch_credit_chain()
 
     def pause_minute_watched(self):
         """Stop counting: the stream is out of a watch slot.
@@ -359,9 +381,13 @@ class Stream(object):
         slot) until the slot was lost was still watched, so it is counted
         first. Otherwise a channel that only gets single-cycle slots would
         never count any time at all.
+
+        The unpaid watch time (record_accepted_watch) counts none of the
+        time out of the slot.
         """
         with _WATCH_STREAK_LOCK:
             self.__pause_locked()
+        self.__break_watch_credit_chain()
 
     def __pause_locked(self):
         self.__count_minute_watched_step(time.monotonic())
@@ -400,3 +426,53 @@ class Stream(object):
     def __step_minutes(now, since):
         elapsed = min(max(now - since, 0), MINUTE_WATCHED_MAX_STEP_SECONDS)
         return round(elapsed / 60, 5)
+
+    def record_accepted_watch(self, broadcast_id, now=None):
+        """Count an accepted minute-watched post toward the unpaid watch
+        time: the time since the previous accepted post, at most
+        MINUTE_WATCHED_MAX_STEP_SECONDS, and nothing for the first post on
+        a broadcast or after the stream lost its watch slot or went offline.
+
+        broadcast_id is the broadcast the post named; another broadcast than
+        the last one starts the count over and may warn again.
+
+        Returns the unpaid seconds when this post reaches
+        WATCH_CREDIT_CHECK_MINUTES and takes this broadcast's one warning,
+        otherwise None. The check and the take are one locked step, so two
+        posts can never both warn.
+        """
+        if now is None:
+            now = time.monotonic()
+        with _WATCH_CREDIT_LOCK:
+            if broadcast_id != self.watch_credit_broadcast_id:
+                self.__reset_watch_credit_locked(broadcast_id)
+            elif self.__watch_credit_accepted_at is not None:
+                self.watch_credit_unpaid_seconds += min(
+                    max(now - self.__watch_credit_accepted_at, 0),
+                    MINUTE_WATCHED_MAX_STEP_SECONDS,
+                )
+            self.__watch_credit_accepted_at = now
+            if (
+                self.watch_credit_warned is False
+                and self.watch_credit_unpaid_seconds >= WATCH_CREDIT_CHECK_MINUTES * 60
+            ):
+                self.watch_credit_warned = True
+                return self.watch_credit_unpaid_seconds
+            return None
+
+    def note_watch_payout(self):
+        """Twitch paid WATCH or WATCH_STREAK points: the watched time so far
+        was credited."""
+        with _WATCH_CREDIT_LOCK:
+            self.watch_credit_unpaid_seconds = 0
+
+    def __break_watch_credit_chain(self):
+        # The next accepted post adds nothing for the time before it.
+        with _WATCH_CREDIT_LOCK:
+            self.__watch_credit_accepted_at = None
+
+    def __reset_watch_credit_locked(self, broadcast_id):
+        self.watch_credit_broadcast_id = broadcast_id
+        self.watch_credit_unpaid_seconds = 0
+        self.watch_credit_warned = False
+        self.__watch_credit_accepted_at = None
