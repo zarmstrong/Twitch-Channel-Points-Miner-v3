@@ -204,6 +204,11 @@ def tray_answer(*campaigns):
     return {"data": {"channelDropCampaignsProgress": list(campaigns)}}
 
 
+# A tray (in tray_gql's trays) that answers, without errors,
+# channelDropCampaignsProgress: null.
+NULL_TRAY = None
+
+
 def registry(clock=None):
     """A QuestParticipation that knows World Pets as game-tied."""
     participation = QuestParticipation(clock=clock or Clock())
@@ -213,8 +218,8 @@ def registry(clock=None):
 
 def tray_gql(participation, trays, calls=None):
     """A gql whose channel listings go through the real parser: trays maps
-    a channel ID to its tray's campaigns, or to an exception (any
-    BaseException) to raise."""
+    a channel ID to its tray's campaigns, to NULL_TRAY (a null list), or to
+    an exception (any BaseException) to raise."""
     parser = Parser()
     parser.game_tied_quests = participation
 
@@ -224,6 +229,10 @@ def tray_gql(participation, trays, calls=None):
         tray = trays.get(channel_id, [])
         if isinstance(tray, BaseException):
             raise tray
+        if tray is NULL_TRAY:
+            return parser.parse_drop_channel_campaigns_progress(
+                {"data": {"channelDropCampaignsProgress": None}}
+            )
         return parser.parse_drop_channel_campaigns_progress(
             tray_answer(*copy.deepcopy(tray))
         )
@@ -1843,3 +1852,146 @@ def test_a_quest_the_listing_turns_sitewide_loses_its_game_tied_mark(monkeypatch
     assert not is_game_tied_campaign(late)
     assert twitch.quest_participation.game_tied(WORLD_PETS_ID) is None
     assert twitch._Twitch__category_drops_condition(streamer) is True
+
+
+# --- Second cold review follow-ups ---
+
+
+def world_pets_details_lookup(operation_name, payload):
+    """RewardCampaignDetails for World Pets, as the evaluation looks it up."""
+    details = {**world_pets_tray(), "status": "ACTIVE"}
+    details["rewardGroups"][0]["self"] = None
+    return {"data": {"dropsCampaign": details}}
+
+
+@pytest.mark.parametrize("source", ["dashboard", "listing query"])
+def test_a_listing_read_outside_the_evaluation_has_a_tray_convert_the_quest(
+    source, caplog
+):
+    # Categories and discovery off: no evaluation runs. A configured
+    # channel's tray lists World Pets CLAIMABLE after the startup print read
+    # the listings: the quest is converted and claimed as a quest, not held
+    # for a game account link as a Drop campaign of Fallout 76. The Twitch is
+    # fresh: nothing registered World Pets before the listing read.
+    participation = QuestParticipation(clock=Clock())
+    gql = tray_gql(participation, {TOONIVERSAL_ID: [world_pets_tray("CLAIMABLE", 60)]})
+    twitch = reward_tests.bare_twitch(gql)
+    twitch.quest_participation = participation
+    listing = world_pets_listing()
+    del listing["_is_reward_campaign"]
+    on_dashboard = [listing] if source == "dashboard" else []
+    on_listing_query = [listing] if source == "listing query" else []
+    gql.get_viewer_drops_dashboard = lambda: SimpleNamespace(
+        raw_response={
+            "data": {
+                "currentUser": {
+                    "dropCampaigns": [],
+                    "rewardCampaignsAvailableToUser": copy.deepcopy(on_dashboard),
+                }
+            }
+        }
+    )
+    gql.post_gql_request_raw = lambda operation_name, payload: {
+        "data": {"rewardCampaignsAvailableToUser": copy.deepcopy(on_listing_query)}
+    }
+    assert participation.game_tied(WORLD_PETS_ID) is None
+
+    twitch.log_open_drop_campaigns()
+
+    with caplog.at_level(logging.DEBUG):
+        campaigns, _, answered = twitch._Twitch__get_campaigns_from_channel_id(
+            TOONIVERSAL_ID, login=TOONIVERSAL
+        )
+
+    assert answered is True
+    assert [campaign["id"] for campaign in campaigns] == [WORLD_PETS_ID]
+    assert FINISHED_GROUP_KEY not in campaigns[0]["timeBasedDrops"][0]
+    assert is_game_tied_campaign(campaigns[0])
+    assert twitch.gql.claims == [f"viewer-1#{WORLD_PETS_ID}#world-pets-group"]
+    assert not any("link your game account" in r.getMessage() for r in caplog.records)
+    assert not getattr(twitch, "reward_group_finished_ids", None)
+    assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
+@pytest.mark.parametrize("newer_sitewide", [True, False])
+def test_the_newer_listing_word_on_sitewide_wins_the_merge(monkeypatch, newer_sitewide):
+    # The dashboard, requested first, and the listing query, requested after
+    # it, disagree on whether World Pets is sitewide: Twitch changed it
+    # between the two, or the dashboard is stale. The listing query's word
+    # stands.
+    twitch, _ = game_tied_twitch()
+    participation = twitch.quest_participation
+    participation.prune(())
+    twitch.gql.post_gql_request_raw = world_pets_details_lookup
+    fallout_directory(monkeypatch, [])
+    older = world_pets_listing(isSitewide=not newer_sitewide)
+    newer = world_pets_listing(isSitewide=newer_sitewide)
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_reward_campaigns_raw_query",
+        lambda self: ([copy.deepcopy(newer)], {}),
+    )
+
+    reward_tests.evaluation_entries(
+        monkeypatch,
+        twitch,
+        [older],
+        requested=("fallout-76",),
+        channels=(),
+        raw_query_patched=True,
+    )
+
+    assert participation.sitewide(WORLD_PETS_ID) is newer_sitewide
+    if newer_sitewide:
+        assert participation.game_tied(WORLD_PETS_ID) is None
+    else:
+        assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
+def test_null_tray_answers_are_absences_that_do_not_back_off(monkeypatch, caplog):
+    # World Pets' progress read is due. The four trays read answer, without
+    # errors, channelDropCampaignsProgress: null. That is an answer (World
+    # Pets absent there), not a failed read: nothing backs off, and a minute
+    # later the next evaluation reads the two directory candidates left.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    directory = [(str(6000 + index), f"chan-{index}") for index in range(6)]
+    trays = {channel_id: NULL_TRAY for channel_id, _ in directory}
+    twitch, _ = game_tied_twitch(trays, wall.clock, calls)
+    twitch.log_drop_checks = True
+    stored = store_world_pets(twitch)
+    details = stored["_watch_reward"]
+    details["categories_checked_at"] = details["read_at"]
+    details["read_at"] -= 3600
+    fallout_directory(monkeypatch, directory)
+
+    def run():
+        calls.clear()
+        with caplog.at_level(logging.DEBUG):
+            reward_tests.evaluation_entries(
+                monkeypatch,
+                twitch,
+                [world_pets_listing()],
+                requested=("fallout-76",),
+                channels=(),
+            )
+
+    def attempted_at():
+        record = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+        return record["_watch_reward"].get("refresh_attempted_at")
+
+    run()
+    first = list(calls)
+    assert len(first) == QUEST_TRAY_READS_PER_REFRESH
+    assert all(
+        twitch.quest_participation.state(channel_id, WORLD_PETS_ID) == TRAY_ABSENT
+        for channel_id in first
+    )
+    assert not attempted_at()
+    assert "did not answer" not in caplog.text
+
+    wall.advance(60)
+    run()
+    assert sorted(calls) == sorted(
+        {channel_id for channel_id, _ in directory} - set(first)
+    )

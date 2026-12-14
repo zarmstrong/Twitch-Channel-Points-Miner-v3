@@ -4530,19 +4530,42 @@ class Twitch(object):
                         "_is_reward_campaign",
                         existing.get("_is_reward_campaign", False),
                     )
+                if (
+                    existing is not None
+                    and campaign.get("isSitewide") is None
+                    and existing.get("isSitewide") is not None
+                ):
+                    # The record replaced had a word on it, which stays with
+                    # its own order. A copy, as below.
+                    campaign = {**campaign, "isSitewide": existing["isSitewide"]}
+                else:
+                    sitewide_order[campaign_id] = source_order
                 campaigns_by_id[campaign_id] = campaign
                 requirements_order[campaign_id] = source_order
-                sitewide_order[campaign_id] = source_order
             else:
                 # What says a reward campaign is earned by watching may come
                 # from either source; the record kept must not lose it.
-                for key in ("unlockRequirements", "isSitewide"):
-                    if existing.get(key) is None and campaign.get(key) is not None:
-                        existing[key] = campaign[key]
-                        if key == "unlockRequirements":
-                            requirements_order[campaign_id] = source_order
-                        else:
-                            sitewide_order[campaign_id] = source_order
+                if (
+                    existing.get("unlockRequirements") is None
+                    and campaign.get("unlockRequirements") is not None
+                ):
+                    existing["unlockRequirements"] = campaign["unlockRequirements"]
+                    requirements_order[campaign_id] = source_order
+                # Whether it is sitewide is the newest listing's word: Twitch
+                # can change it between the two requests, or one source can
+                # be stale (#563). A copy: the listing keeps its own word,
+                # which __note_listings reads with that listing's order.
+                if campaign.get("isSitewide") is not None and (
+                    existing.get("isSitewide") is None
+                    or source_order > sitewide_order[campaign_id]
+                ):
+                    existing = campaigns_by_id[campaign_id] = {
+                        **existing,
+                        "isSitewide": campaign["isSitewide"],
+                    }
+                    sitewide_order[campaign_id] = source_order
+                    if existing.get("game") is None and campaign.get("game"):
+                        existing["game"] = campaign["game"]
         # The record kept above is what the miner acts on this pass (it looks
         # up the groups of one whose requirements say watch time), so the
         # reason logged for a quest follows that record, not a source the
@@ -4556,28 +4579,19 @@ class Twitch(object):
                 self.__forget_watch_reward_lookup(
                     campaign_id, requirements_order[campaign_id]
                 )
-        # The quests a listing ties to one game (isSitewide false, #563): a
-        # channel listing converts each as a quest, not as a Drop campaign of
-        # its game (see campaign_from_channel_progress), and only channels
-        # taking part count toward it. What is known of a quest neither
-        # listed so nor stored is forgotten.
-        participation = self.__quest_participation()
-        listed_game_tied = set()
-        for campaign_id, campaign in campaigns_by_id.items():
-            if campaign.get("_is_reward_campaign") is not True:
-                continue
-            game_tied = game_tied_listing_game(campaign)
-            if game_tied is not None and is_watch_reward_listing(campaign):
-                participation.note_game_tied(
-                    campaign_id, game_tied, sitewide_order.get(campaign_id)
-                )
-                listed_game_tied.add(campaign_id)
-            elif campaign.get("isSitewide") is True:
-                self.__note_quest_sitewide(campaign_id, sitewide_order.get(campaign_id))
-        participation.prune(listed_game_tied | set(self.__watch_reward_campaigns()))
-        # Each listing's word, in the order they were requested in.
-        self.__note_listing_word(dashboard_order, dashboard_campaigns)
-        self.__note_listing_word(raw_query_order, raw_query_campaigns)
+        # Each listing's word, in the order they were requested in, and the
+        # quests they tie to one game or call sitewide (#563, see
+        # __note_listings). What is known of a quest they gave no such word
+        # on and that is not stored is forgotten.
+        listed_quests = self.__note_listings(
+            [
+                (dashboard_order, dashboard_campaigns),
+                (raw_query_order, raw_query_campaigns),
+            ]
+        )
+        self.__quest_participation().prune(
+            listed_quests | set(self.__watch_reward_campaigns())
+        )
         # The quests the newest listing to name them named as closed (by ID,
         # with the name it gave), read once: this pass's one check of whether
         # Twitch closed a quest. A listing on another thread that names one
@@ -10540,9 +10554,14 @@ class Twitch(object):
         raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
         raw_query_campaigns, raw_query_debug = self.__get_reward_campaigns_raw_query()
         # Account-wide listings like the evaluation's: what they say of a
-        # quest Twitch closed counts as theirs does.
-        self.__note_listing_word(dashboard_order, dashboard_campaigns)
-        self.__note_listing_word(raw_query_order, raw_query_campaigns)
+        # quest Twitch closed, or of one tied to a game, counts as theirs
+        # does.
+        self.__note_listings(
+            [
+                (dashboard_order, dashboard_campaigns),
+                (raw_query_order, raw_query_campaigns),
+            ]
+        )
         campaigns_by_id = {}
         for campaign in dashboard_campaigns + raw_query_campaigns:
             if not isinstance(campaign, dict):
@@ -11422,9 +11441,10 @@ class Twitch(object):
         what the channel's tray says of the game-tied quests (#563): each is
         recorded as listed there or not, by the request order of the answer
         (see QuestParticipation.record_tray), under login (the channel's,
-        when known). A failed one records nothing. Without fallback, a
-        failed progress query is not followed by the drops listing: the
-        answer is ([], False, False).
+        when known). A failed one records nothing. Without fallback, the
+        progress query is not followed by the drops listing: a failed one
+        answers ([], False, False), and a null list, which Twitch answered
+        (every game-tied quest absent there), ([], False, True).
         """
         # getattr keeps gql stubs that only implement get_available_drops working.
         progress_query = getattr(self.gql, "get_channel_drop_campaigns_progress", None)
@@ -11491,6 +11511,10 @@ class Twitch(object):
                 # noted are read when due all the same, or a channel that
                 # keeps answering so would hold every read back.
                 self.__refresh_track_selections()
+                if not fallback:
+                    # Answered, with nothing listed: no failed read, so a
+                    # tray search doesn't back off for it.
+                    return [], False, True
             except RetryError as error:
                 if is_persisted_query_not_found(error):
                     self.__retire_channel_progress_query()
@@ -14401,6 +14425,74 @@ class Twitch(object):
         for stored in stored_now:
             self.__claim_watch_reward_drops_soon(stored)
         return listed
+
+    def __note_listings(self, listings) -> set:
+        """Take what account-wide listings (the Drops dashboard, the listing
+        query) say, given as [(request order, campaigns)], each requested
+        before it was read: whether each campaign is open (see
+        __note_listing_word), and of each open quest whether it is tied to
+        one game (#563). Every place that reads a listing calls this, so a
+        configured or followed channel's tray converts a game-tied quest as
+        one whether or not category discovery runs.
+
+        A quest's isSitewide word is the newest listing's to give one, by
+        request order (QuestParticipation keeps the newest word across
+        calls too): false ties it to its game when a listing says it asks
+        for watch time (see is_watch_reward_listing), true makes it sitewide
+        (see __note_quest_sitewide). The game is the newest listing's to
+        name one. Returns the IDs of the quests these listings gave a word
+        on, sitewide or tied to a game: the quests whose word a prune keeps."""
+        entries: dict = {}
+        for listing_order, campaigns in listings:
+            for campaign in campaigns or []:
+                if not isinstance(campaign, dict) or campaign.get("id") in [None, ""]:
+                    continue
+                if self.__is_open_drop_campaign(campaign) is not True:
+                    continue
+                entries.setdefault(str(campaign["id"]), []).append(
+                    (listing_order, campaign)
+                )
+        participation = self.__quest_participation()
+        worded = set()
+        for campaign_id, listed in entries.items():
+            if not any(
+                campaign.get("_is_reward_campaign") is True for _, campaign in listed
+            ):
+                continue
+            listed.sort(key=lambda entry: entry[0], reverse=True)
+            word = next(
+                (
+                    (order, campaign["isSitewide"])
+                    for order, campaign in listed
+                    if campaign.get("isSitewide") is not None
+                ),
+                None,
+            )
+            if word is None:
+                continue
+            order, sitewide = word
+            if sitewide is True:
+                self.__note_quest_sitewide(campaign_id, order)
+                worded.add(campaign_id)
+            elif sitewide is False and any(
+                is_watch_reward_listing(campaign) for _, campaign in listed
+            ):
+                game = next(
+                    (
+                        game
+                        for game in (
+                            game_tied_listing_game({**campaign, "isSitewide": False})
+                            for _, campaign in listed
+                        )
+                        if game
+                    ),
+                    {},
+                )
+                participation.note_game_tied(campaign_id, game, order)
+                worded.add(campaign_id)
+        for listing_order, campaigns in listings:
+            self.__note_listing_word(listing_order, campaigns)
+        return worded
 
     def __note_listing_word(self, listing_order, campaigns):
         """Record what an account-wide listing (the Drops dashboard, or the
@@ -20015,7 +20107,7 @@ class Twitch(object):
                     campaign_candidates = {}
                     dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
                     dashboard = self.__get_drops_dashboard()
-                    self.__note_listing_word(dashboard_order, dashboard)
+                    self.__note_listings([(dashboard_order, dashboard)])
                     # The dashboard helper reports a failed request as an
                     # empty list; tell that apart from "no open campaigns".
                     dashboard_unavailable = bool(

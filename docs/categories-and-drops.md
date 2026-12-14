@@ -212,8 +212,9 @@ quest only where it counts, so the miner goes by the tray:
   Channels known to have listed the quest come first, when they are live in
   the game's Drops-enabled directory (anywhere in it) or are the current
   Drops pick; then the first 30 channels of that directory, in Twitch's
-  order. A tray that answers without the quest just isn't read again for it
-  for an hour; the next evaluation goes on to the other channels. A tray
+  order. A tray that answers without the quest, or answers with no campaign
+  list at all, just isn't read again for it for an hour; the next evaluation
+  goes on to the other channels without waiting. A tray
   read that fails records nothing, and one that fails with an unexpected
   error is logged as a warning: either way the evaluation's other reads are
   still made, and a reward found waiting to be claimed is still claimed.
@@ -239,11 +240,21 @@ quest only where it counts, so the miner goes by the tray:
   quest the skip reason `no_participating_channel`;
 - a reward of the quest that names no category counts in the quest's game.
   Twitch has so far named the game on these rewards itself;
-- the newest listing decides whether a quest is tied to one game. When
-  Twitch lists a quest it had tied to a game as sitewide
-  (`isSitewide: true`), the miner treats it as sitewide from then on: any
-  channel of its category counts again, and a tray read later doesn't tie
-  it to the game again;
+- the miner learns which quests are tied to a game from every account-wide
+  listing it reads: the Drops dashboard and the quest listing read by a
+  category refresh and by `print_open_drop_campaigns_on_load`, and the
+  dashboard read by the campaign sync (which runs when any streamer has
+  `claim_drops` on). So a channel you list, or
+  one you follow, has its tray read the quest as a quest even with
+  Categories and the wildcard fallback off, once one of those listings has
+  named it;
+- the newest listing decides whether a quest is tied to one game, by when
+  it was requested. When the dashboard and the quest listing disagree (one
+  of them is stale, or Twitch changed the quest between the two requests),
+  the one requested last counts, either way. When Twitch lists a quest it
+  had tied to a game as sitewide (`isSitewide: true`), the miner treats it
+  as sitewide from then on: any channel of its category counts again, and a
+  tray read later doesn't tie it to the game again;
 - a reward waiting to be claimed is claimed like any other quest reward. A
   game code reward of such a quest (World Pets' is one) was seen claimed on
   Twitch while the tray still said no game account was linked, so the miner
