@@ -1420,3 +1420,160 @@ def test_a_quest_whose_tray_read_was_never_made_is_not_stamped_as_tried(
     run()
 
     assert "6003" in calls
+
+
+# --- Round 4 review follow-ups ---
+
+
+def tray_failures(caplog, login):
+    return caplog.text.count(
+        f"Reading the Drops tray of '{login}' for game-tied quests failed"
+    )
+
+
+def test_a_failed_progress_read_is_not_made_again_by_the_search_within_the_backoff(
+    monkeypatch, caplog
+):
+    # B's progress read fails. A minute later its progress read is backing
+    # off, and the search for channels taking part in B must back off too:
+    # chan-b is not read again, nor B stamped anew, until the backoff is
+    # over.
+    calls = []
+    trays = {
+        "6001": [],
+        "6002": RuntimeError("tray answer could not be parsed"),
+        "6003": [],
+    }
+    twitch, wall, run = three_due_quests(monkeypatch, trays, calls)
+    records = twitch.watch_reward_campaigns
+
+    with caplog.at_level(logging.WARNING):
+        run()
+    assert "6002" in calls
+    assert tray_failures(caplog, "chan-b") == 1
+    attempted_at = records["quest-b"]["_watch_reward"]["refresh_attempted_at"]
+    assert attempted_at
+
+    wall.advance(60)
+    with caplog.at_level(logging.WARNING):
+        run()
+    assert "6002" not in calls
+    assert tray_failures(caplog, "chan-b") == 1
+    assert records["quest-b"]["_watch_reward"]["refresh_attempted_at"] == attempted_at
+
+    # Past the backoff its reads resume.
+    wall.advance(twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    with caplog.at_level(logging.WARNING):
+        run()
+    assert "6002" in calls
+    assert tray_failures(caplog, "chan-b") == 2
+
+
+def test_a_failed_search_read_backs_off_like_a_progress_read(monkeypatch, caplog):
+    # World Pets' progress was read just now, so no progress read is due,
+    # but no tray lists it freshly: the search for channels taking part
+    # reads chan-b, which fails. That failure is stamped as a try, so the
+    # next evaluation a minute later reads nothing, and once the backoff is
+    # over chan-b is read again.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    twitch, _ = game_tied_twitch(
+        {"6002": RuntimeError("tray answer could not be parsed")}, wall.clock, calls
+    )
+    stored = store_world_pets(twitch)
+    details = stored["_watch_reward"]
+    details["categories_checked_at"] = details["read_at"]
+    assert details["progress_known"] is True
+    assert not details["refresh_attempted_at"]
+    fallout_directory(monkeypatch, [("6002", "chan-b")])
+
+    def run():
+        calls.clear()
+        with caplog.at_level(logging.WARNING):
+            return reward_tests.evaluation_entries(
+                monkeypatch,
+                twitch,
+                [world_pets_listing()],
+                requested=("fallout-76",),
+                channels=(),
+            )
+
+    run()
+    assert calls == ["6002"]
+    assert tray_failures(caplog, "chan-b") == 1
+    record = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    attempted_at = record["_watch_reward"]["refresh_attempted_at"]
+    assert attempted_at
+
+    wall.advance(60)
+    run()
+    assert calls == []
+    assert tray_failures(caplog, "chan-b") == 1
+    assert record["_watch_reward"]["refresh_attempted_at"] == attempted_at
+
+    wall.advance(twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    run()
+    assert calls == ["6002"]
+    assert tray_failures(caplog, "chan-b") == 2
+
+
+def failing_finish_of_quest_a(monkeypatch):
+    """Finishing quest A's progress raises OSError; the others finish as
+    usual. Returns the IDs whose progress was finished (or tried), and those
+    evaluated after it, in order."""
+    finish = Twitch._Twitch__finish_game_tied_progress
+    retry = Twitch._Twitch__retry_unaccepted_reward_claims
+    finished, evaluated = [], []
+
+    def finish_progress(self, campaign, lane_read, outcome):
+        finished.append(campaign["id"])
+        if campaign["id"] == "quest-a":
+            raise OSError("disk full")
+        return finish(self, campaign, lane_read, outcome)
+
+    def retry_claims(self, campaign_id, *args, **kwargs):
+        evaluated.append(campaign_id)
+        return retry(self, campaign_id, *args, **kwargs)
+
+    monkeypatch.setattr(Twitch, "_Twitch__finish_game_tied_progress", finish_progress)
+    monkeypatch.setattr(Twitch, "_Twitch__retry_unaccepted_reward_claims", retry_claims)
+    return finished, evaluated
+
+
+def test_a_finish_failing_during_a_stop_leaves_the_others_finished_and_the_stop_raised(
+    monkeypatch, caplog
+):
+    # C's read is stopped (Ctrl+C) after A's and B's. Finishing A raises
+    # OSError: B and C are finished all the same, and the stop, not the OSError,
+    # ends the evaluation.
+    calls = []
+    trays = {"6001": [], "6002": [], "6003": KeyboardInterrupt()}
+    twitch, _, run = three_due_quests(monkeypatch, trays, calls)
+    finished, evaluated = failing_finish_of_quest_a(monkeypatch)
+
+    with caplog.at_level(logging.WARNING), pytest.raises(KeyboardInterrupt):
+        run()
+
+    assert calls == ["6001", "6002", "6003"]
+    # C's read was made when the stop came, so C is finished too.
+    assert finished == ["quest-a", "quest-b", "quest-c"]
+    assert evaluated == ["quest-b", "quest-c"]
+    assert (
+        caplog.text.count(
+            "Finishing reward campaign 'World Pets' while stopping failed (OSError)"
+        )
+        == 1
+    )
+
+
+def test_a_finish_failing_without_a_stop_still_raises(monkeypatch):
+    calls = []
+    trays = {"6001": [], "6002": [], "6003": []}
+    twitch, _, run = three_due_quests(monkeypatch, trays, calls)
+    finished, _ = failing_finish_of_quest_a(monkeypatch)
+
+    with pytest.raises(OSError):
+        run()
+
+    assert calls == ["6001", "6002", "6003"]
+    assert finished == ["quest-a"]
