@@ -1667,9 +1667,15 @@ QUEST_TRAY_ABSENT_FRESH_SECONDS = 60 * 60
 # QUEST_TRAY_LISTED_FRESH_SECONDS keeps the channel already watched for the
 # quest (its re-read is pending, or failed) until then, and no longer.
 QUEST_TRAY_KEEP_SECONDS = 60 * 60
-# The most trays read per refresh to find channels taking part, shared
-# round-robin between the game-tied quests that have none: a quest no tray
-# lists can't use up every read.
+# How often, at most, recording a tray answer also forgets the observations
+# older than QUEST_TRAY_KEEP_SECONDS (see QuestParticipation.record_tray):
+# channel listings keep recording after category evaluation, the other
+# pruner, stops running.
+QUEST_TRAY_EXPIRY_SWEEP_SECONDS = 60
+# The most trays read per refresh (category evaluation) for the game-tied
+# quests, to bring their progress up to date and to find channels taking part
+# alike (see TrayReadBudget). The search shares them round-robin between the
+# quests that have none: a quest no tray lists can't use up every read.
 QUEST_TRAY_READS_PER_REFRESH = 4
 # How many channels of the game's Drops-enabled directory, in its order, are
 # candidates for those reads (after the channels known to list the quest).
@@ -1692,9 +1698,13 @@ class QuestParticipation:
     Each Twitch (account) owns one, and the channel-listing parser reads the
     quests from it. Every field is read and changed under its lock, a leaf
     lock: it calls only the clock under it, so pass it only time.monotonic
-    (or a test clock) and plain strings, ints and dicts."""
+    (or a test clock) and plain strings, ints and dicts.
 
-    __slots__ = ("_lock", "_clock", "_games", "_seen", "_turn")
+    Observations older than QUEST_TRAY_KEEP_SECONDS are forgotten by the
+    store itself, at most every QUEST_TRAY_EXPIRY_SWEEP_SECONDS, as tray
+    answers are recorded (see record_tray), and by prune."""
+
+    __slots__ = ("_lock", "_clock", "_games", "_seen", "_turn", "_swept_at")
 
     def __init__(self, clock=time.monotonic):
         self._lock = threading.Lock()
@@ -1705,6 +1715,18 @@ class QuestParticipation:
         self._seen: dict = {}
         # Which due quest the next plan_reads starts its round with.
         self._turn = 0
+        # When record_tray last forgot expired observations (clock time).
+        self._swept_at = None
+
+    def _forget_expired(self, now) -> None:
+        """Forget every observation older than QUEST_TRAY_KEEP_SECONDS.
+        Called with the lock held."""
+        for key in [
+            key
+            for key, seen in self._seen.items()
+            if now - seen[1] >= QUEST_TRAY_KEEP_SECONDS
+        ]:
+            del self._seen[key]
 
     def note_game_tied(self, campaign_id, game=None) -> None:
         """Note a quest as tied to a game (game as a category, or {} or
@@ -1743,7 +1765,12 @@ class QuestParticipation:
         requested as order: every game-tied quest noted is listed there when
         its ID is in listed_ids and absent otherwise. An answer requested
         before the one already taken for a pair changes nothing for it.
-        Returns the [(quest ID, listed)] it took."""
+        Returns the [(quest ID, listed)] it took.
+
+        Then, when QUEST_TRAY_EXPIRY_SWEEP_SECONDS have passed since it last
+        did, it forgets every observation older than QUEST_TRAY_KEEP_SECONDS,
+        so channel listings never grow the store without bound, whether or
+        not anything calls prune."""
         if channel_id in [None, ""]:
             return []
         channel_id = str(channel_id)
@@ -1764,6 +1791,12 @@ class QuestParticipation:
                     login or (current[3] if current is not None else None),
                 )
                 taken.append((campaign_id, listed))
+            if (
+                self._swept_at is None
+                or now - self._swept_at >= QUEST_TRAY_EXPIRY_SWEEP_SECONDS
+            ):
+                self._swept_at = now
+                self._forget_expired(now)
         return taken
 
     def note_logins(self, channels) -> None:
@@ -1806,6 +1839,28 @@ class QuestParticipation:
         state = self.state(channel_id, campaign_id)
         return state == TRAY_LISTED or (current and state == TRAY_LISTED_STALE)
 
+    def eligible_login(self, login, campaign_id, current=False) -> bool:
+        """eligible for the channel known by login: what the newest tray
+        answer taken under that login said of the quest. False when none
+        was taken under it (an answer taken without a login names no one)."""
+        login = str(login or "").strip().lower()
+        if not login:
+            return False
+        campaign_id = str(campaign_id)
+        with self._lock:
+            now = self._clock()
+            newest = max(
+                (
+                    (seen[2], key)
+                    for key, seen in self._seen.items()
+                    if key[1] == campaign_id
+                    and str(seen[3] or "").strip().lower() == login
+                ),
+                default=None,
+            )
+            state = None if newest is None else self._state(newest[1], now)
+        return state == TRAY_LISTED or (current and state == TRAY_LISTED_STALE)
+
     def listing_channels(self, campaign_id) -> list:
         """[(channel ID, login, fresh)] for the channels whose newest tray
         answer listed the quest, newest answer first; fresh says whether it
@@ -1830,12 +1885,9 @@ class QuestParticipation:
             now = self._clock()
             for campaign_id in [key for key in self._games if key not in keep]:
                 del self._games[campaign_id]
-            for key in [
-                key
-                for key, seen in self._seen.items()
-                if key[1] not in self._games or now - seen[1] >= QUEST_TRAY_KEEP_SECONDS
-            ]:
+            for key in [key for key in self._seen if key[1] not in self._games]:
                 del self._seen[key]
+            self._forget_expired(now)
 
     def plan_reads(self, candidates, budget=QUEST_TRAY_READS_PER_REFRESH) -> list:
         """The trays to read now, at most budget: [(channel ID, login)].
@@ -1884,3 +1936,23 @@ class QuestParticipation:
                         planned_ids.add(channel_id)
                         break
         return planned
+
+
+class TrayReadBudget:
+    """One category evaluation's share of tray reads for the game-tied
+    quests (#563): QUEST_TRAY_READS_PER_REFRESH reads in all, whether a read
+    brings a quest's progress up to date or looks for a channel taking part,
+    and each game's Drops-enabled directory read at most once.
+
+    remaining is the reads left; directories maps a game ID to its
+    directory as [(channel ID, login)], or to None when it did not load.
+    Used by one thread, the evaluation's: it has no lock."""
+
+    __slots__ = ("remaining", "directories")
+
+    def __init__(self, reads=QUEST_TRAY_READS_PER_REFRESH):
+        self.remaining = reads
+        self.directories: dict = {}
+
+    def spend(self, reads) -> None:
+        self.remaining = max(self.remaining - reads, 0)

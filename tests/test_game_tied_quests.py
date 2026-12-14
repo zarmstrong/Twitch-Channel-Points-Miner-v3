@@ -27,6 +27,7 @@ from tests.test_watch_reward_campaigns import (  # noqa: F401 (fixtures)
     claims_run_inline,
     clock_at_test_start,
 )
+from tests.test_streams_watched import _watch_streamer
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     FINISHED_GROUP_KEY,
@@ -51,6 +52,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
 )
 from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.classes.Settings import Priority
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 
 START_AT = "2020-01-01T00:00:00Z"
@@ -783,9 +785,9 @@ def test_game_tied_listing_is_looked_up_and_stored_game_tied(monkeypatch):
         twitch,
         [world_pets_listing()],
         requested=("fallout-76",),
-        # The progress read's category directory: IDs only, so its read of
-        # tooniversal's tray gets the login from the Drops directory.
-        channels=(TOONIVERSAL_ID,),
+        # The category directory (all channels, IDs only) is not where a
+        # game-tied quest's progress is read from.
+        channels=("2",),
     )
 
     assert lookups == [("RewardCampaignDetails", {"id": WORLD_PETS_ID})]
@@ -802,9 +804,11 @@ def test_game_tied_listing_is_looked_up_and_stored_game_tied(monkeypatch):
     ]
     assert set(deadlines) == {"fallout-76"}
     assert [entry.get("skip_reason") for entry in entries] == [None]
-    # The progress read found a channel taking part: no other tray is read.
-    assert calls == [TOONIVERSAL_ID]
-    assert twitch.quest_participation.state("1", WORLD_PETS_ID) is None
+    # The progress read went down the Drops-enabled directory, as the search
+    # for channels taking part does, and stopped at the first tray listing
+    # it: no other tray is read, and the search reads none.
+    assert calls == ["1", TOONIVERSAL_ID]
+    assert twitch.quest_participation.state("1", WORLD_PETS_ID) == TRAY_ABSENT
 
 
 def test_evaluation_leaves_out_a_game_tied_quest_no_channel_takes_part_in(
@@ -843,3 +847,199 @@ def test_evaluation_leaves_out_a_game_tied_quest_no_channel_takes_part_in(
         "no live channel found takes part" in record.getMessage()
         for record in caplog.records
     )
+
+
+# --- Review follow-ups ---
+
+
+def selector_channel():
+    """A category channel streaming Fallout 76, as the minute watcher's
+    selection reads it."""
+    streamer = _watch_streamer("quest-channel", from_category=True, drops_eligible=True)
+    streamer.channel_id = "4242"
+    streamer.stream.game_name = lambda: "Fallout 76"
+    streamer.stream.game = {"id": "506246", "displayName": "Fallout 76"}
+    streamer.stream.campaigns_ids = [WORLD_PETS_ID]
+    streamer.stream.campaigns_ids_game_slug = "fallout-76"
+    return streamer
+
+
+@pytest.mark.parametrize("last_tray", ["stale listing", "fresh absence"])
+def test_selector_rescues_the_pick_only_while_its_tray_still_lists_the_quest(
+    last_tray,
+):
+    # The pick's own check fails for a reason the rescue is for (its
+    # category's last evaluation counted nothing for it), and its
+    # in-progress quest rows would hold it. They hold it only while the
+    # channel takes part: a fresh tray read that left the quest out ends it.
+    twitch, clock = game_tied_twitch()
+    store_world_pets(twitch)
+    twitch._Twitch__cache_drop_inventory_progress({})
+    assert twitch.drop_inventory_progress["fallout-76"][0][0] == WORLD_PETS_ID
+    twitch.evaluated_category_campaigns = {"fallout-76"}
+    twitch.last_drop_pick_streamer = "quest-channel"
+    twitch.category_campaign_deadlines = {}
+    twitch.drop_watch_health = {}
+    twitch.drop_slot_covering_streamer = None
+    participation = twitch.quest_participation
+    participation.record_tray("4242", "quest-channel", [WORLD_PETS_ID], 1)
+    clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
+    if last_tray == "fresh absence":
+        participation.record_tray("4242", "quest-channel", [], 2)
+    streamer = selector_channel()
+
+    selection = twitch._select_minute_watched_streamers(
+        [streamer],
+        [Priority.DROPS],
+        Twitch._MinuteWatchedLoopState(),
+        streams_watched=2,
+        drop_progress_stall_minutes=0,
+        drop_pick_stickiness_minutes=0,
+        watch_streak_max_minutes=30,
+    )
+
+    assert twitch._Twitch__drops_condition(streamer) is False
+    assert list(selection.streamers_watching) == (
+        [0] if last_tray == "stale listing" else []
+    )
+
+
+def fallout_directory(monkeypatch, directory):
+    """Fallout 76's Drops-enabled directory lists directory, complete."""
+
+    def drops_directory(self, game_slug, game_id=None, channels=None):
+        if channels is not None:
+            channels.extend(directory)
+        return {login for _, login in directory}, True
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_enabled_directory", drops_directory)
+
+
+def test_one_evaluation_reads_at_most_four_trays_and_never_a_fresh_absence_again(
+    monkeypatch,
+):
+    # Two game-tied quests whose progress reads are due: those reads and
+    # the search for channels taking part share one budget, and both pass
+    # over a channel whose tray just left the quest out, so a later
+    # evaluation reads other channels.
+    directory = [(str(5000 + index), f"channel-{index}") for index in range(10)]
+    calls = []
+    twitch, clock = game_tied_twitch(
+        {channel_id: [] for channel_id, _ in directory}, calls=calls
+    )
+    twitch.quest_participation.note_game_tied("quest-b", FALLOUT_76)
+    for campaign_id in (WORLD_PETS_ID, "quest-b"):
+        stored = twitch._Twitch__remember_watch_reward_campaign(
+            campaign_from_reward_groups(
+                {**world_pets_tray("IN_PROGRESS", 20), "id": campaign_id},
+                game_tied=FALLOUT_76,
+            )
+        )
+        # Its categories were looked up just now; its progress was read an
+        # hour ago.
+        stored["_watch_reward"]["categories_checked_at"] = stored["_watch_reward"][
+            "read_at"
+        ]
+        stored["_watch_reward"]["read_at"] -= 3600
+    fallout_directory(monkeypatch, directory)
+
+    def run():
+        return reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [world_pets_listing(), world_pets_listing(id="quest-b", name="B")],
+            requested=("fallout-76",),
+            # The category's own directory, which a game-tied quest's
+            # progress is not read from.
+            channels=("9001", "9002"),
+        )
+
+    run()
+    first = list(calls)
+    assert len(first) == QUEST_TRAY_READS_PER_REFRESH
+    assert set(first) <= {channel_id for channel_id, _ in directory}
+    assert all(
+        twitch.quest_participation.state(channel_id, quest) == TRAY_ABSENT
+        for channel_id in first
+        for quest in (WORLD_PETS_ID, "quest-b")
+    )
+
+    # Ten minutes on: the progress reads are due again, the absences are
+    # still fresh.
+    clock.now += 600
+    for record in twitch.watch_reward_campaigns.values():
+        record["_watch_reward"]["refresh_attempted_at"] = 0
+    calls.clear()
+    run()
+
+    assert len(calls) == QUEST_TRAY_READS_PER_REFRESH
+    assert not set(calls) & set(first)
+
+
+def test_a_known_participant_past_the_directory_candidates_is_read_first(
+    monkeypatch,
+):
+    # Rank 36 of the Drops-enabled directory: past its first
+    # QUEST_TRAY_DIRECTORY_CANDIDATES channels, and live.
+    directory = [(str(5000 + index), f"channel-{index}") for index in range(40)]
+    calls = []
+    twitch, clock, records = probe_twitch(
+        monkeypatch, [WORLD_PETS_ID], directory, {"5035": [world_pets_tray()]}, calls
+    )
+    twitch.quest_participation.record_tray("5035", "channel-35", [WORLD_PETS_ID], 1)
+    clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
+
+    found = twitch._Twitch__find_game_tied_quest_channels(records)
+
+    assert calls[0] == "5035"
+    assert found == {WORLD_PETS_ID: ["channel-35"]}
+
+
+@pytest.mark.parametrize(
+    "requested,searched",
+    [
+        # Only another game configured: the quest is nothing to watch for.
+        (("other-game",), False),
+        # The wildcard pass evaluates every category, the quest's included.
+        (None, True),
+    ],
+)
+def test_only_a_quest_of_a_category_evaluated_is_searched_for(
+    monkeypatch, requested, searched
+):
+    calls = []
+    twitch, _ = game_tied_twitch(calls=calls)
+    store_world_pets(twitch)
+    fallout_directory(
+        monkeypatch, [(str(5000 + index), f"channel-{index}") for index in range(10)]
+    )
+
+    (deadlines, _), entries = reward_tests.evaluation_entries(
+        monkeypatch, twitch, [world_pets_listing()], requested=requested, channels=()
+    )
+
+    assert deadlines == {}
+    if searched:
+        assert len(calls) == QUEST_TRAY_READS_PER_REFRESH
+        assert [entry.get("skip_reason") for entry in entries] == [
+            "no_participating_channel"
+        ]
+    else:
+        assert calls == []
+        assert [entry.get("skip_reason") for entry in entries] == [
+            "category_not_configured"
+        ]
+
+
+def test_channel_listings_forget_expired_observations_without_an_evaluation():
+    twitch, clock = game_tied_twitch(
+        {"1": [world_pets_tray("IN_PROGRESS", 20)], "2": [dog_badge_tray()]}
+    )
+    participation = twitch.quest_participation
+    twitch._Twitch__get_campaigns_from_channel_id("1", login="one")
+    assert ("1", WORLD_PETS_ID) in participation._seen
+
+    clock.now += QUEST_TRAY_KEEP_SECONDS
+    twitch._Twitch__get_campaigns_from_channel_id("2", login="two")
+
+    assert set(participation._seen) == {("2", WORLD_PETS_ID)}

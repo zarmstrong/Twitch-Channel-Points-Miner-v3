@@ -176,27 +176,44 @@ channel of the game does. Twitch's own Drops tray for a channel lists the
 quest only where it counts, so the miner goes by the tray:
 
 - a channel is picked for the quest only when its tray listed the quest in
-  the last 5 minutes. The miner already reads the tray of each live channel
-  it tracks about every 2 minutes, and every tray it reads counts, so this
-  usually costs no extra request;
-- the channel being watched for the quest is kept when a re-read of its tray
-  fails, or when its last listing is older than 5 minutes and a re-read is
-  still due. It is dropped as soon as a tray read says the quest is no longer
-  listed there;
-- when no channel's tray listed the quest in the last 5 minutes, each
-  category refresh reads up to 4 more trays to find one. Those reads are
-  shared in turn between all the game-tied quests that need one, so a quest
-  no channel takes part in can't use them all. Channels known to have listed
-  the quest come first, then the first 30 channels of the game's
-  Drops-enabled directory, in Twitch's order. A channel whose tray answered
-  without the quest is not read again for it for an hour. A tray read that
-  fails counts for nothing;
+  the last 5 minutes. The miner already reads the tray of each channel it
+  checks for Drops (about every 2 minutes for a channel found through
+  Categories), and every tray it reads counts, so this usually costs no
+  extra request;
+- the channel already being watched for the quest is kept when a re-read of
+  its tray fails, or when its last listing is older than 5 minutes and a
+  re-read is still due. This lasts at most one hour after its tray last
+  listed the quest: after that the channel needs a new listing like any
+  other. It is dropped as soon as a tray read says the quest is no longer
+  listed there, even while the quest's progress is still under way (the
+  hold that otherwise keeps the current Drops pick for an unfinished drop
+  doesn't count a quest the channel no longer takes part in);
+- each category refresh reads at most 4 trays in all for these quests. That
+  covers both the reads that bring a quest's progress up to date and the
+  search for channels taking part, and the reads are shared in turn between
+  all the game-tied quests that need one, so a quest no channel takes part
+  in can't use them all. A quest's progress is read only from such trays,
+  not from any channel of its category, and no tray is read for a quest
+  whose tray listing from the last 5 minutes already brought its progress.
+  Channels known to have listed the quest come first, when they are live in
+  the game's Drops-enabled directory (anywhere in it) or are the current
+  Drops pick; then the first 30 channels of that directory, in Twitch's
+  order. A channel whose tray answered without the quest is not read again
+  for it for an hour. A tray read that fails counts for nothing;
+- only a quest with something left to watch for in a category the refresh
+  evaluates is searched for: one in a category you list, or, when the
+  wildcard fallback runs (`wildcard_categories` or `wildcard_quests`, see
+  [Quests outside your categories](#quests-outside-your-categories)), in any
+  category. Otherwise a quest of a game you don't list uses none of the
+  reads;
+- what the trays said is kept for an hour at most. The miner forgets older
+  answers as new trays are read, whether or not category refreshes still
+  run;
 - when no live channel taking part is found, the miner logs once that it
   isn't watching for the quest (`Reward campaign "World Pets" is tied to
   Fallout 76 and no live channel found takes part in it ...`), and tries
-  again on the
-  next category refresh. The campaign evaluation log gives the quest the
-  skip reason `no_participating_channel`;
+  again on the next category refresh. The campaign evaluation log gives the
+  quest the skip reason `no_participating_channel`;
 - a reward of the quest that names no category counts in the quest's game.
   Twitch has so far named the game on these rewards itself;
 - a reward waiting to be claimed is claimed like any other quest reward. A
