@@ -6111,8 +6111,11 @@ class Twitch(object):
         """A quest's category view less the drops the campaign sync takes
         out with the badge catalog (__drop_badge_skip_reason: a badge the
         account owns, or one not earned by watching), judged on the entities
-        the sync builds, with the view's category as their game. Reads only
-        the cached badge inventory and catalog, never Twitch."""
+        the sync builds, with the view's category as their game. Like the
+        sync, a drop's other categories are looked up in the catalog too
+        (see __drop_badge_games), so a badge listed under any category the
+        drop counts in takes it out of every view. Reads only the cached
+        badge inventory and catalog, never Twitch."""
         entity = Campaign(view)
         return {
             **view,
@@ -6691,7 +6694,8 @@ class Twitch(object):
         filter (see __without_badge_skipped_drops) takes out of every view
         of the record holding them for its categories that
         counts_in_category accepts (see in_reward_category), each judged
-        with that category as the campaign's game. A drop no such view holds
+        with that category as the campaign's game (and the drop's other
+        categories, see __drop_badge_games). A drop no such view holds
         isn't judged, and a record too malformed to build or judge the views
         of has none skipped: its drops count as they would without the
         filter."""
@@ -6728,7 +6732,8 @@ class Twitch(object):
         With the badge catalog on, a drop the campaign sync takes out (a
         badge the account owns, or one not earned by watching, see
         __drop_badge_skip_reason), judged with the channel's category as
-        its game, doesn't count either, a reward waiting to be claimed
+        its game and the drop's other categories (see __drop_badge_games),
+        doesn't count either, a reward waiting to be claimed
         included: a repeat that may follow its claim is the same badge, and
         the claim isn't decided here (a reward waiting to be claimed is
         claimed whatever this says). Only the cached badge inventory is
@@ -15020,15 +15025,60 @@ class Twitch(object):
                 names.add(name)
         return names
 
+    @staticmethod
+    def __drop_badge_games(campaign, drop) -> list:
+        """The game names a drop's badge catalog entries are looked up under
+        (see __drop_badge_skip_reason). For a watch-reward campaign (a
+        quest), every category the drop counts in
+        (Campaign.reward_drop_category_ids), in the quest's order, with the
+        campaign's game first when it is one of them: a quest can count in
+        several categories while its entity, or a view of it, names only one
+        as its game, and a badge reward's catalog entry names the category it
+        was listed under, which may be another of them. A category the drop
+        doesn't count in isn't one, the entity's game included (the quest's
+        first category, which a drop of another category doesn't count in).
+        Otherwise (a Drop campaign, or a drop whose categories aren't known)
+        the campaign's game alone. Names are deduplicated; empty ones are
+        left out."""
+        campaign_game = getattr(campaign, "game", None) or {}
+        game_name = campaign_game.get("displayName") or campaign_game.get("name") or ""
+        counted_ids = (getattr(campaign, "reward_drop_category_ids", None) or {}).get(
+            getattr(drop, "id", None), ()
+        )
+        counted = [
+            category.get("displayName") or category.get("name") or ""
+            for category in getattr(campaign, "reward_categories", None) or []
+            if isinstance(category, dict) and category.get("id") in counted_ids
+        ]
+        if not any(counted):
+            names = [game_name]
+        elif campaign_game.get("id") in counted_ids:
+            names = [game_name, *counted]
+        else:
+            names = counted
+        return list(dict.fromkeys(name for name in names if name))
+
     def __drop_badge_skip_reason(self, campaign, drop):
+        """Why the Drop badge catalog takes a drop out ("non-watch badge" or
+        "owned badge"), or None when it doesn't. A catalog entry applies when
+        it names the campaign, or one of the drop's games (see
+        __drop_badge_games: for a quest, the categories the drop counts in,
+        whichever the entity or view names as its game), and its badge
+        names match the drop's reward names. The game whose entry matched
+        is the one the names are compared under."""
         owned_badges = getattr(self, "available_badge_names", None)
         badge_rewards = getattr(self, "drop_badge_rewards", []) or []
         if not badge_rewards:
             return None
 
         campaign_game = getattr(campaign, "game", None) or {}
-        game_name = campaign_game.get("displayName") or campaign_game.get("name") or ""
-        game_slug = self.__slugify(game_name)
+        campaign_game_name = (
+            campaign_game.get("displayName") or campaign_game.get("name") or ""
+        )
+        drop_games = [
+            (name, self.__slugify(name))
+            for name in Twitch.__drop_badge_games(campaign, drop)
+        ]
         campaign_name = str(getattr(campaign, "name", "") or "").strip().casefold()
         live_reward_names = self.__drop_reward_names(drop)
 
@@ -15039,18 +15089,19 @@ class Twitch(object):
                 reward.get("game_slug") or reward.get("game") or ""
             )
             catalog_campaign_name = str(reward.get("campaign") or "").strip().casefold()
-            same_game = (
-                bool(game_slug)
-                and bool(catalog_game_slug)
-                and game_slug == catalog_game_slug
-            )
+            same_game_names = [
+                name
+                for name, slug in drop_games
+                if slug and catalog_game_slug and slug == catalog_game_slug
+            ]
             same_campaign = (
                 bool(campaign_name)
                 and bool(catalog_campaign_name)
                 and campaign_name == catalog_campaign_name
             )
-            if not (same_game or same_campaign):
+            if not (same_game_names or same_campaign):
                 continue
+            game_name = same_game_names[0] if same_game_names else campaign_game_name
 
             catalog_badge_names = {
                 str(name or "").strip()
