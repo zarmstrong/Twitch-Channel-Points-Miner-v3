@@ -736,25 +736,53 @@ def _points_earned(reason_code, total_points, timestamp="2026-12-14T19:00:00.123
 
 
 def _payout_streamer(monkeypatch):
-    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", True)
     monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda streamer: False)
     target = FakeStreamer("payout-target", "2")
     awards = []
     target.update_history = lambda *args, **kwargs: awards.append(args)
+    target.series = []
+    target.annotations = []
+    target.persistent_series = lambda **kwargs: target.series.append(
+        kwargs["event_type"]
+    )
+    target.persistent_annotations = lambda reason, text: target.annotations.append(text)
     return target, awards
 
 
-def test_on_message_handles_two_payouts_sent_together(logger, monkeypatch):
+def _payout_logs(logger):
+    return [
+        call.args[0] for call in logger.info.call_args_list if "Reason:" in call.args[0]
+    ]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        pytest.param(("CLAIM", 50), ("WATCH", 10), id="reason-and-points"),
+        pytest.param(("CLAIM", 10), ("WATCH", 10), id="reason-only"),
+        pytest.param(("WATCH", 10), ("WATCH", 20), id="points-only"),
+    ],
+)
+def test_on_message_handles_two_payouts_sent_together(
+    logger, monkeypatch, first, second
+):
     # #567: a bonus CLAIM and a WATCH payout on one channel can share a
     # timestamp; the second one was dropped as a duplicate of the first.
     target, awards = _payout_streamer(monkeypatch)
     websocket = _websocket([target])
 
-    WebSocketsPool.on_message(websocket, _points_earned("CLAIM", 50))
-    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10))
+    WebSocketsPool.on_message(websocket, _points_earned(*first))
+    WebSocketsPool.on_message(websocket, _points_earned(*second))
 
-    assert awards == [("CLAIM", 50), ("WATCH", 10)]
-    assert target.channel_points == 1010
+    assert awards == [first, second]
+    assert target.channel_points == 1000 + second[1]
+    assert target.series == [first[0], second[0]]
+    assert target.annotations == [
+        f"+{first[1]} - {first[0]}",
+        f"+{second[1]} - {second[0]}",
+    ]
+    assert len(_payout_logs(logger)) == 2
 
 
 def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
@@ -767,6 +795,10 @@ def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
     WebSocketsPool.on_message(websocket, message)
 
     assert awards == [("WATCH", 10)]
+    assert target.channel_points == 1010
+    assert target.series == ["WATCH"]
+    assert target.annotations == ["+10 - WATCH"]
+    assert len(_payout_logs(logger)) == 1
 
 
 @pytest.mark.parametrize(
@@ -776,14 +808,25 @@ def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
             {"reason_code": "WATCH", "total_points": 10}, ".gain:WATCH:10", id="gain"
         ),
         pytest.param({"reason_code": "CLAIM"}, ".gain:CLAIM:None", id="no-points"),
+        pytest.param({"total_points": 0}, ".gain:None:0", id="zero-points-only"),
+        pytest.param(
+            {"reason_code": [], "total_points": False}, "", id="unusable-fields"
+        ),
+        pytest.param(
+            {"reason_code": "  ", "total_points": 5}, ".gain:None:5", id="blank-reason"
+        ),
         pytest.param(None, "", id="no-gain"),
+        pytest.param("null", "", id="null-gain"),
+        pytest.param(True, "", id="bool-gain"),
         pytest.param("WATCH", "", id="not-a-dict"),
         pytest.param({}, "", id="empty"),
     ],
 )
 def test_message_identifier_names_the_payout(point_gain, suffix):
     data = {"channel_id": "2", "timestamp": "2026-12-14T19:00:00Z"}
-    if point_gain is not None:
+    if point_gain == "null":
+        data["point_gain"] = None
+    elif point_gain is not None:
         data["point_gain"] = point_gain
     message = Message(
         {
