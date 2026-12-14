@@ -85,12 +85,20 @@ jobs:
           cache: pip
 
       # The runtime requirements, so imports resolve to the installed
-      # packages, and the mypy version pinned in requirements-dev.txt.
-      - name: Install mypy
+      # packages, plus the mypy version and every type-stub package
+      # (`types-*`) pinned in requirements-dev.txt, so CI checks against the
+      # same stubs as a local run. The rest of the dev set isn't needed here.
+      - name: Install mypy and type stubs
         if: needs.changes.outputs.code != 'false'
         run: |
+          set -euo pipefail
           python -m pip install -r requirements.txt
-          python -m pip install "$(grep '^mypy==' requirements-dev.txt)"
+          typecheck_requirements="${RUNNER_TEMP}/typecheck-requirements.txt"
+          grep -E '^(mypy|types-[A-Za-z0-9._-]+)==' requirements-dev.txt > "${typecheck_requirements}"
+          # Fail instead of type-checking with whatever mypy pip resolves.
+          grep -q '^mypy==' "${typecheck_requirements}"
+          cat "${typecheck_requirements}"
+          python -m pip install -r "${typecheck_requirements}"
 
       - name: Run mypy
         if: needs.changes.outputs.code != 'false'
