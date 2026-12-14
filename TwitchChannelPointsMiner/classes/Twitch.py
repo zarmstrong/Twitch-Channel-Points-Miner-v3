@@ -9444,8 +9444,20 @@ class Twitch(object):
         )
         if not callable(record):
             return
-        if not isinstance(record(broadcast_id), (int, float)):
-            return
+        if isinstance(record(broadcast_id), (int, float)):
+            self.__warn_watch_not_credited(streamer, transport)
+
+    def __check_paused_watch_credit(self, streamer, transport):
+        """Warn for a stream whose lost slot (or going offline) added the
+        step that reached WATCH_CREDIT_CHECK_MINUTES: no accepted post may
+        follow it on this broadcast to warn."""
+        take = getattr(
+            getattr(streamer, "stream", None), "take_watch_credit_warning", None
+        )
+        if callable(take) and isinstance(take(), (int, float)):
+            self.__warn_watch_not_credited(streamer, transport)
+
+    def __warn_watch_not_credited(self, streamer, transport):
         other = "gql" if transport == "spade" else "spade"
         logger.warning(
             f"{streamer}: {WATCH_CREDIT_CHECK_MINUTES} minutes of accepted "
@@ -9508,6 +9520,9 @@ class Twitch(object):
                 )
                 if callable(pause):
                     pause()
+                    # The time up to the lost slot counted: it may have
+                    # reached the unpaid-watch limit with no post to come.
+                    self.__check_paused_watch_credit(streamer, watch_event_transport)
 
         self._forget_idle_stream_segment_watchers()
 

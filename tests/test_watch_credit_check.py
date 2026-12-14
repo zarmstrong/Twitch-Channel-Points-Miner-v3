@@ -19,6 +19,7 @@ from TwitchChannelPointsMiner.classes.entities.Stream import (
     Stream,
 )
 
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from tests.test_watch_event_transport import (  # noqa: F401 (fixtures)
     ACCEPTED,
     FakeGQL,
@@ -349,3 +350,62 @@ def test_a_rejected_post_adds_no_unpaid_time(journal, spade_posts, caplog):
 
     assert _credit_warnings(caplog) == []
     assert real.watch_credit_unpaid_seconds == LIMIT - 1
+
+
+def test_a_lost_slot_that_reaches_the_limit_offers_the_warning(mono):
+    stream = Stream()
+    _post_every_20_seconds(stream, 0, LIMIT - 20)
+    assert stream.take_watch_credit_warning() is None
+
+    # The slot is lost 20 s after the last accepted post, with no post to
+    # follow (e.g. the channel's streak window or points limit ends here).
+    mono["now"] = LIMIT
+    stream.pause_minute_watched()
+
+    assert stream.take_watch_credit_warning() == LIMIT
+    # Once per broadcast.
+    assert stream.take_watch_credit_warning() is None
+    mono["now"] = LIMIT + 60
+    stream.pause_minute_watched()
+    assert stream.take_watch_credit_warning() is None
+
+
+@pytest.mark.parametrize("transport, other", [("spade", "gql"), ("gql", "spade")])
+def test_a_channel_that_loses_its_slot_at_the_limit_warns(
+    journal, spade_posts, caplog, transport, other
+):
+    from TwitchChannelPointsMiner.classes.MinuteWatchedSelector import (
+        MinuteWatchedSelection,
+    )
+
+    alice = _streamer("alice")
+    real = _nearly_unpaid(alice)
+    alice.stream.pause_minute_watched = real.pause_minute_watched
+    # getattr: the test then fails on its assert, not in setup, on code
+    # without the method.
+    alice.stream.take_watch_credit_warning = getattr(
+        real, "take_watch_credit_warning", None
+    )
+    twitch = _twitch(FakeGQL())
+    selection = MinuteWatchedSelection(
+        streamers_snapshot=[alice],
+        streamers_watching=[],
+        streamer_source={},
+        streak_selected_indexes=set(),
+        is_drop_stream=lambda index: False,
+    )
+
+    twitch._post_minute_watched(
+        selection,
+        Twitch._MinuteWatchedLoopState(None, transport),
+        chunk_size=3,
+        watch_status_interval_minutes=15,
+    )
+
+    warnings = _credit_warnings(caplog)
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert f"({transport}) but no WATCH points from Twitch" in warning.getMessage()
+    assert f'try watch_event_transport="{other}"' in warning.getMessage()
+    assert real.watch_credit_warned is True
+    assert spade_posts == []

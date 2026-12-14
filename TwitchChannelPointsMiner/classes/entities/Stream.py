@@ -462,13 +462,27 @@ class Stream(object):
                     MINUTE_WATCHED_MAX_STEP_SECONDS,
                 )
             self.__watch_credit_accepted_at = now
-            if (
-                self.watch_credit_warned is False
-                and self.watch_credit_unpaid_seconds >= WATCH_CREDIT_CHECK_MINUTES * 60
-            ):
-                self.watch_credit_warned = True
-                return self.watch_credit_unpaid_seconds
-            return None
+            return self.__take_watch_credit_warning_locked()
+
+    def take_watch_credit_warning(self):
+        """The unpaid seconds when they have reached WATCH_CREDIT_CHECK_MINUTES
+        and this broadcast's one warning hasn't been taken yet (it is taken
+        now), otherwise None.
+
+        For the step a lost slot or going offline adds
+        (pause_minute_watched, stop_watch_timers): it can cross the limit
+        with no accepted post after it to take the warning."""
+        with _WATCH_CREDIT_LOCK:
+            return self.__take_watch_credit_warning_locked()
+
+    def __take_watch_credit_warning_locked(self):
+        if (
+            self.watch_credit_warned is False
+            and self.watch_credit_unpaid_seconds >= WATCH_CREDIT_CHECK_MINUTES * 60
+        ):
+            self.watch_credit_warned = True
+            return self.watch_credit_unpaid_seconds
+        return None
 
     def note_watch_payout(self):
         """Twitch paid WATCH or WATCH_STREAK points: the watched time so far
