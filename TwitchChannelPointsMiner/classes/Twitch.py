@@ -89,6 +89,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     waits_for_lane_selection,
     watch_reward_categories,
     with_claim_instance_ids,
+    with_game_category,
     with_reward_category,
 )
 from TwitchChannelPointsMiner.classes.entities.Stream import Stream
@@ -4245,9 +4246,13 @@ class Twitch(object):
         reading the trays due for quests (see __read_game_tied_trays; budget
         a TrayReadBudget, a new one when None): see
         __game_tied_quest_logins."""
-        self.__read_game_tied_trays(
-            {}, quests, TrayReadBudget() if budget is None else budget
-        )
+        own = budget is None
+        budget = TrayReadBudget() if own else budget
+        self.__read_game_tied_trays({}, quests, budget)
+        if own:
+            # No evaluation follows its own budget's reads up: a failed one
+            # has its refresh asked for here.
+            self.__continue_game_tied_scans(budget)
         return self.__game_tied_quest_logins(quests)
 
     def __read_game_tied_trays(self, progress, quests, budget, outcomes=None) -> dict:
@@ -4557,12 +4562,16 @@ class Twitch(object):
         a channel whose tray listed it but that went offline since is no
         participant here) while
         some of its candidates' trays are still to be read (no fresh
-        answer; see QuestParticipation.has_unread). A quest whose read
-        failed within the backoff (see __tray_read_backing_off) is not read
+        answer; see QuestParticipation.has_unread), or its game's
+        Drops-enabled directory failed to load (its candidates are unknown,
+        so maybe unread). A quest whose read failed within the backoff (see
+        __tray_read_backing_off; a tray or its directory) is not read
         before the backoff is over: its refresh is asked for the moment the
-        backoff ends instead (see __tray_backoff_left), so a failed read
-        holds the search back for the backoff, not until the ordinary
-        refresh.
+        backoff ends instead (see __tray_backoff_left), and one queued
+        sooner is moved there, as it would find the quest backing off. So a
+        failed read holds the search back for the backoff, not until the
+        ordinary refresh. Every read that stamps a quest's backoff (see
+        __read_game_tied_trays) is followed by this step.
 
         Each refresh reads at most QUEST_TRAY_READS_PER_REFRESH trays, and
         the ordinary refresh can be hours off, by when the absences found
@@ -4582,31 +4591,42 @@ class Twitch(object):
             del queued[campaign_id]
         moments = set()
         for campaign_id, (record, channels) in budget.scans.items():
-            if (
-                campaign_id in queued
+            directory = budget.directories.get(
+                str(self.__quest_game(record).get("id") or ""), []
+            )
+            if self.__live_listing(
+                participation.listing_channels(campaign_id),
+                directory,
+                fresh_only=False,
+            ):
                 # A channel taking part that is live in the game; one that
                 # went offline is no participant to stop the search for.
-                or self.__live_listing(
-                    participation.listing_channels(campaign_id),
-                    budget.directories.get(
-                        str(self.__quest_game(record).get("id") or ""), []
-                    ),
-                    fresh_only=False,
-                )
-                or not participation.has_unread(campaign_id, channels)
-            ):
                 continue
-            # A read for it failed: not tried again before the backoff ends,
-            # and asked for then rather than left to the ordinary refresh.
+            # Its game's directory failed to load: the candidates are
+            # unknown, so some may well be unread.
+            unread = directory is None or participation.has_unread(
+                campaign_id, channels
+            )
+            if not unread:
+                continue
             backoff_left = Twitch.__tray_backoff_left(record)
-            queued[campaign_id] = now + timedelta(
+            # A read for it failed (a tray, or its game's directory): not
+            # read again before the backoff ends, and asked for then rather
+            # than left to the ordinary refresh.
+            due = now + timedelta(
                 seconds=(
                     backoff_left + 1
                     if backoff_left > 0
                     else QUEST_SCAN_CONTINUE_SECONDS
                 )
             )
-            moments.add(queued[campaign_id])
+            if campaign_id in queued and queued[campaign_id] >= due:
+                continue
+            # A refresh queued sooner (the search going on) would find the
+            # quest still backing off and pass it over, so it is moved to
+            # the backoff's end; the sooner one still runs, for the others.
+            queued[campaign_id] = due
+            moments.add(due)
         if moments:
             with _watch_reward_lock(self):
                 self.__note_watch_reward_starts(moments)
@@ -7284,39 +7304,56 @@ class Twitch(object):
             watched.add(pick)
         return login in {str(name).strip().lower() for name in watched}
 
-    def __eligibility_rests_on_absent_quests(self, campaign_ids, game_slug, streamer):
-        """Whether a channel's positive eligibility in a category rests only
-        on quests tied to one game that the channel does not take part in
-        (see __quest_participates), so that it is no reason to watch it.
-
-        The campaigns it rests on are campaign_ids, those the channel's last
-        check counted, or, before any check, the last evaluation's
-        campaigns for game_slug. One completed or named closed counts for
-        nothing, as in __eligibility_waits_for_lanes; any other campaign (a
-        Drop campaign, a sitewide quest, a game-tied quest the channel takes
-        part in) keeps the count. Decided from the trays read so far each
-        time the channel is judged: a fresh read that leaves the quest out
-        drops the channel before its next check or discovery pass."""
+    def __counted_campaign_ids(self, campaign_ids, game_slug) -> set:
+        """The campaigns a channel's cached eligibility in a category rests
+        on: campaign_ids, those the channel's last check counted, or, before
+        any check, the last evaluation's campaigns for game_slug, which
+        discovery counted."""
         if campaign_ids:
-            counted = {str(campaign_id) for campaign_id in campaign_ids}
-        else:
-            counted = {
-                str(campaign.get("id"))
-                for campaign in (
-                    (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
-                    or []
-                )
-                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
-            }
+            return {str(campaign_id) for campaign_id in campaign_ids}
+        return {
+            str(campaign.get("id"))
+            for campaign in (
+                (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+            if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+        }
+
+    def __earnable_campaign_ids(self, campaign_ids, game_slug, streamer):
+        """What a channel's cached positive eligibility in a category still
+        rests on: (counted, earnable), counted being the campaigns it rests
+        on that are neither completed nor named closed by a listing (see
+        __counted_campaign_ids, __quest_named_closed), and earnable those of
+        them still earnable on the channel. Every exclusion is applied to
+        each campaign: a quest that has nothing to watch for on a lane
+        selected now in the channel's category (see __lane_waiting_ids), and
+        a quest tied to one game the channel does not take part in (#563,
+        see __quest_participates), are not earnable. Any other campaign (a
+        Drop campaign, a sitewide quest, a game-tied quest the channel takes
+        part in, on a lane selected or none) is.
+
+        Decided from the lanes and trays known now, each time the channel is
+        judged: the count is only replaced by the next check or discovery
+        pass, and a lane un-picked or a fresh read that leaves the quest out
+        meanwhile must not leave the channel watched for it. A lane picked
+        again counts again once a listing has the drop back
+        (__wake_for_lane_changes has the categories refreshed)."""
         completed = getattr(self, "completed_drop_campaigns", None) or set()
-        absent = False
-        for campaign_id in counted:
-            if campaign_id in completed or self.__quest_named_closed(campaign_id):
-                continue
-            if self.__quest_participates(campaign_id, streamer):
-                return False
-            absent = True
-        return absent
+        counted = {
+            campaign_id
+            for campaign_id in self.__counted_campaign_ids(campaign_ids, game_slug)
+            if campaign_id not in completed
+            and not self.__quest_named_closed(campaign_id)
+        }
+        waiting = self.__lane_waiting_ids(counted, streamer.stream)
+        earnable = {
+            campaign_id
+            for campaign_id in counted
+            if campaign_id not in waiting
+            and self.__quest_participates(campaign_id, streamer)
+        }
+        return counted, earnable
 
     def __category_drops_condition(self, streamer):
         if streamer.settings.claim_drops is not True or streamer.is_online is not True:
@@ -7379,17 +7416,14 @@ class Twitch(object):
                     request_refresh = getattr(stream, "request_refresh", None)
                     if callable(request_refresh):
                         request_refresh()
-                if self.__eligibility_waits_for_lanes(
-                    campaign_ids, eligibility_slug, streamer.stream
-                ):
-                    # Counted only for quests whose lane is no longer the
-                    # one selected (see __eligibility_waits_for_lanes).
-                    return False
-                if self.__eligibility_rests_on_absent_quests(
+                counted, earnable = self.__earnable_campaign_ids(
                     campaign_ids, eligibility_slug, streamer
-                ):
-                    # Counted only for game-tied quests this channel's tray
-                    # does not list (#563).
+                )
+                if counted and not earnable:
+                    # Counted only for quests not earnable here, whatever
+                    # the reason for each: a lane no longer selected, or a
+                    # game-tied quest this channel's tray does not list
+                    # (#563). See __earnable_campaign_ids.
                     return False
             return eligible_campaigns > 0
 
@@ -7417,16 +7451,25 @@ class Twitch(object):
             getattr(self, "active_drop_campaigns", {}).get(game_slug, [])
         )
         # Nor a stored quest whose lane is no longer the one selected (see
-        # __eligibility_waits_for_lanes): the next evaluation leaves it out.
+        # __lane_waiting_ids): the next evaluation leaves it out.
+        waiting = self.__lane_waiting_ids(
+            {
+                str(campaign["id"])
+                for campaign in authoritative_campaigns
+                if isinstance(campaign, dict)
+                and campaign.get("id") not in [None, ""]
+                and campaign["id"]
+                not in (getattr(self, "completed_drop_campaigns", None) or set())
+            },
+            streamer.stream,
+        )
         authoritative_campaigns = [
             campaign
             for campaign in authoritative_campaigns
             if not (
                 isinstance(campaign, dict)
                 and campaign.get("id") not in [None, ""]
-                and self.__eligibility_waits_for_lanes(
-                    [campaign["id"]], game_slug, streamer.stream
-                )
+                and str(campaign["id"]) in waiting
             )
             # Nor a game-tied quest this channel does not take part in
             # (#563): its allow-list is the evaluation's, maybe older.
@@ -7449,42 +7492,18 @@ class Twitch(object):
 
         return False
 
-    def __eligibility_waits_for_lanes(self, campaign_ids, game_slug, stream) -> bool:
-        """Whether a channel's cached positive eligibility in a category
-        rests only on quests that have nothing to watch for on a lane
-        selected now in the channel's category (see __quest_waits_for_lane),
-        so that it is no reason to watch the channel.
-
-        The campaigns it rests on are campaign_ids, those the channel's last
-        check counted, or, before any check, the last evaluation's campaigns
-        for game_slug, which discovery counted. One completed, or a quest a
-        listing has named as closed, counts for nothing (as above), and so
-        does a quest with no stored record whose reward-group lookup found
+    def __lane_waiting_ids(self, campaign_ids, stream) -> set:
+        """The campaigns of campaign_ids (IDs as strings) that have nothing
+        to watch for on a lane selected now in a channel's category (see
+        __quest_waits_for_lane): a quest whose stored record waits for a
+        lane, or one with no stored record whose reward-group lookup found
         every group waiting for a lane (see __waiting_lane_lookups). Any
         other campaign (a Drop campaign, a quest with no stored record or
         none with progress, one on no lane, one with a drop to watch for in
-        the category) keeps the count. stream is the channel's: its
-        category is the one a quest's drops are matched with.
-
-        Decided from the lanes known now, each time the channel is judged:
-        the count is only replaced by the next check or discovery pass, and
-        a lane un-picked meanwhile must not leave the channel watched for
-        it. A lane picked again counts again once a listing has the drop
-        back (__wake_for_lane_changes has the categories refreshed)."""
-        if campaign_ids:
-            counted = {str(campaign_id) for campaign_id in campaign_ids}
-        else:
-            counted = {
-                str(campaign.get("id"))
-                for campaign in (
-                    (getattr(self, "active_drop_campaigns", None) or {}).get(game_slug)
-                    or []
-                )
-                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
-            }
-        if not counted:
-            return False
-        completed = getattr(self, "completed_drop_campaigns", None) or set()
+        the category) is not waiting. stream is the channel's: its category
+        is the one a quest's drops are matched with."""
+        if not campaign_ids:
+            return set()
         records = getattr(self, "watch_reward_campaigns", None) or {}
         waiting_lookups = None
         selections = getattr(self, "reward_track_selections", None)
@@ -7496,22 +7515,20 @@ class Twitch(object):
         category_slug = self.__slugify(
             game.get("displayName") or game.get("name") or ""
         )
-        waiting = False
-        for campaign_id in counted:
-            if campaign_id in completed or self.__quest_named_closed(campaign_id):
-                continue
+        waiting = set()
+        for campaign_id in campaign_ids:
+            campaign_id = str(campaign_id)
             record = records.get(campaign_id)
             if isinstance(record, dict):
-                if not self.__quest_waits_for_lane(
+                if self.__quest_waits_for_lane(
                     record, category_id, category_slug, lanes
                 ):
-                    return False
-            else:
-                if waiting_lookups is None:
-                    waiting_lookups = self.__waiting_lane_lookups()
-                if campaign_id not in waiting_lookups:
-                    return False
-            waiting = True
+                    waiting.add(campaign_id)
+                continue
+            if waiting_lookups is None:
+                waiting_lookups = self.__waiting_lane_lookups()
+            if campaign_id in waiting_lookups:
+                waiting.add(campaign_id)
         return waiting
 
     def __badge_skipped_drop_ids(self, record, counts_in_category) -> set:
@@ -12664,6 +12681,18 @@ class Twitch(object):
                 extra={"emoji": ":warning:"},
             )
         _drops_dashboard_state.unavailable = unavailable
+        # An answer that carries no quest listing (no
+        # rewardCampaignsAvailableToUser key, as the raw query sent when
+        # Twitch rejects the persisted one asks for none) says nothing of
+        # any quest: the campaign sync reads the listing query for them then
+        # (#563). A failed request is no answer.
+        _drops_dashboard_state.quest_listings_missing = isinstance(data, dict) and not (
+            "rewardCampaignsAvailableToUser" in data
+            or (
+                isinstance(current_user, dict)
+                and "rewardCampaignsAvailableToUser" in current_user
+            )
+        )
         if not isinstance(data, dict):
             data = {}
         if not isinstance(current_user, dict):
@@ -13785,11 +13814,21 @@ class Twitch(object):
         converted, the campaign or None, whether some groups failed), or
         None when the answer says nothing of its groups (see
         __failed_reward_groups). A quest a listing ties to one game (#563)
-        is converted as one (see campaign_from_reward_groups's game_tied)."""
+        is converted as one (see campaign_from_reward_groups's game_tied),
+        and its errors are judged as that conversion reads its groups: a
+        group naming no category counts in the quest's game, so an error on
+        what else it reads (its requirements, its channels) is not dismissed
+        as though the "no_category" rule left it out."""
+        game_tied = self.__quest_participation().game_tied(details.get("id"))
+        if game_tied is not None and not game_tied:
+            # The listing named no game: the answer's own, if any.
+            game_tied = details.get("game") or {}
         # A field that failed comes back null: a group missing, or its
         # criteria, is no answer about what watching can earn.
         groups = details.get("rewardGroups")
-        failed = self.__failed_reward_groups(response.get("errors"), details, selected)
+        failed = self.__failed_reward_groups(
+            response.get("errors"), details, selected, game_tied
+        )
         if failed is None or not isinstance(groups, list):
             return None
         incomplete = bool(failed)
@@ -13804,17 +13843,13 @@ class Twitch(object):
                     for index, group in enumerate(groups)
                 ],
             }
-        game_tied = self.__quest_participation().game_tied(details.get("id"))
-        if game_tied is not None and not game_tied:
-            # The listing named no game: the answer's own, if any.
-            game_tied = details.get("game") or {}
         campaign = campaign_from_reward_groups(
             details, track_selections=selected, game_tied=game_tied
         )
         return details, campaign, incomplete
 
     @staticmethod
-    def __failed_reward_groups(errors, details, track_selections=None):
+    def __failed_reward_groups(errors, details, track_selections=None, game_tied=None):
         """The indexes of the reward groups whose part of a
         RewardCampaignDetails answer (whose dropsCampaign is details) can
         have lost what converting them reads (see
@@ -13825,7 +13860,10 @@ class Twitch(object):
         with it). Errors on other fields (its game, a reward's image, a
         field of a group that a rule reading none of the failed fields
         leaves out anyway) fail nothing. track_selections are the selected
-        lanes (a snapshot) the conversion of the answer uses."""
+        lanes (a snapshot) and game_tied the game (see
+        campaign_from_reward_groups) the conversion of the answer uses: a
+        game-tied quest's group naming no category is judged with its game
+        as its category (see with_game_category), as it is converted."""
         groups = details.get("rewardGroups")
         failed_fields = {}
         for error in errors if isinstance(errors, list) else []:
@@ -13855,13 +13893,16 @@ class Twitch(object):
         # like what leaves the group out while the other is ignored. Whether
         # a lane leaves a group out depends on the other groups' lanes; a
         # failed track or lane fails its own group whatever else does.
-        choice_tracks = lane_choice_tracks(groups)
+        # Judged as converted: the category fallback first, so that the
+        # "no_category" rule doesn't dismiss an error on a group it fills.
+        judged = with_game_category(groups, game_tied)
+        choice_tracks = lane_choice_tracks(judged)
         return {
             index
             for index, paths in failed_fields.items()
             if [] in paths
             or reward_group_errors_matter(
-                groups[index],
+                judged[index],
                 paths,
                 choice_tracks=choice_tracks,
                 track_selections=track_selections,
@@ -14472,12 +14513,16 @@ class Twitch(object):
                 game_tied_reads[str(campaign_id)] = lane_read
                 return campaign
             progress = {str(campaign_id): (campaign, lane_read)}
-            outcomes = self.__read_game_tied_trays(
-                progress, [], TrayReadBudget() if tray_budget is None else tray_budget
-            )
-            return self.__finish_game_tied_progress(
+            budget = TrayReadBudget() if tray_budget is None else tray_budget
+            outcomes = self.__read_game_tied_trays(progress, [], budget)
+            finished = self.__finish_game_tied_progress(
                 campaign, lane_read, outcomes[str(campaign_id)]
             )
+            if tray_budget is None:
+                # Its own budget: no evaluation follows the reads up, so a
+                # failed one has its refresh asked for here.
+                self.__continue_game_tied_scans(budget)
+            return finished
         if lane_read is not None:
             with _watch_reward_lock(self):
                 self.__note_lane_read_tried(str(campaign_id), lane_read, "progress")
@@ -20401,11 +20446,26 @@ class Twitch(object):
                     # exposes its campaign ID and drop metadata.
                     campaign_candidates = {}
                     # Ordered by the send its answer came from, retries
-                    # included (see __send_stamped).
+                    # included (see __send_stamped). The dashboard read sets
+                    # quest_listings_missing anew; a stand-in that doesn't
+                    # leaves it unset, not as an earlier read left it.
+                    _drops_dashboard_state.quest_listings_missing = False
                     dashboard, dashboard_order = self.__send_stamped(
                         self.__get_drops_dashboard
                     )
-                    self.__note_listings([(dashboard_order, dashboard)])
+                    listings = [(dashboard_order, dashboard)]
+                    if getattr(_drops_dashboard_state, "quest_listings_missing", False):
+                        # The dashboard answered without its quest listing
+                        # (its raw fallback asks for none): the listing
+                        # query's word on each quest instead, so a
+                        # game-tied one (#563) is known as one whether or
+                        # not category discovery runs. Only noted: the
+                        # candidates stay the dashboard's, as before.
+                        (raw_query_campaigns, _), raw_query_order = self.__send_stamped(
+                            self.__get_reward_campaigns_raw_query
+                        )
+                        listings.append((raw_query_order, raw_query_campaigns))
+                    self.__note_listings(listings)
                     # The dashboard helper reports a failed request as an
                     # empty list; tell that apart from "no open campaigns".
                     dashboard_unavailable = bool(

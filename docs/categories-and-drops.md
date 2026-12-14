@@ -195,6 +195,13 @@ quest only where it counts, so the miner goes by the tray:
   listed there, even while the quest's progress is still under way (the
   hold that otherwise keeps the current Drops pick for an unfinished drop
   doesn't count a quest the channel no longer takes part in);
+- a channel checked for several campaigns is kept only while at least one of
+  them can still be earned there. Each campaign is judged on its own: a
+  game-tied quest its tray no longer lists, and a quest whose rewards all
+  wait for a lane you haven't picked, both count for nothing. So a channel
+  counted for one quest of each kind is dropped, even though each quest
+  fails for a different reason. A Drop campaign or a sitewide quest keeps
+  the channel, as before;
 - each evaluation of categories reads at most 4 trays in all for these
   quests. That covers both the reads that bring a quest's progress up to
   date and the search for channels taking part. The miner first collects
@@ -247,10 +254,13 @@ quest only where it counts, so the miner goes by the tray:
   its game's Drops-enabled directory fails to load, or no channel is left to
   try, the quest's trays (for its progress or in the search for channels
   taking part) are read again 10 minutes later, the failed channel's
-  included. When candidates are still unread, the miner asks for a category
+  included. When candidates are still unread, or the directory failed to
+  load (so the candidates aren't known), the miner asks for a category
   refresh for the moment those 10 minutes end, so the search goes on then
-  rather than at the next scheduled refresh. A quest whose read was never
-  reached is read at the next evaluation;
+  rather than at the next scheduled refresh. A 1-minute refresh already
+  waiting for the search is moved to that moment, as it would find the
+  quest still waiting. A quest whose read was never reached is read at the
+  next evaluation;
 - only a quest with something left to watch for in a category the refresh
   evaluates is searched for: one in a category you list, or, when the
   wildcard fallback runs (`wildcard_categories` or `wildcard_quests`, see
@@ -266,12 +276,18 @@ quest only where it counts, so the miner goes by the tray:
   again on the next category refresh. The campaign evaluation log gives the
   quest the skip reason `no_participating_channel`;
 - a reward of the quest that names no category counts in the quest's game.
-  Twitch has so far named the game on these rewards itself;
+  Twitch has so far named the game on these rewards itself. When part of
+  such a reward fails to load (its watch requirement or its channel limits),
+  Twitch's answer counts as incomplete, as it would for a reward that names
+  a category. The reward isn't taken as open to every channel, nor as asking
+  for no watch time;
 - the miner learns which quests are tied to a game from every account-wide
   listing it reads: the Drops dashboard and the quest listing read by a
   category refresh and by `print_open_drop_campaigns_on_load`, and the
   dashboard read by the campaign sync (which runs when any streamer has
-  `claim_drops` on). So a channel you list, or
+  `claim_drops` on). When Twitch rejects the dashboard's stored query, the
+  miner sends its plain-text fallback, which lists no quests. The campaign
+  sync then also reads the quest listing. So a channel you list, or
   one you follow, has its tray read the quest as a quest even with
   Categories and the wildcard fallback off, once one of those listings has
   named it;

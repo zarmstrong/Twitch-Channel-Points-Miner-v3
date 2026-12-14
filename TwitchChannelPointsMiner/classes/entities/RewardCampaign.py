@@ -426,7 +426,7 @@ def unwatchable_reward_groups(campaign, track_selections=None, game_tied=None) -
     groups = campaign.get("rewardGroups")
     if not isinstance(groups, list) or not groups:
         return {"no_reward_groups": []}
-    groups = _with_game_category(groups, game_tied)
+    groups = with_game_category(groups, game_tied)
     choice_tracks = lane_choice_tracks(groups)
     selections = _snapshot_of(track_selections)
     excluded = {}
@@ -1420,7 +1420,7 @@ def _reward_group_drop(
     }
 
 
-def _with_game_category(groups, game_tied) -> list:
+def with_game_category(groups, game_tied) -> list:
     """A game-tied quest's reward groups (see campaign_from_reward_groups's
     game_tied), each group that names no category given the quest's game as
     its one category. A group whose criteria are no dict is left as it is,
@@ -1452,7 +1452,7 @@ def campaign_from_reward_groups(
     game_tied is None for a sitewide quest. For one tied to a game (see
     game_tied_listing_game) it is that game as a category ({} when the
     listing names none): a group that names no category counts in that game
-    (see _with_game_category), and the result's WATCH_REWARD_KEY carries
+    (see with_game_category), and the result's WATCH_REWARD_KEY carries
     "game_tied" (True) and "game" (the category, or None). Readers take that
     to mean the quest counts only on the channels taking part (see
     QuestParticipation). In the trays seen so far Twitch's own groups name
@@ -1484,7 +1484,7 @@ def campaign_from_reward_groups(
     if not campaign_id or not _parse_datetime(start_at) or not _parse_datetime(end_at):
         return None
     now = now or utc_now()
-    groups = _with_game_category(campaign.get("rewardGroups"), game_tied)
+    groups = with_game_category(campaign.get("rewardGroups"), game_tied)
     selections = _snapshot_of(track_selections)
     if selections is not None:
         selections.note_groups(groups)
