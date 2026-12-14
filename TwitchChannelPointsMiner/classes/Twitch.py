@@ -4132,18 +4132,18 @@ class Twitch(object):
         Returns {quest ID: outcome} for the quests of progress, for
         __finish_game_tied_progress: "fresh" when a fresh listing holds its
         progress (nothing read, nor tried), "starved" when other quests had
-        the reads (not tried either), else (trays read for it, whether its
-        game's Drops-enabled directory failed to load), an attempt. A quest
-        is stamped as tried (refresh_attempted_at, and its lane read's
-        progress part) as it is: right after planning when its directory
-        failed or no read was planned for it, else as the first read planned
-        for it is made, or skipped because another read answered it. A quest
-        of quests only (no progress read due) is left out while its stored
-        record was tried within WATCH_REWARD_PROGRESS_REFRESH_SECONDS without
-        an answer (see __tray_read_backing_off), and is stamped as tried when
-        its game's directory fails to load or a tray read made for it fails,
-        so a failing read waits out the same backoff as a progress read
-        before it is made again. Given
+        the reads (not tried either), else (trays read for it, whether a
+        read for it failed: its game's Drops-enabled directory, or a tray
+        read made for it; its refresh_attempted_at before this attempt), an
+        attempt. A quest is stamped as tried (refresh_attempted_at, and its
+        lane read's progress part) as it is: right after planning when its
+        directory failed or no read was planned for it, else as the first
+        read planned for it is made, or skipped because another read
+        answered it. A quest of quests only (no progress read due) is left
+        out while its stored record is backing off (see
+        __tray_read_backing_off), and is stamped as tried when its game's
+        directory fails to load or a tray read made for it fails, so a
+        failed read waits out the same backoff whichever read it was. Given
         outcomes (a dict), each quest's outcome is put there as soon as it
         is known, so the caller keeps those of the quests already tried
         when an error that is not an Exception stops the reads."""
@@ -4166,8 +4166,8 @@ class Twitch(object):
                 continue
             stored = known.get(campaign_id) or quest
             if self.__tray_read_backing_off(stored):
-                # Its last read failed or found nothing: like a progress
-                # read, not tried again until the backoff is over.
+                # A read for it failed, or it had no channel left to try:
+                # not tried again until the backoff is over.
                 continue
             records[campaign_id] = quest
             searched_records[campaign_id] = stored
@@ -4176,10 +4176,15 @@ class Twitch(object):
         candidates = {}
         failed = {}
 
-        def stamp_failed_search(campaign_id):
-            # A read for a quest searched for only failed (its tray, or its
-            # game's Drops-enabled directory): stamped as tried, as a
-            # progress read is, so the next evaluations wait out the backoff.
+        def read_failed(campaign_id):
+            # A read for the quest failed (its tray, or its game's
+            # Drops-enabled directory): the next evaluations wait out the
+            # backoff. A quest searched for only is stamped as tried now; a
+            # progress read keeps the stamp it got as its read was made (see
+            # __finish_game_tied_progress).
+            outcome = outcomes.get(campaign_id)
+            if isinstance(outcome, tuple):
+                outcomes[campaign_id] = (outcome[0], True, outcome[2])
             if campaign_id in searched_records:
                 details = searched_records[campaign_id].get("_watch_reward")
                 if isinstance(details, dict):
@@ -4194,7 +4199,7 @@ class Twitch(object):
                 record, budget
             )
             if failed[campaign_id]:
-                stamp_failed_search(campaign_id)
+                read_failed(campaign_id)
             if channels is None:
                 outcomes[campaign_id] = "fresh"
                 continue
@@ -4217,12 +4222,17 @@ class Twitch(object):
             # stopped the reads first) is read at the next evaluation.
             outcome = outcomes.get(campaign_id)
             if isinstance(outcome, tuple):
-                outcomes[campaign_id] = (outcome[0] + queried, outcome[1])
+                outcomes[campaign_id] = (outcome[0] + queried,) + outcome[1:]
                 return
             if campaign_id not in lane_reads or outcome is not None:
                 return
-            outcomes[campaign_id] = (queried, bool(failed.get(campaign_id)))
-            records[campaign_id]["_watch_reward"]["refresh_attempted_at"] = time.time()
+            details = records[campaign_id]["_watch_reward"]
+            outcomes[campaign_id] = (
+                queried,
+                bool(failed.get(campaign_id)),
+                details.get("refresh_attempted_at"),
+            )
+            details["refresh_attempted_at"] = time.time()
             if lane_reads[campaign_id] is not None:
                 with _watch_reward_lock(self):
                     self.__note_lane_read_tried(
@@ -4265,18 +4275,30 @@ class Twitch(object):
             for campaign_id in served:
                 tried(campaign_id, 1)
             budget.spend(1)
-            if not self.__read_quest_tray(channel_id, login, list(candidates)):
-                for campaign_id in served:
-                    stamp_failed_search(campaign_id)
+            tray_answered = False
+            try:
+                tray_answered = self.__read_quest_tray(
+                    channel_id, login, list(candidates)
+                )
+            finally:
+                # A read stopped before it answered (KeyboardInterrupt,
+                # SystemExit) did not answer either.
+                if not tray_answered:
+                    for campaign_id in served:
+                        read_failed(campaign_id)
         return {campaign_id: outcomes[campaign_id] for campaign_id in lane_reads}
 
     @staticmethod
     def __tray_read_backing_off(record) -> bool:
-        """Whether a game-tied quest's stored record (#563) was tried within
-        WATCH_REWARD_PROGRESS_REFRESH_SECONDS without an answer: a progress
-        read that no tray answered, or a search for channels taking part
-        whose read failed (see __read_game_tied_trays). A read that answers
-        for the quest stores a new record, which starts unstamped."""
+        """Whether a game-tied quest's stored record (#563) was stamped as
+        tried within WATCH_REWARD_PROGRESS_REFRESH_SECONDS: a read for it
+        failed, its game's directory failed to load, or its progress read
+        had no channel left to try (see __read_game_tied_trays). A progress
+        read whose trays all answered without the quest leaves no stamp (see
+        __finish_game_tied_progress): those channels are fresh absences,
+        passed over for an hour, and the next evaluation tries the others. A
+        read that lists the quest stores a new record, which starts
+        unstamped."""
         details = record.get("_watch_reward") if isinstance(record, dict) else None
         attempted_at = (details or {}).get("refresh_attempted_at") or 0
         return (time.time() - attempted_at) < WATCH_REWARD_PROGRESS_REFRESH_SECONDS
@@ -4290,14 +4312,20 @@ class Twitch(object):
         A fresh listing that held its progress put the read off until that
         listing is stale, without counting as an attempt: the refresh is
         asked for then (see __read_when_listing_stale), not
-        WATCH_REWARD_PROGRESS_REFRESH_SECONDS after the last attempt."""
+        WATCH_REWARD_PROGRESS_REFRESH_SECONDS after the last attempt.
+
+        Only a failed read (or a directory that failed to load, or no
+        channel left to try) backs off: when every tray read for the quest
+        answered without it, its stamps as tried are put back as they were,
+        so the next evaluation reads the channels not tried yet (those that
+        answered are fresh absences, passed over for an hour)."""
         if outcome == "fresh":
             self.__read_when_listing_stale(campaign)
             return campaign
         if outcome == "starved":
             self.__retry_read_for_opened_window(campaign)
             return campaign
-        queried, lookup_failed = outcome
+        queried, read_failed, attempted_before = outcome
         refreshed = self.__watch_reward_campaigns().get(campaign["id"])
         if (
             refreshed is not None
@@ -4305,9 +4333,19 @@ class Twitch(object):
             and refreshed["_watch_reward"].get("progress_known") is True
         ):
             return refreshed
-        return self.__note_unanswered_progress_read(
-            campaign, lane_read, queried, lookup_failed
+        current = self.__note_unanswered_progress_read(
+            campaign, lane_read, queried, read_failed
         )
+        if queried and not read_failed:
+            # Answered, not listed: no backoff. Put back after the retries
+            # above were scheduled from the stamp.
+            campaign["_watch_reward"]["refresh_attempted_at"] = attempted_before
+            if lane_read is not None:
+                with _watch_reward_lock(self):
+                    self.__forget_lane_read_try(
+                        str(campaign["id"]), lane_read, "progress"
+                    )
+        return current
 
     def __read_when_listing_stale(self, campaign):
         """Have the categories refreshed once no tray read lists the
@@ -11684,6 +11722,20 @@ class Twitch(object):
         if reads.get(campaign_id) is lane_read:
             reads[campaign_id] = {**lane_read, f"{part}_tried_at": time.time()}
 
+    def __forget_lane_read_try(self, campaign_id, lane_read, part):
+        """Put the part ("lookup" or "progress") of a lane read back as
+        tried when lane_read (the entry as it was before the try) says,
+        unless a newer lane read replaced it: a try that is not to back off
+        (see __finish_game_tied_progress). Called with watch_reward_lock
+        held."""
+        reads = getattr(self, "watch_reward_lane_reads", None) or {}
+        current = reads.get(campaign_id)
+        if current is not None and current["order"] == lane_read["order"]:
+            reads[campaign_id] = {
+                **current,
+                f"{part}_tried_at": lane_read[f"{part}_tried_at"],
+            }
+
     def __lane_lookup_answered(self, campaign_id, request_order):
         """A reward-group lookup requested as request_order answered: the
         lookup a lane read ordered before it is made. The progress read is
@@ -13975,7 +14027,8 @@ class Twitch(object):
         game_tied_reads (a dict, the evaluation's), its due read is only
         noted there ({quest ID: lane read or None}) and the record returned
         as it is: the evaluation plans it with the other game-tied quests'
-        reads and finishes it (see __finish_game_tied_progress). With no
+        reads and finishes it (see __finish_game_tied_progress), and only a
+        failed read backs off: trays that answer without it don't. With no
         read left for it, the read waits for the next evaluation, and is no
         attempt. Nor is it one while a tray read within
         QUEST_TRAY_LISTED_FRESH_SECONDS lists the quest, which brought its

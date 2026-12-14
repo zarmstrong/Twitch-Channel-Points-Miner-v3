@@ -1401,7 +1401,9 @@ def test_a_quest_whose_tray_read_was_never_made_is_not_stamped_as_tried(
 ):
     # B's read raises past the evaluation before C's read is made. C was not
     # read, so it is not stamped as tried: the next evaluation reads it
-    # rather than waiting out the retry backoff.
+    # rather than waiting out the retry backoff. B's read, stopped before it
+    # answered, backs off like a failed one. A's tray answered without A:
+    # that is no failure, so A does not back off either.
     calls = []
     trays = {"6001": [], "6002": KeyboardInterrupt(), "6003": []}
     twitch, wall, run = three_due_quests(monkeypatch, trays, calls)
@@ -1411,7 +1413,7 @@ def test_a_quest_whose_tray_read_was_never_made_is_not_stamped_as_tried(
 
     assert calls == ["6001", "6002"]
     records = twitch.watch_reward_campaigns
-    assert records["quest-a"]["_watch_reward"].get("refresh_attempted_at")
+    assert not records["quest-a"]["_watch_reward"].get("refresh_attempted_at")
     assert records["quest-b"]["_watch_reward"].get("refresh_attempted_at")
     assert not records["quest-c"]["_watch_reward"].get("refresh_attempted_at")
 
@@ -1515,6 +1517,73 @@ def test_a_failed_search_read_backs_off_like_a_progress_read(monkeypatch, caplog
     run()
     assert calls == ["6002"]
     assert tray_failures(caplog, "chan-b") == 2
+
+
+# --- Only a failed read backs off ---
+
+
+def test_a_tray_answering_without_the_quest_does_not_hold_the_next_reads_back(
+    monkeypatch, caplog
+):
+    # World Pets' progress read is due. chan-b's tray answers without it: an
+    # absence, not a failed read, so a minute later the next evaluation reads
+    # chan-d, which went live meanwhile, without waiting 10 minutes. With
+    # every live channel a fresh absence it has no channel left to try: that
+    # backs off, so chan-e, live a minute later, is read only after the
+    # backoff.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    trays = {"6002": [], "6004": [], "6005": [world_pets_tray("IN_PROGRESS", 30)]}
+    twitch, _ = game_tied_twitch(trays, wall.clock, calls)
+    stored = store_world_pets(twitch)
+    details = stored["_watch_reward"]
+    details["categories_checked_at"] = details["read_at"]
+    details["read_at"] -= 3600
+    directory = [("6002", "chan-b")]
+    fallout_directory(monkeypatch, directory)
+
+    def run():
+        calls.clear()
+        with caplog.at_level(logging.WARNING):
+            return reward_tests.evaluation_entries(
+                monkeypatch,
+                twitch,
+                [world_pets_listing()],
+                requested=("fallout-76",),
+                channels=(),
+            )
+
+    def attempted_at():
+        record = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+        return record["_watch_reward"].get("refresh_attempted_at")
+
+    run()
+    assert calls == ["6002"]
+    assert twitch.quest_participation.state("6002", WORLD_PETS_ID) == TRAY_ABSENT
+    assert not attempted_at()
+
+    wall.advance(60)
+    directory.append(("6004", "chan-d"))
+    run()
+    assert calls == ["6004"]
+    assert not attempted_at()
+
+    # No channel left to try: nothing read, and that backs off.
+    wall.advance(60)
+    run()
+    assert calls == []
+    assert attempted_at()
+
+    wall.advance(60)
+    directory.append(("6005", "chan-e"))
+    run()
+    assert calls == []
+
+    wall.advance(twitch_module.WATCH_REWARD_PROGRESS_REFRESH_SECONDS)
+    run()
+    assert calls == ["6005"]
+    assert twitch.active_drop_campaigns["fallout-76"][0]["channels"] == ["chan-e"]
+    assert "for game-tied quests failed" not in caplog.text
 
 
 def failing_finish_of_quest_a(monkeypatch):

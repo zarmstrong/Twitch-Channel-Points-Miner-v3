@@ -207,20 +207,17 @@ quest only where it counts, so the miner goes by the tray:
   Channels known to have listed the quest come first, when they are live in
   the game's Drops-enabled directory (anywhere in it) or are the current
   Drops pick; then the first 30 channels of that directory, in Twitch's
-  order. A channel whose tray answered without the quest is not read again
-  for it for an hour. A tray read that fails counts for nothing, and one
-  that fails with an unexpected error is logged as a warning: either way the
-  evaluation's other reads are still made, and a reward found waiting to be
-  claimed is still claimed. A quest's progress read counts as tried only
-  once a tray is read for it (or its game's Drops-enabled directory fails to
-  load, or it has no channel left to try): a quest whose read was never
-  reached is read at the next evaluation. A progress read that no tray
-  answers for the quest waits 10 minutes before the quest's trays are read
-  again, for its progress or in the search for channels taking part. The
-  search waits the same 10 minutes when one of its tray reads for the quest
-  fails, or its game's directory fails to load; a tray that answers without
-  the quest doesn't hold the search back. After those 10 minutes the
-  quest's reads resume, the failed channel's included;
+  order. A tray that answers without the quest just isn't read again for it
+  for an hour; the next evaluation goes on to the other channels. A tray
+  read that fails records nothing, and one that fails with an unexpected
+  error is logged as a warning: either way the evaluation's other reads are
+  still made, and a reward found waiting to be claimed is still claimed.
+  Only a failed read waits 10 minutes: when a tray read for the quest fails,
+  its game's Drops-enabled directory fails to load, or no channel is left to
+  try, the quest's trays (for its progress or in the search for channels
+  taking part) are read again 10 minutes later, the failed channel's
+  included. A quest whose read was never reached is read at the next
+  evaluation;
 - only a quest with something left to watch for in a category the refresh
   evaluates is searched for: one in a category you list, or, when the
   wildcard fallback runs (`wildcard_categories` or `wildcard_quests`, see
