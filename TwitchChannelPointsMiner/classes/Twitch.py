@@ -3012,6 +3012,54 @@ class Twitch(object):
         stream.watch_streak_missing = False
         return True
 
+    @staticmethod
+    def _take_missed_watch_streak(stream):
+        """Snapshot a watched streak being given up on, once per broadcast.
+
+        ``Stream.take_missed_watch_streak()`` reads every field under the
+        state lock. The fallback covers lightweight stream stand-ins used
+        by tests; production streams always have the method.
+        """
+        take = getattr(stream, "take_missed_watch_streak", None)
+        if callable(take):
+            return take()
+        if (
+            getattr(stream, "watch_streak_missing", False) is not True
+            or getattr(stream, "watch_streak_missed_reported", False) is True
+        ):
+            return None
+        stream.watch_streak_missed_reported = True
+        minutes = getattr(stream, "minute_watched", 0) or 0
+        return (
+            getattr(stream, "watch_streak_broadcast_id", None)
+            or getattr(stream, "broadcast_id", None),
+            minutes,
+            minutes,
+        )
+
+    @staticmethod
+    def _log_missed_watch_streak(streamer, snapshot, reason):
+        """Report a pending streak the miner has stopped trying to earn.
+
+        The caller decides this from Twitch's milestone data, never from the
+        absence of a ``WATCH_STREAK`` points message: the first broadcast of
+        a streak advances the milestone without sending one. The warning
+        carries ``WATCH_STREAK_FAILED``, so a notifier configured with that
+        event sends it too. It is logged once per broadcast through the
+        snapshot, which the per-broadcast reset clears.
+        """
+        if snapshot is None:
+            return False
+        broadcast_id, watched_minutes, slot_minutes = snapshot
+        logger.warning(
+            "[watch-streak] failed to earn watch streak for "
+            f"streamer={streamer.username}; broadcast={broadcast_id}; "
+            f"{reason}; watched={watched_minutes:.2f}m in a watch slot "
+            f"({slot_minutes:.2f}m total)",
+            extra={"emoji": ":broken_heart:", "event": Events.WATCH_STREAK_FAILED},
+        )
+        return True
+
     def _reconcile_due_watch_streaks(
         self,
         streamers,
@@ -3054,6 +3102,9 @@ class Twitch(object):
             cap_minutes = getattr(stream, "watch_streak_minutes", None)
             cap_minutes = cap_minutes() if callable(cap_minutes) else minutes
             if cap_minutes >= max_minutes:
+                # Snapshot before clearing: a confirmation that lands while
+                # the cap is applied then leaves nothing to report.
+                snapshot = self._take_missed_watch_streak(stream)
                 stop_waiting = getattr(stream, "stop_waiting_for_watch_streak", None)
                 if callable(stop_waiting):
                     if stop_waiting(max_minutes) is not True:
@@ -3061,12 +3112,12 @@ class Twitch(object):
                         continue
                 else:
                     stream.watch_streak_missing = False
-                logger.info(
-                    "[watch-streak] Twitch has not confirmed the streak for "
-                    f"streamer={streamer.username} after {cap_minutes:.0f} "
-                    "minutes in a watch slot "
-                    f"(watch_streak_max_minutes={max_minutes:g}); "
-                    "no longer prioritizing it for this broadcast"
+                self._log_missed_watch_streak(
+                    streamer,
+                    snapshot,
+                    "the streak was not confirmed within "
+                    f"watch_streak_max_minutes={max_minutes:g}; "
+                    "no longer prioritizing it for this broadcast",
                 )
                 continue
             check_due = getattr(stream, "watch_streak_check_due", False) is True
@@ -3080,6 +3131,16 @@ class Twitch(object):
                     # that only a late WATCH_STREAK event clears it.
                     final_checks = getattr(stream, "watch_streak_final_checks", 0) or 0
                     if final_checks >= WATCH_STREAK_FINAL_CHECKS:
+                        # The last answered milestone check did not confirm
+                        # the streak. No points message arrives for the first
+                        # broadcast of a streak, so this is the failure test.
+                        self._log_missed_watch_streak(
+                            streamer,
+                            self._take_missed_watch_streak(stream),
+                            "its streak_only window closed and the streak was "
+                            f"not confirmed in {final_checks} final milestone "
+                            "checks",
+                        )
                         continue
                     final_check = True
             if (

@@ -11,6 +11,7 @@ from TwitchChannelPointsMiner.WatchStreakCache import (
     WatchStreakCache,
 )
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
+from TwitchChannelPointsMiner.classes.Settings import Events
 from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Twitch import (
@@ -997,6 +998,154 @@ def test_unconfirmed_streak_stops_being_pending_at_the_cap(tmp_path, caplog):
     # Giving up is not a claim: a later broadcast must not inherit it.
     assert cache.get("channel", "broadcast-1") is None
     assert "watch_streak_max_minutes=20" in caplog.text
+
+
+def test_unconfirmed_streak_at_the_cap_logs_a_failure_once(tmp_path, caplog):
+    caplog.set_level("WARNING")
+    streamer, cache = make_streak_streamer(tmp_path)
+    streamer.is_online = True
+    streamer.stream.minute_watched = 20
+    streamer.stream.watch_slot_minutes = 21
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = SimpleNamespace(
+        get_stream_live_status=lambda channel_id: pytest.fail(
+            "a streak past the cap needs no further lookups"
+        )
+    )
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    failures = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+    assert len(failures) == 1
+    message = failures[0].getMessage()
+    assert "failed to earn watch streak" in message
+    assert "broadcast=broadcast-1" in message
+    assert "watch_streak_max_minutes=20" in message
+    assert "watched=20.00m in a watch slot (21.00m total)" in message
+    assert failures[0].emoji == ":broken_heart:"
+    assert streamer.stream.watch_streak_missing is False
+    assert streamer.stream.watch_streak_missed_reported is True
+    assert cache.get("channel", "broadcast-1") is None
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    assert (
+        len(
+            [
+                record
+                for record in caplog.records
+                if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+            ]
+        )
+        == 1
+    )
+
+
+def test_streak_only_window_closed_unconfirmed_logs_a_failure_once(tmp_path, caplog):
+    caplog.set_level("WARNING")
+    streamer, _ = make_streak_streamer(tmp_path)
+    streamer.settings.streak_only = True
+    streamer.is_online = True
+    streamer.stream.minute_watched = 10
+    streamer.stream.watch_streak_final_checks = 3
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = SimpleNamespace(
+        get_stream_live_status=lambda channel_id: pytest.fail(
+            "a streak-only channel past its window is no longer watched"
+        )
+    )
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    failures = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+    assert len(failures) == 1
+    assert "its streak_only window closed" in failures[0].getMessage()
+    assert "3 final milestone checks" in failures[0].getMessage()
+    # The pending state stays until a late confirmation or the next broadcast,
+    # so the streak is still visible as unclaimed.
+    assert streamer.stream.watch_streak_missing is True
+    assert streamer.stream.watch_streak_missed_reported is True
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    assert (
+        len(
+            [
+                record
+                for record in caplog.records
+                if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+            ]
+        )
+        == 1
+    )
+
+
+def test_first_broadcast_milestone_confirmation_is_not_reported_as_missed(
+    tmp_path, caplog
+):
+    # The first broadcast of a streak advances Twitch's milestone without
+    # sending a WATCH_STREAK points message. The final check must still count
+    # that as confirmed, not as a failure.
+    caplog.set_level("WARNING")
+    streamer, _ = make_streak_streamer(tmp_path)
+    streamer.settings.streak_only = 5
+    streamer.is_online = True
+    streamer.stream.minute_watched = 5
+    streamer.stream.watch_streak_final_checks = 2
+    live_stream = SimpleNamespace(
+        id="broadcast-1",
+        created_at=datetime(2026, 10, 26, 17, 45, 7),
+    )
+    milestone = SimpleNamespace(
+        achievement_timestamp=datetime(2026, 10, 26, 17, 50, 0),
+        expires_at=datetime(2099, 1, 1),
+    )
+    twitch = twitch_with_streak_responses(live_stream, milestone)
+    twitch.running = True
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    assert streamer.stream.watch_streak_missing is False
+    assert streamer.stream.watch_streak_final_checks == 3
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+
+
+def test_missed_watch_streak_is_reported_once_per_broadcast():
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+
+    stream = Stream()
+    stream.broadcast_id = "broadcast-1"
+    stream.init_watch_streak()
+    stream.minute_watched = 12
+
+    assert stream.take_missed_watch_streak() == ("broadcast-1", 12, 12)
+    assert stream.take_missed_watch_streak() is None
+
+    stream.init_watch_streak()
+
+    assert stream.take_missed_watch_streak() == ("broadcast-1", 0, 0)
 
 
 def test_unconfirmed_streak_below_the_cap_keeps_checking(tmp_path):

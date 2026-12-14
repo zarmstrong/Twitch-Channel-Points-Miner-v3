@@ -140,6 +140,23 @@ def test_notifications_do_not_depend_on_the_console_level():
     telegram.send.assert_called_once_with("Streamer is online", Events.STREAMER_ONLINE)
 
 
+def test_watch_streak_failed_notification_reaches_a_subscribed_provider():
+    telegram = _telegram(events=(Events.WATCH_STREAK_FAILED,))
+    handler = NotificationHandler(LoggerSettings(telegram=telegram, username=""))
+
+    handler.handle(
+        _record(
+            "Failed to earn watch streak",
+            level=logging.WARNING,
+            event=Events.WATCH_STREAK_FAILED,
+        )
+    )
+
+    telegram.send.assert_called_once_with(
+        "Failed to earn watch streak", Events.WATCH_STREAK_FAILED
+    )
+
+
 def test_failing_provider_does_not_block_the_others(caplog):
     telegram = _telegram()
     telegram.send.side_effect = RuntimeError(

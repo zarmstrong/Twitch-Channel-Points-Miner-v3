@@ -42,6 +42,7 @@ class Stream(object):
         "watch_streak_missing",
         "watch_streak_checked_at",
         "watch_streak_final_checks",
+        "watch_streak_missed_reported",
         "watch_streak_check_due",
         "watch_streak_broadcast_id",
         "watch_streak_transition_to",
@@ -220,6 +221,8 @@ class Stream(object):
         self.watch_streak_checked_at = 0
         # Answered milestone checks after a streak_only window closed.
         self.watch_streak_final_checks = 0
+        # A failure to earn this broadcast's streak was already logged.
+        self.watch_streak_missed_reported = False
         # A milestone check queued for the minute watcher's budgeted
         # rechecks, ahead of the usual watched-minutes wait.
         self.watch_streak_check_due = False
@@ -308,6 +311,32 @@ class Stream(object):
                 return False
             self.watch_streak_missing = False
             return True
+
+    def take_missed_watch_streak(self):
+        """Return what to report once when a watched streak is given up on.
+
+        Returns ``(broadcast ID, watched minutes, watch-slot minutes)`` for
+        the first caller while the streak is still pending, then ``None``.
+        A confirmation that lands first clears the pending flag, so a late
+        milestone answer never reports an earned streak as missed.
+
+        Callers decide the streak was missed from Twitch's milestone data,
+        never from the absence of a ``WATCH_STREAK`` points message: the
+        first broadcast of a streak advances the milestone without sending
+        one.
+        """
+        with _WATCH_STREAK_LOCK:
+            if (
+                self.watch_streak_missing is not True
+                or self.watch_streak_missed_reported is True
+            ):
+                return None
+            self.watch_streak_missed_reported = True
+            return (
+                self.watch_streak_broadcast_id or self.broadcast_id,
+                self.minute_watched or 0,
+                self.__watch_streak_minutes_locked(),
+            )
 
     def watch_streak_minutes(self):
         """Minutes that count toward watch_streak_max_minutes."""
