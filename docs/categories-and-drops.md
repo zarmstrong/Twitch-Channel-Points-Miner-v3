@@ -227,12 +227,14 @@ quest only where it counts, so the miner goes by the tray:
   `category_refresh_interval_hours` says. So the search goes through all 30
   candidates (4 a refresh, about 8 refreshes) within the hour the answers
   are kept, instead of starting again at the top of the directory every
-  refresh. Once a channel live in the game takes part, no candidate is left
-  unread, or a read failed, it stops asking, and each quest has at most one
-  such refresh waiting. A channel counts as live in the game when it is in
-  the game's Drops-enabled directory as this evaluation loaded it, or it
-  holds the Drops watch slot. A channel whose tray listed the quest a minute
-  ago but that has gone offline since doesn't end the search: the miner
+  refresh. Once a channel live in the game takes part, or no candidate is
+  left unread, it stops asking, and each quest has at most one such refresh
+  waiting. A channel counts as live in the game only when it is in the
+  game's Drops-enabled directory as this evaluation loaded it. Holding the
+  Drops watch slot doesn't count: the slot names the channel the last watch
+  cycle picked, which may have gone offline since. A channel whose tray
+  listed the quest a minute ago but that has gone offline since doesn't end
+  the search: the miner
   reads the other candidates (that channel's tray isn't read again while
   its listing is fresh) and keeps asking for the 1-minute refreshes until
   one that is live takes part. When the directory fails to load, a fresh
@@ -245,8 +247,10 @@ quest only where it counts, so the miner goes by the tray:
   its game's Drops-enabled directory fails to load, or no channel is left to
   try, the quest's trays (for its progress or in the search for channels
   taking part) are read again 10 minutes later, the failed channel's
-  included. A quest whose read was never reached is read at the next
-  evaluation;
+  included. When candidates are still unread, the miner asks for a category
+  refresh for the moment those 10 minutes end, so the search goes on then
+  rather than at the next scheduled refresh. A quest whose read was never
+  reached is read at the next evaluation;
 - only a quest with something left to watch for in a category the refresh
   evaluates is searched for: one in a category you list, or, when the
   wildcard fallback runs (`wildcard_categories` or `wildcard_quests`, see
@@ -282,8 +286,9 @@ quest only where it counts, so the miner goes by the tray:
   tray read later doesn't tie it to the game again. It works the other way
   round too: when Twitch ties a quest the miner already holds as sitewide to
   a game, the quest it holds is tied to that game at once, so the next
-  evaluation searches for channels taking part and counts only those. A
-  listing that leaves a
+  evaluation searches for channels taking part and counts only those. What
+  the newest listing said decides even for a quest the miner stored from a
+  tray read at the same moment the listing arrived. A listing that leaves a
   quest out says nothing about it: what the miner learned is kept until a
   newer listing says otherwise, or until a day after the quest ends;
 - a reward waiting to be claimed is claimed like any other quest reward. A
