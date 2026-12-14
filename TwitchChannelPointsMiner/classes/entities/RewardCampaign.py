@@ -1693,7 +1693,9 @@ TRAY_ABSENT = "absent"  # left out within QUEST_TRAY_ABSENT_FRESH_SECONDS
 
 class QuestParticipation:
     """The game-tied quests the account's listings named (by campaign ID,
-    with their game) and, for each (channel ID, quest ID), what the newest
+    with their game), the newest listing word on each quest (game-tied or
+    sitewide, by the listing's request order; see note_sitewide) and, for
+    each (channel ID, quest ID), what the newest
     tray answer of the channel said: listed or not, when that was taken (the
     clock's time) and the request order of the answer, so an older answer
     that lands later never replaces a newer one, a listing or an absence. A
@@ -1708,13 +1710,25 @@ class QuestParticipation:
     store itself, at most every QUEST_TRAY_EXPIRY_SWEEP_SECONDS, as tray
     answers are recorded (see record_tray), and by prune."""
 
-    __slots__ = ("_lock", "_clock", "_games", "_seen", "_turn", "_swept_at")
+    __slots__ = (
+        "_lock",
+        "_clock",
+        "_games",
+        "_words",
+        "_seen",
+        "_turn",
+        "_swept_at",
+    )
 
     def __init__(self, clock=time.monotonic):
         self._lock = threading.Lock()
         self._clock = clock
         # {quest ID: its game as a category, or {} when not named}.
         self._games: dict = {}
+        # {quest ID: (request order, game-tied)}: the newest listing word on
+        # whether the quest is tied to one game (isSitewide false) or
+        # sitewide (true), with the request order of its listing.
+        self._words: dict = {}
         # {(channel ID, quest ID): (listed, taken at, request order, login)}.
         self._seen: dict = {}
         # Which due quest the next plan_reads starts its round with.
@@ -1732,26 +1746,64 @@ class QuestParticipation:
         ]:
             del self._seen[key]
 
-    def note_game_tied(self, campaign_id, game=None) -> None:
+    def _word_is_older(self, key, order) -> bool:
+        """Whether a listing word requested as order is older than the one
+        taken for the quest (see _words). Called with the lock held."""
+        word = self._words.get(key)
+        return word is not None and word[0] >= order
+
+    def note_game_tied(self, campaign_id, game=None, order=None) -> None:
         """Note a quest as tied to a game (game as a category, or {} or
-        None when not known; a known game is not replaced by none)."""
+        None when not known; a known game is not replaced by none).
+
+        order is the request order of the listing that said so. A listing
+        requested before the newest word taken (see note_sitewide) changes
+        nothing. Without an order (a stored record's mark), it never
+        overrides a listing's word that the quest is sitewide."""
         if campaign_id in [None, ""]:
             return
+        key = str(campaign_id)
         category = _game_category(game) or {}
         with self._lock:
-            current = self._games.get(str(campaign_id))
+            if order is None:
+                word = self._words.get(key)
+                if word is not None and not word[1]:
+                    return
+            elif self._word_is_older(key, order):
+                return
+            else:
+                self._words[key] = (order, True)
+            current = self._games.get(key)
             if current and not category:
                 return
-            self._games[str(campaign_id)] = category
+            self._games[key] = category
 
-    def note_sitewide(self, campaign_id) -> None:
-        """A listing says the quest is sitewide: forget it was game-tied,
-        with what its channels' trays said."""
+    def note_sitewide(self, campaign_id, order=None) -> bool:
+        """A listing requested as order says the quest is sitewide: forget
+        it was game-tied, with what its channels' trays said, unless a
+        listing requested after it said otherwise. Without an order it is
+        taken as the newest word. Returns whether it was taken."""
         key = str(campaign_id)
         with self._lock:
+            if order is not None and self._word_is_older(key, order):
+                return False
+            word = self._words.get(key)
+            self._words[key] = (
+                order if order is not None else (word[0] if word else 0),
+                False,
+            )
             self._games.pop(key, None)
             for seen in [seen for seen in self._seen if seen[1] == key]:
                 del self._seen[seen]
+        return True
+
+    def sitewide(self, campaign_id) -> bool:
+        """Whether the newest listing word on the quest says it is sitewide
+        (see note_sitewide): a stored record's game-tied mark is stale then,
+        and is neither kept nor taken from it."""
+        with self._lock:
+            word = self._words.get(str(campaign_id))
+            return word is not None and not word[1]
 
     def game_tied(self, campaign_id) -> Optional[dict]:
         """The quest's game (a copy; {} when not known) when it is noted as
@@ -1865,15 +1917,29 @@ class QuestParticipation:
             state = None if newest is None else self._state(newest[1], now)
         return state == TRAY_LISTED or (current and state == TRAY_LISTED_STALE)
 
-    def listing_channels(self, campaign_id) -> list:
+    def _holds_progress(self, key, now, after_order) -> bool:
+        """Whether the observation of key is a listing within
+        QUEST_TRAY_LISTED_FRESH_SECONDS that holds the quest's progress:
+        with after_order (a request order) given, only an answer requested
+        after it does. A lane picked on the quest needs progress read after
+        the pick (see Twitch.__order_lane_reads); a listing from before it
+        holds only the groups of the lane selected then. Called with the
+        lock held."""
+        if self._state(key, now) != TRAY_LISTED:
+            return False
+        return after_order is None or self._seen[key][2] > after_order
+
+    def listing_channels(self, campaign_id, after_order=None) -> list:
         """[(channel ID, login, fresh)] for the channels whose newest tray
         answer listed the quest, newest answer first; fresh says whether it
-        is within QUEST_TRAY_LISTED_FRESH_SECONDS."""
+        is within QUEST_TRAY_LISTED_FRESH_SECONDS, and, with after_order
+        given, whether it was requested after that order too (see
+        _holds_progress)."""
         campaign_id = str(campaign_id)
         with self._lock:
             now = self._clock()
             found = [
-                (seen[2], key[0], seen[3], self._state(key, now) == TRAY_LISTED)
+                (seen[2], key[0], seen[3], self._holds_progress(key, now, after_order))
                 for key, seen in self._seen.items()
                 if key[1] == campaign_id
                 and self._state(key, now) in (TRAY_LISTED, TRAY_LISTED_STALE)
@@ -1881,11 +1947,13 @@ class QuestParticipation:
         found.sort(key=lambda entry: entry[0], reverse=True)
         return [(channel_id, login, fresh) for _, channel_id, login, fresh in found]
 
-    def fresh_listing_seconds(self, campaign_id) -> Optional[float]:
+    def fresh_listing_seconds(self, campaign_id, after_order=None) -> Optional[float]:
         """How long, in seconds, until no tray answer taken under a login
         lists the quest within QUEST_TRAY_LISTED_FRESH_SECONDS any more, or
         None when none does now: while one does, it holds the quest's
-        progress and its channel, and no tray is read for it."""
+        progress and its channel, and no tray is read for it. With
+        after_order given, only answers requested after it count (see
+        _holds_progress)."""
         campaign_id = str(campaign_id)
         with self._lock:
             now = self._clock()
@@ -1894,7 +1962,7 @@ class QuestParticipation:
                 for key, seen in self._seen.items()
                 if key[1] == campaign_id
                 and seen[3]
-                and self._state(key, now) == TRAY_LISTED
+                and self._holds_progress(key, now, after_order)
             ]
         return max(left) if left else None
 
@@ -1906,12 +1974,27 @@ class QuestParticipation:
             now = self._clock()
             for campaign_id in [key for key in self._games if key not in keep]:
                 del self._games[campaign_id]
+            for campaign_id in [key for key in self._words if key not in keep]:
+                del self._words[campaign_id]
             for key in [key for key in self._seen if key[1] not in self._games]:
                 del self._seen[key]
             self._forget_expired(now)
 
+    def _passed_over(self, key, now, after_order) -> bool:
+        """Whether plan_reads passes the observation's channel over for its
+        quest: its tray freshly left the quest out, or freshly listed it in
+        an answer that holds the quest's progress (see _holds_progress).
+        Called with the lock held."""
+        return self._state(key, now) == TRAY_ABSENT or self._holds_progress(
+            key, now, after_order
+        )
+
     def plan_reads(
-        self, candidates, budget=QUEST_TRAY_READS_PER_REFRESH, starved=None
+        self,
+        candidates,
+        budget=QUEST_TRAY_READS_PER_REFRESH,
+        starved=None,
+        after_orders=None,
     ) -> list:
         """The trays to read now, at most budget: [(channel ID, login)].
         candidates are {quest ID: [(channel ID, login)]}, every due quest's
@@ -1925,7 +2008,16 @@ class QuestParticipation:
         (a tray lists all of its campaigns): that is this quest's turn.
 
         starved, a set when given, gets the quests that had a channel to
-        read and got no read because the budget ran out first."""
+        read and got no read because the budget ran out first.
+
+        after_orders, {quest ID: request order} when given, names the
+        quests whose progress must be read after that order (a lane was
+        picked on them): a fresh listing requested before it holds no such
+        progress, so its channel is read again."""
+        after_orders = {
+            str(campaign_id): order
+            for campaign_id, order in (after_orders or {}).items()
+        }
         if budget <= 0:
             if starved is not None:
                 with self._lock:
@@ -1935,8 +2027,11 @@ class QuestParticipation:
                         for campaign_id, channels in candidates.items()
                         if any(
                             channel_id not in [None, ""]
-                            and self._state((str(channel_id), str(campaign_id)), now)
-                            not in (TRAY_LISTED, TRAY_ABSENT)
+                            and not self._passed_over(
+                                (str(channel_id), str(campaign_id)),
+                                now,
+                                after_orders.get(str(campaign_id)),
+                            )
                             for channel_id, _ in channels or ()
                         )
                     )
@@ -1968,9 +2063,10 @@ class QuestParticipation:
                         channel_id, login = queue.pop(0)
                         if channel_id in planned_ids:
                             break
-                        if self._state((channel_id, campaign_id), now) in (
-                            TRAY_LISTED,
-                            TRAY_ABSENT,
+                        if self._passed_over(
+                            (channel_id, campaign_id),
+                            now,
+                            after_orders.get(campaign_id),
                         ):
                             continue
                         planned.append((channel_id, login))
@@ -1983,8 +2079,11 @@ class QuestParticipation:
                         for channel_id, _ in candidates.get(campaign_id) or ()
                     } & planned_ids
                     if not served and any(
-                        self._state((channel_id, campaign_id), now)
-                        not in (TRAY_LISTED, TRAY_ABSENT)
+                        not self._passed_over(
+                            (channel_id, campaign_id),
+                            now,
+                            after_orders.get(campaign_id),
+                        )
                         for channel_id, _ in queues[campaign_id]
                     ):
                         starved.add(campaign_id)

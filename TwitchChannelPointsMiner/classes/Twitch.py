@@ -3998,6 +3998,24 @@ class Twitch(object):
             (getattr(self, "watch_reward_campaigns", None) or {}).get(str(campaign_id))
         )
 
+    def __note_quest_sitewide(self, campaign_id, order=None):
+        """A listing requested as order says the quest is sitewide
+        (isSitewide true): unless a listing requested after it said
+        otherwise, it is no longer game-tied (#563), in the registry (see
+        QuestParticipation.note_sitewide) and on its stored record, whose
+        mark later records would otherwise keep (see
+        __remember_watch_reward_campaign). Under the locks a record is
+        stored under, so no record stored meanwhile brings the mark back.
+        The record's values are replaced, not its keys removed: other
+        threads copy it without a lock."""
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
+            if not self.__quest_participation().note_sitewide(campaign_id, order):
+                return
+            stored = self.__watch_reward_campaigns().get(str(campaign_id))
+            if is_game_tied_campaign(stored):
+                stored["_watch_reward"]["game_tied"] = False
+                stored["_watch_reward"]["game"] = None
+
     def __directory_tray_candidates(self, game) -> Optional[list]:
         """Every channel of a game's Drops-enabled directory that loaded, in
         its order, as [(channel ID, login)]; None when it did not load. game
@@ -4017,7 +4035,9 @@ class Twitch(object):
             return None
         return channels
 
-    def __game_tied_tray_candidates(self, quest, budget) -> Tuple[Optional[list], bool]:
+    def __game_tied_tray_candidates(
+        self, quest, budget, after_order=None
+    ) -> Tuple[Optional[list], bool]:
         """The channels whose tray to read for a game-tied quest (#563), in
         the order to try them, and whether its game's Drops-enabled
         directory failed to load: ([(channel ID, login)], failed), or
@@ -4029,12 +4049,17 @@ class Twitch(object):
         game's directory as loaded, or the Drops pick; all of them when the
         directory failed), then the directory's first
         QUEST_TRAY_DIRECTORY_CANDIDATES channels. The directory is loaded
-        once per budget (a TrayReadBudget, one per evaluation)."""
+        once per budget (a TrayReadBudget, one per evaluation).
+
+        after_order, the request order of a lane read due for the quest (see
+        __lane_read_order), makes only a listing requested after it hold the
+        quest's progress: one from before the lane was picked holds the
+        groups of the lane selected then, so its channel is read again."""
         participation = self.__quest_participation()
         campaign_id = str(quest.get("id") or "")
         if not campaign_id:
             return None, False
-        listing = participation.listing_channels(campaign_id)
+        listing = participation.listing_channels(campaign_id, after_order)
         # A listing taken without the channel's login (a progress read of a
         # directory page without it) names no one to allow.
         if any(fresh and login for _, login, fresh in listing):
@@ -4045,7 +4070,7 @@ class Twitch(object):
         if game_id not in budget.directories:
             budget.directories[game_id] = self.__directory_tray_candidates(game)
             participation.note_logins(budget.directories[game_id])
-            listing = participation.listing_channels(campaign_id)
+            listing = participation.listing_channels(campaign_id, after_order)
             if any(fresh and login for _, login, fresh in listing):
                 return None, False
         directory = budget.directories[game_id]
@@ -4155,6 +4180,13 @@ class Twitch(object):
             str(campaign_id): lane_read
             for campaign_id, (_, lane_read) in progress.items()
         }
+        # The quests whose progress must be read after a lane was picked:
+        # a fresh listing from before the pick doesn't hold it.
+        after_orders = {
+            campaign_id: Twitch.__lane_read_order(lane_read)
+            for campaign_id, lane_read in lane_reads.items()
+            if lane_read is not None
+        }
         known = self.__watch_reward_campaigns()
         # The stored record of each quest searched for only, as it is before
         # the reads: a failed read of it is stamped there (a read that lists
@@ -4196,7 +4228,7 @@ class Twitch(object):
                 outcomes[campaign_id] = "starved"
                 continue
             channels, failed[campaign_id] = self.__game_tied_tray_candidates(
-                record, budget
+                record, budget, after_orders.get(campaign_id)
             )
             if failed[campaign_id]:
                 read_failed(campaign_id)
@@ -4205,7 +4237,9 @@ class Twitch(object):
                 continue
             candidates[campaign_id] = channels
         starved: set = set()
-        planned = participation.plan_reads(candidates, budget.remaining, starved)
+        planned = participation.plan_reads(
+            candidates, budget.remaining, starved, after_orders
+        )
         planned_ids = {channel_id for channel_id, _ in planned}
 
         def served_by(channel_ids):
@@ -4262,7 +4296,9 @@ class Twitch(object):
                 return True
             return any(
                 fresh and login
-                for _, login, fresh in participation.listing_channels(campaign_id)
+                for _, login, fresh in participation.listing_channels(
+                    campaign_id, after_orders.get(campaign_id)
+                )
             )
 
         for channel_id, login in planned:
@@ -4320,7 +4356,7 @@ class Twitch(object):
         so the next evaluation reads the channels not tried yet (those that
         answered are fresh absences, passed over for an hour)."""
         if outcome == "fresh":
-            self.__read_when_listing_stale(campaign)
+            self.__read_when_listing_stale(campaign, lane_read)
             return campaign
         if outcome == "starved":
             self.__retry_read_for_opened_window(campaign)
@@ -4347,11 +4383,15 @@ class Twitch(object):
                     )
         return current
 
-    def __read_when_listing_stale(self, campaign):
+    def __read_when_listing_stale(self, campaign, lane_read=None):
         """Have the categories refreshed once no tray read lists the
         game-tied quest within QUEST_TRAY_LISTED_FRESH_SECONDS any more
-        (#563): its progress read is due, and a fresh listing put it off."""
-        left = self.__quest_participation().fresh_listing_seconds(campaign["id"])
+        (#563): its progress read is due, and a fresh listing put it off.
+        With a lane read due (lane_read), only listings requested after it
+        count (see __lane_read_order)."""
+        left = self.__quest_participation().fresh_listing_seconds(
+            campaign["id"], Twitch.__lane_read_order(lane_read)
+        )
         if left is None:
             return
         with _watch_reward_lock(self):
@@ -4460,6 +4500,9 @@ class Twitch(object):
         # The request order of the listing each kept record's requirements
         # came from.
         requirements_order = {}
+        # The request order of the listing each kept record's isSitewide
+        # came from: the newest listing's word on it wins (#563).
+        sitewide_order = {}
         # The quests a listing of this pass names as closed, as it names
         # them: each is logged (see closed_quests below).
         listed_closed = {}
@@ -4489,6 +4532,7 @@ class Twitch(object):
                     )
                 campaigns_by_id[campaign_id] = campaign
                 requirements_order[campaign_id] = source_order
+                sitewide_order[campaign_id] = source_order
             else:
                 # What says a reward campaign is earned by watching may come
                 # from either source; the record kept must not lose it.
@@ -4497,6 +4541,8 @@ class Twitch(object):
                         existing[key] = campaign[key]
                         if key == "unlockRequirements":
                             requirements_order[campaign_id] = source_order
+                        else:
+                            sitewide_order[campaign_id] = source_order
         # The record kept above is what the miner acts on this pass (it looks
         # up the groups of one whose requirements say watch time), so the
         # reason logged for a quest follows that record, not a source the
@@ -4522,10 +4568,12 @@ class Twitch(object):
                 continue
             game_tied = game_tied_listing_game(campaign)
             if game_tied is not None and is_watch_reward_listing(campaign):
-                participation.note_game_tied(campaign_id, game_tied)
+                participation.note_game_tied(
+                    campaign_id, game_tied, sitewide_order.get(campaign_id)
+                )
                 listed_game_tied.add(campaign_id)
             elif campaign.get("isSitewide") is True:
-                participation.note_sitewide(campaign_id)
+                self.__note_quest_sitewide(campaign_id, sitewide_order.get(campaign_id))
         participation.prune(listed_game_tied | set(self.__watch_reward_campaigns()))
         # Each listing's word, in the order they were requested in.
         self.__note_listing_word(dashboard_order, dashboard_campaigns)
@@ -11415,15 +11463,21 @@ class Twitch(object):
                         response.campaigns, requested
                     )
                     # After storing: a game-tied quest stored now is known.
-                    self.__quest_participation().record_tray(
-                        channel_id,
-                        login,
-                        [
+                    # Every campaign the tray listed takes part there, those
+                    # its conversion left out included (one whose groups all
+                    # await a lane selection, say): that says nothing of
+                    # whether the channel lists it.
+                    listed_ids = getattr(response, "listed_campaign_ids", None)
+                    if listed_ids is None:
+                        # An answer that doesn't say (a stand-in): the
+                        # campaigns kept are all it is known to list.
+                        listed_ids = [
                             campaign.get("id")
                             for campaign in listed
                             if isinstance(campaign, dict)
-                        ],
-                        requested[1],
+                        ]
+                    self.__quest_participation().record_tray(
+                        channel_id, login, listed_ids, requested[1]
                     )
                     campaigns = self.__without_quests_named_closed(listed)
                     # The conversion noted its quests' tracks.
@@ -11702,6 +11756,14 @@ class Twitch(object):
         """The reads a lane picked still orders for a quest (an entry of
         watch_reward_lane_reads, see __order_lane_reads), or None."""
         return (getattr(self, "watch_reward_lane_reads", None) or {}).get(campaign_id)
+
+    @staticmethod
+    def __lane_read_order(lane_read) -> Optional[int]:
+        """The request order a lane read (or None) needs progress read
+        after: a tray answer requested before the lane was picked holds only
+        the groups of the lane selected then (see
+        QuestParticipation._holds_progress). None without a lane read."""
+        return None if lane_read is None else lane_read["order"]
 
     @staticmethod
     def __lane_read_due(lane_read, part) -> bool:
@@ -12526,8 +12588,16 @@ class Twitch(object):
         # claim thread and the main loop's checks of what is due do not.
         with _drop_report_order_lock(self), _watch_reward_lock(self):
             previous = known.get(campaign_id)
-            if is_game_tied_campaign(previous) and not is_game_tied_campaign(stored):
-                # Nor does a record converted without the mark lose it.
+            if participation.sitewide(campaign_id):
+                # The newest listing says it is sitewide: a mark the
+                # conversion took before that word (or from an older one)
+                # is stale.
+                if is_game_tied_campaign(stored):
+                    stored["_watch_reward"]["game_tied"] = False
+                    stored["_watch_reward"]["game"] = None
+            elif is_game_tied_campaign(previous) and not is_game_tied_campaign(stored):
+                # Nor does a record converted without the mark lose it: a
+                # tray's carries no isSitewide.
                 stored["_watch_reward"]["game_tied"] = True
                 stored["_watch_reward"]["game"] = previous["_watch_reward"].get("game")
             _, groups_incomplete = self.__note_groups_word(
@@ -14085,13 +14155,17 @@ class Twitch(object):
             # Its channels are not taken from its categories' directories:
             # any channel there may not take part (#563).
             if (
-                self.__quest_participation().fresh_listing_seconds(campaign_id)
+                self.__quest_participation().fresh_listing_seconds(
+                    campaign_id, Twitch.__lane_read_order(lane_read)
+                )
                 is not None
             ):
                 # A tray read that fresh brought its progress: nothing is
                 # read, nor tried, until it is stale, when the categories are
-                # refreshed again.
-                self.__read_when_listing_stale(campaign)
+                # refreshed again. With a lane picked, only a read requested
+                # after the pick did: one from before holds the groups of
+                # the lane selected then, and the lane's read is made now.
+                self.__read_when_listing_stale(campaign, lane_read)
                 return campaign
             if game_tied_reads is not None:
                 # Planned with the evaluation's other tray reads.

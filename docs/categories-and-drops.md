@@ -179,7 +179,9 @@ quest only where it counts, so the miner goes by the tray:
   the last 5 minutes. The miner already reads the tray of each channel it
   checks for Drops (about every 2 minutes for a channel found through
   Categories), and every tray it reads counts, so this usually costs no
-  extra request;
+  extra request. A tray that lists the quest counts even while the miner
+  can't watch for it yet, for example while all of its rewards wait for a
+  lane you haven't picked;
 - the channel already being watched for the quest is kept when a re-read of
   its tray fails, or when its last listing is older than 5 minutes and a
   re-read is still due. This lasts at most one hour after its tray last
@@ -203,7 +205,10 @@ quest only where it counts, so the miner goes by the tray:
   5 minutes already brought its progress, and that is not counted as a
   failed read: when the quest's progress is due meanwhile (the next window
   of a repeat opened, say), the categories are refreshed again as soon as
-  that listing is 5 minutes old, and the tray is read then.
+  that listing is 5 minutes old, and the tray is read then. The exception
+  is a lane you pick on one of the quest's tracks: a listing from before
+  the pick holds the old lane's progress, so the tray is read again at the
+  next evaluation, within the same 4 reads.
   Channels known to have listed the quest come first, when they are live in
   the game's Drops-enabled directory (anywhere in it) or are the current
   Drops pick; then the first 30 channels of that directory, in Twitch's
@@ -234,6 +239,11 @@ quest only where it counts, so the miner goes by the tray:
   quest the skip reason `no_participating_channel`;
 - a reward of the quest that names no category counts in the quest's game.
   Twitch has so far named the game on these rewards itself;
+- the newest listing decides whether a quest is tied to one game. When
+  Twitch lists a quest it had tied to a game as sitewide
+  (`isSitewide: true`), the miner treats it as sitewide from then on: any
+  channel of its category counts again, and a tray read later doesn't tie
+  it to the game again;
 - a reward waiting to be claimed is claimed like any other quest reward. A
   game code reward of such a quest (World Pets' is one) was seen claimed on
   Twitch while the tray still said no game account was linked, so the miner

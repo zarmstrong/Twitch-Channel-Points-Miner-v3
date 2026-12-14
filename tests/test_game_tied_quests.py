@@ -41,10 +41,12 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     QUEST_TRAY_LISTED_FRESH_SECONDS,
     QUEST_TRAY_READS_PER_REFRESH,
     REWARD_GROUP_KEY,
+    TRACK_SELECTION_REFRESH_SECONDS,
     TRAY_ABSENT,
     TRAY_LISTED,
     TRAY_LISTED_STALE,
     QuestParticipation,
+    TrackSelections,
     campaign_from_reward_groups,
     game_tied_listing_game,
     is_game_tied_campaign,
@@ -232,6 +234,7 @@ def tray_gql(participation, trays, calls=None):
     gql = SimpleNamespace(
         get_channel_drop_campaigns_progress=progress_query,
         get_available_drops=failing,
+        parser=parser,
     )
     gql.claims = []
     gql.claim_drop_rewards = lambda instance_id: gql.claims.append(
@@ -1646,3 +1649,197 @@ def test_a_finish_failing_without_a_stop_still_raises(monkeypatch):
 
     assert calls == ["6001", "6002", "6003"]
     assert finished == ["quest-a"]
+
+
+# --- Cold review follow-ups ---
+
+
+def world_pets_lane_group(name, lane, status="IN_PROGRESS", minutes=10):
+    """A World Pets WATCH group on one of the two lanes of track-1."""
+    group = world_pets_group(status, minutes)
+    group.update(id=f"world-pets-{lane}", name=name, track="track-1", lane=lane)
+    group["rewards"] = [
+        {**group["rewards"][0], "id": f"world-pets-{lane}-reward", "name": name}
+    ]
+    return group
+
+
+def world_pets_lane_tray(status="IN_PROGRESS", minutes=10):
+    """World Pets as a tray lists it with one group on each lane of track-1:
+    the account picks one of them."""
+    return {
+        **world_pets_tray(),
+        "rewardGroups": [
+            world_pets_lane_group("Lane A", "lane-1", status, minutes),
+            world_pets_lane_group("Lane B", "lane-2", status, minutes),
+        ],
+    }
+
+
+def test_a_tray_listing_a_quest_awaiting_a_lane_records_the_channel_as_listing_it():
+    # The tray lists World Pets, but no lane of its track is selected: the
+    # conversion leaves the quest out. The channel still takes part in it,
+    # and is not passed over as an absence for an hour.
+    twitch, clock = game_tied_twitch({TOONIVERSAL_ID: [world_pets_lane_tray()]})
+
+    campaigns, available, answered = twitch._Twitch__get_campaigns_from_channel_id(
+        TOONIVERSAL_ID, login=TOONIVERSAL
+    )
+
+    assert (available, answered) == (True, True)
+    assert campaigns == []
+    participation = twitch.quest_participation
+    assert participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == TRAY_LISTED
+    # Once the listing is no longer fresh, the channel is the one read again
+    # (after a lane is selected, say), not an hour-long absence.
+    clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
+    assert participation.plan_reads(
+        {WORLD_PETS_ID: [(TOONIVERSAL_ID, TOONIVERSAL)]}
+    ) == [(TOONIVERSAL_ID, TOONIVERSAL)]
+
+
+def stored_group_ids(twitch):
+    return [
+        drop[REWARD_GROUP_KEY]["id"]
+        for drop in twitch.watch_reward_campaigns[WORLD_PETS_ID]["timeBasedDrops"]
+    ]
+
+
+def test_a_lane_switch_reads_the_tray_a_fresh_listing_of_the_old_lane_came_from(
+    monkeypatch,
+):
+    # The tray was converted with lane A selected, a minute ago. The account
+    # then selects lane B: the fresh listing holds only A's group, so the
+    # next evaluation reads the tray again and stores B's.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    twitch, _ = game_tied_twitch(
+        {TOONIVERSAL_ID: [world_pets_lane_tray()]}, wall.clock, calls
+    )
+    # Its own clock, so its next read can be due while the listing is fresh.
+    lanes_clock = Clock()
+    selections = TrackSelections(clock=lanes_clock)
+    twitch.reward_track_selections = selections
+    twitch.gql.parser.track_selections = selections
+    selected = {"track-1": "lane-1"}
+    twitch.gql.get_reward_track_selections = lambda tracks: dict(selected)
+
+    def lookup(operation_name, payload):
+        details = {**world_pets_lane_tray(), "status": "ACTIVE"}
+        for group in details["rewardGroups"]:
+            group["self"] = None
+        return {"data": {"dropsCampaign": details}}
+
+    twitch.gql.post_gql_request_raw = lookup
+    # The first listing names the track, whose lane is read after it; the
+    # second is converted with lane A.
+    for _ in range(2):
+        twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    assert stored_group_ids(twitch) == ["world-pets-lane-1"]
+    twitch.watch_reward_campaigns[WORLD_PETS_ID]["_watch_reward"][
+        "categories_checked_at"
+    ] = wall.base
+    fallout_directory(monkeypatch, [(TOONIVERSAL_ID, TOONIVERSAL)])
+
+    wall.advance(60)
+    lanes_clock.now += TRACK_SELECTION_REFRESH_SECONDS
+    selected["track-1"] = "lane-2"
+    twitch._Twitch__refresh_track_selections()
+    assert twitch._Twitch__lane_read(WORLD_PETS_ID) is not None
+    assert twitch.quest_participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == (
+        TRAY_LISTED
+    )
+
+    calls.clear()
+    reward_tests.evaluation_entries(
+        monkeypatch,
+        twitch,
+        [world_pets_listing()],
+        requested=("fallout-76",),
+        channels=(),
+    )
+
+    assert calls == [TOONIVERSAL_ID]
+    assert stored_group_ids(twitch) == ["world-pets-lane-2"]
+    # The listing requested after the pick answered the lane's read.
+    assert twitch._Twitch__lane_read(WORLD_PETS_ID) is None
+
+
+def test_the_newest_listing_word_on_a_quest_wins():
+    store = QuestParticipation(clock=Clock())
+    store.note_game_tied(WORLD_PETS_ID, FALLOUT_76, order=5)
+
+    # An older listing that lands later changes nothing.
+    assert store.note_sitewide(WORLD_PETS_ID, order=4) is False
+    assert store.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+    assert store.note_sitewide(WORLD_PETS_ID, order=6) is True
+    store.note_game_tied(WORLD_PETS_ID, FALLOUT_76, order=5)
+    # Nor does a stored record's mark, which has no listing order.
+    store.note_game_tied(WORLD_PETS_ID, FALLOUT_76)
+    assert store.game_tied(WORLD_PETS_ID) is None
+    assert store.sitewide(WORLD_PETS_ID) is True
+    store.note_game_tied(WORLD_PETS_ID, FALLOUT_76, order=7)
+    assert store.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
+def test_a_quest_the_listing_turns_sitewide_loses_its_game_tied_mark(monkeypatch):
+    # The listing first ties World Pets to Fallout 76; tooniversal's tray
+    # lists it and quest-channel's doesn't. Then Twitch lists it as
+    # sitewide: the stored record is no longer game-tied, a later tray
+    # record doesn't bring the mark back, and quest-channel counts again.
+    trays = {TOONIVERSAL_ID: [world_pets_tray("IN_PROGRESS", 20)], "4242": []}
+    twitch, _ = game_tied_twitch(trays)
+    twitch.quest_participation.prune(())
+    fallout_directory(monkeypatch, [(TOONIVERSAL_ID, TOONIVERSAL)])
+    twitch.category_campaign_eligibility = {("fallout-76", "quest-channel"): (1, 1)}
+    streamer = fallout_channel(campaign_ids=(WORLD_PETS_ID,))
+
+    def lookup(operation_name, payload):
+        details = {**world_pets_tray(), "status": "ACTIVE"}
+        details["rewardGroups"][0]["self"] = None
+        return {"data": {"dropsCampaign": details}}
+
+    twitch.gql.post_gql_request_raw = lookup
+
+    def run(listing):
+        reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [listing],
+            requested=("fallout-76",),
+            channels=(),
+        )
+
+    run(world_pets_listing())
+    for channel_id, login in ((TOONIVERSAL_ID, TOONIVERSAL), ("4242", "quest-channel")):
+        twitch._Twitch__get_campaigns_from_channel_id(channel_id, login=login)
+    stored = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    stored["_watch_reward"]["categories_checked_at"] = stored["_watch_reward"][
+        "read_at"
+    ]
+    assert is_game_tied_campaign(stored)
+    assert twitch._Twitch__category_drops_condition(streamer) is False
+
+    run(world_pets_listing(isSitewide=True, game=None))
+
+    assert not is_game_tied_campaign(twitch.watch_reward_campaigns[WORLD_PETS_ID])
+    assert twitch.quest_participation.game_tied(WORLD_PETS_ID) is None
+    # A tray record, which carries no isSitewide, stays sitewide. Its tray
+    # lists it as a sitewide quest: with no game.
+    trays[TOONIVERSAL_ID] = [{**world_pets_tray("IN_PROGRESS", 30), "game": None}]
+    twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    newer = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    assert newer is not stored and not is_game_tied_campaign(newer)
+    assert twitch.quest_participation.game_tied(WORLD_PETS_ID) is None
+    twitch._Twitch__get_campaigns_from_channel_id("4242", login="quest-channel")
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+    # Nor does a record converted while the quest was still known as
+    # game-tied, stored after the listing said it is sitewide.
+    late = twitch._Twitch__remember_watch_reward_campaign(
+        campaign_from_reward_groups(
+            world_pets_tray("IN_PROGRESS", 40), game_tied=FALLOUT_76
+        )
+    )
+    assert not is_game_tied_campaign(late)
+    assert twitch.quest_participation.game_tied(WORLD_PETS_ID) is None
+    assert twitch._Twitch__category_drops_condition(streamer) is True

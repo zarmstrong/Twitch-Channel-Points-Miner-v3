@@ -949,8 +949,17 @@ class Parser:
                 data, "channelDropCampaignsProgress", optional_parser(expect_list)
             )
             campaigns = []
+            # Every campaign the tray lists, those the conversion leaves out
+            # included (a quest whose groups all await a lane selection, say):
+            # what the tray says of the game-tied quests (#563).
+            listed_ids = []
             if progress_campaigns is not None:
                 for campaign in progress_campaigns:
+                    if isinstance(campaign, dict) and campaign.get("id") not in [
+                        None,
+                        "",
+                    ]:
+                        listed_ids.append(str(campaign["id"]))
                     converted = campaign_from_channel_progress(
                         campaign,
                         track_selections=self.track_selections,
@@ -962,6 +971,7 @@ class Parser:
                 [campaign["id"] for campaign in campaigns],
                 campaigns,
                 campaigns_available=progress_campaigns is not None,
+                listed_campaign_ids=listed_ids,
             )
 
     def parse_drop_current_session_response(self, response: Any):
