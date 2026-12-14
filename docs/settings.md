@@ -50,6 +50,29 @@ considers it, then every 30 minutes, every 6 hours for a permanent ban, and
 again when a timeout ends. Each change is logged once at INFO. If a check
 fails, the channel keeps its last known state and is not treated as banned.
 
+## Watch event transport
+
+Watch-time points and watch streaks are earned by sending Twitch a
+minute-watched event for each watched stream about every 20 seconds.
+`MINE_CONFIG["watch_event_transport"]` chooses how they are sent:
+
+- `"spade"` (default): posted to the channel's spade URL, as in earlier
+  releases. A stream is skipped until its spade URL has loaded.
+- `"gql"`: sent through Twitch's `sendSpadeEvents` GQL mutation, the way
+  Twitch's web client sends them. It doesn't need the spade URL, so the
+  channel page isn't fetched for one. A failed
+  request isn't retried; the next one goes out with the next event. Like every
+  GQL request, an HTTP 401 answer is taken as an expired login and starts a
+  new sign-in.
+
+Twitch accepts both with status 204 even when it credits nothing, so the miner
+also watches what it is paid: see
+[When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time).
+`"gql"` has not yet been verified with this miner's TV or Android login, so
+`"spade"` stays the default until a live comparison of the two. Other values
+are logged as an error and `"spade"` is used. A change applies after a
+restart.
+
 ## Android login
 
 By default the miner logs in as Twitch's TV app. Twitch withholds some Drops
@@ -185,6 +208,7 @@ of these values in each provider's `events` list.
 | `CHAT_MENTION` | The configured username is mentioned in joined chat. Chat presence must be enabled. |
 | `GIFTED_SUB` | Someone gifts this account a sub in a joined chat. Chat presence must be enabled. Anonymous gifts are reported as "An Anonymous Gifter". |
 | `CONFIGURATION` | Startup, reload, authentication, or other configuration information requires attention. Critical authentication alerts may be forced through configured providers. |
+| `WATCH_NOT_CREDITED` | Twitch accepted 15 minutes of a channel's minute-watched events on one broadcast without paying any `WATCH` or `WATCH_STREAK` points. Sent once per channel per broadcast. See [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time). |
 | `WATCH_STATUS` | Never sent. It only names the *Watching for points* status line for `ColorPalette`; adding it to a notifier's `events` has no effect. |
 
 ## StreamerSettings

@@ -58,6 +58,8 @@ from TwitchChannelPointsMiner.classes.Twitch import (
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.constants import (
     GITHUB_REPOSITORY_URL,
+    WATCH_EVENT_TRANSPORT_DEFAULT,
+    WATCH_EVENT_TRANSPORTS,
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
     WATCH_STREAK_MAX_MINUTES_MAX,
     WATCH_STREAK_MAX_MINUTES_MIN,
@@ -231,6 +233,19 @@ def _normalize_watch_streak_max_minutes(minutes):
             f"using {clamped:g}"
         )
     return clamped
+
+
+def _normalize_watch_event_transport(transport):
+    if isinstance(transport, str):
+        normalized = transport.strip().lower()
+        if normalized in WATCH_EVENT_TRANSPORTS:
+            return normalized
+    logger.error(
+        "watch_event_transport must be "
+        + " or ".join(f'"{name}"' for name in WATCH_EVENT_TRANSPORTS)
+        + f'; using the default value "{WATCH_EVENT_TRANSPORT_DEFAULT}"'
+    )
+    return WATCH_EVENT_TRANSPORT_DEFAULT
 
 
 def _normalize_wildcard_category_positive_int(value, name, default):
@@ -1172,6 +1187,7 @@ class TwitchChannelPointsMiner:
         categories_enabled: bool = True,
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
+        watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1212,6 +1228,7 @@ class TwitchChannelPointsMiner:
                 categories_enabled=categories_enabled,
                 followers_watch_streak=followers_watch_streak,
                 wildcard_quests=wildcard_quests,
+                watch_event_transport=watch_event_transport,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1307,6 +1324,7 @@ class TwitchChannelPointsMiner:
         categories_enabled: bool = True,
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
+        watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1344,6 +1362,12 @@ class TwitchChannelPointsMiner:
             watch_streak_max_minutes = _normalize_watch_streak_max_minutes(
                 watch_streak_max_minutes
             )
+            watch_event_transport = _normalize_watch_event_transport(
+                watch_event_transport
+            )
+            # Before the streamers load: with "gql" their spade URLs aren't
+            # scraped.
+            self.twitch.watch_event_transport = watch_event_transport
             Settings.track_category_streamer_points = track_category_streamer_points
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
@@ -1821,6 +1845,7 @@ class TwitchChannelPointsMiner:
                     "drop_pick_stickiness_minutes": drop_pick_stickiness_minutes,
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
+                    "watch_event_transport": watch_event_transport,
                 },
             )
             self.minute_watcher_thread.name = "Minute watcher"
