@@ -191,6 +191,7 @@ of these values in each provider's `events` list.
 | `GAIN_FOR_CLAIM` | Channel points are earned from a claimed bonus. |
 | `GAIN_FOR_WATCH` | Channel points are earned for watch time. |
 | `GAIN_FOR_WATCH_STREAK` | Channel points are earned from a watch-streak reward. |
+| `WATCH_STREAK_FAILED` | The miner gave up on a pending watch streak without Twitch confirming it. It is reported once per broadcast within a run: after the final milestone checks for a `streak_only` window, or after time spent pending reaches `watch_streak_max_minutes`. See [Watch streaks](watch-streak.md#missed-streaks). |
 | `BET_WIN` | A prediction wins and its result is credited. |
 | `BET_LOSE` | A prediction loses. |
 | `BET_REFUND` | A prediction is canceled or refunded. |

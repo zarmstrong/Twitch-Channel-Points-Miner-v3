@@ -139,9 +139,13 @@ ONLINE_HISTORY_SIZE = 5
 # The generation counts websocket stream-downs, requested refreshes and
 # online/offline changes. A refresh that sees it move while its requests were
 # out drops the reply: something newer than that reply happened meanwhile.
-# Keyed by username.
+#
+# The watch-streak lock keeps two milestone checks for one stream from
+# overlapping: an older answer must not report a streak that a newer answer
+# confirms. Keyed by username.
 _streamer_refresh_locks: dict[str, RLock] = {}
 _streamer_state_locks: dict[str, RLock] = {}
+_streamer_watch_streak_locks: dict[str, Lock] = {}
 _streamer_state_generations: dict[str, int] = {}
 _streamer_state_locks_guard = Lock()
 
@@ -162,6 +166,16 @@ def streamer_refresh_lock(username):
 def streamer_state_lock(username):
     """Return the lock that guards this channel's online state."""
     return _keyed_lock(_streamer_state_locks, username)
+
+
+def streamer_watch_streak_lock(username):
+    """Return the lock that keeps this channel's watch-streak checks from
+    overlapping."""
+    with _streamer_state_locks_guard:
+        lock = _streamer_watch_streak_locks.get(username)
+        if lock is None:
+            lock = _streamer_watch_streak_locks[username] = Lock()
+        return lock
 
 
 def run_under_state_lock(username, action, name):
