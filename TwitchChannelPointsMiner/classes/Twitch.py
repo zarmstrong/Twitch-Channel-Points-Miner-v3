@@ -92,6 +92,7 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     streamer_refresh_lock,
     streamer_state_generation,
     streamer_state_lock,
+    streamer_watch_streak_lock,
 )
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
@@ -2505,6 +2506,16 @@ class Twitch(object):
         return streamer_refresh_lock(username)
 
     @staticmethod
+    def _streamer_watch_streak_lock(streamer):
+        """The lock that keeps this streamer's watch-streak checks from
+        overlapping (see streamer_watch_streak_lock()); a private one for a
+        streamer without a username."""
+        username = getattr(streamer, "username", None)
+        if username is None:
+            return Lock()
+        return streamer_watch_streak_lock(username)
+
+    @staticmethod
     def _streamer_state_generation(streamer):
         username = getattr(streamer, "username", None)
         return 0 if username is None else streamer_state_generation(username)
@@ -2826,7 +2837,20 @@ class Twitch(object):
         streak granted before the miner connected (or before the first visit to
         a channel) still looks pending. The milestone's achievement timestamp
         identifies that case without waiting another five minutes.
+
+        Only one check per streamer runs at a time: an overlapping check skips
+        because its older answer could report a streak the running check
+        confirms. The next pass retries.
         """
+        lock = self._streamer_watch_streak_lock(streamer)
+        if lock.acquire(blocking=False) is not True:
+            return False
+        try:
+            return self._reconcile_watch_streak(streamer)
+        finally:
+            lock.release()
+
+    def _reconcile_watch_streak(self, streamer):
         settings = getattr(streamer, "settings", None)
         stream = getattr(streamer, "stream", None)
         if (

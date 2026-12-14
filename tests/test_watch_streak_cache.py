@@ -1270,6 +1270,92 @@ def test_confirming_final_check_is_not_reported_as_failed_from_another_thread(
     ]
 
 
+def test_overlapping_reconciles_cannot_report_a_confirming_streak_as_failed(
+    tmp_path, caplog, monkeypatch
+):
+    # A confirming check pauses before clearing pending while a stale check
+    # starts. The stale check must skip: its older answer could otherwise
+    # report a failure for the streak the confirming check then clears.
+    caplog.set_level("WARNING")
+    streamer, _ = make_streak_streamer(tmp_path)
+    streamer.settings.streak_only = 5
+    streamer.is_online = True
+    streamer.stream.init_watch_streak()
+    streamer.stream.minute_watched = 5
+    streamer.stream.watch_streak_final_checks = 2
+    live_stream = SimpleNamespace(
+        id="broadcast-1", created_at=datetime(2026, 10, 26, 17, 45, 7)
+    )
+    confirming_milestone = SimpleNamespace(
+        achievement_timestamp=datetime(2026, 10, 26, 17, 50, 0),
+        expires_at=datetime(2099, 1, 1),
+    )
+    calls = []
+
+    def get_stream_live_status(channel_id):
+        calls.append((threading.current_thread().name, "live"))
+        return SimpleNamespace(stream=live_stream)
+
+    def get_reward_list(channel_id):
+        name = threading.current_thread().name
+        calls.append((name, "reward"))
+        milestone = None if name == "stale" else confirming_milestone
+        return SimpleNamespace(watch_streak_milestone=milestone)
+
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = SimpleNamespace(
+        get_stream_live_status=get_stream_live_status,
+        get_reward_list=get_reward_list,
+    )
+    confirming_before_clear = threading.Event()
+    release_confirming = threading.Event()
+    clear = Twitch._clear_pending_watch_streak
+
+    def clear_after_pause(stream, broadcast_id):
+        if threading.current_thread().name == "confirming":
+            confirming_before_clear.set()
+            assert release_confirming.wait(timeout=5)
+        return clear(stream, broadcast_id)
+
+    monkeypatch.setattr(
+        Twitch,
+        "_clear_pending_watch_streak",
+        staticmethod(clear_after_pause),
+    )
+    results = {}
+
+    def run_check(name):
+        results[name] = twitch.reconcile_watch_streak(streamer)
+
+    confirming_thread = threading.Thread(
+        target=run_check, args=("confirming",), name="confirming"
+    )
+    stale_thread = threading.Thread(target=run_check, args=("stale",), name="stale")
+    confirming_thread.start()
+    assert confirming_before_clear.wait(timeout=5)
+    try:
+        stale_thread.start()
+        stale_thread.join(timeout=5)
+        assert not stale_thread.is_alive()
+        assert results["stale"] is False
+    finally:
+        release_confirming.set()
+        confirming_thread.join(timeout=5)
+        stale_thread.join(timeout=5)
+
+    assert not confirming_thread.is_alive()
+    assert results["confirming"] is True
+    assert [name for name, _step in calls] == ["confirming", "confirming"]
+    assert streamer.stream.watch_streak_missing is False
+    assert streamer.stream.watch_streak_final_checks == 3
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+
+
 def test_unconfirmed_streak_below_the_cap_keeps_checking(tmp_path):
     streamer, _ = make_streak_streamer(tmp_path)
     streamer.is_online = True

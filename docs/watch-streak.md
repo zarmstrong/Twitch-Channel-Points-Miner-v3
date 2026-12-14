@@ -58,8 +58,9 @@ of a streak advances the milestone without paying a bonus, so it sends no such
 message; a milestone that advanced still counts as confirmed there. The
 `watch_streak_max_minutes` case is decided from the time spent pending, without
 waiting for another milestone answer. A late `WATCH_STREAK` points award that
-arrives after the warning is still credited by the normal points handling; the
-miner does not poll that streak's milestone again.
+arrives after the warning is still credited by the normal points handling;
+periodic polling of that streak's milestone stops. A reconnect to the same
+broadcast can still trigger one lookup.
 
 The warning carries the `WATCH_STREAK_FAILED` event. Add it to a notifier's
 `events` list to receive the notification; for example:
