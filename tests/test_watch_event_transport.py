@@ -68,8 +68,8 @@ class FakeGQL:
         self.answers = list(answers)
         self.requests = []
 
-    def post_gql_request_raw(self, operation_name, request):
-        self.requests.append((operation_name, request))
+    def send_spade_events(self, request):
+        self.requests.append((request["operationName"], request))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -306,6 +306,72 @@ def test_a_failed_gql_request_does_not_stop_the_next_streamers_event(
         and "through GQL" in message
         for message in warnings
     )
+
+
+def _real_gql(posts, answers):
+    """The real GQL client with its default (three-attempt) strategy, over a
+    post_request that answers from ``answers`` (an exception is raised)."""
+    from TwitchChannelPointsMiner.classes.gql.Integration import GQL
+    from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
+
+    def post(url, json, headers):
+        posts.append(json.get("operationName"))
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: answer,
+            raise_for_status=lambda: None,
+        )
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    return GQL(
+        ClientSession(
+            login=login,
+            user_agent="test-agent",
+            version="test-version",
+            device_id="test-device",
+            session_id="test-session",
+        ),
+        post_request=post,
+    )
+
+
+def test_a_failed_gql_event_is_sent_once(journal, spade_posts, monkeypatch):
+    # A retry would hold up the minute watcher (and a stop) for up to three
+    # request timeouts, and History would count the failed attempts' time
+    # as watched once a retry got through.
+    import requests
+
+    strategy_module = importlib.import_module(
+        "TwitchChannelPointsMiner.utils.AttemptStrategy"
+    )
+    # Retries would sleep between attempts; keep the test fast either way.
+    monkeypatch.setattr(strategy_module.time, "sleep", lambda seconds: None)
+    posts = []
+    gql = _real_gql(posts, [requests.exceptions.Timeout("timed out"), ACCEPTED])
+    alice = _streamer("alice")
+
+    _cycle(_twitch(gql), [alice], "gql")
+
+    assert posts == ["SendEvents"]
+    assert journal.attempts == [("alice", False, "b1")]
+    assert _watches(journal) == []
+    assert alice.counted == []
+
+
+def test_an_accepted_gql_event_through_the_real_client_counts(journal, spade_posts):
+    posts = []
+    gql = _real_gql(posts, [ACCEPTED])
+    alice = _streamer("alice")
+
+    _cycle(_twitch(gql), [alice], "gql")
+
+    assert posts == ["SendEvents"]
+    assert journal.attempts == [("alice", True, "b1")]
+    assert alice.counted == [{"broadcast_id": "b1"}]
 
 
 def test_gql_transport_sends_without_a_spade_url(journal, spade_posts, caplog):

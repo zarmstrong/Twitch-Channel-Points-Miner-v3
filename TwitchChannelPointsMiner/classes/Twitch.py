@@ -9391,8 +9391,9 @@ class Twitch(object):
 
         Returns ``(accepted, history attempt)``: the attempt is the
         ``(streamer, broadcast id, History token)`` of the payload this
-        request was built from. A request that fails after the GQL layer's
-        own retries is a failed post, not an error for the whole cycle.
+        request was built from. The request is sent once (no retries,
+        see ``MINUTE_WATCHED_ATTEMPT_STRATEGY``); a failed one is a failed
+        post for this slot, not an error for the whole cycle.
         """
         # Under the lifecycle lock, like the spade post: the body and the
         # History token name one broadcast.
@@ -9404,9 +9405,9 @@ class Twitch(object):
                 history_journal.JOURNAL.watch_token(streamer),
             )
         try:
-            response = self.gql.post_gql_request_raw(
-                GQLOperations.SendSpadeEvents["operationName"], request
-            )
+            # One attempt (see MINUTE_WATCHED_ATTEMPT_STRATEGY): a failure
+            # is this slot's failed post, like a spade post that failed.
+            response = self.gql.send_spade_events(request)
         except GQLError as error:
             logger.warning(
                 f"Error sending minute watched for {streamer} through GQL: {error}"

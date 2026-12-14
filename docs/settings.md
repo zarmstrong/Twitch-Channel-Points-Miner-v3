@@ -59,7 +59,8 @@ minute-watched event for each watched stream about every 20 seconds.
 - `"spade"` (default): posted to the channel's spade URL, as in earlier
   releases. A stream is skipped until its spade URL has loaded.
 - `"gql"`: sent through Twitch's `sendSpadeEvents` GQL mutation, the way
-  Twitch's web client sends them. It doesn't need the spade URL. Like every
+  Twitch's web client sends them. It doesn't need the spade URL. A failed
+  request isn't retried; the next one goes out with the next event. Like every
   GQL request, an HTTP 401 answer is taken as an expired login and starts a
   new sign-in.
 

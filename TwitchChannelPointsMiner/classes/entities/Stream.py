@@ -472,7 +472,12 @@ class Stream(object):
 
     def note_watch_payout(self):
         """Twitch paid WATCH or WATCH_STREAK points: the watched time so far
-        was credited."""
+        was credited.
+
+        Zeroing on a payout that arrives late (or a second copy of one)
+        also drops the time accrued since Twitch sent it, which only
+        delays a warning by that delivery delay: everything before the
+        send was paid."""
         with _WATCH_CREDIT_LOCK:
             self.watch_credit_unpaid_seconds = 0
 
