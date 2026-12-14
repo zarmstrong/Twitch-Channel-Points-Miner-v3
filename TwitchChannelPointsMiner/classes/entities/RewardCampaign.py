@@ -1668,10 +1668,17 @@ QUEST_TRAY_ABSENT_FRESH_SECONDS = 60 * 60
 # quest (its re-read is pending, or failed) until then, and no longer.
 QUEST_TRAY_KEEP_SECONDS = 60 * 60
 # How often, at most, recording a tray answer also forgets the observations
-# older than QUEST_TRAY_KEEP_SECONDS (see QuestParticipation.record_tray):
-# channel listings keep recording after category evaluation, the other
-# pruner, stops running.
+# older than QUEST_TRAY_KEEP_SECONDS (see QuestParticipation.record_tray).
 QUEST_TRAY_EXPIRY_SWEEP_SECONDS = 60
+# How long after its listing's end a quest's word (game-tied or sitewide) is
+# kept (see QuestParticipation.forget_ended). A listing that leaves a quest
+# out says nothing of it: the word is kept until the quest has ended.
+QUEST_WORD_GRACE_SECONDS = 24 * 60 * 60
+# While a game-tied quest no tray lists still has candidates whose trays
+# were not read, the evaluation asks for the next category refresh this many
+# seconds later (see Twitch.__continue_game_tied_scans), so the search goes
+# on through every candidate within the hour its absences are kept.
+QUEST_SCAN_CONTINUE_SECONDS = 60
 # The most trays read per category evaluation for the game-tied quests, to
 # bring their progress up to date and to find channels taking part alike (see
 # TrayReadBudget). They are planned once per evaluation, round-robin over
@@ -1708,13 +1715,18 @@ class QuestParticipation:
 
     Observations older than QUEST_TRAY_KEEP_SECONDS are forgotten by the
     store itself, at most every QUEST_TRAY_EXPIRY_SWEEP_SECONDS, as tray
-    answers are recorded (see record_tray), and by prune."""
+    answers are recorded (see record_tray). A quest's word is kept until
+    QUEST_WORD_GRACE_SECONDS after the quest's end (see forget_ended), not
+    dropped when a listing leaves the quest out: a listing requested before
+    the word was taken can finish after it, and only a newer listing's word
+    changes it."""
 
     __slots__ = (
         "_lock",
         "_clock",
         "_games",
         "_words",
+        "_ends",
         "_seen",
         "_turn",
         "_swept_at",
@@ -1729,6 +1741,9 @@ class QuestParticipation:
         # whether the quest is tied to one game (isSitewide false) or
         # sitewide (true), with the request order of its listing.
         self._words: dict = {}
+        # {quest ID: when it ends, as a Unix time}, when a listing or stored
+        # record said (see forget_ended).
+        self._ends: dict = {}
         # {(channel ID, quest ID): (listed, taken at, request order, login)}.
         self._seen: dict = {}
         # Which due quest the next plan_reads starts its round with.
@@ -1752,9 +1767,16 @@ class QuestParticipation:
         word = self._words.get(key)
         return word is not None and word[0] >= order
 
-    def note_game_tied(self, campaign_id, game=None, order=None) -> None:
+    def _note_end(self, key, ends_at) -> None:
+        """Keep when the quest ends (a Unix time; None changes nothing).
+        Called with the lock held."""
+        if ends_at is not None:
+            self._ends[key] = float(ends_at)
+
+    def note_game_tied(self, campaign_id, game=None, order=None, ends_at=None) -> None:
         """Note a quest as tied to a game (game as a category, or {} or
-        None when not known; a known game is not replaced by none).
+        None when not known; a known game is not replaced by none), ending
+        at ends_at (a Unix time, or None when not known; see forget_ended).
 
         order is the request order of the listing that said so. A listing
         requested before the newest word taken (see note_sitewide) changes
@@ -1773,16 +1795,18 @@ class QuestParticipation:
                 return
             else:
                 self._words[key] = (order, True)
+            self._note_end(key, ends_at)
             current = self._games.get(key)
             if current and not category:
                 return
             self._games[key] = category
 
-    def note_sitewide(self, campaign_id, order=None) -> bool:
+    def note_sitewide(self, campaign_id, order=None, ends_at=None) -> bool:
         """A listing requested as order says the quest is sitewide: forget
         it was game-tied, with what its channels' trays said, unless a
         listing requested after it said otherwise. Without an order it is
-        taken as the newest word. Returns whether it was taken."""
+        taken as the newest word. ends_at is as for note_game_tied. Returns
+        whether it was taken."""
         key = str(campaign_id)
         with self._lock:
             if order is not None and self._word_is_older(key, order):
@@ -1792,10 +1816,31 @@ class QuestParticipation:
                 order if order is not None else (word[0] if word else 0),
                 False,
             )
+            self._note_end(key, ends_at)
             self._games.pop(key, None)
             for seen in [seen for seen in self._seen if seen[1] == key]:
                 del self._seen[seen]
         return True
+
+    def forget_ended(self, now) -> None:
+        """Forget every quest that ended more than QUEST_WORD_GRACE_SECONDS
+        before now (a Unix time, the caller's wall clock: this store's own
+        clock is monotonic): its word, its game and what its channels'
+        trays said. A quest whose end is not known is kept: the store holds
+        the handful of quests the account's listings named."""
+        with self._lock:
+            ended = [
+                key
+                for key, ends_at in self._ends.items()
+                if now - ends_at > QUEST_WORD_GRACE_SECONDS
+            ]
+            for key in ended:
+                self._games.pop(key, None)
+                self._words.pop(key, None)
+                del self._ends[key]
+            ended_keys = set(ended)
+            for seen in [seen for seen in self._seen if seen[1] in ended_keys]:
+                del self._seen[seen]
 
     def sitewide(self, campaign_id) -> bool:
         """Whether the newest listing word on the quest says it is sitewide
@@ -1825,8 +1870,7 @@ class QuestParticipation:
 
         Then, when QUEST_TRAY_EXPIRY_SWEEP_SECONDS have passed since it last
         did, it forgets every observation older than QUEST_TRAY_KEEP_SECONDS,
-        so channel listings never grow the store without bound, whether or
-        not anything calls prune."""
+        so channel listings never grow the store without bound."""
         if channel_id in [None, ""]:
             return []
         channel_id = str(channel_id)
@@ -1966,19 +2010,19 @@ class QuestParticipation:
             ]
         return max(left) if left else None
 
-    def prune(self, keep_campaign_ids) -> None:
-        """Forget the quests not in keep_campaign_ids, every observation of
-        them, and every observation older than QUEST_TRAY_KEEP_SECONDS."""
-        keep = {str(campaign_id) for campaign_id in keep_campaign_ids or ()}
+    def has_unread(self, campaign_id, channels) -> bool:
+        """Whether any of channels ([(channel ID, login)], a quest's
+        candidates) has no fresh answer for the quest: neither a fresh
+        absence nor a fresh listing (see _passed_over), so its tray is
+        still to be read."""
+        campaign_id = str(campaign_id)
         with self._lock:
             now = self._clock()
-            for campaign_id in [key for key in self._games if key not in keep]:
-                del self._games[campaign_id]
-            for campaign_id in [key for key in self._words if key not in keep]:
-                del self._words[campaign_id]
-            for key in [key for key in self._seen if key[1] not in self._games]:
-                del self._seen[key]
-            self._forget_expired(now)
+            return any(
+                channel_id not in [None, ""]
+                and not self._passed_over((str(channel_id), campaign_id), now, None)
+                for channel_id, _ in channels or ()
+            )
 
     def _passed_over(self, key, now, after_order) -> bool:
         """Whether plan_reads passes the observation's channel over for its
@@ -2100,14 +2144,18 @@ class TrayReadBudget:
     read up to twice QUEST_TRAY_READS_PER_REFRESH trays.
 
     remaining is the reads left; directories maps a game ID to its
-    directory as [(channel ID, login)], or to None when it did not load.
+    directory as [(channel ID, login)], or to None when it did not load;
+    scans maps each quest whose trays the evaluation planned reads over to
+    (its record, its candidates as [(channel ID, login)]), for the search
+    to go on at the next refresh (see Twitch.__continue_game_tied_scans).
     Used by one thread, the evaluation's: it has no lock."""
 
-    __slots__ = ("remaining", "directories")
+    __slots__ = ("remaining", "directories", "scans")
 
     def __init__(self, reads=QUEST_TRAY_READS_PER_REFRESH):
         self.remaining = reads
         self.directories: dict = {}
+        self.scans: dict = {}
 
     def spend(self, reads) -> None:
         self.remaining = max(self.remaining - reads, 0)

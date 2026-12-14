@@ -63,6 +63,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
     utc_now,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    QUEST_SCAN_CONTINUE_SECONDS,
     QUEST_TRAY_DIRECTORY_CANDIDATES,
     TRAY_LISTED,
     QuestParticipation,
@@ -566,6 +567,8 @@ class Twitch(object):
         "last_drop_pick_streamer",
         "last_drop_conflict_key",
         "drop_slot_covering_streamer",
+        "drops_slot_streamers",
+        "quest_scan_queued",
         "drop_cover_revoked",
         "configured_category_slugs",
         "category_drops_override_streamers",
@@ -817,6 +820,13 @@ class Twitch(object):
         # The configured or followed stream holding the Drops slot in place
         # of a discovered pick it covers; the stall check watches it.
         self.drop_slot_covering_streamer = None
+        # The usernames of every channel the last minute-watcher cycle
+        # watched for Drops, whatever its source (see __watched_for_drops).
+        self.drops_slot_streamers = frozenset()
+        # {game-tied quest ID: the category refresh queued to go on with
+        # its search for a channel taking part} (see
+        # __continue_game_tied_scans).
+        self.quest_scan_queued = {}
         # (game slug, username, broadcast id) of covering streams Twitch
         # did not credit: they no longer replace a discovered pick for the
         # rest of that broadcast.
@@ -3998,9 +4008,10 @@ class Twitch(object):
             (getattr(self, "watch_reward_campaigns", None) or {}).get(str(campaign_id))
         )
 
-    def __note_quest_sitewide(self, campaign_id, order=None):
-        """A listing requested as order says the quest is sitewide
-        (isSitewide true): unless a listing requested after it said
+    def __note_quest_sitewide(self, campaign_id, order=None, ends_at=None):
+        """A listing requested as order says the quest, ending at ends_at
+        (a Unix time, or None), is sitewide (isSitewide true): unless a
+        listing requested after it said
         otherwise, it is no longer game-tied (#563), in the registry (see
         QuestParticipation.note_sitewide) and on its stored record, whose
         mark later records would otherwise keep (see
@@ -4009,7 +4020,9 @@ class Twitch(object):
         The record's values are replaced, not its keys removed: other
         threads copy it without a lock."""
         with _drop_report_order_lock(self), _watch_reward_lock(self):
-            if not self.__quest_participation().note_sitewide(campaign_id, order):
+            if not self.__quest_participation().note_sitewide(
+                campaign_id, order, ends_at
+            ):
                 return
             stored = self.__watch_reward_campaigns().get(str(campaign_id))
             if is_game_tied_campaign(stored):
@@ -4045,11 +4058,11 @@ class Twitch(object):
         QUEST_TRAY_LISTED_FRESH_SECONDS lists it already, so that no read
         is needed.
 
-        The channels known to list it come first when live (anywhere in the
-        game's directory as loaded, or the Drops pick; all of them when the
-        directory failed), then the directory's first
-        QUEST_TRAY_DIRECTORY_CANDIDATES channels. The directory is loaded
-        once per budget (a TrayReadBudget, one per evaluation).
+        The channels known to list it come first, whether or not the game's
+        directory as loaded names them (it can be a partial sample), then
+        the directory's first QUEST_TRAY_DIRECTORY_CANDIDATES channels. The
+        directory is loaded once per budget (a TrayReadBudget, one per
+        evaluation).
 
         after_order, the request order of a lane read due for the quest (see
         __lane_read_order), makes only a listing requested after it hold the
@@ -4074,13 +4087,14 @@ class Twitch(object):
             if any(fresh and login for _, login, fresh in listing):
                 return None, False
         directory = budget.directories[game_id]
-        pick = getattr(self, "last_drop_pick_streamer", None)
-        live = None if directory is None else {login for _, login in directory}
         ordered = {}
+        # Every channel known to list it, whether or not the directory as
+        # loaded names it: the loader returns what it got of an incomplete,
+        # capped or interrupted listing, so a channel it left out may well
+        # be live. Its tray says whether it still takes part; watching it
+        # still needs it live in the game (the online and Drops checks).
         for channel_id, login in [
-            (channel_id, login)
-            for channel_id, login, _ in listing
-            if live is None or login in live or (login and login == pick)
+            (channel_id, login) for channel_id, login, _ in listing
         ] + list(directory or [])[:QUEST_TRAY_DIRECTORY_CANDIDATES]:
             ordered.setdefault(str(channel_id), login)
         return list(ordered.items()), directory is None
@@ -4236,6 +4250,11 @@ class Twitch(object):
                 outcomes[campaign_id] = "fresh"
                 continue
             candidates[campaign_id] = channels
+            # The record a failed read stamps (see read_failed and tried).
+            budget.scans[campaign_id] = (
+                searched_records.get(campaign_id, record),
+                channels,
+            )
         starved: set = set()
         planned = participation.plan_reads(
             candidates, budget.remaining, starved, after_orders
@@ -4397,16 +4416,72 @@ class Twitch(object):
         with _watch_reward_lock(self):
             self.__note_watch_reward_starts({utc_now() + timedelta(seconds=left + 1)})
 
+    def __quest_participant_logins(self, campaign_id) -> list:
+        """The logins of the channels taking part in a game-tied quest
+        (#563), newest tray answer first: those whose tray listed it within
+        QUEST_TRAY_LISTED_FRESH_SECONDS, and a channel watched for Drops
+        (see __watched_for_drops) whose tray listed it last."""
+        logins: list = []
+        for _, login, fresh in self.__quest_participation().listing_channels(
+            campaign_id
+        ):
+            if (
+                login
+                and (fresh or self.__watched_for_drops(login))
+                and login not in logins
+            ):
+                logins.append(login)
+        return logins
+
+    def __continue_game_tied_scans(self, budget):
+        """After an evaluation's tray reads (budget, its TrayReadBudget):
+        have the categories refreshed again QUEST_SCAN_CONTINUE_SECONDS
+        from now for each game-tied quest (#563) it planned reads for that
+        no channel takes part in yet (see __quest_participant_logins) while
+        some of its candidates' trays are still to be read (no fresh
+        answer; see QuestParticipation.has_unread) and no read for it
+        failed within the backoff (see __tray_read_backing_off).
+
+        Each refresh reads at most QUEST_TRAY_READS_PER_REFRESH trays, and
+        the ordinary refresh can be hours off, by when the absences found
+        (kept QUEST_TRAY_ABSENT_FRESH_SECONDS) have expired and the search
+        would start over at the top of the directory: this way it goes on
+        through every candidate within that hour. Once none is left to
+        read, or a read failed, nothing more is asked for: the quest is
+        left to the ordinary refresh and the failure backoff. A quest has
+        at most one such refresh waiting (quest_scan_queued)."""
+        participation = self.__quest_participation()
+        queued = getattr(self, "quest_scan_queued", None)
+        if queued is None:
+            queued = self.quest_scan_queued = {}
+        now = utc_now()
+        # Only the moments still to come are kept: the quests' own.
+        for campaign_id in [key for key, due in queued.items() if due <= now]:
+            del queued[campaign_id]
+        moments = set()
+        for campaign_id, (record, channels) in budget.scans.items():
+            if (
+                campaign_id in queued
+                or self.__quest_participant_logins(campaign_id)
+                or self.__tray_read_backing_off(record)
+                or not participation.has_unread(campaign_id, channels)
+            ):
+                continue
+            queued[campaign_id] = now + timedelta(seconds=QUEST_SCAN_CONTINUE_SECONDS)
+            moments.add(queued[campaign_id])
+        if moments:
+            with _watch_reward_lock(self):
+                self.__note_watch_reward_starts(moments)
+
     def __game_tied_quest_logins(self, quests) -> dict:
         """The channels taking part in each game-tied quest (#563), as
         {quest ID: [login]}: those whose tray listed it within
-        QUEST_TRAY_LISTED_FRESH_SECONDS, and the Drops pick while its tray
-        listed it last (see QuestParticipation.eligible). quests are the
+        QUEST_TRAY_LISTED_FRESH_SECONDS, and a channel watched for Drops
+        (see __watched_for_drops) while its tray listed it last (see
+        QuestParticipation.eligible). quests are the
         records (or category views) of those with something to watch for in
         the categories evaluated. A quest that is left with no channel is
         logged at INFO once, until one is found again."""
-        participation = self.__quest_participation()
-        pick = getattr(self, "last_drop_pick_streamer", None)
         logged = getattr(self, "quest_participation_logged", None)
         if logged is None:
             logged = self.quest_participation_logged = {}
@@ -4415,10 +4490,7 @@ class Twitch(object):
             campaign_id = str(quest.get("id") or "")
             if not campaign_id:
                 continue
-            logins = []
-            for channel_id, login, fresh in participation.listing_channels(campaign_id):
-                if login and (fresh or login == pick) and login not in logins:
-                    logins.append(login)
+            logins = self.__quest_participant_logins(campaign_id)
             found[campaign_id] = logins
             if logins or logged.get(campaign_id) is False:
                 logged[campaign_id] = bool(logins)
@@ -4581,16 +4653,13 @@ class Twitch(object):
                 )
         # Each listing's word, in the order they were requested in, and the
         # quests they tie to one game or call sitewide (#563, see
-        # __note_listings). What is known of a quest they gave no such word
-        # on and that is not stored is forgotten.
-        listed_quests = self.__note_listings(
+        # __note_listings). A quest they leave out keeps its word: a newer
+        # listing read meanwhile (the campaign sync's) may have given it.
+        self.__note_listings(
             [
                 (dashboard_order, dashboard_campaigns),
                 (raw_query_order, raw_query_campaigns),
             ]
-        )
-        self.__quest_participation().prune(
-            listed_quests | set(self.__watch_reward_campaigns())
         )
         # The quests the newest listing to name them named as closed (by ID,
         # with the name it gave), read once: this pass's one check of whether
@@ -4919,6 +4988,10 @@ class Twitch(object):
         for campaign_id, (stored, views) in game_tied_deferred.items():
             finish_game_tied(campaign_id, stored, views)
         game_tied_logins = self.__game_tied_quest_logins(searched_quests())
+        # A quest still unfound with candidates left to read: the next
+        # refresh goes on with the search soon (see
+        # __continue_game_tied_scans).
+        self.__continue_game_tied_scans(tray_budget)
 
         # Campaigns can be extended after Twitch has already returned a populated
         # dashboard summary. Always refresh their details so a newly appended drop
@@ -7044,18 +7117,34 @@ class Twitch(object):
     def __quest_participates(self, campaign_id, streamer) -> bool:
         """Whether the streamer's channel takes part in the campaign: always
         for anything but a quest tied to one game (#563). For one, its tray
-        listed the quest within QUEST_TRAY_LISTED_FRESH_SECONDS, or, for the
-        Drops pick (the channel watched for it), its tray listed it last and
-        no fresh read said otherwise (see QuestParticipation.eligible)."""
+        listed the quest within QUEST_TRAY_LISTED_FRESH_SECONDS, or, for a
+        channel watched for Drops now (see __watched_for_drops), its tray
+        listed it last and no fresh read said otherwise (see
+        QuestParticipation.eligible)."""
         if not self.__game_tied_quest(campaign_id):
             return True
-        username = getattr(streamer, "username", None)
         return self.__quest_participation().eligible(
             getattr(streamer, "channel_id", None),
             campaign_id,
-            current=username is not None
-            and username == getattr(self, "last_drop_pick_streamer", None),
+            current=self.__watched_for_drops(getattr(streamer, "username", None)),
         )
+
+    def __watched_for_drops(self, login) -> bool:
+        """Whether the channel known by login is one already watched for
+        Drops: one the last minute-watcher cycle gave the Drops slot (or
+        shared it with), whatever its source (STREAMERS, FOLLOWERS,
+        CATEGORIES, BADGES, WILDCARD; see drops_slot_streamers, set by
+        MinuteWatchedSelector.select), or the remembered Drops pick. Such a
+        channel keeps a game-tied quest (#563) whose tray listed it last
+        while a re-read fails (see QuestParticipation.eligible)."""
+        login = str(login or "").strip().lower()
+        if not login:
+            return False
+        watched = set(getattr(self, "drops_slot_streamers", None) or ())
+        pick = getattr(self, "last_drop_pick_streamer", None)
+        if pick:
+            watched.add(pick)
+        return login in {str(name).strip().lower() for name in watched}
 
     def __eligibility_rests_on_absent_quests(self, campaign_ids, game_slug, streamer):
         """Whether a channel's positive eligibility in a category rests only
@@ -7472,7 +7561,8 @@ class Twitch(object):
         # its allow-list is whichever channels' trays list it, which the rows
         # can't carry. For a username its rows count only while that channel
         # takes part, as its trays said (QuestParticipation.eligible_login,
-        # current for the Drops pick, as in __quest_participates), so a
+        # current for a channel watched for Drops, as in
+        # __quest_participates), so a
         # fresh tray read leaving the quest out ends them at once.
         progress = (getattr(self, "drop_inventory_progress", None) or {}).get(game_slug)
         if not progress:
@@ -7495,7 +7585,7 @@ class Twitch(object):
                 or self.__quest_participation().eligible_login(
                     login,
                     campaign_id,
-                    current=login == getattr(self, "last_drop_pick_streamer", None),
+                    current=self.__watched_for_drops(login),
                 )
             )
         ]
@@ -12050,13 +12140,12 @@ class Twitch(object):
 
         A quest tied to one game (#563) counts only on a channel taking
         part, which only the channel's tray says, and its read just failed:
-        it is added only for a channel the quest is watched on whose tray
-        listed it last (see QuestParticipation.eligible; channel_id and
-        login are the channel's)."""
+        it is added only for a channel watched for Drops (see
+        __watched_for_drops) whose tray listed it last (see
+        QuestParticipation.eligible; channel_id and login are the
+        channel's)."""
         campaigns = list(campaigns or [])
-        current = login is not None and login == getattr(
-            self, "last_drop_pick_streamer", None
-        )
+        current = self.__watched_for_drops(login)
         listed = {
             str(campaign.get("id"))
             for campaign in campaigns
@@ -12739,7 +12828,11 @@ class Twitch(object):
         if is_game_tied_campaign(stored):
             # Known by ID to the channel listings, which convert it as a
             # quest (see campaign_from_channel_progress).
-            participation.note_game_tied(campaign_id, stored["_watch_reward"]["game"])
+            participation.note_game_tied(
+                campaign_id,
+                stored["_watch_reward"]["game"],
+                ends_at=self.__quest_end_time([stored]),
+            )
         # Outside every lock, like __record_finished_drops: the miner's
         # listener only wakes its saver.
         listener = getattr(self, "finished_drops_listener", None)
@@ -14440,8 +14533,12 @@ class Twitch(object):
         calls too): false ties it to its game when a listing says it asks
         for watch time (see is_watch_reward_listing), true makes it sitewide
         (see __note_quest_sitewide). The game is the newest listing's to
-        name one. Returns the IDs of the quests these listings gave a word
-        on, sitewide or tied to a game: the quests whose word a prune keeps."""
+        name one, and its end the newest listing's to give one.
+
+        A quest these listings leave out keeps its word (a listing requested
+        earlier can finish after a newer one that named it); only quests
+        that ended over QUEST_WORD_GRACE_SECONDS ago are forgotten (see
+        QuestParticipation.forget_ended)."""
         entries: dict = {}
         for listing_order, campaigns in listings:
             for campaign in campaigns or []:
@@ -14453,7 +14550,6 @@ class Twitch(object):
                     (listing_order, campaign)
                 )
         participation = self.__quest_participation()
-        worded = set()
         for campaign_id, listed in entries.items():
             if not any(
                 campaign.get("_is_reward_campaign") is True for _, campaign in listed
@@ -14471,9 +14567,9 @@ class Twitch(object):
             if word is None:
                 continue
             order, sitewide = word
+            ends_at = self.__quest_end_time(campaign for _, campaign in listed)
             if sitewide is True:
-                self.__note_quest_sitewide(campaign_id, order)
-                worded.add(campaign_id)
+                self.__note_quest_sitewide(campaign_id, order, ends_at)
             elif sitewide is False and any(
                 is_watch_reward_listing(campaign) for _, campaign in listed
             ):
@@ -14488,11 +14584,25 @@ class Twitch(object):
                     ),
                     {},
                 )
-                participation.note_game_tied(campaign_id, game, order)
-                worded.add(campaign_id)
+                participation.note_game_tied(campaign_id, game, order, ends_at)
+        participation.forget_ended(utc_now().replace(tzinfo=timezone.utc).timestamp())
         for listing_order, campaigns in listings:
             self.__note_listing_word(listing_order, campaigns)
-        return worded
+
+    def __quest_end_time(self, campaigns) -> Optional[float]:
+        """The end (endsAt, or endAt) of the first of campaigns (a quest's
+        listings or records, newest first) to give one, as a Unix time, or
+        None: when its word in QuestParticipation may be forgotten (see
+        QuestParticipation.forget_ended)."""
+        for campaign in campaigns:
+            if not isinstance(campaign, dict):
+                continue
+            ends = self.__parse_twitch_datetime(
+                campaign.get("endsAt") or campaign.get("endAt")
+            )
+            if ends is not None:
+                return ends.replace(tzinfo=timezone.utc).timestamp()
+        return None
 
     def __note_listing_word(self, listing_order, campaigns):
         """Record what an account-wide listing (the Drops dashboard, or the

@@ -67,8 +67,9 @@ class MinuteWatchedSelectionHooks:
     (``category_campaign_deadlines``, ``last_drop_pick_streamer``,
     ``category_drops_override_streamers``, ``configured_category_slugs``,
     ``drop_cover_revoked``, ``drop_inventory_progress``) and writes
-    (``last_drop_pick_streamer``, ``drop_slot_covering_streamer``). In
-    production it is the ``Twitch`` instance itself.
+    (``last_drop_pick_streamer``, ``drop_slot_covering_streamer``,
+    ``drops_slot_streamers``). In production it is the ``Twitch`` instance
+    itself.
 
     The callables, and the ``Twitch`` method each one is in production:
 
@@ -176,8 +177,9 @@ class MinuteWatchedSelector:
         - ``drops_condition`` may prune badge campaigns and ask for a
           stream refresh;
         - the Drops pick state on ``drop_state``:
-          ``last_drop_pick_streamer`` (set, then possibly cleared) and
-          ``drop_slot_covering_streamer``;
+          ``last_drop_pick_streamer`` (set, then possibly cleared),
+          ``drop_slot_covering_streamer`` and, once every slot is settled,
+          ``drops_slot_streamers``;
         - ``report_drop_conflict`` (``last_drop_conflict_key`` and the
           Drops conflict log), before the freed-slot backfill;
         - the category and wildcard category pick logs
@@ -969,6 +971,17 @@ class MinuteWatchedSelector:
                     continue
             filtered_streamers_watching.append(index)
         streamers_watching = filtered_streamers_watching
+        # Every channel watched for Drops this cycle, whatever its source
+        # (a configured or followed streamer as much as a discovered pick):
+        # the channels already earning a game-tied quest (#563) keep it
+        # while a re-read of their tray fails (see
+        # Twitch.__watched_for_drops). Each index was asked about above, so
+        # the memoized check has no new side effects.
+        drop_state.drops_slot_streamers = frozenset(
+            streamers_snapshot[index].username
+            for index in streamers_watching
+            if _is_drop_stream(index)
+        )
 
         # Log the category/wildcard picks only now that every slot
         # decision is final - a badge or higher-ranked Drops stream can

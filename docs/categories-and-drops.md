@@ -184,7 +184,12 @@ quest only where it counts, so the miner goes by the tray:
   lane you haven't picked;
 - the channel already being watched for the quest is kept when a re-read of
   its tray fails, or when its last listing is older than 5 minutes and a
-  re-read is still due. This lasts at most one hour after its tray last
+  re-read is still due. That is any channel holding the Drops watch slot
+  right now, whatever brought it in: a streamer you list, one you follow, or
+  a channel found through Categories, Drop badges or the wildcard fallback.
+  It counts for picking the channel, for its in-progress quest drops, and
+  for the quest the miner assumes is still running there while the tray
+  can't be read. This lasts at most one hour after its tray last
   listed the quest: after that the channel needs a new listing like any
   other. It is dropped as soon as a tray read says the quest is no longer
   listed there, even while the quest's progress is still under way (the
@@ -209,12 +214,22 @@ quest only where it counts, so the miner goes by the tray:
   is a lane you pick on one of the quest's tracks: a listing from before
   the pick holds the old lane's progress, so the tray is read again at the
   next evaluation, within the same 4 reads.
-  Channels known to have listed the quest come first, when they are live in
-  the game's Drops-enabled directory (anywhere in it) or are the current
-  Drops pick; then the first 30 channels of that directory, in Twitch's
+  Channels known to have listed the quest come first, whether or not the
+  game's Drops-enabled directory as loaded names them (it can be cut short,
+  so it doesn't prove a channel went offline). The tray read says whether
+  such a channel still takes part, and watching it still needs it live in
+  the game. Then come the first 30 channels of that directory, in Twitch's
   order. A tray that answers without the quest, or answers with no campaign
   list at all, just isn't read again for it for an hour; the next evaluation
-  goes on to the other channels without waiting. A tray
+  goes on to the other channels without waiting. While no channel takes
+  part in the quest and some of its candidates' trays are still unread, the
+  evaluation asks for the next category refresh 1 minute later, whatever
+  `category_refresh_interval_hours` says. So the search goes through all 30
+  candidates (4 a refresh, about 8 refreshes) within the hour the answers
+  are kept, instead of starting again at the top of the directory every
+  refresh. Once a channel takes part, no candidate is left unread, or a read
+  failed, it stops asking, and each quest has at most one such refresh
+  waiting. A tray
   read that fails records nothing, and one that fails with an unexpected
   error is logged as a warning: either way the evaluation's other reads are
   still made, and a reward found waiting to be claimed is still claimed.
@@ -254,7 +269,9 @@ quest only where it counts, so the miner goes by the tray:
   the one requested last counts, either way. When Twitch lists a quest it
   had tied to a game as sitewide (`isSitewide: true`), the miner treats it
   as sitewide from then on: any channel of its category counts again, and a
-  tray read later doesn't tie it to the game again;
+  tray read later doesn't tie it to the game again. A listing that leaves a
+  quest out says nothing about it: what the miner learned is kept until a
+  newer listing says otherwise, or until a day after the quest ends;
 - a reward waiting to be claimed is claimed like any other quest reward. A
   game code reward of such a quest (World Pets' is one) was seen claimed on
   Twitch while the tray still said no game account was linked, so the miner
