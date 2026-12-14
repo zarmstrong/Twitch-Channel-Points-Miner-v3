@@ -21,7 +21,9 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+import requests
 
+from tests import test_drop_session_progress as sync_tests
 from tests import test_watch_reward_campaigns as reward_tests
 
 # Its clock and inline claim threads, which its builders rely on.
@@ -56,8 +58,11 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     is_watch_reward_listing,
     unwatchable_reward_groups,
 )
+from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
 from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL
+from TwitchChannelPointsMiner.utils import AttemptStrategy
 from TwitchChannelPointsMiner.classes.Settings import Priority
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
@@ -2246,3 +2251,335 @@ def test_an_older_evaluation_keeps_the_word_campaign_sync_just_took(monkeypatch)
         monkeypatch, twitch, [], requested=("fallout-76",), channels=()
     )
     assert participation.game_tied(WORLD_PETS_ID) is None
+
+
+# --- Fourth cold review follow-ups ---
+
+
+def test_a_stored_sitewide_quest_a_listing_ties_to_a_game_is_evaluated_as_one(
+    monkeypatch,
+):
+    # World Pets is listed as sitewide, and tooniversal's tray brings its
+    # progress: the stored record is sitewide. Then a listing ties it to
+    # Fallout 76, while that record's progress is still recent (no read is
+    # due). The next evaluation treats the stored quest as game-tied: it
+    # searches for a channel taking part (tooniversal's tray, which leaves
+    # it out now), and with none found publishes no campaign open to every
+    # channel of the game.
+    calls = []
+    trays = {TOONIVERSAL_ID: [{**world_pets_tray("IN_PROGRESS", 20), "game": None}]}
+    twitch, _ = game_tied_twitch(trays, calls=calls)
+    participation = forget_every_quest(twitch)
+    twitch.gql.post_gql_request_raw = world_pets_details_lookup
+    fallout_directory(monkeypatch, [(TOONIVERSAL_ID, TOONIVERSAL)])
+
+    def run(listing):
+        calls.clear()
+        return reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [listing],
+            requested=("fallout-76",),
+            channels=(TOONIVERSAL_ID,),
+        )
+
+    run(world_pets_listing(isSitewide=True, game=None))
+    twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    stored = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    assert stored["_watch_reward"]["progress_known"] is True
+    assert not is_game_tied_campaign(stored)
+    assert participation.sitewide(WORLD_PETS_ID) is True
+    details = stored["_watch_reward"]
+    details["categories_checked_at"] = details["read_at"]
+    trays[TOONIVERSAL_ID] = []
+
+    (deadlines, _), entries = run(world_pets_listing())
+
+    # Searched for: the game's Drops-enabled channel's tray was read.
+    assert calls == [TOONIVERSAL_ID]
+    assert participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == TRAY_ABSENT
+    assert [entry.get("skip_reason") for entry in entries] == [
+        "no_participating_channel"
+    ]
+    assert deadlines == {}
+    assert "fallout-76" not in twitch.active_drop_campaigns
+    record = twitch.watch_reward_campaigns[WORLD_PETS_ID]
+    assert is_game_tied_campaign(record)
+    assert record["_watch_reward"]["game"] == FALLOUT_76_CATEGORY
+
+
+def test_a_fresh_listing_whose_channel_went_offline_does_not_end_the_search(
+    monkeypatch,
+):
+    # A's tray listed World Pets a minute ago, and A has gone offline since:
+    # Fallout 76's Drops-enabled directory no longer has it, and it isn't
+    # the channel watched for Drops. B, the directory's sixth channel, is
+    # live and takes part. World Pets' progress is recent, so no progress
+    # read is due. The evaluation searches past A's fresh listing, and the
+    # refresh it queues a minute later reads B: B becomes World Pets'
+    # channel, without waiting for the six-hourly category refresh.
+    calls = []
+    wall = WallClock(monkeypatch, Clock())
+    directory = [(str(6000 + index), f"chan-{index}") for index in range(8)]
+    channel_b = directory[5]
+    trays = {channel_id: [] for channel_id, _ in directory}
+    trays[channel_b[0]] = [world_pets_tray("IN_PROGRESS", 20)]
+    twitch, _ = game_tied_twitch(trays, wall.clock, calls)
+    twitch.gql.post_gql_request_raw = world_pets_details_lookup
+    fallout_directory(monkeypatch, directory)
+    stored = store_world_pets(twitch)
+    details = stored["_watch_reward"]
+    details["categories_checked_at"] = details["read_at"]
+    participation = twitch.quest_participation
+    participation.record_tray(
+        "7001",
+        "channel-a",
+        [WORLD_PETS_ID],
+        next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+    )
+    wall.advance(60)
+    assert participation.state("7001", WORLD_PETS_ID) == TRAY_LISTED
+    miner = SimpleNamespace(twitch=twitch)
+    due_refresh = (
+        TwitchChannelPointsMiner._TwitchChannelPointsMiner__refresh_for_opened_reward_window
+    )
+    interval = 6 * 60 * 60
+
+    def refresh():
+        reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [world_pets_listing()],
+            requested=("fallout-76",),
+            channels=(),
+        )
+        twitch.retry_unevaluated_watch_reward_opening()
+        return time.time() + interval
+
+    def found():
+        return participation.state(channel_b[0], WORLD_PETS_ID) == TRAY_LISTED
+
+    next_refresh_at = refresh()
+    read = [list(calls)]
+    # The main loop's passes, a minute apart, for up to ten minutes.
+    for _ in range(10):
+        if found():
+            break
+        wall.advance(60)
+        next_refresh_at = due_refresh(miner, next_refresh_at)
+        if time.time() >= next_refresh_at:
+            calls.clear()
+            next_refresh_at = refresh()
+            read.append(list(calls))
+
+    # A, listed fresh but offline, was passed over; the directory was read
+    # down to B in the follow-up refresh.
+    assert read[0] == [channel_id for channel_id, _ in directory[:4]]
+    assert found()
+    assert read[1][:2] == [directory[4][0], channel_b[0]]
+    logins = twitch._Twitch__game_tied_quest_logins(
+        [twitch.watch_reward_campaigns[WORLD_PETS_ID]]
+    )
+    assert logins[WORLD_PETS_ID][0] == channel_b[1]
+    # Found, and live in the game: the search asks for no more refreshes.
+    assert twitch.quest_scan_queued == {}
+    assert len(read) == 2
+
+
+class HttpReply:
+    """What the HTTP layer returns to the real GQL post."""
+
+    def __init__(self, payload, status_code=200):
+        self.payload = payload
+        self.status_code = status_code
+        self.text = str(payload)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            error = requests.HTTPError(str(self.status_code))
+            error.response = self
+            raise error
+
+    def json(self):
+        return self.payload
+
+
+def retrying_listing_gql(failing_operation, answer, meanwhile):
+    """A real GQL (its retrying post, its parser) over a fake HTTP layer.
+    The first send of failing_operation fails with a 503, and meanwhile()
+    runs then: another thread's listing, requested after that send, lands
+    before the retry. The retry, and every other send, is answered: the
+    listings by answer(operation name)."""
+    sends = []
+
+    def post(url, json, headers):
+        operation = json.get("operationName")
+        sends.append(operation)
+        if operation == failing_operation and sends.count(operation) == 1:
+            meanwhile()
+            return HttpReply({}, status_code=503)
+        return HttpReply(answer(operation))
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    gql = GQL(
+        ClientSession(
+            login=login,
+            user_agent="test-agent",
+            version="test-version",
+            device_id="test-device",
+            session_id="test-session",
+        ),
+        attempt_strategy=AttemptStrategy(attempts=3, attempt_interval_seconds=0),
+        post_request=post,
+    )
+    return gql, sends
+
+
+def listing_answers(listing, source):
+    """Answers for the two account-wide listings, with listing on source
+    ("dashboard" or "listing query") only."""
+
+    def answer(operation):
+        if operation == "ViewerDropsDashboard":
+            return {
+                "data": {
+                    "currentUser": {
+                        "dropCampaigns": [],
+                        "rewardCampaignsAvailableToUser": (
+                            [copy.deepcopy(listing)] if source == "dashboard" else []
+                        ),
+                    }
+                }
+            }
+        assert operation == "MinerRewardCampaignsRaw"
+        return {
+            "data": {
+                "rewardCampaignsAvailableToUser": (
+                    [copy.deepcopy(listing)] if source == "listing query" else []
+                )
+            }
+        }
+
+    return answer
+
+
+def note_newer_sitewide_listing(twitch):
+    """Another thread's listing (an evaluation's, say), requested now, says
+    World Pets is sitewide."""
+    twitch._Twitch__note_listings(
+        [
+            (
+                next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+                [world_pets_listing(isSitewide=True, game=None)],
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize("source", ["dashboard", "listing query"])
+def test_a_retried_listing_is_ordered_by_the_send_that_answered(source):
+    # The startup print reads the dashboard and the listing query. The first
+    # send of the one that lists World Pets fails (503); meanwhile another
+    # listing, requested after that send, says World Pets is sitewide. The
+    # retry is sent after it and says World Pets is tied to Fallout 76: that
+    # answer is the newer, and its word stands.
+    participation = QuestParticipation(clock=Clock())
+    twitch = reward_tests.bare_twitch(None)
+    twitch.quest_participation = participation
+    listing = world_pets_listing()
+    del listing["_is_reward_campaign"]
+    failing = (
+        "ViewerDropsDashboard" if source == "dashboard" else "MinerRewardCampaignsRaw"
+    )
+    twitch.gql, sends = retrying_listing_gql(
+        failing,
+        listing_answers(listing, source),
+        lambda: note_newer_sitewide_listing(twitch),
+    )
+
+    twitch.log_open_drop_campaigns()
+
+    # Retried through the real post: the failed send, then its retry.
+    assert sends.count(failing) == 2
+    assert participation.sitewide(WORLD_PETS_ID) is False
+    assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
+@pytest.mark.parametrize("source", ["dashboard", "listing query"])
+def test_an_evaluation_orders_a_retried_listing_by_the_send_that_answered(
+    monkeypatch, source
+):
+    # The same through category evaluation's own listings, read by the real
+    # dashboard and listing-query helpers over the real GQL post.
+    twitch, _ = game_tied_twitch()
+    participation = forget_every_quest(twitch)
+    fallout_directory(monkeypatch, [])
+    listing = world_pets_listing()
+    del listing["_is_reward_campaign"]
+    listings = listing_answers(listing, source)
+
+    def answer(operation):
+        if operation in ("ViewerDropsDashboard", "MinerRewardCampaignsRaw"):
+            return listings(operation)
+        # The evaluation's reward-group lookup.
+        return world_pets_details_lookup(operation, None)
+
+    failing = (
+        "ViewerDropsDashboard" if source == "dashboard" else "MinerRewardCampaignsRaw"
+    )
+    gql, sends = retrying_listing_gql(
+        failing, answer, lambda: note_newer_sitewide_listing(twitch)
+    )
+    gql.parser.game_tied_quests = participation
+    twitch.gql = gql
+    # As reward_tests.evaluate sets the evaluation up, but with the real
+    # listing helpers.
+    monkeypatch.setattr(
+        Twitch, "_Twitch__awarded_benefits", lambda self, inventory: (set(), set())
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__get_game_directory_slug",
+        lambda self, game_id: f"slug-{game_id}",
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+
+    twitch._Twitch__active_drop_category_slugs_from_campaigns({}, {"fallout-76"})
+
+    assert sends.count(failing) == 2
+    assert participation.sitewide(WORLD_PETS_ID) is False
+    assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
+def test_campaign_sync_orders_a_retried_dashboard_by_the_send_that_answered(
+    monkeypatch,
+):
+    # The same through campaign sync's own dashboard read: its first send
+    # fails, a listing requested after it says World Pets is sitewide, and
+    # the retry, which says it is tied to Fallout 76, is the newer word.
+    real_dashboard = Twitch._Twitch__get_drops_dashboard
+    loop = sync_tests.SyncLoop(monkeypatch)
+    # The real dashboard read, over the real GQL post below.
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_dashboard", real_dashboard)
+    twitch = loop.twitch
+    participation = QuestParticipation(clock=Clock())
+    twitch.quest_participation = participation
+    listing = world_pets_listing()
+    del listing["_is_reward_campaign"]
+    gql, sends = retrying_listing_gql(
+        "ViewerDropsDashboard",
+        listing_answers(listing, "dashboard"),
+        lambda: note_newer_sitewide_listing(twitch),
+    )
+    # The sync's other requests stay the harness's.
+    for name in ("get_inventory", "get_drop_current_session", "claim_drop_rewards"):
+        setattr(gql, name, getattr(twitch.gql, name))
+    twitch.gql = gql
+
+    loop.run(1)
+
+    assert sends.count("ViewerDropsDashboard") == 2
+    assert participation.sitewide(WORLD_PETS_ID) is False
+    assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY

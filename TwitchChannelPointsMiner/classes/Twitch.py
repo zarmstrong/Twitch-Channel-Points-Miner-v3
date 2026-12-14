@@ -4016,18 +4016,58 @@ class Twitch(object):
         QuestParticipation.note_sitewide) and on its stored record, whose
         mark later records would otherwise keep (see
         __remember_watch_reward_campaign). Under the locks a record is
-        stored under, so no record stored meanwhile brings the mark back.
-        The record's values are replaced, not its keys removed: other
-        threads copy it without a lock."""
+        stored under, so no record stored meanwhile brings the mark back
+        (see __apply_quest_word)."""
         with _drop_report_order_lock(self), _watch_reward_lock(self):
             if not self.__quest_participation().note_sitewide(
                 campaign_id, order, ends_at
             ):
                 return
-            stored = self.__watch_reward_campaigns().get(str(campaign_id))
+            self.__apply_quest_word(campaign_id)
+
+    def __note_quest_game_tied(self, campaign_id, game, order, ends_at):
+        """A listing requested as order says the quest, ending at ends_at
+        (a Unix time, or None), is tied to game (isSitewide false; game as a
+        category, or {} when not named): unless a listing requested after
+        it said otherwise, it is game-tied (#563), in the registry (see
+        QuestParticipation.note_game_tied) and on its stored record, which
+        may have been stored while the quest was sitewide: every reader
+        that tells the two apart reads the record's mark. The other way
+        round from __note_quest_sitewide, under the same locks."""
+        with _drop_report_order_lock(self), _watch_reward_lock(self):
+            self.__quest_participation().note_game_tied(
+                campaign_id, game, order, ends_at
+            )
+            self.__apply_quest_word(campaign_id)
+
+    def __apply_quest_word(self, campaign_id):
+        """Give the quest's stored record the registry's current word on it
+        (#563): marked game-tied, with the registry's game (a game already
+        on the record is kept when the registry names none), when the word
+        is that it is tied to a game; unmarked when it is that it is
+        sitewide; unchanged when the registry has no word. Called with
+        drop_report_order_lock and watch_reward_lock held, by whatever took
+        the word. The record's values are replaced, its keys neither added
+        nor removed (every stored record has both, see
+        __remember_watch_reward_campaign): other threads copy it without a
+        lock."""
+        stored = self.__watch_reward_campaigns().get(str(campaign_id))
+        if not is_watch_reward_campaign(stored):
+            return
+        participation = self.__quest_participation()
+        details = stored["_watch_reward"]
+        if participation.sitewide(campaign_id):
             if is_game_tied_campaign(stored):
-                stored["_watch_reward"]["game_tied"] = False
-                stored["_watch_reward"]["game"] = None
+                details["game_tied"] = False
+                details["game"] = None
+            return
+        game = participation.game_tied(campaign_id)
+        if game is None:
+            return
+        game = game or details.get("game") or None
+        if not is_game_tied_campaign(stored) or details.get("game") != game:
+            details["game_tied"] = True
+            details["game"] = game
 
     def __directory_tray_candidates(self, game) -> Optional[list]:
         """Every channel of a game's Drops-enabled directory that loaded, in
@@ -4055,8 +4095,10 @@ class Twitch(object):
         the order to try them, and whether its game's Drops-enabled
         directory failed to load: ([(channel ID, login)], failed), or
         (None, failed) when a tray read within
-        QUEST_TRAY_LISTED_FRESH_SECONDS lists it already, so that no read
-        is needed.
+        QUEST_TRAY_LISTED_FRESH_SECONDS lists it already on a channel live
+        in the game (see __live_listing), so that no read is needed. A
+        fresh listing whose channel has gone offline since doesn't: the
+        search goes on past it.
 
         The channels known to list it come first, whether or not the game's
         directory as loaded names them (it can be a partial sample), then
@@ -4073,20 +4115,21 @@ class Twitch(object):
         if not campaign_id:
             return None, False
         listing = participation.listing_channels(campaign_id, after_order)
-        # A listing taken without the channel's login (a progress read of a
-        # directory page without it) names no one to allow.
-        if any(fresh and login for _, login, fresh in listing):
+        # A fresh listing ends the search only while its channel is live in
+        # the game (see __live_listing): one that went offline since leaves
+        # the quest with no channel to watch. The channel watched for Drops
+        # needs no directory to say so.
+        if self.__live_listing(listing, []):
             return None, False
-        details = quest.get("_watch_reward") or {}
-        game = details.get("game") or quest.get("game") or {}
+        game = self.__quest_game(quest)
         game_id = str(game.get("id") or "")
         if game_id not in budget.directories:
             budget.directories[game_id] = self.__directory_tray_candidates(game)
             participation.note_logins(budget.directories[game_id])
             listing = participation.listing_channels(campaign_id, after_order)
-            if any(fresh and login for _, login, fresh in listing):
-                return None, False
         directory = budget.directories[game_id]
+        if self.__live_listing(listing, directory):
+            return None, False
         ordered = {}
         # Every channel known to list it, whether or not the directory as
         # loaded names it: the loader returns what it got of an incomplete,
@@ -4098,6 +4141,43 @@ class Twitch(object):
         ] + list(directory or [])[:QUEST_TRAY_DIRECTORY_CANDIDATES]:
             ordered.setdefault(str(channel_id), login)
         return list(ordered.items()), directory is None
+
+    @staticmethod
+    def __quest_game(quest) -> dict:
+        """A game-tied quest's game (#563) as a category, from its record's
+        mark or the listing's game; {} when neither names one."""
+        details = quest.get("_watch_reward") or {}
+        return details.get("game") or quest.get("game") or {}
+
+    def __live_listing(self, listing, directory, fresh_only=True) -> bool:
+        """Whether a channel taking part in a game-tied quest (#563) is live
+        in its game in this evaluation. listing is what the trays said
+        ([(channel ID, login, fresh)], see
+        QuestParticipation.listing_channels); directory is the game's
+        Drops-enabled directory as this evaluation loaded it ([(channel ID,
+        login)]), or None when it failed to load.
+
+        A channel counts when its tray listed the quest under its login
+        freshly (or, without fresh_only, last: the keep rule of
+        __quest_participant_logins) and it is the channel watched for Drops
+        (see __watched_for_drops), or a fresh listing's channel is in the
+        directory. With no directory to tell, a fresh listing is taken at
+        its word, as before the directory was read. A listing taken without
+        the channel's login (a progress read of a directory page without
+        it) names no one to allow."""
+        directory_ids = (
+            None
+            if directory is None
+            else {str(channel_id) for channel_id, _ in directory}
+        )
+        for channel_id, login, fresh in listing:
+            if not login or (fresh_only and not fresh):
+                continue
+            if self.__watched_for_drops(login):
+                return True
+            if fresh and (directory_ids is None or str(channel_id) in directory_ids):
+                return True
+        return False
 
     def __read_quest_tray(self, channel_id, login, campaign_ids) -> bool:
         """Read one channel's tray for the game-tied quests campaign_ids
@@ -4157,7 +4237,8 @@ class Twitch(object):
         A quest in both is one quest.
 
         Every quest's candidates (see __game_tied_tray_candidates; none
-        while a tray read within QUEST_TRAY_LISTED_FRESH_SECONDS lists it)
+        while a tray read within QUEST_TRAY_LISTED_FRESH_SECONDS lists it on
+        a channel live in the game)
         are collected first and planned together, once, round-robin (see
         QuestParticipation.plan_reads), and only then read: no quest can use
         up the reads the others are due, and the quest the round starts
@@ -4166,7 +4247,8 @@ class Twitch(object):
         that raises (see __read_quest_tray), records nothing, and the reads
         after it are still made. A read is skipped once every quest it was
         planned for has what it was read for: its record stored anew, or a
-        fresh listing naming the channel's login.
+        fresh listing naming the login of a channel live in the game (see
+        __live_listing).
 
         Returns {quest ID: outcome} for the quests of progress, for
         __finish_game_tied_progress: "fresh" when a fresh listing holds its
@@ -4313,11 +4395,15 @@ class Twitch(object):
                 and refreshed["_watch_reward"].get("progress_known") is True
             ):
                 return True
-            return any(
-                fresh and login
-                for _, login, fresh in participation.listing_channels(
+            # A fresh listing of a channel that is live in the game: one
+            # whose channel went offline still leaves the search to go on.
+            return self.__live_listing(
+                participation.listing_channels(
                     campaign_id, after_orders.get(campaign_id)
-                )
+                ),
+                budget.directories.get(
+                    str(self.__quest_game(records[campaign_id]).get("id") or ""), []
+                ),
             )
 
         for channel_id, login in planned:
@@ -4437,7 +4523,9 @@ class Twitch(object):
         """After an evaluation's tray reads (budget, its TrayReadBudget):
         have the categories refreshed again QUEST_SCAN_CONTINUE_SECONDS
         from now for each game-tied quest (#563) it planned reads for that
-        no channel takes part in yet (see __quest_participant_logins) while
+        no channel live in the game takes part in yet (see __live_listing:
+        a channel whose tray listed it but that went offline since is no
+        participant here) while
         some of its candidates' trays are still to be read (no fresh
         answer; see QuestParticipation.has_unread) and no read for it
         failed within the backoff (see __tray_read_backing_off).
@@ -4462,7 +4550,15 @@ class Twitch(object):
         for campaign_id, (record, channels) in budget.scans.items():
             if (
                 campaign_id in queued
-                or self.__quest_participant_logins(campaign_id)
+                # A channel taking part that is live in the game; one that
+                # went offline is no participant to stop the search for.
+                or self.__live_listing(
+                    participation.listing_channels(campaign_id),
+                    budget.directories.get(
+                        str(self.__quest_game(record).get("id") or ""), []
+                    ),
+                    fresh_only=False,
+                )
                 or self.__tray_read_backing_off(record)
                 or not participation.has_unread(campaign_id, channels)
             ):
@@ -4554,20 +4650,23 @@ class Twitch(object):
 
         with self.__inventory_completions_lock():
             completed_campaign_ids = self.__merge_completed_drop_campaigns(inventory)
-        # Each taken before its listing is requested: a listing that says a
-        # quest asks for no watch time is as new as that, not as the moment
-        # it is read (see __forget_watch_reward_lookup).
-        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
+        # Each taken as its listing is sent, retries included (see
+        # __send_stamped): a listing that says a quest asks for no watch time
+        # is as new as that, not as the moment it is read (see
+        # __forget_watch_reward_lookup).
         # Unfiltered: the loop below sets the closed campaigns aside, and
         # notes the quests it names as closed.
-        dashboard_campaigns = self.__get_drops_dashboard(status=None)
+        dashboard_campaigns, dashboard_order = self.__send_stamped(
+            self.__get_drops_dashboard, status=None
+        )
         # Snapshot this thread's dashboard outcome for the discovery filters.
         # Stubs that never write the thread-local count as a loaded dashboard.
         self.campaign_lookup_unavailable = getattr(
             _drops_dashboard_state, "unavailable", False
         )
-        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
-        raw_query_campaigns, _ = self.__get_reward_campaigns_raw_query()
+        (raw_query_campaigns, _), raw_query_order = self.__send_stamped(
+            self.__get_reward_campaigns_raw_query
+        )
         campaigns_by_id = {}
         # The request order of the listing each kept record's requirements
         # came from.
@@ -10637,12 +10736,13 @@ class Twitch(object):
 
     # === CAMPAIGNS / DROPS / INVENTORY === #
     def log_open_drop_campaigns(self):
-        dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
-        dashboard_campaigns, dashboard_response = self.__get_drops_dashboard(
-            return_raw=True
+        # Each ordered by the send its answer came from (see __send_stamped).
+        (dashboard_campaigns, dashboard_response), dashboard_order = (
+            self.__send_stamped(self.__get_drops_dashboard, return_raw=True)
         )
-        raw_query_order = next(_WATCH_REWARD_REQUEST_ORDER)
-        raw_query_campaigns, raw_query_debug = self.__get_reward_campaigns_raw_query()
+        (raw_query_campaigns, raw_query_debug), raw_query_order = self.__send_stamped(
+            self.__get_reward_campaigns_raw_query
+        )
         # Account-wide listings like the evaluation's: what they say of a
         # quest Twitch closed, or of one tied to a game, counts as theirs
         # does.
@@ -11501,6 +11601,25 @@ class Twitch(object):
             for parameter in parameters
         )
 
+    def __send_stamped(self, call, *args, **kwargs):
+        """(call(*args, **kwargs), its request order): the order is taken
+        right before every send, retries and the raw-query resend included,
+        through call's before_send hook, so the answer is ordered by the
+        send it came from, as a channel listing's is (see
+        __get_campaigns_from_channel_id). A listing whose first send failed
+        and whose retry answers after a listing that started later is newer
+        than that one, and its word on a quest is taken (#563). A call
+        without the hook (a test stub) gets the order taken before it."""
+        stamp = [next(_WATCH_REWARD_REQUEST_ORDER)]
+
+        def before_send():
+            stamp[0] = next(_WATCH_REWARD_REQUEST_ORDER)
+
+        if self.__accepts_before_send(call):
+            kwargs["before_send"] = before_send
+        result = call(*args, **kwargs)
+        return result, stamp[0]
+
     def __get_campaigns_from_channel_id(
         self, channel_id: str, login=None, fallback=True
     ) -> Tuple[List[dict], bool, bool]:
@@ -12167,7 +12286,15 @@ class Twitch(object):
             )
         ]
 
-    def __get_reward_campaigns_raw_query(self):
+    def __get_reward_campaigns_raw_query(self, before_send=None):
+        # before_send: called right before each send of each page, retries
+        # included (see __send_stamped).
+        post_raw = self.gql.post_gql_request_raw
+        hook = (
+            {"before_send": before_send}
+            if before_send is not None and self.__accepts_before_send(post_raw)
+            else {}
+        )
         query_variants = [
             {
                 "name": "root_rewardCampaignsAvailableToUser_object",
@@ -12207,9 +12334,7 @@ class Twitch(object):
                 }
 
                 try:
-                    response = self.gql.post_gql_request_raw(
-                        payload["operationName"], payload
-                    )
+                    response = post_raw(payload["operationName"], payload, **hook)
                 except RetryError as error:
                     variant_errors.append(str(error))
                     break
@@ -12420,10 +12545,19 @@ class Twitch(object):
             self.drops_dashboard_withheld_lock = lock
         return lock
 
-    def __get_drops_dashboard(self, status=None, return_raw: bool = False):
+    def __get_drops_dashboard(
+        self, status=None, return_raw: bool = False, before_send=None
+    ):
+        # before_send: called right before each send of the request, retries
+        # included (see __send_stamped).
         request_failed = False
         try:
-            response = self.gql.get_viewer_drops_dashboard().raw_response
+            query = self.gql.get_viewer_drops_dashboard
+            response = (
+                query(before_send=before_send)
+                if before_send is not None and self.__accepts_before_send(query)
+                else query()
+            ).raw_response
         except RetryError as error:
             logger.error(f"Unable to load drops dashboard: {error}")
             request_failed = True
@@ -12689,6 +12823,10 @@ class Twitch(object):
                 "groups_order": request_order,
                 "restarted_at": {},
                 "earlier_drops": {},
+                # A sitewide quest's too: a listing that ties it to a game
+                # later marks the stored record (see __apply_quest_word).
+                "game_tied": stored["_watch_reward"].get("game_tied") is True,
+                "game": stored["_watch_reward"].get("game"),
             }
         )
         # Compared and stored under one lock: the reward-group lookup runs on
@@ -14531,8 +14669,10 @@ class Twitch(object):
         A quest's isSitewide word is the newest listing's to give one, by
         request order (QuestParticipation keeps the newest word across
         calls too): false ties it to its game when a listing says it asks
-        for watch time (see is_watch_reward_listing), true makes it sitewide
-        (see __note_quest_sitewide). The game is the newest listing's to
+        for watch time (see is_watch_reward_listing and
+        __note_quest_game_tied), true makes it sitewide (see
+        __note_quest_sitewide); either way its stored record takes the word
+        (see __apply_quest_word). The game is the newest listing's to
         name one, and its end the newest listing's to give one.
 
         A quest these listings leave out keeps its word (a listing requested
@@ -14584,7 +14724,7 @@ class Twitch(object):
                     ),
                     {},
                 )
-                participation.note_game_tied(campaign_id, game, order, ends_at)
+                self.__note_quest_game_tied(campaign_id, game, order, ends_at)
         participation.forget_ended(utc_now().replace(tzinfo=timezone.utc).timestamp())
         for listing_order, campaigns in listings:
             self.__note_listing_word(listing_order, campaigns)
@@ -20215,8 +20355,11 @@ class Twitch(object):
                     # campaign from the viewer dashboard while a channel still
                     # exposes its campaign ID and drop metadata.
                     campaign_candidates = {}
-                    dashboard_order = next(_WATCH_REWARD_REQUEST_ORDER)
-                    dashboard = self.__get_drops_dashboard()
+                    # Ordered by the send its answer came from, retries
+                    # included (see __send_stamped).
+                    dashboard, dashboard_order = self.__send_stamped(
+                        self.__get_drops_dashboard
+                    )
                     self.__note_listings([(dashboard_order, dashboard)])
                     # The dashboard helper reports a failed request as an
                     # empty list; tell that apart from "no open campaigns".

@@ -227,9 +227,17 @@ quest only where it counts, so the miner goes by the tray:
   `category_refresh_interval_hours` says. So the search goes through all 30
   candidates (4 a refresh, about 8 refreshes) within the hour the answers
   are kept, instead of starting again at the top of the directory every
-  refresh. Once a channel takes part, no candidate is left unread, or a read
-  failed, it stops asking, and each quest has at most one such refresh
-  waiting. A tray
+  refresh. Once a channel live in the game takes part, no candidate is left
+  unread, or a read failed, it stops asking, and each quest has at most one
+  such refresh waiting. A channel counts as live in the game when it is in
+  the game's Drops-enabled directory as this evaluation loaded it, or it
+  holds the Drops watch slot. A channel whose tray listed the quest a minute
+  ago but that has gone offline since doesn't end the search: the miner
+  reads the other candidates (that channel's tray isn't read again while
+  its listing is fresh) and keeps asking for the 1-minute refreshes until
+  one that is live takes part. When the directory fails to load, a fresh
+  listing is taken at its word, as there is nothing to check it against. A
+  tray
   read that fails records nothing, and one that fails with an unexpected
   error is logged as a warning: either way the evaluation's other reads are
   still made, and a reward found waiting to be claimed is still claimed.
@@ -264,12 +272,18 @@ quest only where it counts, so the miner goes by the tray:
   Categories and the wildcard fallback off, once one of those listings has
   named it;
 - the newest listing decides whether a quest is tied to one game, by when
-  it was requested. When the dashboard and the quest listing disagree (one
+  it was sent. When the dashboard and the quest listing disagree (one
   of them is stale, or Twitch changed the quest between the two requests),
-  the one requested last counts, either way. When Twitch lists a quest it
+  the one sent last counts, either way. A listing whose first request failed
+  and was retried counts from the retry, so it is newer than a listing
+  another refresh started meanwhile. When Twitch lists a quest it
   had tied to a game as sitewide (`isSitewide: true`), the miner treats it
   as sitewide from then on: any channel of its category counts again, and a
-  tray read later doesn't tie it to the game again. A listing that leaves a
+  tray read later doesn't tie it to the game again. It works the other way
+  round too: when Twitch ties a quest the miner already holds as sitewide to
+  a game, the quest it holds is tied to that game at once, so the next
+  evaluation searches for channels taking part and counts only those. A
+  listing that leaves a
   quest out says nothing about it: what the miner learned is kept until a
   newer listing says otherwise, or until a day after the quest ends;
 - a reward waiting to be claimed is claimed like any other quest reward. A
