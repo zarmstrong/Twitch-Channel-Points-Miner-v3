@@ -43,6 +43,11 @@ WATCH_STREAK_CLOCK_SKEW_SECONDS = 2 * 60
 WATCH_STREAK_MAX_MINUTES_DEFAULT = 20
 WATCH_STREAK_MAX_MINUTES_MIN = 11
 WATCH_STREAK_MAX_MINUTES_MAX = 60
+# watch_event_transport: how the minute watcher sends minute-watched events.
+# "spade" posts them to the channel's spade URL, "gql" sends them through the
+# sendSpadeEvents GQL mutation Twitch's web client uses.
+WATCH_EVENT_TRANSPORTS = ("spade", "gql")
+WATCH_EVENT_TRANSPORT_DEFAULT = "spade"
 
 USER_AGENTS = {
     "Windows": {
@@ -194,6 +199,15 @@ class GQLOperations:
             "query CategoryGame($slug: String!) {"
             "game(slug: $slug) { id name displayName }"
             "}"
+        ),
+    }
+    # Minute-watched events the way Twitch's web client sends them (with
+    # watch_event_transport="gql"): a gzipped, base64-encoded event list.
+    SendSpadeEvents: dict[str, Any] = {
+        "operationName": "SendEvents",
+        "query": (
+            "mutation SendEvents($input: SendSpadeEventsInput!) "
+            "{ sendSpadeEvents(input: $input) { statusCode } }"
         ),
     }
     # The reward groups of a sitewide reward campaign (a quest), which names

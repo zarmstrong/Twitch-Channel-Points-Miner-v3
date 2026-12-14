@@ -179,6 +179,24 @@ def _note_prediction_credit(streamer, reason_code, points, sent_at):
     return None
 
 
+def _note_watch_payout(streamer, data):
+    """A WATCH or WATCH_STREAK payout clears the stream's unpaid watch time
+    (see Stream.record_accepted_watch), whether or not the channel's points
+    are tracked: a channel the miner watches only for Drops is still paid."""
+    if streamer is None or not isinstance(data, dict):
+        return
+    # Runs outside the handler's error guard: a malformed message is
+    # skipped here and left to the handler below.
+    point_gain = data.get("point_gain")
+    if not isinstance(point_gain, dict):
+        return
+    if point_gain.get("reason_code") not in ("WATCH", "WATCH_STREAK"):
+        return
+    note = getattr(getattr(streamer, "stream", None), "note_watch_payout", None)
+    if callable(note):
+        note()
+
+
 def _apply_stream_down(message, streamer, received_at):
     """Handle a stream-down; called under the streamer's state lock, maybe
     later than it arrived (received_at, local time)."""
@@ -804,6 +822,19 @@ class WebSocketsPool:
             # below, which also drops a distinct message that shares a
             # timestamp with the previous one.
             WebSocketsPool._record_history(ws, message)
+
+            # Before the same filter: a WATCH payout sharing its timestamp
+            # with a CLAIM on the channel must still clear the unpaid watch
+            # time. Also before the tracking check further down, which
+            # returns for untracked discovered channels. A duplicate only
+            # clears it again.
+            if (
+                message.topic == "community-points-user-v1"
+                and message.type == "points-earned"
+            ):
+                _note_watch_payout(
+                    get_streamer(ws.streamers, message.channel_id), message.data
+                )
 
             # If we have more than one PubSub connection, messages may be duplicated
             # Check the concatenation between message_type.top.channel_id

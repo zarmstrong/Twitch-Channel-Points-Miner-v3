@@ -121,6 +121,8 @@ class Events(Enum):
     CHAT_MENTION = auto()
     GIFTED_SUB = auto()
     CONFIGURATION = auto()
+    # Accepted minute-watched posts earned no WATCH points (Twitch.py).
+    WATCH_NOT_CREDITED = auto()
     # The "Watching for points" status line; console and file logs only,
     # never sent to notifiers.
     WATCH_STATUS = auto()

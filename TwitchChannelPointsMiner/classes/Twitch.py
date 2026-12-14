@@ -4,8 +4,10 @@
 # Full list of available methods: https://azr.ivr.fi/schema/query.doc.html (a bit outdated)
 
 
+import base64
 import copy
 import functools
+import gzip
 import inspect
 import itertools
 import json
@@ -84,7 +86,10 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     with_claim_instance_ids,
     with_reward_category,
 )
-from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+from TwitchChannelPointsMiner.classes.entities.Stream import (
+    WATCH_CREDIT_CHECK_MINUTES,
+    Stream,
+)
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     discovery_sources,
     is_category_tier,
@@ -129,6 +134,7 @@ from TwitchChannelPointsMiner.constants import (
     DROP_ID,
     URL,
     USER_AGENTS,
+    WATCH_EVENT_TRANSPORT_DEFAULT,
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
     GQLOperations,
 )
@@ -452,6 +458,11 @@ def _minute_watched_request(stream):
     payload = getattr(stream, "payload", None)
     if not isinstance(payload, list):
         return stream.encode_payload(), getattr(stream, "broadcast_id", None)
+    return Stream.encode(payload), _payload_broadcast_id(stream, payload)
+
+
+def _payload_broadcast_id(stream, payload):
+    """The broadcast a minute-watched ``payload`` names, else the stream's."""
     broadcast_id = None
     try:
         broadcast_id = payload[0]["properties"].get("broadcast_id")
@@ -459,7 +470,53 @@ def _minute_watched_request(stream):
         pass
     if broadcast_id in (None, ""):
         broadcast_id = getattr(stream, "broadcast_id", None)
-    return Stream.encode(payload), broadcast_id
+    return broadcast_id
+
+
+def _minute_watched_gql_request(stream):
+    """``(SendEvents GQL request, broadcast id)`` from one read of
+    ``stream.payload``, like ``_minute_watched_request``.
+
+    The events Twitch's web client sends: the classic payload with
+    ``logged_in`` added to (a copy of) each event's properties, as gzipped
+    JSON in standard base64. ``stream.payload`` itself is left as it is.
+    """
+    payload = getattr(stream, "payload", None)
+    events = payload
+    if isinstance(payload, list):
+        events = [
+            (
+                {**event, "properties": {**event["properties"], "logged_in": True}}
+                if isinstance(event, dict) and isinstance(event.get("properties"), dict)
+                else event
+            )
+            for event in payload
+        ]
+    data = base64.b64encode(gzip.compress(json.dumps(events).encode("utf-8")))
+    request = copy.deepcopy(GQLOperations.SendSpadeEvents)
+    request["variables"] = {
+        "input": {
+            "data": data.decode("ascii"),
+            "repository": "twilight",
+            "encoding": "GZIP_B64",
+        }
+    }
+    return request, _payload_broadcast_id(stream, payload)
+
+
+def _send_spade_events_status(response):
+    """``(accepted, status text)`` for a SendEvents answer: accepted only
+    for statusCode 204 without GQL errors."""
+    if not isinstance(response, dict):
+        return False, "no response"
+    data = response.get("data")
+    result = data.get("sendSpadeEvents") if isinstance(data, dict) else None
+    status = result.get("statusCode") if isinstance(result, dict) else None
+    if response.get("errors"):
+        return False, f"{status} with errors {response['errors']}"
+    if status is None:
+        return False, "no statusCode"
+    return status == 204, str(status)
 
 
 class Twitch(object):
@@ -518,6 +575,7 @@ class Twitch(object):
         "reward_group_latest_status",
         "reward_group_prune_at",
         "drop_watch_health",
+        "watch_event_transport",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
         "log_drop_checks",
@@ -738,6 +796,9 @@ class Twitch(object):
         # REWARD_GROUP_LINK_WAIT_SECONDS.
         self.channel_listing_refresh_seconds = None
         self.drop_watch_health = {}
+        # How minute-watched events are sent (run() sets it): with "gql" the
+        # spade URL is never used, so it isn't scraped either.
+        self.watch_event_transport = WATCH_EVENT_TRANSPORT_DEFAULT
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
         self.log_drop_checks = False
@@ -2611,6 +2672,17 @@ class Twitch(object):
                 streamer
             )
 
+    def _spade_url_needed(self):
+        """Whether minute-watched events are posted to the spade URL. With
+        watch_event_transport="gql" they aren't, so the channel page and
+        settings script aren't fetched for it: those requests run on the
+        refreshing thread (the minute watcher's included) and log an error
+        whenever the URL can't be found."""
+        return (
+            getattr(self, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT)
+            != "gql"
+        )
+
     def get_spade_url(self, streamer):
         try:
             # fixes AttributeError: 'NoneType' object has no attribute 'group'
@@ -2720,7 +2792,8 @@ class Twitch(object):
         generation = self._streamer_state_generation(streamer)
         if streamer.is_online is False:
             try:
-                self.get_spade_url(streamer)
+                if self._spade_url_needed():
+                    self.get_spade_url(streamer)
                 fetched = self._fetch_stream_update(streamer)
             except StreamerIsOfflineException:
                 with self._streamer_state_lock(streamer):
@@ -2763,7 +2836,7 @@ class Twitch(object):
             self._update_stream_campaigns(streamer)
         # A failed extraction while going online is otherwise never
         # retried for this broadcast, and minute-watched events need it.
-        if streamer.stream.spade_url is None:
+        if streamer.stream.spade_url is None and self._spade_url_needed():
             self.get_spade_url(streamer)
         return False
 
@@ -9092,17 +9165,24 @@ class Twitch(object):
     class _MinuteWatchedLoopState:
         """State one minute-watcher cycle hands to the next:
         ``spade_url_warned`` (streamers already warned about a missing spade
-        URL, so the warning is not repeated every cycle) and
+        URL, so the warning is not repeated every cycle),
         ``source_priority`` (each cycle normalizes the source order starting
-        from the previous cycle's normalized list, not the caller's)."""
+        from the previous cycle's normalized list, not the caller's) and
+        ``watch_event_transport`` (how ``_post_minute_watched`` sends
+        minute-watched events: ``"spade"`` or ``"gql"``)."""
 
-        __slots__ = ("spade_url_warned", "source_priority")
+        __slots__ = ("spade_url_warned", "source_priority", "watch_event_transport")
 
-        def __init__(self, source_priority=None):
+        def __init__(
+            self,
+            source_priority=None,
+            watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
+        ):
             # Streamers already warned about a missing spade URL, so the warning
             # is logged once per outage instead of on every watch cycle.
             self.spade_url_warned = set()
             self.source_priority = source_priority
+            self.watch_event_transport = watch_event_transport
 
     _MinuteWatchedSelection = MinuteWatchedSelection
 
@@ -9117,6 +9197,7 @@ class Twitch(object):
         drop_pick_stickiness_minutes=0,
         watch_status_interval_minutes=15,
         watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
     ):
         """Run the minute watcher until the miner stops.
 
@@ -9124,7 +9205,7 @@ class Twitch(object):
         the per-cycle 20 s floor sleep in ``finally``.
         ``_send_minute_watched_cycle`` does one iteration.
         """
-        state = self._MinuteWatchedLoopState(source_priority)
+        state = self._MinuteWatchedLoopState(source_priority, watch_event_transport)
         while self.running:
             iteration_started_at = time.time()
             try:
@@ -9320,6 +9401,72 @@ class Twitch(object):
             drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
         )
 
+    def __send_minute_watched_gql(self, streamer):
+        """Send one minute-watched event for ``streamer`` through the
+        SendEvents GQL mutation (``watch_event_transport="gql"``).
+
+        Returns ``(accepted, history attempt)``: the attempt is the
+        ``(streamer, broadcast id, History token)`` of the payload this
+        request was built from. The request is sent once (no retries,
+        see ``MINUTE_WATCHED_ATTEMPT_STRATEGY``); a failed one is a failed
+        post for this slot, not an error for the whole cycle.
+        """
+        # Under the lifecycle lock, like the spade post: the body and the
+        # History token name one broadcast.
+        with history_journal.lifecycle_lock(streamer.username):
+            request, sent_for = _minute_watched_gql_request(streamer.stream)
+            history_attempt = (
+                streamer,
+                sent_for,
+                history_journal.JOURNAL.watch_token(streamer),
+            )
+        try:
+            # One attempt (see MINUTE_WATCHED_ATTEMPT_STRATEGY): a failure
+            # is this slot's failed post, like a spade post that failed.
+            response = self.gql.send_spade_events(request)
+        except GQLError as error:
+            logger.warning(
+                f"Error sending minute watched for {streamer} through GQL: {error}"
+            )
+            return False, history_attempt
+        accepted, status = _send_spade_events_status(response)
+        logger.debug(
+            f"Send minute watched request for {streamer} (GQL) - Status code: {status}"
+        )
+        return accepted, history_attempt
+
+    def __check_watch_credit(self, streamer, broadcast_id, transport):
+        """Count an accepted minute-watched post toward the stream's unpaid
+        watch time, and warn once per broadcast when Twitch has paid no
+        WATCH points for WATCH_CREDIT_CHECK_MINUTES of it."""
+        record = getattr(
+            getattr(streamer, "stream", None), "record_accepted_watch", None
+        )
+        if not callable(record):
+            return
+        if isinstance(record(broadcast_id), (int, float)):
+            self.__warn_watch_not_credited(streamer, transport)
+
+    def __take_due_watch_credit_warning(self, streamer, transport):
+        """Warn for a stream whose unpaid watch time reached
+        WATCH_CREDIT_CHECK_MINUTES outside an accepted post (a lost slot,
+        going offline), when no accepted post may follow to warn."""
+        take = getattr(
+            getattr(streamer, "stream", None), "take_watch_credit_warning", None
+        )
+        if callable(take) and isinstance(take(), (int, float)):
+            self.__warn_watch_not_credited(streamer, transport)
+
+    def __warn_watch_not_credited(self, streamer, transport):
+        other = "gql" if transport == "spade" else "spade"
+        logger.warning(
+            f"{streamer}: {WATCH_CREDIT_CHECK_MINUTES} minutes of accepted "
+            f"minute-watched posts ({transport}) but no WATCH points from "
+            "Twitch. Twitch may have stopped crediting this path; try "
+            f'watch_event_transport="{other}"',
+            extra={"emoji": ":warning:", "event": Events.WATCH_NOT_CREDITED},
+        )
+
     def _post_minute_watched(
         self, selection, state, *, chunk_size, watch_status_interval_minutes
     ):
@@ -9332,10 +9479,19 @@ class Twitch(object):
         progress, prompt claim and DROP_STATUS logs and its share of the
         cycle's sleep. When nothing is chosen, it sleeps the idle 20 s.
 
+        ``state.watch_event_transport`` picks how each minute watched is
+        sent: ``"spade"`` posts to the stream's spade URL (and skips a
+        stream whose URL isn't loaded yet), ``"gql"`` sends the SendEvents
+        GQL mutation. An accepted event (HTTP 204, or statusCode 204) is
+        counted the same way for both.
+
         ``state.spade_url_warned`` carries the missing-spade-URL warnings
         to the next cycle. The selection's side effects stay in
         ``_select_minute_watched_streamers`` (see its docstring).
         """
+        watch_event_transport = getattr(
+            state, "watch_event_transport", WATCH_EVENT_TRANSPORT_DEFAULT
+        )
         streamers_snapshot = selection.streamers_snapshot
         streamers_watching = selection.streamers_watching
         streamer_source = selection.streamer_source
@@ -9364,6 +9520,10 @@ class Twitch(object):
                 )
                 if callable(pause):
                     pause()
+            # Every stream, every cycle: a lost slot or going offline can
+            # make a warning due with no accepted post to come, and a new
+            # broadcast keeps the last one's due warning until it is taken.
+            self.__take_due_watch_credit_warning(streamer, watch_event_transport)
 
         self._forget_idle_stream_segment_watchers()
 
@@ -9425,7 +9585,7 @@ class Twitch(object):
                         getattr(streamer.stream, "broadcast_id", None),
                         history_journal.JOURNAL.watch_token(streamer),
                     )
-                if streamer.stream.spade_url is None:
+                if watch_event_transport != "gql" and streamer.stream.spade_url is None:
                     # Posting to a None URL raises MissingSchema, which
                     # would abort this loop for every later streamer.
                     # check_streamer_online() retries the extraction.
@@ -9453,49 +9613,54 @@ class Twitch(object):
                 # in case the state is reset for the next one before
                 # Twitch answers.
                 posted_for = getattr(streamer.stream, "watch_streak_broadcast_id", None)
-                for attempt in range(2):
-                    # One snapshot per request: its body and the
-                    # broadcast History credits come from the same
-                    # payload, even if a refresh replaces it.
-                    # Under the lifecycle lock, where a stream update
-                    # replaces the payload and moves History to the
-                    # new broadcast: the body and token agree.
-                    with history_journal.lifecycle_lock(streamer.username):
-                        data, sent_for = _minute_watched_request(streamer.stream)
-                        history_attempt = (
-                            streamer,
-                            sent_for,
-                            history_journal.JOURNAL.watch_token(streamer),
-                        )
-                    try:
-                        response = HttpSession.post(
-                            streamer.stream.spade_url,
-                            data=data,
-                            headers={"User-Agent": self.user_agent},
-                            # timeout=60,
-                            timeout=20,
-                        )
-                        break
-                    except requests.exceptions.ConnectionError as e:
-                        if attempt == 0:
-                            logger.warning(
-                                f"Connection error sending minute watched for {streamer}, retrying once: {e}"
-                            )
-                            # The time until this failure is not
-                            # watch time, whatever the retry gets.
-                            history_journal.JOURNAL.watch_attempt(
+                if watch_event_transport == "gql":
+                    accepted, history_attempt = self.__send_minute_watched_gql(streamer)
+                else:
+                    for attempt in range(2):
+                        # One snapshot per request: its body and the
+                        # broadcast History credits come from the same
+                        # payload, even if a refresh replaces it.
+                        # Under the lifecycle lock, where a stream update
+                        # replaces the payload and moves History to the
+                        # new broadcast: the body and token agree.
+                        with history_journal.lifecycle_lock(streamer.username):
+                            data, sent_for = _minute_watched_request(streamer.stream)
+                            history_attempt = (
                                 streamer,
-                                False,
-                                broadcast_id=history_attempt[1],
-                                token=history_attempt[2],
+                                sent_for,
+                                history_journal.JOURNAL.watch_token(streamer),
                             )
-                            continue
-                        raise
-                logger.debug(
-                    f"Send minute watched request for {streamer} - "
-                    f"Status code: {response.status_code}"
-                )
-                if response.status_code == 204:
+                        try:
+                            response = HttpSession.post(
+                                streamer.stream.spade_url,
+                                data=data,
+                                headers={"User-Agent": self.user_agent},
+                                # timeout=60,
+                                timeout=20,
+                            )
+                            break
+                        except requests.exceptions.ConnectionError as e:
+                            if attempt == 0:
+                                logger.warning(
+                                    f"Connection error sending minute watched for {streamer}, retrying once: {e}"
+                                )
+                                # The time until this failure is not
+                                # watch time, whatever the retry gets.
+                                history_journal.JOURNAL.watch_attempt(
+                                    streamer,
+                                    False,
+                                    broadcast_id=history_attempt[1],
+                                    token=history_attempt[2],
+                                )
+                                continue
+                            raise
+                    logger.debug(
+                        f"Send minute watched request for {streamer} - "
+                        f"Status code: {response.status_code}"
+                    )
+                    accepted = response.status_code == 204
+                if accepted:
+                    credited_broadcast = history_attempt[1]
                     history_journal.JOURNAL.watch_attempt(
                         streamer,
                         True,
@@ -9504,6 +9669,9 @@ class Twitch(object):
                     )
                     history_attempt = None
                     streamer.stream.update_minute_watched(broadcast_id=posted_for)
+                    self.__check_watch_credit(
+                        streamer, credited_broadcast, watch_event_transport
+                    )
 
                     """
                     Remember, you can only earn progress towards a time-based Drop on one participating channel at a time.  [ ! ! ! ]

@@ -772,8 +772,8 @@ ANALYTICS_CONFIG = None
     exec(migrated, namespace)
 
     assert old_version == 14
-    assert new_version == CONFIG_VERSION == 15
-    assert namespace["CONFIG_VERSION"] == 15
+    assert new_version == CONFIG_VERSION
+    assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
     assert namespace["MINE_CONFIG"]["wildcard_category_pin_active"] is True
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is False
 
@@ -792,6 +792,42 @@ ANALYTICS_CONFIG = None
     exec(migrated, namespace)
 
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
+
+
+def test_version_fifteen_migration_adds_watch_event_transport():
+    source = """\
+CONFIG_VERSION = 15
+MINER_CONFIG = {"username": "alice"}
+STREAMERS = []
+MINE_CONFIG = {"wildcard_quests": True}
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, old_version, new_version = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert old_version == 15
+    assert new_version == CONFIG_VERSION == 16
+    assert namespace["CONFIG_VERSION"] == 16
+    assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
+    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "spade"
+
+
+def test_version_fifteen_migration_keeps_existing_watch_event_transport():
+    source = """\
+CONFIG_VERSION = 15
+MINER_CONFIG = {"username": "alice"}
+STREAMERS = []
+MINE_CONFIG = {"watch_event_transport": "gql"}
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "gql"
 
 
 def test_migration_leaves_positional_streamer_settings_alone():
