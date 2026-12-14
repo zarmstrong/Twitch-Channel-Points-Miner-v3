@@ -52,11 +52,14 @@ failed to earn that broadcast's streak. This happens in two cases:
   answered without confirming the streak;
 - an unconfirmed streak reached `watch_streak_max_minutes` in a watch slot.
 
-The failure is decided from Twitch's milestone data, not from a missing
-`WATCH_STREAK` points message. The first broadcast of a streak advances the
-milestone without paying a bonus, so it sends no such message; a milestone that
-advanced still counts as confirmed there. A late confirmation that arrives after
-the warning is still credited by the normal points handling.
+For a `streak_only` channel the failure is decided from Twitch's milestone
+answers, not from a missing `WATCH_STREAK` points message. The first broadcast
+of a streak advances the milestone without paying a bonus, so it sends no such
+message; a milestone that advanced still counts as confirmed there. The
+`watch_streak_max_minutes` case is decided from the time spent pending, without
+waiting for another milestone answer. A late `WATCH_STREAK` points award that
+arrives after the warning is still credited by the normal points handling; the
+miner does not poll that streak's milestone again.
 
 The warning carries the `WATCH_STREAK_FAILED` event. Add it to a notifier's
 `events` list to receive the notification; for example:
@@ -68,8 +71,11 @@ telegram=Telegram(
 )
 ```
 
-The miner logs it once per broadcast. A broadcast that ends before either case
-is reached is not reported as missed.
+The miner logs it once per broadcast within one run. If the miner restarts
+while the same broadcast is still live, the in-memory state starts over and
+the same broadcast can be reported again. A broadcast that ends before either
+case is reached is not reported as missed. If its last `streak_only` final
+check was answered before it ended, the warning has already been logged.
 
 ## Logical streams
 

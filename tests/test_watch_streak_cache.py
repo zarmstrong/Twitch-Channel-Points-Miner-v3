@@ -1026,7 +1026,7 @@ def test_unconfirmed_streak_at_the_cap_logs_a_failure_once(tmp_path, caplog):
     assert "failed to earn watch streak" in message
     assert "broadcast=broadcast-1" in message
     assert "watch_streak_max_minutes=20" in message
-    assert "watched=20.00m in a watch slot (21.00m total)" in message
+    assert "watched=20.00m in a watch slot, counted toward the cap=21.00m" in message
     assert failures[0].emoji == ":broken_heart:"
     assert streamer.stream.watch_streak_missing is False
     assert streamer.stream.watch_streak_missed_reported is True
@@ -1140,12 +1140,134 @@ def test_missed_watch_streak_is_reported_once_per_broadcast():
     stream.init_watch_streak()
     stream.minute_watched = 12
 
-    assert stream.take_missed_watch_streak() == ("broadcast-1", 12, 12)
-    assert stream.take_missed_watch_streak() is None
+    assert stream.take_missed_watch_streak("broadcast-1", max_minutes=10) == (
+        "broadcast-1",
+        12,
+        12,
+        0,
+    )
+    assert stream.take_missed_watch_streak("broadcast-1", max_minutes=10) is None
 
+    stream.broadcast_id = "broadcast-2"
     stream.init_watch_streak()
 
-    assert stream.take_missed_watch_streak() == ("broadcast-1", 0, 0)
+    assert stream.take_missed_watch_streak("broadcast-1", max_minutes=10) is None
+    assert stream.watch_streak_missed_reported is False
+    assert stream.take_missed_watch_streak("broadcast-2", max_minutes=1) is None
+    stream.minute_watched = 2
+    assert stream.take_missed_watch_streak("broadcast-2", max_minutes=1) == (
+        "broadcast-2",
+        2,
+        2,
+        0,
+    )
+
+
+def test_missed_watch_streak_final_check_report_rejects_a_new_broadcast():
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+
+    stream = Stream()
+    stream.broadcast_id = "broadcast-1"
+    stream.init_watch_streak()
+    stream.minute_watched = 10
+    stream.watch_streak_final_checks = 3
+    stream.broadcast_id = "broadcast-2"
+    stream.init_watch_streak()
+    stream.minute_watched = 10
+    stream.watch_streak_final_checks = 3
+
+    assert (
+        stream.take_missed_watch_streak(
+            "broadcast-1",
+            window_minutes=10,
+            required_final_checks=3,
+        )
+        is None
+    )
+    assert stream.watch_streak_missed_reported is False
+    assert stream.watch_streak_missing is True
+
+
+def test_third_unconfirmed_final_check_reports_before_going_offline(tmp_path, caplog):
+    # A streak_only channel that goes offline right after its third
+    # unconfirmed final check was still missed, and must already be reported.
+    caplog.set_level("WARNING")
+    streamer, _ = make_streak_streamer(tmp_path)
+    streamer.settings.streak_only = 5
+    streamer.is_online = True
+    streamer.stream.init_watch_streak()
+    streamer.stream.minute_watched = 5
+    live_stream = SimpleNamespace(
+        id="broadcast-1", created_at=datetime(2026, 10, 26, 17, 45, 7)
+    )
+    twitch = twitch_with_streak_responses(live_stream, None)
+    twitch.running = True
+
+    for _ in range(3):
+        assert twitch.reconcile_watch_streak(streamer) is False
+
+    streamer.is_online = False
+    twitch._reconcile_due_watch_streaks([streamer], now=2_000_000_000, max_minutes=20)
+
+    failures = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
+    assert len(failures) == 1
+    message = failures[0].getMessage()
+    assert "broadcast=broadcast-1" in message
+    assert "its streak_only window closed" in message
+    assert "3 final milestone checks" in message
+    assert streamer.stream.watch_streak_missing is True
+    assert streamer.stream.watch_streak_missed_reported is True
+
+
+def test_confirming_final_check_is_not_reported_as_failed_from_another_thread(
+    tmp_path, caplog, monkeypatch
+):
+    # The minute watcher sees final_checks >= 3 while the confirming check
+    # is between recording its answer and clearing the pending flag. That
+    # response confirms the streak, so no failure may be reported.
+    caplog.set_level("WARNING")
+    streamer, _ = make_streak_streamer(tmp_path)
+    streamer.settings.streak_only = 5
+    streamer.is_online = True
+    streamer.stream.init_watch_streak()
+    streamer.stream.minute_watched = 5
+    streamer.stream.watch_streak_final_checks = 2
+    live_stream = SimpleNamespace(
+        id="broadcast-1", created_at=datetime(2026, 10, 26, 17, 45, 7)
+    )
+    milestone = SimpleNamespace(
+        achievement_timestamp=datetime(2026, 10, 26, 17, 50, 0),
+        expires_at=datetime(2099, 1, 1),
+    )
+    twitch = twitch_with_streak_responses(live_stream, milestone)
+    twitch.running = True
+    record = Twitch._record_final_watch_streak_check
+
+    def record_then_due_pass(stream, broadcast_id):
+        result = record(stream, broadcast_id)
+        twitch._reconcile_due_watch_streaks(
+            [streamer], now=2_000_000_000, max_minutes=20
+        )
+        return result
+
+    monkeypatch.setattr(
+        Twitch,
+        "_record_final_watch_streak_check",
+        staticmethod(record_then_due_pass),
+    )
+
+    assert twitch.reconcile_watch_streak(streamer) is True
+    assert streamer.stream.watch_streak_missing is False
+    assert streamer.stream.watch_streak_final_checks == 3
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
 
 
 def test_unconfirmed_streak_below_the_cap_keeps_checking(tmp_path):
@@ -1403,17 +1525,20 @@ def test_same_broadcast_refresh_keeps_streak_state(tmp_path, monkeypatch):
 def test_cap_does_not_give_up_a_streak_reset_for_a_new_broadcast(tmp_path, caplog):
     from TwitchChannelPointsMiner.classes.entities.Stream import Stream
 
-    class ResetDuringCheck(Stream):
-        # Another thread starts the next broadcast between the minute count
-        # being read and the streak being given up.
-        def stop_waiting_for_watch_streak(self, max_minutes):
+    class ResetDuringMinutesRead(Stream):
+        # Another thread starts the next broadcast between the broadcast
+        # being snapshotted and the cap being checked.
+        def watch_streak_minutes(self):
+            minutes = super().watch_streak_minutes()
+            self.broadcast_id = "broadcast-2"
             self.init_watch_streak()
-            return super().stop_waiting_for_watch_streak(max_minutes)
+            return minutes
 
-    caplog.set_level("INFO")
+    caplog.set_level("WARNING")
     streamer, _ = make_streak_streamer(tmp_path)
-    streamer.stream = ResetDuringCheck()
-    streamer.stream.broadcast_id = "broadcast-2"
+    streamer.stream = ResetDuringMinutesRead()
+    streamer.stream.broadcast_id = "broadcast-1"
+    streamer.stream.init_watch_streak()
     streamer.stream.minute_watched = 25
     streamer.is_online = True
     twitch = Twitch.__new__(Twitch)
@@ -1421,8 +1546,14 @@ def test_cap_does_not_give_up_a_streak_reset_for_a_new_broadcast(tmp_path, caplo
 
     twitch._reconcile_due_watch_streaks([streamer], max_minutes=20)
 
+    assert streamer.stream.watch_streak_broadcast_id == "broadcast-2"
     assert streamer.stream.watch_streak_missing is True
-    assert "no longer prioritizing" not in caplog.text
+    assert streamer.stream.watch_streak_missed_reported is False
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is Events.WATCH_STREAK_FAILED
+    ]
 
 
 def test_queued_milestone_checks_skip_the_wait_but_keep_the_budget(tmp_path):
