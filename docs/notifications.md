@@ -89,13 +89,69 @@ create a webhook, and copy its URL.
 |---|---|---|---|
 | `webhook_api` | str | Required | Discord webhook URL. |
 | `events` | list | Required | Events to send. |
+| `embeds` | bool | `False` | Post claimed Drops as an embed with the reward's image, game, campaign and end time. Other notifications stay text. |
+| `rate_limit` | bool | `False` | Send at most 30 requests to the webhook in any 10 minutes. |
+| `drop_repeats` | bool | `False` | Drop a notification whose event and text match one sent in the last 10 minutes. Claimed Drops (`DROP_CLAIM`) are never dropped. |
 
 ```python
 Discord(
     webhook_api="https://discord.com/api/webhooks/ID/TOKEN",
     events=[Events.STREAMER_OFFLINE, Events.BET_LOSE],
+    embeds=True,
+    rate_limit=True,
+    drop_repeats=True,
 )
 ```
+
+### Embeds and webhook protection
+
+- **Embeds** (`embeds=True`): a claimed Drop is posted as an embed titled
+  "Drop claimed" with the reward's name, its image as a thumbnail, the game,
+  the campaign and when the campaign ends (in each reader's own time zone).
+  The end is shown only when the claim was made with the campaign at hand: a
+  claim from the Drops inventory or from a quest's claim pass shows none
+  rather than a drop's own, possibly earlier, end.
+  Names from Twitch are shown as plain text: Markdown, mentions and links in
+  them do nothing. The image is kept only when it is an `https` URL of at most
+  512 characters. Every other notification, and a claim whose embed would
+  break Discord's size limits, is posted as text as before.
+- **Rate cap** (`rate_limit=True`): at most 30 requests go to the webhook in
+  any 10 minutes, counting each part of a split notification and each retry.
+  Notifications past the cap are dropped, not queued, and a warning is logged
+  once each time the cap is reached.
+- **Repeat drop** (`drop_repeats=True`): a notification with the same event
+  and text as one sent in the last 10 minutes is dropped. The 10 minutes run
+  from the last post that went out, so a dropped repeat doesn't extend them:
+  a notification that recurs every few minutes still goes out once every 10
+  minutes. A notification that wasn't sent (for example because of the cap)
+  doesn't count. Claimed Drops (`DROP_CLAIM`) are never dropped as repeats:
+  each is a claim Twitch accepted, and two claims of the same reward read the
+  same.
+- **HTTP 429 pause** (always on): when Discord rate limits a post and asks to
+  wait more than 10 seconds, or gives no wait or limits the retry again,
+  notifications are dropped until the wait ends: at least 1 minute (also when
+  Discord gives no wait) and at most 1 hour. Shorter waits are retried once,
+  as before.
+- **HTTP 401 / 404 stop** (always on): when Discord answers that the webhook
+  is unauthorized or no longer exists, nothing more is posted to it until
+  `webhook_api` holds a different URL. A 403 is not treated this way. Like
+  other `MINER_CONFIG` changes, a new URL applies after a restart, and a
+  restart tries the webhook again whatever its URL.
+- **Redirects** (always on): a post Discord answers with a redirect is not
+  followed, so every request goes through the rules above. It fails with a
+  message asking for the webhook URL Discord shows. Any answer outside
+  `2xx` counts as not delivered.
+- The pause, the stop, the cap and the repeat drop are kept in memory, per
+  webhook URL, for as long as the miner runs. The dashboard's **Send test**
+  is sent even while posting is stopped, so it shows what Discord answers
+  now, but a delivered test doesn't lift the stop: it lasts until a restart.
+  During a pause the test isn't sent and reports the pause, since another
+  429 would only lengthen it. A 401, 404 or 429 answer to the test stops or
+  pauses the notifications like any other. It counts toward the cap and is
+  never dropped as a repeat.
+
+Logs name only the event and the HTTP status: the webhook URL and its token
+are never logged.
 
 ## Generic Webhook
 

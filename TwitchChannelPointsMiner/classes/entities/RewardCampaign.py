@@ -12,9 +12,15 @@ it: those whose own Drops tray (DropChannelCampaignsProgress) lists it.
 QuestParticipation keeps what the trays read said of that.
 
 The account's progress on a reward group comes only from a channel's
-DropChannelCampaignsProgress listing ("self" on each group). The inventory
-never lists these campaigns in progress, and it reports one as completed as
-soon as any of its groups is, so neither says what is left to watch.
+DropChannelCampaignsProgress listing ("self" on each group), in the record
+the miner keeps of each campaign. In the answers the miner has received,
+the Inventory query did not list these campaigns in progress, and it can
+report one as completed while some of its groups are still in progress, so
+it does not say what is left to watch.
+ViewerRewardDropInventory does list reward campaigns in progress, with
+each listed group's "self", but the miner reads it only for the names of
+rewards already earned (the earnedReward of groups with status CLAIMABLE
+or CLAIMED).
 
 The functions here turn such a campaign into the Drop campaign shape the rest
 of the miner reads, with one time-based drop per watchable reward group.

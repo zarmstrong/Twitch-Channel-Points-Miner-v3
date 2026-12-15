@@ -104,6 +104,9 @@ MINER_CONFIG = {
                 Events.BET_LOSE,
                 Events.CHAT_MENTION,
             ],  # Only these events will be sent to the chat
+            embeds=False,  # Post claimed Drops as embeds with the reward image, game and campaign end
+            rate_limit=False,  # Post at most 30 requests in any 10 minutes; drop the rest
+            drop_repeats=False,  # Drop a notification identical to one sent in the last 10 minutes (never a Drop claim)
         ),
         webhook=Webhook(
             endpoint="https://example.com/webhook",  # Webhook URL
