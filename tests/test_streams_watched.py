@@ -139,8 +139,61 @@ def _watch_streamer(
         game={"displayName": username},
         game_name=lambda: username,
         watch_streak_missing=watch_streak,
+        watch_streak_final_checks=0,
+        watch_streak_checked_at=0,
+        watch_streak_missed_reported=False,
         minute_watched=minute_watched,
+        broadcast_id=None,
     )
+
+    def watch_streak_check_snapshot():
+        return (
+            stream.broadcast_id,
+            stream.minute_watched,
+            stream.watch_streak_final_checks,
+        )
+
+    def watch_streak_minutes():
+        return max(
+            stream.minute_watched or 0,
+            getattr(stream, "watch_slot_minutes", 0) or 0,
+        )
+
+    def take_missed_watch_streak(
+        broadcast_id,
+        *,
+        max_minutes=None,
+        window_minutes=None,
+        required_final_checks=None,
+    ):
+        if (
+            stream.watch_streak_missing is not True
+            or stream.watch_streak_missed_reported is True
+            or stream.broadcast_id != broadcast_id
+        ):
+            return None
+        if max_minutes is not None:
+            if watch_streak_minutes() < max_minutes:
+                return None
+            stream.watch_streak_missing = False
+        elif (
+            window_minutes is None
+            or required_final_checks is None
+            or (stream.minute_watched or 0) < window_minutes
+            or (stream.watch_streak_final_checks or 0) < required_final_checks
+        ):
+            return None
+        stream.watch_streak_missed_reported = True
+        return (
+            broadcast_id,
+            stream.minute_watched or 0,
+            watch_streak_minutes(),
+            stream.watch_streak_final_checks or 0,
+        )
+
+    stream.watch_streak_check_snapshot = watch_streak_check_snapshot
+    stream.watch_streak_minutes = watch_streak_minutes
+    stream.take_missed_watch_streak = take_missed_watch_streak
     return SimpleNamespace(
         username=username,
         is_online=True,
@@ -4338,14 +4391,15 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
     )
 
     # The stream source switches (#443) were appended after it the same way,
-    # and then wildcard_quests (#358).
-    assert parameters[-6:] == [
+    # then wildcard_quests (#358) and watch_event_transport (#564).
+    assert parameters[-7:] == [
         "wildcard_category_pin_active",
         "watch_streak_max_minutes",
         "streamers_enabled",
         "categories_enabled",
         "followers_watch_streak",
         "wildcard_quests",
+        "watch_event_transport",
     ]
 
 

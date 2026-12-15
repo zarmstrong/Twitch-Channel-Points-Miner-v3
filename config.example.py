@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 15
+CONFIG_VERSION = 16
 
 import logging
 from colorama import Fore
@@ -362,6 +362,7 @@ MINE_CONFIG = {
     "wildcard_category_streamer_limit": 1,  # Streamers pulled per wildcard category (kept small: this is best-effort filler, not a curated list).
     "wildcard_category_pin_active": True,  # Keep an already-tracked wildcard category even if it falls out of the top wildcard_category_limit on a re-sort, as long as its campaign is still active. Prevents needless streamer churn between refresh cycles.
     "wildcard_quests": False,  # With wildcard_categories off: once the 'categories' pass leaves capacity idle, look for channels only in the categories of quests (reward campaigns earned by watching) outside 'categories', as wildcard channels with the wildcard limits above. Needs category_drops_enabled. Changes nothing while wildcard_categories is True.
+    "watch_event_transport": "spade",  # How minute-watched events (which earn watch points and streaks) are sent: "spade" posts them to the channel's spade URL; "gql" sends them through Twitch's sendSpadeEvents GQL mutation like the web client. "gql" is not yet verified with this miner's login, so keep "spade" unless the WATCH_NOT_CREDITED warning appears.
 }
 
 # Leave disabled unless MINER_CONFIG['enable_analytics'] is also set to True.

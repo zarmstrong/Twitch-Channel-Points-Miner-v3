@@ -185,6 +185,13 @@ CHANNEL_BAN_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # a failed check leaves the streak pending and is retried a few minutes later,
 # so it doesn't hold up minute-watched events with retries.
 WATCH_STREAK_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
+
+# A minute-watched event (watch_event_transport="gql") is sent once: a failed
+# one is a failed watch slot, and the next cycle sends a new one about 20 s
+# later. Retrying here would hold up the minute watcher (and a stop) for up to
+# three request timeouts, and History would count the failed attempts' time as
+# watched when a retry got through.
+MINUTE_WATCHED_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # Twitch rejects a whole batch of more than 35 operations
 # (BATCH_LIMIT_EXCEEDED); stay below that.
 CHANNEL_BAN_BATCH_SIZE = 30
@@ -568,6 +575,20 @@ class GQL:
             json_data,
             self.parser.parse_stream_live_status_response,
             attempt_strategy=WATCH_STREAK_ATTEMPT_STRATEGY,
+        )
+
+    def send_spade_events(self, request_json: dict) -> dict:
+        """
+        Sends a SendEvents (sendSpadeEvents) request once, without retries.
+        :param request_json: The request, with its variables.
+        :return: The raw response.
+        :raises RetryError: If the request failed.
+        """
+        return self.post_gql_request_single(
+            GQLOperations.SendSpadeEvents["operationName"],
+            request_json,
+            parse_raw_response,
+            attempt_strategy=MINUTE_WATCHED_ATTEMPT_STRATEGY,
         )
 
     def get_reward_list(self, channel_id: str) -> RewardListResponse:

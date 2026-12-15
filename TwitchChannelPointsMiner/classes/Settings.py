@@ -105,6 +105,8 @@ class Events(Enum):
     GAIN_FOR_CLAIM = auto()
     GAIN_FOR_WATCH = auto()
     GAIN_FOR_WATCH_STREAK = auto()
+    # A pending watch streak was given up on without Twitch confirming it.
+    WATCH_STREAK_FAILED = auto()
     BET_WIN = auto()
     BET_LOSE = auto()
     BET_REFUND = auto()
@@ -121,6 +123,8 @@ class Events(Enum):
     CHAT_MENTION = auto()
     GIFTED_SUB = auto()
     CONFIGURATION = auto()
+    # Accepted minute-watched posts earned no WATCH points (Twitch.py).
+    WATCH_NOT_CREDITED = auto()
     # The "Watching for points" status line; console and file logs only,
     # never sent to notifiers.
     WATCH_STATUS = auto()

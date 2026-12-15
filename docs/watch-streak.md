@@ -43,6 +43,41 @@ MINE_CONFIG = {
 The default is `20`. Values are kept between `11` and `60`; anything outside
 that range is clamped, with a warning in the log.
 
+## Missed streaks
+
+When the miner stops trying to earn a pending streak, it logs a warning that it
+failed to earn that broadcast's streak. This happens in two cases:
+
+- a `streak_only` channel's window closed and all of its final milestone checks
+  answered without confirming the streak;
+- an unconfirmed streak reached `watch_streak_max_minutes` in a watch slot.
+
+For a `streak_only` channel the failure is decided from Twitch's milestone
+answers, not from a missing `WATCH_STREAK` points message. The first broadcast
+of a streak advances the milestone without paying a bonus, so it sends no such
+message; a milestone that advanced still counts as confirmed there. The
+`watch_streak_max_minutes` case is decided from the time spent pending, without
+waiting for another milestone answer. A late `WATCH_STREAK` points award that
+arrives after the warning is still credited by the normal points handling;
+periodic polling of that streak's milestone stops. A reconnect to the same
+broadcast can still trigger one lookup.
+
+The warning carries the `WATCH_STREAK_FAILED` event. Add it to a notifier's
+`events` list to receive the notification; for example:
+
+```python
+telegram=Telegram(
+    ...
+    events=[Events.WATCH_STREAK_FAILED],
+)
+```
+
+The miner logs it once per broadcast within one run. If the miner restarts
+while the same broadcast is still live, the in-memory state starts over and
+the same broadcast can be reported again. A broadcast that ends before either
+case is reached is not reported as missed. If its last `streak_only` final
+check was answered before it ended, the warning has already been logged.
+
 ## Logical streams
 
 Twitch counts a broadcast that starts less than 30 minutes after the previous
@@ -98,3 +133,30 @@ settings there keeps it. Emptying the box sets `streak_only=True` (the default
 window), and unticking **Streak only** turns the option off.
 
 `streak_only` defaults to `False`.
+
+## When Twitch stops crediting watch time
+
+Twitch accepts a minute-watched event with status 204 even when it credits
+nothing for it, so a successful post alone doesn't prove that watch time
+counts. The miner therefore also counts, per channel and broadcast, how long
+its accepted events have gone without a `WATCH` or `WATCH_STREAK` points
+payout. Twitch pays `WATCH` points about every 5 minutes. Time out of a watch
+slot doesn't count (the time from the last accepted event until the slot
+was lost does), and neither does more than one minute between two accepted
+events.
+
+After 15 minutes without a payout (about three missed payouts, so a
+channel capped by `watch_streak_max_minutes` is still checked) it logs a
+warning such as:
+
+```
+some-channel: 15 minutes of accepted minute-watched posts (spade) but no WATCH points from Twitch. Twitch may have stopped crediting this path; try watch_event_transport="gql"
+```
+
+The warning is sent once per channel per broadcast, with the
+`WATCH_NOT_CREDITED` event, so a notifier can be set up for it. When it fires
+for every watched channel, set `MINE_CONFIG["watch_event_transport"]` to the
+other value it names (see
+[Watch event transport](settings.md#watch-event-transport)) and restart. When
+it fires for one channel only, that channel may have channel points turned off,
+or the PubSub connection may have missed the payout.

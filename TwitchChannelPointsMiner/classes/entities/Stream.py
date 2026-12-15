@@ -23,6 +23,18 @@ _WATCH_STREAK_LOCK = threading.Lock()
 # Stream.update_minute_watched() without a broadcast to check.
 _ANY_BROADCAST = object()
 
+# Accepted minute-watched time on one broadcast without a WATCH or
+# WATCH_STREAK points payout, after which the minute watcher warns that
+# Twitch may have stopped crediting its watch_event_transport. Twitch pays
+# WATCH points about every 5 minutes of watching.
+WATCH_CREDIT_CHECK_MINUTES = 15
+
+# Guards a stream's watch-credit state (see record_accepted_watch): the
+# minute watcher adds accepted time, the PubSub thread clears it on a payout.
+# A leaf lock: nothing else is taken while it is held. It is taken alone or
+# inside _WATCH_STREAK_LOCK (record_accepted_watch), never the other way.
+_WATCH_CREDIT_LOCK = threading.Lock()
+
 
 class Stream(object):
     __slots__ = [
@@ -38,10 +50,16 @@ class Stream(object):
         "closed_quest_refresh_ids",
         "viewers_count",
         "spade_url",
+        "watch_credit_broadcast_id",
+        "watch_credit_unpaid_seconds",
+        "watch_credit_warned",
+        "watch_credit_warning_due",
+        "__watch_credit_accepted_at",
         "payload",
         "watch_streak_missing",
         "watch_streak_checked_at",
         "watch_streak_final_checks",
+        "watch_streak_missed_reported",
         "watch_streak_check_due",
         "watch_streak_broadcast_id",
         "watch_streak_transition_to",
@@ -80,6 +98,15 @@ class Stream(object):
         self.__refresh_requested = False
 
         self.spade_url = None
+        # Accepted minute-watched time Twitch hasn't paid WATCH points for
+        # yet (see record_accepted_watch), and the broadcast it belongs to.
+        self.watch_credit_broadcast_id = None
+        self.watch_credit_unpaid_seconds: float = 0
+        self.watch_credit_warned = False
+        # The unpaid seconds of a broadcast that reached the limit, until a
+        # take_watch_credit_warning() logs it (a new broadcast keeps it).
+        self.watch_credit_warning_due: float | None = None
+        self.__watch_credit_accepted_at: float | None = None
         self.payload = None
         self.live_seen_at: float = 0
         # The broadcast a missed-offline transition was last claimed for.
@@ -220,6 +247,8 @@ class Stream(object):
         self.watch_streak_checked_at = 0
         # Answered milestone checks after a streak_only window closed.
         self.watch_streak_final_checks = 0
+        # A failure to earn this broadcast's streak was already logged.
+        self.watch_streak_missed_reported = False
         # A milestone check queued for the minute watcher's budgeted
         # rechecks, ahead of the usual watched-minutes wait.
         self.watch_streak_check_due = False
@@ -249,15 +278,17 @@ class Stream(object):
             return True
 
     def watch_streak_check_snapshot(self):
-        """Return (broadcast the streak state belongs to, watched minutes).
+        """Return (broadcast the streak state belongs to, watched minutes,
+        answered final checks).
 
-        Read together, so a check never pairs one broadcast's minutes with
-        the next broadcast's state.
+        Read together, so a check never pairs one broadcast's minutes or
+        final-check count with the next broadcast's state.
         """
         with _WATCH_STREAK_LOCK:
             return (
                 self.watch_streak_broadcast_id or self.broadcast_id,
                 self.minute_watched,
+                self.watch_streak_final_checks,
             )
 
     def record_final_watch_streak_check(self, broadcast_id):
@@ -309,6 +340,67 @@ class Stream(object):
             self.watch_streak_missing = False
             return True
 
+    def take_missed_watch_streak(
+        self,
+        broadcast_id,
+        *,
+        max_minutes=None,
+        window_minutes=None,
+        required_final_checks=None,
+    ):
+        """Decide and snapshot a pending streak given up on, once per broadcast.
+
+        Checks under the state lock that the state still belongs to
+        ``broadcast_id`` and that the caller's give-up condition still holds:
+
+        - with ``max_minutes``, the minutes counting toward
+          watch_streak_max_minutes reached the cap; the pending flag is
+          cleared because the miner stops prioritizing the streak;
+        - with ``window_minutes`` and ``required_final_checks``, the
+          streak_only window closed and that many final milestone checks
+          answered without confirming it. The pending flag stays set, so a
+          late confirmation or award still clears it.
+
+        The first caller to meet the condition marks the broadcast as
+        reported and returns ``(broadcast ID, watched minutes, cap minutes,
+        final checks)``; a changed broadcast, a condition that no longer
+        holds, or a second caller returns ``None``. Callers decide failure
+        from Twitch's milestone data, never from the absence of a
+        ``WATCH_STREAK`` points message: the first broadcast of a streak
+        advances the milestone without sending one.
+        """
+        cap_mode = max_minutes is not None
+        final_check_mode = (
+            window_minutes is not None and required_final_checks is not None
+        )
+        if cap_mode == final_check_mode:
+            raise ValueError(
+                "give either max_minutes or window_minutes with "
+                "required_final_checks"
+            )
+        with _WATCH_STREAK_LOCK:
+            if (
+                self.watch_streak_missing is not True
+                or self.watch_streak_missed_reported is True
+                or (self.watch_streak_broadcast_id or self.broadcast_id) != broadcast_id
+            ):
+                return None
+            if cap_mode:
+                if self.__watch_streak_minutes_locked() < max_minutes:
+                    return None
+                self.watch_streak_missing = False
+            elif (self.minute_watched or 0) < window_minutes or (
+                self.watch_streak_final_checks or 0
+            ) < required_final_checks:
+                return None
+            self.watch_streak_missed_reported = True
+            return (
+                self.watch_streak_broadcast_id or self.broadcast_id,
+                self.minute_watched or 0,
+                self.__watch_streak_minutes_locked(),
+                self.watch_streak_final_checks or 0,
+            )
+
     def watch_streak_minutes(self):
         """Minutes that count toward watch_streak_max_minutes."""
         with _WATCH_STREAK_LOCK:
@@ -351,6 +443,7 @@ class Stream(object):
         with _WATCH_STREAK_LOCK:
             self.__pause_locked()
             self.__timers_stopped = True
+        self.__break_watch_credit_chain()
 
     def pause_minute_watched(self):
         """Stop counting: the stream is out of a watch slot.
@@ -359,9 +452,13 @@ class Stream(object):
         slot) until the slot was lost was still watched, so it is counted
         first. Otherwise a channel that only gets single-cycle slots would
         never count any time at all.
+
+        The unpaid watch time (record_accepted_watch) counts the same way:
+        the time up to the loss of the slot, none of the time out of it.
         """
         with _WATCH_STREAK_LOCK:
             self.__pause_locked()
+        self.__break_watch_credit_chain()
 
     def __pause_locked(self):
         self.__count_minute_watched_step(time.monotonic())
@@ -400,3 +497,102 @@ class Stream(object):
     def __step_minutes(now, since):
         elapsed = min(max(now - since, 0), MINUTE_WATCHED_MAX_STEP_SECONDS)
         return round(elapsed / 60, 5)
+
+    def record_accepted_watch(self, broadcast_id, now=None):
+        """Count an accepted minute-watched post toward the unpaid watch
+        time: the time since the previous accepted post, at most
+        MINUTE_WATCHED_MAX_STEP_SECONDS, and nothing for the first post on
+        a broadcast or after the stream lost its watch slot or went offline.
+
+        broadcast_id is the broadcast the post named; another broadcast than
+        the last one starts the count over and may warn again.
+
+        Returns take_watch_credit_warning()'s answer, taken in the same
+        locked step, so two posts can never both warn.
+
+        A reply that arrives after stop_watch_timers() (the stream went
+        offline) counts nothing and leaves the chain broken, so the first
+        post after the stream is back online adds nothing for the time
+        offline either.
+        """
+        if now is None:
+            now = time.monotonic()
+        # Inside the lock stop_watch_timers() sets the flag under, so a
+        # reply can't restart the chain between the stop and its break.
+        with _WATCH_STREAK_LOCK, _WATCH_CREDIT_LOCK:
+            if self.__timers_stopped:
+                return None
+            if broadcast_id != self.watch_credit_broadcast_id:
+                self.__reset_watch_credit_locked(broadcast_id)
+            elif self.__watch_credit_accepted_at is not None:
+                self.__add_unpaid_locked(now - self.__watch_credit_accepted_at)
+            self.__watch_credit_accepted_at = now
+            return self.__take_watch_credit_warning_locked()
+
+    def take_watch_credit_warning(self):
+        """The unpaid seconds of a broadcast whose unpaid watch time reached
+        WATCH_CREDIT_CHECK_MINUTES and hasn't been warned about yet (taken
+        now, once per broadcast), otherwise None.
+
+        Every addition to the unpaid time checks the limit (an accepted
+        post, a lost slot, going offline), and a warning due stays due
+        through a new broadcast until it is taken, so the minute watcher
+        taking it for every stream each cycle never misses one."""
+        with _WATCH_CREDIT_LOCK:
+            return self.__take_watch_credit_warning_locked()
+
+    def __take_watch_credit_warning_locked(self):
+        due = self.watch_credit_warning_due
+        self.watch_credit_warning_due = None
+        return due
+
+    def __add_unpaid_locked(self, seconds):
+        # The one place unpaid time grows: at most one step, and the
+        # broadcast's warning becomes due as it reaches the limit.
+        self.watch_credit_unpaid_seconds += min(
+            max(seconds, 0), MINUTE_WATCHED_MAX_STEP_SECONDS
+        )
+        if (
+            self.watch_credit_warned is False
+            and self.watch_credit_unpaid_seconds >= WATCH_CREDIT_CHECK_MINUTES * 60
+        ):
+            self.watch_credit_warned = True
+            self.watch_credit_warning_due = self.watch_credit_unpaid_seconds
+
+    def note_watch_payout(self):
+        """Twitch paid WATCH or WATCH_STREAK points: the watched time so far
+        was credited.
+
+        Zeroing on a payout that arrives late (or a second copy of one)
+        also drops the time accrued since Twitch sent it, which only
+        delays a warning by that delivery delay: everything before the
+        send was paid.
+
+        A warning that is due but not taken yet is dropped too: the payout
+        shows Twitch still credits this path, which is what the warning
+        would deny. This broadcast may then warn later if payouts stop
+        again."""
+        with _WATCH_CREDIT_LOCK:
+            self.watch_credit_unpaid_seconds = 0
+            if self.watch_credit_warning_due is not None:
+                self.watch_credit_warning_due = None
+                self.watch_credit_warned = False
+
+    def __break_watch_credit_chain(self):
+        # Like the minute counter on a pause: the time from the last
+        # accepted post until the slot was lost (or the stream went offline)
+        # was still watched, so it counts, at most one step. Otherwise a
+        # channel that only gets single-cycle slots never adds any time.
+        # The next accepted post adds nothing for the time before it.
+        now = time.monotonic()
+        with _WATCH_CREDIT_LOCK:
+            if self.__watch_credit_accepted_at is not None:
+                self.__add_unpaid_locked(now - self.__watch_credit_accepted_at)
+            self.__watch_credit_accepted_at = None
+
+    def __reset_watch_credit_locked(self, broadcast_id):
+        # watch_credit_warning_due is kept: it is the last broadcast's.
+        self.watch_credit_broadcast_id = broadcast_id
+        self.watch_credit_unpaid_seconds = 0
+        self.watch_credit_warned = False
+        self.__watch_credit_accepted_at = None
