@@ -378,6 +378,14 @@ def _config_reload_locked(miner):
             _retire_deferred_chats(miner, retiring)
 
 
+def _ws_pool(miner) -> WebSocketsPool:
+    """The miner's ws_pool, for the code that runs only once run() has set
+    it (see the note at its __init__ assignment). Reads it once, as the
+    inline cast it replaces did. Module-level, so the tests that call these
+    methods on a SimpleNamespace miner reach it too."""
+    return cast(WebSocketsPool, miner.ws_pool)
+
+
 def _retire_chat_after_unlock(miner, streamer):
     """Retire a streamer's chat, after config_reload_lock is released when
     this thread holds it through _config_reload_locked (now otherwise).
@@ -873,7 +881,8 @@ class TwitchChannelPointsMiner:
         self.sync_campaigns_thread: threading.Thread | None = None
         # None until run() creates it, never reset. The methods that run
         # only after that (run()'s loop, and what reloads call once
-        # runner.py saw it set or after a ws_pool is None check) cast it.
+        # runner.py saw it set or after a ws_pool is None check) read it
+        # through _ws_pool().
         self.ws_pool: WebSocketsPool | None = None
 
         self.session_id = str(uuid.uuid4())
@@ -2108,16 +2117,14 @@ class TwitchChannelPointsMiner:
         user_id = self.twitch.twitch_login.get_user_id()
         if not user_id:
             return
-        cast(WebSocketsPool, self.ws_pool).submit(
-            PubsubTopic("user-drop-events", user_id=user_id)
-        )
+        _ws_pool(self).submit(PubsubTopic("user-drop-events", user_id=user_id))
 
     # Both loops iterate snapshots: the badge Drop and category refresh threads
     # retire streamers (and their now-empty websockets) by shrinking these
     # lists in place, which made index-based loops overrun and crash run().
     def __check_websockets(self):
         # Do an external control for WebSocket. Check if the thread is running
-        for websocket in list(cast(WebSocketsPool, self.ws_pool).ws):
+        for websocket in list(_ws_pool(self).ws):
             if (
                 websocket.is_reconnecting is False
                 and websocket.elapsed_last_ping() > 10
@@ -2975,7 +2982,7 @@ class TwitchChannelPointsMiner:
             # self.streamers until this loop finishes, and the watch thread
             # would classify a flagless badge-only streamer as a configured
             # one and could watch it.
-            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            _ws_pool(self).remove_streamer_topics(streamer)
             # Stopping its chat can take seconds: done once the lock is free.
             _retire_chat_after_unlock(self, streamer)
             removed.append(streamer.username)
@@ -3091,7 +3098,7 @@ class TwitchChannelPointsMiner:
             # self.streamers until this loop finishes, and the watch thread
             # would classify a flagless category-only streamer as a configured
             # one and could watch it.
-            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            _ws_pool(self).remove_streamer_topics(streamer)
             # Stopping its chat can take seconds: done once the lock is free.
             _retire_chat_after_unlock(self, streamer)
             removed.append(streamer.username)
@@ -3407,23 +3414,21 @@ class TwitchChannelPointsMiner:
                 existing_streamers[username] = streamer
                 added += 1
 
-                cast(WebSocketsPool, self.ws_pool).submit(
+                _ws_pool(self).submit(
                     PubsubTopic("video-playback-by-id", streamer=streamer)
                 )
                 if streamer.settings.follow_raid is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
-                        PubsubTopic("raid", streamer=streamer)
-                    )
+                    _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
                 if streamer.settings.make_predictions is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("predictions-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.claim_moments is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("community-moments-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.community_goals is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("community-points-channel-v1", streamer=streamer)
                     )
                 self.__subscribe_user_drop_events()
@@ -4062,23 +4067,21 @@ class TwitchChannelPointsMiner:
                 self.original_streamers.append(streamer.channel_points)
                 self._record_daily_report_streamers([streamer])
                 existing.add(username)
-                cast(WebSocketsPool, self.ws_pool).submit(
+                _ws_pool(self).submit(
                     PubsubTopic("video-playback-by-id", streamer=streamer)
                 )
                 if streamer.settings.follow_raid is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
-                        PubsubTopic("raid", streamer=streamer)
-                    )
+                    _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
                 if streamer.settings.make_predictions is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("predictions-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.claim_moments is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("community-moments-channel-v1", streamer=streamer)
                     )
                 if streamer.settings.community_goals is True:
-                    cast(WebSocketsPool, self.ws_pool).submit(
+                    _ws_pool(self).submit(
                         PubsubTopic("community-points-channel-v1", streamer=streamer)
                     )
                 self.__subscribe_user_drop_events()
@@ -4289,7 +4292,7 @@ class TwitchChannelPointsMiner:
             # as the other retirements do: a flagless channel would count as
             # a configured one.
             history_journal.JOURNAL.retire(streamer)
-            cast(WebSocketsPool, self.ws_pool).remove_streamer_topics(streamer)
+            _ws_pool(self).remove_streamer_topics(streamer)
             _retire_chat_after_unlock(self, streamer)
             removed.append(streamer.username)
         self._record_daily_report_retirements(retained)
@@ -4460,23 +4463,19 @@ class TwitchChannelPointsMiner:
         self.__subscribe_streamer_topics(streamer)
 
     def __subscribe_streamer_topics(self, streamer):
-        cast(WebSocketsPool, self.ws_pool).submit(
-            PubsubTopic("video-playback-by-id", streamer=streamer)
-        )
+        _ws_pool(self).submit(PubsubTopic("video-playback-by-id", streamer=streamer))
         if streamer.settings.follow_raid is True:
-            cast(WebSocketsPool, self.ws_pool).submit(
-                PubsubTopic("raid", streamer=streamer)
-            )
+            _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
         if streamer.settings.make_predictions is True:
-            cast(WebSocketsPool, self.ws_pool).submit(
+            _ws_pool(self).submit(
                 PubsubTopic("predictions-channel-v1", streamer=streamer)
             )
         if streamer.settings.claim_moments is True:
-            cast(WebSocketsPool, self.ws_pool).submit(
+            _ws_pool(self).submit(
                 PubsubTopic("community-moments-channel-v1", streamer=streamer)
             )
         if streamer.settings.community_goals is True:
-            cast(WebSocketsPool, self.ws_pool).submit(
+            _ws_pool(self).submit(
                 PubsubTopic("community-points-channel-v1", streamer=streamer)
             )
         self.__subscribe_user_drop_events()

@@ -2,7 +2,10 @@
 test reaches: each community-points topic subscription, and the Drop badge
 catalog thread's first log line (#282 types them with inline casts)."""
 
+import ast
 import logging
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -102,3 +105,38 @@ def test_drop_badge_catalog_thread_logs_the_catalog_path(caplog):
         "/tmp/catalog/drop_badges.json"
     ) in caplog.messages
     assert calls == [("sync", True), "check"]
+
+
+def test_ws_pool_is_cast_only_in_the_module_level_accessor():
+    """Use sites read ws_pool through _ws_pool(miner), not inline casts.
+
+    It stays a module-level function, not a method: the tests above call the
+    miner's methods on a SimpleNamespace miner, which has no such method."""
+    # The package re-exports the class under the module's name.
+    miner_module = sys.modules["TwitchChannelPointsMiner.TwitchChannelPointsMiner"]
+    source = Path(str(miner_module.__file__)).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    def is_ws_pool_cast(node):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "cast"
+            and len(node.args) == 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "WebSocketsPool"
+        )
+
+    accessors = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_ws_pool"
+    ]
+    assert len(accessors) == 1
+    inside = [node for node in ast.walk(accessors[0]) if is_ws_pool_cast(node)]
+    assert len(inside) == 1
+    everywhere = [node for node in ast.walk(tree) if is_ws_pool_cast(node)]
+    assert everywhere == inside
+
+    pool = object()
+    assert miner_module._ws_pool(SimpleNamespace(ws_pool=pool)) is pool
