@@ -5397,6 +5397,28 @@ def test_listing_starts_no_claim_thread_once_the_claim_workers_are_stopped(
     assert gql.claims == []
 
 
+def test_listing_starts_no_claim_thread_after_the_restart_join(monkeypatch):
+    # The production trigger (#569): a requested restart leaves `running`
+    # True and has runner.py call join_drop_claim_workers(), which stops
+    # the claim workers. No reward-claim thread starts after it.
+    monkeypatch.setattr(twitch_module, "Thread", HeldThread)
+    claimable = progress(status="CLAIMABLE", minutes=60, window=open_window())
+    gql, _ = channel_listing(watch_group(claimable))
+    twitch = bare_twitch(gql)
+    twitch.running = True
+
+    assert twitch.join_drop_claim_workers(timeout=5) == []
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert twitch._Twitch__start_reward_claim_thread(requested=True) is True
+
+    assert twitch.running is True
+    assert InlineThread.started == []
+    assert getattr(twitch, "watch_reward_claim_thread", None) is None
+    assert getattr(twitch, "watch_reward_claim_requested", False) is False
+    assert gql.claims == []
+
+
 def test_listing_with_nothing_to_claim_starts_no_thread():
     gql, _ = channel_listing(watch_group(progress(minutes=12, window=open_window())))
 
