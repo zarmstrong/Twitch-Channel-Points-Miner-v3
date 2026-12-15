@@ -16,6 +16,7 @@ files = [
     "TwitchChannelPointsMiner/config_migration.py",
     "TwitchChannelPointsMiner/config_editor.py",
     "TwitchChannelPointsMiner/classes/NotificationError.py",
+    "TwitchChannelPointsMiner/classes/NotificationDetails.py",
     "TwitchChannelPointsMiner/classes/Apprise.py",
     "TwitchChannelPointsMiner/classes/Discord.py",
     "TwitchChannelPointsMiner/classes/Email.py",

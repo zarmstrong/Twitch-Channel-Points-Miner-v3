@@ -8,6 +8,7 @@ import queue
 import re
 import sys
 import threading
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum
 from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
@@ -562,7 +563,18 @@ class NotificationHandler(logging.Handler):
             return None
         if added:
             notifier.events.append(event)
+        # Reward details go only to notifiers that ask for them; every other
+        # notifier is called with the message and event alone.
+        details = getattr(record, "notification_details", None)
         try:
+            if (
+                getattr(type(notifier), "accepts_details", False) is True
+                and isinstance(details, Mapping)
+                and details
+            ):
+                return notifier.send(
+                    message, record.event, details=details  # type: ignore[attr-defined]
+                )
             return notifier.send(message, record.event)  # type: ignore[attr-defined]
         finally:
             if added:

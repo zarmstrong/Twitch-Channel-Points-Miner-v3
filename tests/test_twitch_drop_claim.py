@@ -3,7 +3,7 @@ import importlib
 import logging
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from types import SimpleNamespace
 
@@ -6990,3 +6990,22 @@ def test_drop_claim_for_an_unlinked_game_account_is_still_held(monkeypatch, capl
     assert len(link_required_events(caplog)) == 1
     assert drop_claim_events(caplog) == []
     assert twitch.accepted_drop_claims == {}
+
+
+def test_drop_claim_notification_carries_reward_details(monkeypatch, caplog):
+    # Discord's embeds read these; the text of the notification is unchanged.
+    twitch, drop, _requests, _saved, _now = claim_recording_twitch(monkeypatch)
+    drop.benefit = "Golden Hat"
+    drop.item_art_url = "https://static-cdn.jtvnw.net/hat.png"
+    drop.end_at = datetime(2026, 12, 31, 18, 0)
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop) is True
+
+    (record,) = drop_claim_events(caplog)
+    assert record.getMessage() == f"Claim {drop}"
+    assert record.notification_details == {
+        "reward": "Golden Hat",
+        "image_url": "https://static-cdn.jtvnw.net/hat.png",
+        "ends_at": datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc),
+    }

@@ -1,0 +1,807 @@
+"""Discord webhook protection: rate cap, repeat drop, 429 pause, 401/404 stop.
+
+Every request goes to a fake session; the clock is a fake the tests move.
+Discord is built with its two required arguments and the optional switches
+are set afterwards, so these tests fail on their request counts (not on a
+missing keyword) against a Discord without the rules.
+"""
+
+import logging
+import threading
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import requests
+
+from TwitchChannelPointsMiner.classes.Discord import Discord
+from TwitchChannelPointsMiner.classes.Settings import Events
+
+WEBHOOK_TOKEN = "s3cr3t-T0KEN-value"
+WEBHOOK = f"https://discord.com/api/webhooks/123456789/{WEBHOOK_TOKEN}"
+OTHER_WEBHOOK = "https://discord.com/api/webhooks/987654321/other-token-value"
+
+CAPPED = "Discord notifications are capped at 30 per 10 minutes; this one was not sent."
+PAUSED = (
+    "Discord rate limited the notifications (HTTP 429); "
+    "skipping them until the pause ends."
+)
+LATCHED = (
+    "Discord rejected the webhook (HTTP 401 or 404); "
+    "not posting until its URL changes."
+)
+
+
+class FakeResponse:
+    def __init__(self, status=204, retry_after=None, body=None):
+        self.status_code = status
+        self.headers = {} if retry_after is None else {"Retry-After": retry_after}
+        self._body = body
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code} for url", response=self)
+
+
+class FakeDiscordServer:
+    """Answers posts from a script of responses (then 204), counting them."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.posts = []
+        self.script = []
+        # Called (once each, in order) while a request is out, before it is
+        # answered: another send that runs in the middle of this one.
+        self.hooks = []
+
+    def answer(self, *responses):
+        self.script.extend(responses)
+
+    def post(self, **kwargs):
+        with self.lock:
+            self.posts.append(kwargs)
+            hook = self.hooks.pop(0) if self.hooks else None
+        if hook is not None:
+            hook()
+        with self.lock:
+            return self.script.pop(0) if self.script else FakeResponse()
+
+    def session(self):
+        return SimpleNamespace(post=self.post, close=lambda: None)
+
+    @property
+    def count(self):
+        with self.lock:
+            return len(self.posts)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def server():
+    fake = FakeDiscordServer()
+    with patch(
+        "TwitchChannelPointsMiner.classes.Discord.requests.Session",
+        side_effect=fake.session,
+    ):
+        yield fake
+
+
+@pytest.fixture
+def clock():
+    fake = FakeClock()
+    with patch("TwitchChannelPointsMiner.classes.Discord.monotonic", fake, create=True):
+        yield fake
+
+
+@pytest.fixture
+def sleep():
+    with patch("TwitchChannelPointsMiner.classes.NotificationError.time.sleep") as fake:
+        yield fake
+
+
+def make_discord(webhook=WEBHOOK, events=None, **switches):
+    discord = Discord(webhook, events or [Events.DROP_CLAIM, Events.CONFIGURATION])
+    for name, value in switches.items():
+        try:
+            setattr(discord, name, value)
+        except AttributeError:
+            pass
+    return discord
+
+
+def send_test(discord, message="Test", event=Events.CONFIGURATION):
+    return getattr(discord, "send_test", discord.send)(message, event)
+
+
+def multi_part_message(parts):
+    # About 1900 characters per post, so the message takes ``parts`` posts.
+    lines = [f"Line {index:04d} " + "x" * 80 for index in range(21 * parts - 1)]
+    return "\n".join(lines)
+
+
+# --- Rate cap (rate_limit=True) -------------------------------------------
+
+
+def test_cap_allows_30_posts_per_10_minutes_then_drops(server, clock):
+    discord = make_discord(rate_limit=True)
+
+    for index in range(30):
+        assert discord.send(f"Claim {index}", Events.DROP_CLAIM) == (True, None)
+        clock.advance(1)
+    result = discord.send("Claim 30", Events.DROP_CLAIM)
+
+    assert server.count == 30
+    assert result == (False, CAPPED)
+
+
+def test_cap_resumes_once_the_window_slides(server, clock):
+    discord = make_discord(rate_limit=True)
+    for index in range(30):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+        clock.advance(10)
+    assert discord.send("Over", Events.DROP_CLAIM) == (False, CAPPED)
+
+    # The first request was 300 s ago; 300 s more and it leaves the window.
+    clock.advance(300)
+    assert discord.send("Again", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("And again", Events.DROP_CLAIM) == (False, CAPPED)
+    assert server.count == 31
+
+
+def test_cap_cuts_a_split_notification_with_its_part(server, clock):
+    discord = make_discord(rate_limit=True)
+    for index in range(28):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+
+    result = discord.send(multi_part_message(3), Events.DROP_CLAIM)
+
+    assert server.count == 30
+    assert result == (
+        False,
+        "Discord notifications are capped at 30 per 10 minutes; "
+        "this one was not sent (part 3 of 3).",
+    )
+
+
+def test_cap_warns_once_while_capped(server, clock, caplog):
+    discord = make_discord(rate_limit=True)
+    for index in range(30):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+
+    with caplog.at_level(logging.DEBUG):
+        for index in range(5):
+            discord.send(f"Over {index}", Events.DROP_CLAIM)
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "cap of 30" in warnings[0].getMessage()
+    assert server.count == 30
+
+
+def test_cap_off_by_default(server, clock):
+    discord = make_discord()
+
+    for index in range(40):
+        assert discord.send(f"Claim {index}", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 40
+
+
+def test_cap_counts_the_short_retry(server, clock, sleep):
+    discord = make_discord(rate_limit=True)
+    for index in range(29):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+    server.answer(FakeResponse(429, retry_after="2"))
+
+    result = discord.send("Limited", Events.DROP_CLAIM)
+
+    # The 30th request was the 429; its retry would be the 31st.
+    assert server.count == 30
+    assert result == (False, CAPPED)
+
+
+def test_threads_sending_at_once_make_exactly_30_requests(server, clock):
+    discord = make_discord(rate_limit=True)
+    start = threading.Barrier(8)
+    results = []
+
+    def hammer(worker):
+        start.wait(timeout=5)
+        for index in range(10):
+            results.append(discord.send(f"{worker}-{index}", Events.DROP_CLAIM))
+
+    threads = [threading.Thread(target=hammer, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert server.count == 30
+    assert results.count((True, None)) == 30
+    assert results.count((False, CAPPED)) == 50
+
+
+# --- Repeat drop (drop_repeats=True) -------------------------------------
+
+
+def test_repeat_within_10_minutes_is_dropped_without_a_request(server, clock):
+    discord = make_discord(drop_repeats=True)
+
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    clock.advance(60)
+    assert discord.send("  Claim A\n", Events.DROP_CLAIM) is None
+
+    assert server.count == 1
+
+
+def test_repeat_of_other_event_or_text_still_posts(server, clock):
+    discord = make_discord(drop_repeats=True)
+
+    discord.send("Claim A", Events.DROP_CLAIM)
+    assert discord.send("Claim A", Events.CONFIGURATION) == (True, None)
+    assert discord.send("Claim B", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 3
+
+
+def test_repeat_posts_again_after_10_minutes(server, clock):
+    discord = make_discord(drop_repeats=True)
+
+    discord.send("Claim A", Events.DROP_CLAIM)
+    clock.advance(600)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_dropped_repeat_restarts_the_window(server, clock):
+    discord = make_discord(drop_repeats=True)
+
+    discord.send("Claim A", Events.DROP_CLAIM)
+    clock.advance(500)
+    assert discord.send("Claim A", Events.DROP_CLAIM) is None
+    clock.advance(500)
+    # 1000 s after the post, but only 500 s after the dropped repeat.
+    assert discord.send("Claim A", Events.DROP_CLAIM) is None
+    clock.advance(600)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_repeat_drop_off_by_default(server, clock):
+    discord = make_discord()
+
+    discord.send("Claim A", Events.DROP_CLAIM)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_repeat_logs_only_the_event(server, clock, caplog):
+    discord = make_discord(drop_repeats=True)
+    discord.send("Secret text", Events.DROP_CLAIM)
+
+    with caplog.at_level(logging.DEBUG):
+        discord.send("Secret text", Events.DROP_CLAIM)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("DROP_CLAIM" in m for m in messages)
+    assert not any("Secret text" in m for m in messages)
+
+
+def test_notification_dropped_by_the_pause_is_not_remembered(server, clock, sleep):
+    discord = make_discord(drop_repeats=True)
+    server.answer(FakeResponse(429))
+    discord.send("First", Events.DROP_CLAIM)
+
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, PAUSED)
+    clock.advance(60)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_notification_dropped_by_the_latch_is_not_remembered(server, clock):
+    discord = make_discord(drop_repeats=True)
+    server.answer(FakeResponse(404))
+    discord.send("First", Events.DROP_CLAIM)
+
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, LATCHED)
+    discord.webhook_api = OTHER_WEBHOOK
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_notification_dropped_by_the_cap_is_not_remembered(server, clock):
+    discord = make_discord(drop_repeats=True, rate_limit=True)
+    for index in range(30):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, CAPPED)
+    clock.advance(600)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 31
+
+
+def test_repeat_keys_stay_bounded(server, clock):
+    discord = make_discord(drop_repeats=True)
+
+    for index in range(300):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+
+    assert len(getattr(discord, "_recent", {})) <= 256
+    # The oldest were evicted, so they post again.
+    assert discord.send("Claim 0", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim 299", Events.DROP_CLAIM) is None
+
+
+# --- HTTP 429 pause --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "pause"),
+    (("30", 60), (None, 60), ("120", 120), ("7200", 3600)),
+)
+def test_429_without_a_short_retry_pauses(server, clock, sleep, retry_after, pause):
+    discord = make_discord()
+    server.answer(FakeResponse(429, retry_after=retry_after))
+
+    result = discord.send("Limited", Events.DROP_CLAIM)
+
+    assert result == (False, "Discord rate limited the notification (HTTP 429).")
+    clock.advance(pause - 1)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+    assert server.count == 1
+    clock.advance(1)
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 2
+    sleep.assert_not_called()
+
+
+def test_429_hint_from_the_json_body(server, clock, sleep):
+    discord = make_discord()
+    server.answer(FakeResponse(429, body={"retry_after": 300.5}))
+
+    discord.send("Limited", Events.DROP_CLAIM)
+
+    clock.advance(300)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+    clock.advance(1)
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    sleep.assert_not_called()
+
+
+def test_429_again_after_the_short_retry_pauses(server, clock, sleep):
+    discord = make_discord()
+    server.answer(
+        FakeResponse(429, retry_after="2"), FakeResponse(429, retry_after="2")
+    )
+
+    discord.send("Limited", Events.DROP_CLAIM)
+
+    sleep.assert_called_once_with(2.0)
+    assert server.count == 2
+    clock.advance(59)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+    assert server.count == 2
+
+
+def test_short_429_retry_that_succeeds_does_not_pause(server, clock, sleep):
+    discord = make_discord()
+    server.answer(FakeResponse(429, retry_after="2"))
+
+    assert discord.send("Limited", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Next", Events.DROP_CLAIM) == (True, None)
+
+    sleep.assert_called_once_with(2.0)
+    assert server.count == 3
+
+
+def test_429_stops_the_remaining_parts(server, clock, sleep):
+    discord = make_discord()
+    server.answer(FakeResponse(), FakeResponse(429, retry_after="30"))
+
+    result = discord.send(multi_part_message(3), Events.DROP_CLAIM)
+
+    assert server.count == 2
+    assert result == (
+        False,
+        "Discord rate limited the notification (HTTP 429) (part 2 of 3).",
+    )
+    assert discord.send("Next", Events.DROP_CLAIM) == (False, PAUSED)
+
+
+def test_a_later_shorter_pause_never_shortens_one(server, clock, sleep):
+    discord = make_discord()
+    # A's request answers 429 with a 60 s hint, but while it is out, B is
+    # sent and paused for 3000 s first. A settling later keeps B's pause.
+    server.hooks.append(lambda: discord.send("B", Events.DROP_CLAIM))
+    server.answer(
+        FakeResponse(429, retry_after="3000"), FakeResponse(429, retry_after="60")
+    )
+
+    discord.send("A", Events.DROP_CLAIM)
+
+    assert server.count == 2
+    clock.advance(2999)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+    clock.advance(1)
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+
+
+def test_a_later_longer_pause_extends_one(server, clock, sleep):
+    discord = make_discord()
+    server.hooks.append(lambda: discord.send("B", Events.DROP_CLAIM))
+    server.answer(
+        FakeResponse(429, retry_after="60"), FakeResponse(429, retry_after="3000")
+    )
+
+    discord.send("A", Events.DROP_CLAIM)
+
+    clock.advance(2999)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+
+
+def test_429_pause_logs_one_warning(server, clock, sleep, caplog):
+    discord = make_discord()
+    server.answer(FakeResponse(429, retry_after="90"))
+
+    with caplog.at_level(logging.DEBUG):
+        discord.send("Limited", Events.DROP_CLAIM)
+        discord.send("During", Events.DROP_CLAIM)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        "Discord rate limited notifications (HTTP 429); not posting for 90s."
+    ]
+
+
+# --- HTTP 401 / 404 stop ----------------------------------------------------
+
+
+@pytest.mark.parametrize("status", (401, 404))
+def test_401_or_404_stops_until_the_url_changes(server, clock, status, caplog):
+    discord = make_discord()
+    server.answer(FakeResponse(status))
+
+    with caplog.at_level(logging.DEBUG):
+        discord.send("Rejected", Events.DROP_CLAIM)
+    clock.advance(86400)
+    assert discord.send("Later", Events.DROP_CLAIM) == (False, LATCHED)
+    assert discord.send("Later still", Events.DROP_CLAIM) == (False, LATCHED)
+    assert server.count == 1
+
+    discord.webhook_api = OTHER_WEBHOOK
+    assert discord.send("New URL", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 2
+    assert server.posts[-1]["url"] == OTHER_WEBHOOK
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        f"Discord webhook answered HTTP {status}; "
+        "notifications to it stop until its URL changes."
+    ]
+
+
+def test_url_changed_back_to_the_rejected_one_stays_stopped(server, clock):
+    discord = make_discord()
+    server.answer(FakeResponse(404))
+    discord.send("Rejected", Events.DROP_CLAIM)
+
+    discord.webhook_api = OTHER_WEBHOOK
+    discord.send("New URL", Events.DROP_CLAIM)
+    discord.webhook_api = WEBHOOK
+
+    assert discord.send("Old URL", Events.DROP_CLAIM) == (False, LATCHED)
+    assert server.count == 2
+
+
+@pytest.mark.parametrize("status", (403, 500, 400))
+def test_other_statuses_do_not_stop(server, clock, status):
+    discord = make_discord()
+    server.answer(FakeResponse(status))
+
+    assert discord.send("Rejected", Events.DROP_CLAIM)[0] is False
+    assert discord.send("Next", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 2
+
+
+def test_latch_keeps_only_a_digest_of_the_url(server, clock):
+    discord = make_discord()
+    server.answer(FakeResponse(401))
+    discord.send("Rejected", Events.DROP_CLAIM)
+
+    state = repr([getattr(discord, slot, None) for slot in Discord.__slots__[2:]])
+    assert WEBHOOK_TOKEN not in state
+
+
+# --- Dashboard test ---------------------------------------------------------
+
+
+def test_dashboard_test_bypasses_the_latch_and_clears_it(server, clock):
+    discord = make_discord()
+    server.answer(FakeResponse(404))
+    discord.send("Rejected", Events.DROP_CLAIM)
+
+    assert send_test(discord) == (True, None)
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 3
+
+
+def test_dashboard_test_bypasses_the_pause_and_clears_it(server, clock, sleep):
+    discord = make_discord()
+    server.answer(FakeResponse(429, retry_after="600"))
+    discord.send("Limited", Events.DROP_CLAIM)
+    assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
+
+    assert send_test(discord) == (True, None)
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 3
+
+
+def test_dashboard_test_bypasses_the_repeat_drop(server, clock):
+    discord = make_discord(drop_repeats=True)
+    discord.send("Test", Events.CONFIGURATION)
+
+    assert send_test(discord, "Test") == (True, None)
+    assert send_test(discord, "Test") == (True, None)
+    assert server.count == 3
+
+
+def test_dashboard_test_counts_toward_the_cap(server, clock):
+    discord = make_discord(rate_limit=True)
+    for index in range(30):
+        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+
+    assert send_test(discord) == (False, CAPPED)
+    assert server.count == 30
+
+
+def test_dashboard_test_404_sets_the_latch(server, clock):
+    discord = make_discord()
+    server.answer(FakeResponse(404))
+
+    assert send_test(discord)[0] is False
+    assert discord.send("After", Events.DROP_CLAIM) == (False, LATCHED)
+    assert server.count == 1
+
+
+def test_dashboard_test_429_does_not_pause(server, clock, sleep):
+    discord = make_discord()
+    server.answer(FakeResponse(429, retry_after="600"))
+
+    assert send_test(discord)[0] is False
+    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 2
+
+
+# --- Secrets ----------------------------------------------------------------
+
+
+def _leaks(text):
+    return text is not None and (WEBHOOK in text or WEBHOOK_TOKEN in text)
+
+
+def test_no_rule_path_logs_or_returns_the_webhook_url(server, clock, sleep, caplog):
+    discord = make_discord(rate_limit=True, drop_repeats=True, embeds=True)
+    results = []
+    with caplog.at_level(logging.DEBUG, logger=""):
+        # Repeat drop, then 429 short retry, 429 pause, pause skip.
+        results.append(discord.send("A", Events.DROP_CLAIM))
+        results.append(discord.send("A", Events.DROP_CLAIM))
+        server.answer(FakeResponse(429, retry_after="2"), FakeResponse(429))
+        results.append(discord.send("B", Events.DROP_CLAIM))
+        results.append(discord.send("C", Events.DROP_CLAIM))
+        clock.advance(60)
+        # 401 latch and latch skip; test send clears it.
+        server.answer(FakeResponse(401))
+        results.append(discord.send("D", Events.DROP_CLAIM))
+        results.append(discord.send("E", Events.DROP_CLAIM))
+        results.append(send_test(discord))
+        # A request error whose message quotes the URL.
+        server.answer(FakeResponse(500))
+        results.append(discord.send("F", Events.DROP_CLAIM))
+        with patch.object(
+            FakeDiscordServer,
+            "post",
+            side_effect=requests.ConnectionError(f"Max retries for url: {WEBHOOK}"),
+        ):
+            results.append(discord.send("G", Events.DROP_CLAIM))
+        # Cap.
+        for index in range(40):
+            results.append(discord.send(f"H{index}", Events.DROP_CLAIM))
+
+    assert (False, CAPPED) in results
+    for record in caplog.records:
+        assert not _leaks(record.getMessage())
+        assert not _leaks(str(record.msg))
+        assert not _leaks(repr(record.args))
+        assert not _leaks(record.exc_text)
+        assert record.exc_info is None
+    for result in results:
+        assert result is None or not _leaks(result[1])
+
+
+# --- Embeds -----------------------------------------------------------------
+
+
+def _details(**overrides):
+    from datetime import datetime, timezone
+
+    details = {
+        "reward": "Golden *Hat*",
+        "image_url": "https://static-cdn.jtvnw.net/drops/hat.png",
+        "game": "Some_Game",
+        "campaign": "Winter [event](https://evil.example)",
+        "ends_at": datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc),
+    }
+    details.update(overrides)
+    return details
+
+
+def _send_with_details(discord, message, details):
+    try:
+        return discord.send(message, Events.DROP_CLAIM, details=details)
+    except TypeError:
+        return discord.send(message, Events.DROP_CLAIM)
+
+
+def test_embed_payload_shape(server, clock):
+    discord = make_discord(embeds=True)
+
+    result = _send_with_details(discord, "Claim @everyone `x`\nline 2", _details())
+
+    assert result == (True, None)
+    assert server.count == 1
+    post = server.posts[0]
+    assert "data" not in post
+    assert post["url"] == WEBHOOK
+    assert post["params"] == {"wait": "true"}
+    assert post["timeout"] == (5, 15)
+    epoch = 1798740000
+    assert post["json"] == {
+        "username": "Twitch Channel Points Miner",
+        "avatar_url": "https://i.imgur.com/X9fEkhT.png",
+        "allowed_mentions": {"parse": []},
+        "embeds": [
+            {
+                "title": "Drop claimed: Golden \\*Hat\\*",
+                "description": "Claim \\@everyone \\`x\\`\nline 2",
+                "color": 0x9146FF,
+                "thumbnail": {"url": "https://static-cdn.jtvnw.net/drops/hat.png"},
+                "fields": [
+                    {"name": "Game", "value": "Some\\_Game", "inline": True},
+                    {
+                        "name": "Campaign",
+                        "value": "Winter \\[event\\]\\(https\\:\\/\\/evil\\.example\\)",
+                        "inline": True,
+                    },
+                    {"name": "Ends", "value": f"<t:{epoch}:f> (<t:{epoch}:R>)"},
+                ],
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "image_url",
+    (
+        "http://static-cdn.jtvnw.net/hat.png",
+        "javascript:alert(1)",
+        "/relative/hat.png",
+        "https://example.com/a b.png",
+        "https://example.com/(hat).png",
+        "https://example.com/<hat>.png",
+        "https://example.com/" + "a" * 500,
+        12345,
+    ),
+)
+def test_embed_drops_an_unsafe_image(server, clock, image_url):
+    discord = make_discord(embeds=True)
+
+    _send_with_details(discord, "Claim", _details(image_url=image_url))
+
+    embed = server.posts[0]["json"]["embeds"][0]
+    assert "thumbnail" not in embed
+
+
+def test_embed_clamps_long_names(server, clock):
+    discord = make_discord(embeds=True)
+
+    _send_with_details(discord, "Claim", _details(reward="R" * 400, game="." * 2000))
+
+    embed = server.posts[0]["json"]["embeds"][0]
+    assert len(embed["title"]) == 256
+    assert embed["title"].endswith("…")
+    game = embed["fields"][0]["value"]
+    assert len(game) <= 1024
+    # An escape is never cut in half.
+    assert game == "\\." * 511 + "…"
+
+
+def test_embed_treats_a_naive_end_as_utc(server, clock):
+    from datetime import datetime
+
+    discord = make_discord(embeds=True)
+
+    _send_with_details(
+        discord, "Claim", _details(ends_at=datetime(2026, 12, 31, 18, 0))
+    )
+
+    fields = server.posts[0]["json"]["embeds"][0]["fields"]
+    assert fields[-1]["value"] == "<t:1798740000:f> (<t:1798740000:R>)"
+
+
+def test_oversize_description_falls_back_to_text(server, clock):
+    discord = make_discord(embeds=True)
+    message = "!" * 2100  # 4200 once escaped
+
+    _send_with_details(discord, message, _details())
+
+    assert all("json" not in post for post in server.posts)
+    assert all("data" in post for post in server.posts)
+
+
+def test_embed_over_6000_falls_back_to_text(server, clock):
+    discord = make_discord(embeds=True)
+    message = "a" * 4000
+
+    _send_with_details(discord, message, _details(game="g" * 1000, campaign="c" * 1000))
+
+    assert "data" in server.posts[0]
+
+
+def text_payload(content):
+    return {
+        "url": WEBHOOK,
+        "params": {"wait": "true"},
+        "data": {
+            "content": content,
+            "username": "Twitch Channel Points Miner",
+            "avatar_url": "https://i.imgur.com/X9fEkhT.png",
+        },
+        "timeout": (5, 15),
+    }
+
+
+def test_embeds_on_without_details_posts_todays_text(server, clock):
+    discord = make_discord(embeds=True)
+
+    discord.send("Claim hat", Events.DROP_CLAIM)
+
+    assert server.posts == [text_payload("`Claim hat`")]
+
+
+def test_embeds_off_with_details_posts_todays_text(server, clock):
+    discord = make_discord()
+
+    _send_with_details(discord, "Claim hat", _details())
+
+    assert server.posts == [text_payload("`Claim hat`")]
+
+
+def test_details_with_only_a_campaign_post_text(server, clock):
+    discord = make_discord(embeds=True)
+
+    _send_with_details(discord, "Claim hat", {"campaign": "Winter"})
+
+    assert server.posts == [text_payload("`Claim hat`")]
