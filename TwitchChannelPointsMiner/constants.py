@@ -210,9 +210,10 @@ class GQLOperations:
             "{ sendSpadeEvents(input: $input) { statusCode } }"
         ),
     }
-    # The reward groups of a sitewide reward campaign (a quest), which names
-    # the categories it counts in. Hand-written: Twitch's web client only has
-    # it as a fragment of campaign-specific operations.
+    # The reward groups of a reward campaign (a quest, sitewide or tied to
+    # one game), which name the categories it counts in. Hand-written:
+    # Twitch's web client only has it as a fragment of campaign-specific
+    # operations.
     RewardCampaignDetails: dict[str, Any] = {
         "operationName": "RewardCampaignDetails",
         "query": (
