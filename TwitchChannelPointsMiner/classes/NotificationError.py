@@ -25,6 +25,10 @@ class SendResult(NamedTuple):
     dashboard (no URLs or credentials). Notifiers return a failure instead of
     raising. It is a tuple, so ``success, reason = notifier.send(...)`` and
     comparisons with a plain ``(bool, reason)`` tuple keep working.
+
+    A ``send`` that returns None instead deliberately sent nothing and has
+    nothing to report (for example Discord dropping a repeated notification):
+    the notification handler and the dashboard test ignore it.
     """
 
     success: bool

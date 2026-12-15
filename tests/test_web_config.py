@@ -27,7 +27,7 @@ from TwitchChannelPointsMiner.classes.AnalyticsServer import (
     test_web_notification as send_web_notification_test,
     web_config,
 )
-from TwitchChannelPointsMiner.classes.Settings import Settings, StreamerSource
+from TwitchChannelPointsMiner.classes.Settings import Events, Settings, StreamerSource
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
 from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
@@ -95,7 +95,13 @@ def test_managed_web_config_masks_credentials_and_reads_effective_settings(tmp_p
     assert result["streamers"][0]["settings"]["favorite"] is True
     assert result["streamers"][1]["settings"]["chat"] == "ONLINE"
     assert result["notifications"]["discord"]["enabled"] is True
-    assert result["notifications"]["discord"]["fields"] == {"events": []}
+    assert result["notifications"]["discord"]["fields"] == {
+        "events": [],
+        # Constructor defaults, shown when config.py omits them.
+        "embeds": False,
+        "rate_limit": False,
+        "drop_repeats": False,
+    }
     assert result["notifications"]["discord"]["secrets"] == {"webhook_api": True}
     assert result["notifications"]["discord"]["test_available"] is True
     assert "DROP_CLAIM" in result["notification_event_options"]
@@ -817,6 +823,71 @@ def test_notification_events_are_validated_and_normalized_for_runtime(tmp_path):
                 "values": {"events": ["NOT_A_REAL_EVENT"]},
             },
         )
+
+
+def test_discord_protection_switches_are_saved_and_applied(tmp_path):
+    config = tmp_path / "config.py"
+    write_config(config)
+    result = update_managed_web_config(
+        config,
+        {
+            "action": "update_notification",
+            "provider": "discord",
+            "values": {
+                "enabled": True,
+                "events": ["DROP_CLAIM"],
+                "embeds": True,
+                "rate_limit": True,
+                "drop_repeats": False,
+            },
+        },
+    )
+
+    discord = _load_config(config).MINER_CONFIG["logger_settings"].discord
+    assert (discord.embeds, discord.rate_limit, discord.drop_repeats) == (
+        True,
+        True,
+        False,
+    )
+    assert result["notifications"]["discord"]["fields"] == {
+        "events": ["DROP_CLAIM"],
+        "embeds": True,
+        "rate_limit": True,
+        "drop_repeats": False,
+    }
+
+
+@pytest.mark.parametrize("name", ("embeds", "rate_limit", "drop_repeats"))
+def test_discord_protection_switches_must_be_booleans(tmp_path, name):
+    config = tmp_path / "config.py"
+    write_config(config)
+
+    with pytest.raises(ConfigEditError, match=f"{name} must be true or false"):
+        update_managed_web_config(
+            config,
+            {
+                "action": "update_notification",
+                "provider": "discord",
+                "values": {name: "yes"},
+            },
+        )
+
+
+def test_discord_positional_switches_are_read(tmp_path):
+    config = tmp_path / "config.py"
+    write_config(config)
+    source = config.read_text(encoding="utf-8")
+    old = 'Discord(webhook_api="https://secret.example/hook", events=[])'
+    assert old in source
+    config.write_text(
+        source.replace(old, 'Discord("https://secret.example/hook", [], True)'),
+        encoding="utf-8",
+    )
+
+    fields = read_managed_web_config(config)["notifications"]["discord"]["fields"]
+
+    assert fields["embeds"] is True
+    assert fields["rate_limit"] is False
 
 
 def test_new_notification_secret_is_applied_but_never_returned(tmp_path):
@@ -1826,6 +1897,32 @@ def test_notification_test_endpoint_uses_saved_provider(tmp_path, monkeypatch):
     assert response.get_json() == {"message": "Test notification sent."}
     assert len(sent) == 1
     assert "test notification" in sent[0][0].lower()
+
+
+def test_notification_test_endpoint_prefers_send_test(tmp_path, monkeypatch):
+    # Discord's send_test posts past its 429 pause and 401/404 stop.
+    config = tmp_path / "config.py"
+    write_config(config)
+    monkeypatch.setattr(Settings, "config_path", str(tmp_path), raising=False)
+    sent = []
+    notification = SimpleNamespace(events=[])
+    notification.send = lambda message, event: sent.append(("send", event))
+    notification.send_test = lambda message, event: (
+        sent.append(("send_test", event)) or (True, None)
+    )
+    loaded = SimpleNamespace(
+        MINER_CONFIG={"logger_settings": SimpleNamespace(discord=notification)}
+    )
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.runner._load_config", lambda _path: loaded
+    )
+    app = Flask(__name__)
+
+    with app.test_request_context("/config/notifications/discord/test", method="POST"):
+        response = send_web_notification_test("discord")
+
+    assert response.status_code == 200
+    assert sent == [("send_test", Events.CONFIGURATION)]
 
 
 def test_notification_test_endpoint_requires_complete_enabled_provider(

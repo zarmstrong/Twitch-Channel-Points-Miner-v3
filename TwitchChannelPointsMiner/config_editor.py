@@ -231,7 +231,10 @@ NOTIFICATION_SCHEMAS: dict[NotificationProvider, NotificationSchema] = {
         "fields": ("chat_id", "message_thread_id", "disable_notification", "events"),
         "secrets": ("token",),
     },
-    "discord": {"fields": ("events",), "secrets": ("webhook_api",)},
+    "discord": {
+        "fields": ("events", "embeds", "rate_limit", "drop_repeats"),
+        "secrets": ("webhook_api",),
+    },
     "webhook": {"fields": ("method", "events"), "secrets": ("endpoint",)},
     "email": {
         "fields": (
@@ -288,8 +291,18 @@ NOTIFICATION_CONSTRUCTOR_REQUIRED = {
 # so re-saving an Email notifier would otherwise write starttls=False and
 # send SMTP credentials in cleartext.
 NOTIFICATION_FIELD_DEFAULTS = {
+    "discord": {"embeds": False, "rate_limit": False, "drop_repeats": False},
     "email": {"use_ssl": False, "starttls": True},
 }
+# Notifier settings the dashboard edits as checkboxes.
+NOTIFICATION_BOOL_FIELDS = (
+    "disable_notification",
+    "use_ssl",
+    "starttls",
+    "embeds",
+    "rate_limit",
+    "drop_repeats",
+)
 NOTIFICATION_POSITIONAL_FIELDS = {
     "telegram": (
         "chat_id",
@@ -298,7 +311,7 @@ NOTIFICATION_POSITIONAL_FIELDS = {
         "disable_notification",
         "message_thread_id",
     ),
-    "discord": ("webhook_api", "events"),
+    "discord": ("webhook_api", "events", "embeds", "rate_limit", "drop_repeats"),
     "webhook": ("endpoint", "method", "events", "timeout"),
     "email": (
         "host",
@@ -4597,12 +4610,12 @@ def _update_managed_web_config(config_path, payload, migrating=False):
                     values[number_name], bool
                 ):
                     raise ConfigEditError(f"{number_name} must be an integer.")
-        for bool_name in ("disable_notification", "use_ssl", "starttls"):
+        for bool_name in NOTIFICATION_BOOL_FIELDS:
             if bool_name in values and not isinstance(values[bool_name], bool):
                 raise ConfigEditError(f"{bool_name} must be true or false.")
         list_fields = {"events", "recipients", "tags"}
         number_fields = {"chat_id", "message_thread_id", "port", "priority"}
-        bool_fields = {"disable_notification", "use_ssl", "starttls"}
+        bool_fields = set(NOTIFICATION_BOOL_FIELDS)
         text_fields = set(schema["fields"]) - list_fields - number_fields - bool_fields
         for text_name in text_fields | set(schema["secrets"]):
             if text_name in values and not isinstance(values[text_name], str):

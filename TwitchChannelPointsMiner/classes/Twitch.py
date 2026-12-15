@@ -121,6 +121,7 @@ from TwitchChannelPointsMiner.classes.MinuteWatchedSelector import (
     MinuteWatchedSelectionHooks,
     MinuteWatchedSelector,
 )
+from TwitchChannelPointsMiner.classes.NotificationDetails import drop_claim_details
 from TwitchChannelPointsMiner.classes.SavedDropMarks import SavedDropMarks
 from TwitchChannelPointsMiner.classes.Settings import (
     DROPS_FILE_MUTEX,
@@ -17508,7 +17509,16 @@ class Twitch(object):
                 else:
                     logger.info(
                         f"Claim {drop}",
-                        extra={"emoji": ":package:", "event": Events.DROP_CLAIM},
+                        extra={
+                            "emoji": ":package:",
+                            "event": Events.DROP_CLAIM,
+                            "notification_details": drop_claim_details(
+                                drop,
+                                campaign,
+                                campaign_name_override,
+                                category_name_override,
+                            ),
+                        },
                     )
                 if unlinked is not None:
                     self.__forget_unlinked_claim(instance_id, unlinked, True)
