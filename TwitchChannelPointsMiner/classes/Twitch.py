@@ -64,6 +64,7 @@ from TwitchChannelPointsMiner.classes.entities.Drop import (
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     QUEST_DIRECTORY_FRESH_SECONDS,
+    QUEST_PUBLISH_LISTING_SECONDS,
     QUEST_SEARCH_INTERVAL_SECONDS,
     QUEST_TRAY_DIRECTORY_CANDIDATES,
     QUEST_TRAY_READS_PER_REFRESH,
@@ -438,6 +439,14 @@ WATCH_REWARD_STALE_COPY_SECONDS = 2 * DROP_FULL_INVENTORY_SYNC_SECONDS
 # campaign's game account is not linked. The inventory reporting the account
 # as linked retries it at once; this is only the fallback.
 UNLINKED_CLAIM_RETRY_SECONDS = 6 * 60 * 60
+# A game-tied quest's claim held for a game account link (#563, see
+# Twitch.__unlinked_quest_hold_ends) is sent again this long before the
+# reward can no longer be claimed, when that comes before
+# UNLINKED_CLAIM_RETRY_SECONDS from now...
+UNLINKED_QUEST_CLAIM_DEADLINE_MARGIN_SECONDS = 5 * 60
+# ...but no sooner than this after the answer, so a user has time to link,
+# unless the reward can no longer be claimed by then.
+UNLINKED_QUEST_CLAIM_MIN_HOLD_SECONDS = 10 * 60
 # How long an unlinked claim's drop may be missing from the inventory before
 # the claim is forgotten: long enough to ride out short or empty responses,
 # short enough that an ended campaign leaves the daily report the same day.
@@ -4145,11 +4154,13 @@ class Twitch(object):
         details = quest.get("_watch_reward") or {}
         return game or details.get("game") or quest.get("game") or {}
 
-    def __live_participants(self, campaign_id, game) -> list:
+    def __live_participants(self, campaign_id, game, listed_within=None) -> list:
         """The channels taking part in a game-tied quest (#563) that are
         live in its game, as [(channel ID, login)], newest tray answer
         first: those whose tray listed the quest under their login within
-        QUEST_TRAY_LISTED_FRESH_SECONDS and that are live in the game's
+        QUEST_TRAY_LISTED_FRESH_SECONDS (within listed_within seconds, when
+        given; see QUEST_PUBLISH_LISTING_SECONDS), with no newer answer
+        leaving it out, and that are live in the game's
         Drops-enabled directory, as the search last loaded it: named in it,
         or left out of it but not found offline or in another game by the
         search's Helix live lookup since that load (see
@@ -4181,18 +4192,32 @@ class Twitch(object):
         return [
             (channel_id, login)
             for channel_id, login, fresh in (
-                self.__quest_participation().listing_channels(campaign_id)
+                self.__quest_participation().listing_channels(
+                    campaign_id, listed_within=listed_within
+                )
             )
             if fresh and login and login not in excluded and is_live(channel_id, login)
         ]
 
     def __quest_participant_logins(self, campaign_id, game) -> list:
         """The logins a game-tied quest's allow-list names (#563): its live
-        participants (see __live_participants), then a channel watched for
-        Drops whose tray listed the quest last, however long ago that is
-        kept (the keep rule, see __watched_for_drops)."""
+        participants whose tray listed it within QUEST_PUBLISH_LISTING_SECONDS
+        (see __live_participants), then a channel watched for Drops whose
+        tray listed the quest last, however long ago that is kept (the keep
+        rule, see __watched_for_drops).
+
+        Not QUEST_TRAY_LISTED_FRESH_SECONDS: the refresh the search asks for
+        publishes this only after its inventory, listing and detail work,
+        which can take longer than that, and a participant found by the
+        search would then never be added. Picking a channel to watch still
+        goes by the five-minute rule (see __quest_participates)."""
         excluded = self.__quest_search_excluded()
-        logins = [login for _, login in self.__live_participants(campaign_id, game)]
+        logins = [
+            login
+            for _, login in self.__live_participants(
+                campaign_id, game, listed_within=QUEST_PUBLISH_LISTING_SECONDS
+            )
+        ]
         for _, login, _ in self.__quest_participation().listing_channels(campaign_id):
             if (
                 login
@@ -4235,14 +4260,16 @@ class Twitch(object):
     def __no_quest_channel_reason(self, campaign_id, game_name) -> str:
         """Why a game-tied quest (#563) has no channel to publish (see
         __published_quest_logins), from the channels whose tray listed it
-        within QUEST_TRAY_LISTED_FRESH_SECONDS: none; or each is blacklisted
+        within QUEST_PUBLISH_LISTING_SECONDS: none; or each is blacklisted
         (see __quest_search_excluded), or not live in the game (see
         __live_participants), or some of each."""
         excluded = self.__quest_search_excluded()
         listing = {
             login
             for _, login, fresh in (
-                self.__quest_participation().listing_channels(campaign_id)
+                self.__quest_participation().listing_channels(
+                    campaign_id, listed_within=QUEST_PUBLISH_LISTING_SECONDS
+                )
             )
             if fresh and login
         }
@@ -15705,8 +15732,9 @@ class Twitch(object):
         game account is linked. Called under the claim lock.
 
         Not an accepted claim: the stored record keeps the claim ID, and the
-        claim is sent again by itself UNLINKED_CLAIM_RETRY_SECONDS from now
-        (__note_reward_claim_retry notes that moment for the claim thread),
+        claim is sent again by itself when its hold ends (see
+        __unlinked_quest_hold_ends; __note_reward_claim_retry notes that
+        moment for the claim thread),
         whatever channel listings come before; a pass, a listing or a sync
         meanwhile leaves it be (see __claim_drop). Unlike a Drop's
         (__record_unlinked_claim), it is not kept with the inventory's
@@ -15717,6 +15745,7 @@ class Twitch(object):
         key = (campaign_id, str(drop.id), drop.drop_instance_id)
         warn_key = (campaign_id, str(drop.id))
         with _watch_reward_lock(self):
+            held_until = self.__unlinked_quest_hold_ends(campaign_id, drop, now)
             # Holds already over are let go. The rewards warned about are
             # kept: one small entry per reward that ever needed a link.
             self.watch_reward_unlinked_holds = {
@@ -15727,7 +15756,7 @@ class Twitch(object):
                     ).items()
                     if moment > now
                 },
-                key: now + timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS),
+                key: held_until,
             }
             warned = frozenset(
                 getattr(self, "watch_reward_unlinked_warned", None) or ()
@@ -15746,6 +15775,49 @@ class Twitch(object):
                 extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
             )
         return False
+
+    def __unlinked_quest_hold_ends(self, campaign_id, drop, now):
+        """When a game-tied quest's claim answered as needing a linked game
+        account (see __hold_unlinked_quest_claim) is sent again:
+        UNLINKED_CLAIM_RETRY_SECONDS from now, or
+        UNLINKED_QUEST_CLAIM_DEADLINE_MARGIN_SECONDS before the reward can
+        no longer be claimed, if that comes first. That moment is the one
+        the deadline-aware retries go by (__reward_claim_ends_at): the
+        campaign's end, or the next repeat's opening when the listing named
+        it. Held past it, the claim would be sent only once the claim pass
+        no longer sends it, and the reward a user linked for in time would
+        never be claimed.
+
+        Never sooner than UNLINKED_QUEST_CLAIM_MIN_HOLD_SECONDS from now,
+        so a user has time to link; unless the reward can't be claimed by
+        then, when it is sent a minute before its end, and no sooner than a
+        minute from now. Called under the watch-reward lock."""
+        held_until = now + timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS)
+        stored = self.__watch_reward_campaigns().get(campaign_id)
+        if stored is None:
+            return held_until
+        ends = [
+            ends_at
+            for ends_at in (
+                self.__reward_claim_ends_at(stored, drop_dict, now)
+                for drop_dict in stored.get("timeBasedDrops") or []
+                if str(drop_dict.get("id")) == str(drop.id)
+            )
+            if ends_at is not None
+        ]
+        if not ends:
+            return held_until
+        ends_at = min(ends)
+        held_until = min(
+            held_until,
+            ends_at - timedelta(seconds=UNLINKED_QUEST_CLAIM_DEADLINE_MARGIN_SECONDS),
+        )
+        soonest = now + timedelta(seconds=UNLINKED_QUEST_CLAIM_MIN_HOLD_SECONDS)
+        if held_until >= soonest:
+            return held_until
+        if soonest < ends_at:
+            return soonest
+        return max(now + timedelta(seconds=60), ends_at - timedelta(seconds=60))
 
     def __release_unlinked_quest_claim(self, campaign_id, drop):
         """A held game-tied quest claim (see __hold_unlinked_quest_claim)

@@ -11497,15 +11497,18 @@ def test_claim_a_listing_sent_that_twitch_did_not_accept_is_tried_again(monkeypa
 CLAIM_ID = "viewer-1#quest-1#group-watch"
 
 
-def unlinked_game_tied_quest(monkeypatch):
+def unlinked_game_tied_quest(monkeypatch, ends_in=None, group=None):
     """A Twitch whose channel listings hold a game-tied quest (#563) with a
     reward waiting to be claimed, and whose claims Twitch answers as
     needing a linked game account until answer["connected"] is set. Both
-    clocks are the test's: clock["utc"] and clock["monotonic"]."""
+    clocks are the test's: clock["utc"] (whole seconds, as listings stamp
+    them) and clock["monotonic"]. The quest ends ends_in (a timedelta)
+    from now when given, else years from now; group(now) builds its
+    reward group when given."""
     monkeypatch.setattr(
         Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
     )
-    clock = {"utc": utc_now(), "monotonic": 1_000.0}
+    clock = {"utc": utc_now().replace(microsecond=0), "monotonic": 1_000.0}
     monkeypatch.setattr(twitch_module, "utc_now", lambda: clock["utc"])
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["monotonic"])
     gql, _ = channel_listing()
@@ -11523,10 +11526,14 @@ def unlinked_game_tied_quest(monkeypatch):
     twitch = bare_twitch(gql)
     twitch.quest_participation = QuestParticipation()
     twitch.quest_participation.note_game_tied("quest-1", CATEGORY)
-    claimable = campaign_from_reward_groups(
-        reward_campaign(watch_group(progress(status="CLAIMABLE", minutes=60), times=1)),
-        now=NOW,
+    quest = reward_campaign(
+        group(clock["utc"])
+        if group is not None
+        else watch_group(progress(status="CLAIMABLE", minutes=60), times=1)
     )
+    if ends_in is not None:
+        quest["endAt"] = stamp(clock["utc"] + ends_in)
+    claimable = campaign_from_reward_groups(quest, now=NOW)
     return twitch, gql, clock, answer, claimable
 
 
@@ -11605,6 +11612,103 @@ def test_unlinked_game_tied_quest_claim_is_not_sent_sooner_by_a_listing(
     assert gql.claims == [CLAIM_ID]
     assert claim_retries(twitch) == {"quest-1": retry_at}
     assert len(link_warnings(caplog)) == 1
+
+
+def test_unlinked_game_tied_quest_claim_ending_soon_is_sent_again_before_its_end(
+    monkeypatch, caplog
+):
+    # The quest ends in 30 minutes and its claim needs a linked account; the
+    # user links at once. Held for the usual six hours, the claim would be
+    # sent again only after the end, when the claim pass leaves the quest
+    # out: the reward would never be claimed.
+    twitch, gql, clock, answer, claimable = unlinked_game_tied_quest(
+        monkeypatch, ends_in=timedelta(minutes=30)
+    )
+    ends_at = clock["utc"] + timedelta(minutes=30)
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__store_listed_watch_rewards([claimable])
+    assert gql.claims == [CLAIM_ID]
+    retry_at = ends_at - timedelta(minutes=5)
+    assert claim_retries(twitch) == {"quest-1": retry_at}
+
+    # Linked; a listing and the claim pass a minute before the moment still
+    # leave the held claim be.
+    answer["connected"] = True
+    clock["utc"] = retry_at - timedelta(minutes=1)
+    clock["monotonic"] += 24 * 60
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__store_listed_watch_rewards([copy.deepcopy(claimable)])
+        twitch._Twitch__claim_stored_watch_reward_drops()
+    assert gql.claims == [CLAIM_ID]
+    assert claim_retries(twitch) == {"quest-1": retry_at}
+
+    # At the moment, five minutes before the end, the claim thread sends it.
+    clock["utc"] = retry_at
+    clock["monotonic"] += 60
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__claim_stored_watch_reward_drops()
+
+    assert gql.claims == [CLAIM_ID, CLAIM_ID]
+    assert CLAIM_ID in twitch.accepted_drop_claims
+    assert claim_retries(twitch) == {}
+
+
+@pytest.mark.parametrize(
+    ("ends_in", "held_for"),
+    [
+        # Days left: the usual six hours.
+        (timedelta(days=3), timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS)),
+        # Five minutes before the end.
+        (timedelta(minutes=30), timedelta(minutes=25)),
+        # Never sooner than ten minutes, while the end is later than that.
+        (timedelta(minutes=12), timedelta(minutes=10)),
+        # Ten minutes would be past the end: a minute before it...
+        (timedelta(minutes=8), timedelta(minutes=7)),
+        # ...but no sooner than a minute from now.
+        (timedelta(seconds=90), timedelta(seconds=60)),
+    ],
+)
+def test_unlinked_game_tied_quest_claim_hold_ends_by_the_quest_end(
+    monkeypatch, caplog, ends_in, held_for
+):
+    twitch, gql, clock, _, claimable = unlinked_game_tied_quest(
+        monkeypatch, ends_in=ends_in
+    )
+
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__store_listed_watch_rewards([claimable])
+
+    assert gql.claims == [CLAIM_ID]
+    assert claim_retries(twitch) == {"quest-1": clock["utc"] + held_for}
+
+
+def test_unlinked_game_tied_quest_claim_is_sent_again_before_the_next_repeat(
+    monkeypatch, caplog
+):
+    # The quest runs for years, but the repeat waiting to be claimed may not
+    # be there to claim once the next opens, 40 minutes from now.
+    def group(now):
+        return watch_group(
+            progress(
+                status="CLAIMABLE",
+                minutes=60,
+                grants=1,
+                window={
+                    "startedAt": stamp(now + timedelta(minutes=40) - timedelta(days=1)),
+                    "expiresAt": stamp(now + timedelta(minutes=40)),
+                },
+            )
+        )
+
+    twitch, gql, clock, _, claimable = unlinked_game_tied_quest(
+        monkeypatch, group=group
+    )
+
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__store_listed_watch_rewards([claimable])
+
+    assert len(gql.claims) == 1
+    assert claim_retries(twitch) == {"quest-1": clock["utc"] + timedelta(minutes=35)}
 
 
 def refused_claim_twitch(monkeypatch, claimable):

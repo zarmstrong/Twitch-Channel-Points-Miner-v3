@@ -268,7 +268,15 @@ counts as live.
   channels taking part are watched only once a refresh adds them;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
-  Drops-slot channel kept as above, and looks them up live even when the
+  Drops-slot channel kept as above. For publishing, a channel counts when its
+  tray listed the quest in the last 30 minutes (not 5), with no newer tray
+  read leaving it out, and it is still live in the game as above: the
+  refresh does its inventory, listing and detail work first, which can take
+  longer than 5 minutes, and a channel the search found would otherwise
+  never be added. Once a channel is tracked, the miner reads its tray every
+  couple of minutes as it checks it for Drops, and picking it to watch still
+  needs a listing from the last 5 minutes. The refresh looks the published
+  channels up live even when the
   game also runs a Drop campaign and they are missing from its Drops-enabled
   directory: a quest needs no Drops tag. With none, the quest is skipped
   with the reason `no_participating_channel`, and the miner logs once that
@@ -307,7 +315,12 @@ with Categories off.
   claim itself saying the game account isn't linked, the miner warns you
   once to link the account, doesn't count the reward as claimed, and sends
   the claim again by itself six hours later (channel listings in between
-  don't send it sooner). Once the account is linked, that next try claims
+  don't send it sooner). When the reward can be claimed for less time than
+  that (the quest ends, or its next repeat opens, sooner), the claim is sent
+  again 5 minutes before then instead, but no sooner than 10 minutes after
+  Twitch's answer, so you have time to link. If even 10 minutes would be too
+  late, it is sent again a minute before the end (and no sooner than a
+  minute after the answer). Once the account is linked, that next try claims
   it.
 
 **Known limitations.**

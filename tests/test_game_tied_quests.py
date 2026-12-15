@@ -40,6 +40,7 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
     campaign_from_channel_progress,
 )
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    QUEST_PUBLISH_LISTING_SECONDS,
     QUEST_REFRESH_ASK_SECONDS,
     QUEST_TRAY_ABSENT_FRESH_SECONDS,
     QUEST_TRAY_KEEP_SECONDS,
@@ -3132,6 +3133,58 @@ def test_with_category_refreshes_off_the_search_still_gets_its_channel_watched(
         next_refresh_at = discovery.main_loop_pass(next_refresh_at, 0)
     assert next_refresh_at is None
     assert discovery.id_lookups == [TOONIVERSAL]
+
+
+@pytest.mark.parametrize(
+    ("slow_for", "added"),
+    [
+        # Longer than a listing makes a channel a new pick, within what
+        # publication accepts.
+        (7 * 60, True),
+        # Longer than that, with no read of the tray since.
+        (31 * 60, False),
+    ],
+)
+def test_a_participant_the_search_found_is_added_by_a_slow_refresh(
+    monkeypatch, slow_for, added
+):
+    # The search finds tooniversal at t=0 and asks for a refresh. The
+    # refresh's inventory work before its evaluation takes slow_for seconds,
+    # past the five minutes a listing makes a channel a new pick for: the
+    # evaluation still publishes tooniversal, and the refresh adds it, while
+    # its listing is within QUEST_PUBLISH_LISTING_SECONDS. No tray is read
+    # meanwhile.
+    assert 7 * 60 > QUEST_TRAY_LISTED_FRESH_SECONDS
+    assert 7 * 60 < QUEST_PUBLISH_LISTING_SECONDS < 31 * 60
+    search, discovery = world_pets_discovery(monkeypatch)
+    assert discovery.startup() == []
+
+    found_at = search.clock.now
+    next_refresh_at = discovery.main_loop_pass(None, 0)
+    assert listed(discovery.miner.twitch, TOONIVERSAL_ID)
+    assert discovery.tracked() == [] and discovery.refreshes == 0
+    reads = []
+    search.calls.clear()
+
+    def slow_inventory(self):
+        reads.append(search.clock.now)
+        search.advance(slow_for)
+        return {"x": 1}
+
+    monkeypatch.setattr(Twitch, "get_drops_inventory", slow_inventory)
+    search.advance(30)
+    discovery.main_loop_pass(next_refresh_at, 0)
+
+    assert discovery.refreshes == 1 and len(reads) == 1
+    assert search.calls == []
+    assert search.clock.now - found_at == 30 + slow_for
+    assert not listed(discovery.miner.twitch, TOONIVERSAL_ID)
+    if added:
+        assert discovery.tracked() == [TOONIVERSAL]
+        assert discovery.miner.streamers[0].channel_id == TOONIVERSAL_ID
+        assert discovery.id_lookups == [TOONIVERSAL]
+    else:
+        assert discovery.tracked() == [] and discovery.id_lookups == []
 
 
 def test_with_category_refreshes_off_an_opened_window_alone_makes_no_refresh():

@@ -1660,6 +1660,17 @@ def with_claim_instance_ids(campaign, user_id):
 # A tray that lists the quest is trusted this long: only a listing this fresh
 # makes a channel a new pick for the quest.
 QUEST_TRAY_LISTED_FRESH_SECONDS = 5 * 60
+# How old a tray listing may be for the category evaluation to still publish
+# its channel in a game-tied quest's allow-list (Twitch.__published_quest_logins),
+# while no newer answer left the quest out and the channel still counts as
+# live. The search finds a participant and asks for a category refresh, but
+# the refresh's inventory, listing and detail work can take longer than
+# QUEST_TRAY_LISTED_FRESH_SECONDS: held to that, the listing would expire
+# before the refresh publishes it, and the channel would never be added. Once
+# the channel is tracked, the Drops path re-reads its tray every couple of
+# minutes, which keeps the five-minute rule meaningful for picking a channel
+# to watch.
+QUEST_PUBLISH_LISTING_SECONDS = 30 * 60
 # A tray that answered without the quest is trusted this long: the channel is
 # neither watched for the quest nor read again for it until then.
 QUEST_TRAY_ABSENT_FRESH_SECONDS = 60 * 60
@@ -2049,17 +2060,30 @@ class QuestParticipation:
             return False
         return after_order is None or self._seen[key][2] > after_order
 
-    def listing_channels(self, campaign_id, after_order=None) -> list:
+    def listing_channels(
+        self, campaign_id, after_order=None, listed_within=None
+    ) -> list:
         """[(channel ID, login, fresh)] for the channels whose newest tray
         answer listed the quest, newest answer first; fresh says whether it
         is within QUEST_TRAY_LISTED_FRESH_SECONDS, and, with after_order
         given, whether it was requested after that order too (see
-        _holds_progress)."""
+        _holds_progress). With listed_within (seconds) given, fresh says
+        instead whether it is within that long (see
+        QUEST_PUBLISH_LISTING_SECONDS), after_order aside."""
         campaign_id = str(campaign_id)
         with self._lock:
             now = self._clock()
             found = [
-                (seen[2], key[0], seen[3], self._holds_progress(key, now, after_order))
+                (
+                    seen[2],
+                    key[0],
+                    seen[3],
+                    (
+                        self._holds_progress(key, now, after_order)
+                        if listed_within is None
+                        else now - seen[1] < listed_within
+                    ),
+                )
                 for key, seen in self._seen.items()
                 if key[1] == campaign_id
                 and self._state(key, now) in (TRAY_LISTED, TRAY_LISTED_STALE)
