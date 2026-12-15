@@ -5374,6 +5374,29 @@ def test_listing_starts_no_claim_thread_once_the_miner_is_stopping(monkeypatch):
     assert getattr(twitch, "watch_reward_claim_thread", None) is None
 
 
+def test_listing_starts_no_claim_thread_once_the_claim_workers_are_stopped(
+    monkeypatch,
+):
+    # stop_drop_claim_workers() on its own, with `running` still True (#569):
+    # every other claim thread starts no more from then on, and this one is
+    # in no list join_drop_claim_workers waits for.
+    monkeypatch.setattr(twitch_module, "Thread", HeldThread)
+    claimable = progress(status="CLAIMABLE", minutes=60, window=open_window())
+    gql, _ = channel_listing(watch_group(claimable))
+    twitch = bare_twitch(gql)
+    twitch.running = True
+    twitch.stop_drop_claim_workers()
+
+    twitch._Twitch__get_campaigns_from_channel_id("1")
+    assert twitch._Twitch__start_reward_claim_thread(requested=True) is True
+
+    assert twitch.running is True
+    assert InlineThread.started == []
+    assert getattr(twitch, "watch_reward_claim_thread", None) is None
+    assert getattr(twitch, "watch_reward_claim_requested", False) is False
+    assert gql.claims == []
+
+
 def test_listing_with_nothing_to_claim_starts_no_thread():
     gql, _ = channel_listing(watch_group(progress(minutes=12, window=open_window())))
 
@@ -7329,6 +7352,42 @@ def test_claim_thread_sends_no_further_claim_once_the_miner_is_stopping(
 
     assert gql.claims == ["viewer-1#quest-1#group-watch"]
     assert twitch.watch_reward_claim_thread is None
+
+
+def test_claim_thread_sends_no_further_claim_once_the_claim_workers_are_stopped(
+    monkeypatch,
+):
+    # As above, stopped by stop_drop_claim_workers() alone with `running`
+    # still True (#569).
+    monkeypatch.setattr(twitch_module, "Thread", HeldThread)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__drop_variant_entries_from_drop", lambda self, drop: []
+    )
+    claimable = progress(status="CLAIMABLE", minutes=60, window=open_window())
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch.running = True
+    accept = gql.claim_drop_rewards
+
+    def claim_as_the_workers_stop(instance_id):
+        twitch.stop_drop_claim_workers()
+        # Another listing asks for claims meanwhile.
+        twitch.watch_reward_claim_requested = True
+        return accept(instance_id)
+
+    gql.claim_drop_rewards = claim_as_the_workers_stop
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(claimable)), other_campaign(claimable)]
+    )
+    [thread] = InlineThread.started
+    thread.target()
+
+    assert twitch.running is True
+    assert gql.claims == ["viewer-1#quest-1#group-watch"]
+    assert twitch.watch_reward_claim_thread is None
+    # The pass ends there, as on a stop through `running`: the other
+    # campaign's claim is neither tried nor noted to send again.
+    assert claim_retries(twitch) == {}
 
 
 def test_no_further_group_of_a_campaign_is_claimed_once_the_miner_is_stopping(
@@ -12016,6 +12075,32 @@ def test_stopping_ends_a_claim_thread_that_waits_to_send_a_claim_again(
     assert not thread.is_alive()
     assert twitch.watch_reward_claim_thread is None
     # Nor is the claim sent when its moment comes.
+    real_claim_thread.ahead = timedelta(
+        seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1
+    )
+    twitch.start_unattended_watch_reward_claims()
+    assert len(sent) == 1
+    assert real_claim_thread.started == [thread]
+
+
+def test_stopping_the_claim_workers_ends_a_claim_thread_that_waits(
+    monkeypatch, real_claim_thread
+):
+    # As above, stopped by stop_drop_claim_workers() alone with `running`
+    # still True (#569): the thread ends as every other claim thread does.
+    twitch, _, sent = waiting_claim_thread(monkeypatch, real_claim_thread)
+    [thread] = real_claim_thread.started
+    assert thread.is_alive()
+    twitch.running = True
+
+    twitch.stop_drop_claim_workers()
+    thread.join(timeout=5)
+
+    assert twitch.running is True
+    assert not thread.is_alive()
+    assert twitch.watch_reward_claim_thread is None
+    # Nor is the claim sent, or a thread started for it, when its moment
+    # comes.
     real_claim_thread.ahead = timedelta(
         seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS + 1
     )
