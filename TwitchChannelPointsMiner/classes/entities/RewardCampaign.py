@@ -6,9 +6,13 @@ reward group names the categories whose channels count instead, and a group
 can repeat, earning once per window (a day, say) a set number of times.
 
 The account's progress on a reward group comes only from a channel's
-DropChannelCampaignsProgress listing ("self" on each group). The inventory
-never lists these campaigns in progress, and it reports one as completed as
-soon as any of its groups is, so neither says what is left to watch.
+DropChannelCampaignsProgress listing ("self" on each group), in the record
+the miner keeps of each campaign. The Inventory query never lists these
+campaigns in progress, and it reports one as completed as soon as any of
+its groups is, so it does not say what is left to watch.
+ViewerRewardDropInventory does list reward campaigns in progress, with
+each listed group's "self", but the miner reads it only for the names of
+rewards already earned.
 
 The functions here turn such a campaign into the Drop campaign shape the rest
 of the miner reads, with one time-based drop per watchable reward group.
