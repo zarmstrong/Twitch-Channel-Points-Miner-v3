@@ -105,6 +105,8 @@ class Events(Enum):
     GAIN_FOR_CLAIM = auto()
     GAIN_FOR_WATCH = auto()
     GAIN_FOR_WATCH_STREAK = auto()
+    # A pending watch streak was given up on without Twitch confirming it.
+    WATCH_STREAK_FAILED = auto()
     BET_WIN = auto()
     BET_LOSE = auto()
     BET_REFUND = auto()

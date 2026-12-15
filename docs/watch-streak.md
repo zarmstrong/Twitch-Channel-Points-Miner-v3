@@ -43,6 +43,41 @@ MINE_CONFIG = {
 The default is `20`. Values are kept between `11` and `60`; anything outside
 that range is clamped, with a warning in the log.
 
+## Missed streaks
+
+When the miner stops trying to earn a pending streak, it logs a warning that it
+failed to earn that broadcast's streak. This happens in two cases:
+
+- a `streak_only` channel's window closed and all of its final milestone checks
+  answered without confirming the streak;
+- an unconfirmed streak reached `watch_streak_max_minutes` in a watch slot.
+
+For a `streak_only` channel the failure is decided from Twitch's milestone
+answers, not from a missing `WATCH_STREAK` points message. The first broadcast
+of a streak advances the milestone without paying a bonus, so it sends no such
+message; a milestone that advanced still counts as confirmed there. The
+`watch_streak_max_minutes` case is decided from the time spent pending, without
+waiting for another milestone answer. A late `WATCH_STREAK` points award that
+arrives after the warning is still credited by the normal points handling;
+periodic polling of that streak's milestone stops. A reconnect to the same
+broadcast can still trigger one lookup.
+
+The warning carries the `WATCH_STREAK_FAILED` event. Add it to a notifier's
+`events` list to receive the notification; for example:
+
+```python
+telegram=Telegram(
+    ...
+    events=[Events.WATCH_STREAK_FAILED],
+)
+```
+
+The miner logs it once per broadcast within one run. If the miner restarts
+while the same broadcast is still live, the in-memory state starts over and
+the same broadcast can be reported again. A broadcast that ends before either
+case is reached is not reported as missed. If its last `streak_only` final
+check was answered before it ended, the warning has already been logged.
+
 ## Logical streams
 
 Twitch counts a broadcast that starts less than 30 minutes after the previous

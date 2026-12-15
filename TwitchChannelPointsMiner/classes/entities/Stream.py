@@ -59,6 +59,7 @@ class Stream(object):
         "watch_streak_missing",
         "watch_streak_checked_at",
         "watch_streak_final_checks",
+        "watch_streak_missed_reported",
         "watch_streak_check_due",
         "watch_streak_broadcast_id",
         "watch_streak_transition_to",
@@ -246,6 +247,8 @@ class Stream(object):
         self.watch_streak_checked_at = 0
         # Answered milestone checks after a streak_only window closed.
         self.watch_streak_final_checks = 0
+        # A failure to earn this broadcast's streak was already logged.
+        self.watch_streak_missed_reported = False
         # A milestone check queued for the minute watcher's budgeted
         # rechecks, ahead of the usual watched-minutes wait.
         self.watch_streak_check_due = False
@@ -275,15 +278,17 @@ class Stream(object):
             return True
 
     def watch_streak_check_snapshot(self):
-        """Return (broadcast the streak state belongs to, watched minutes).
+        """Return (broadcast the streak state belongs to, watched minutes,
+        answered final checks).
 
-        Read together, so a check never pairs one broadcast's minutes with
-        the next broadcast's state.
+        Read together, so a check never pairs one broadcast's minutes or
+        final-check count with the next broadcast's state.
         """
         with _WATCH_STREAK_LOCK:
             return (
                 self.watch_streak_broadcast_id or self.broadcast_id,
                 self.minute_watched,
+                self.watch_streak_final_checks,
             )
 
     def record_final_watch_streak_check(self, broadcast_id):
@@ -334,6 +339,67 @@ class Stream(object):
                 return False
             self.watch_streak_missing = False
             return True
+
+    def take_missed_watch_streak(
+        self,
+        broadcast_id,
+        *,
+        max_minutes=None,
+        window_minutes=None,
+        required_final_checks=None,
+    ):
+        """Decide and snapshot a pending streak given up on, once per broadcast.
+
+        Checks under the state lock that the state still belongs to
+        ``broadcast_id`` and that the caller's give-up condition still holds:
+
+        - with ``max_minutes``, the minutes counting toward
+          watch_streak_max_minutes reached the cap; the pending flag is
+          cleared because the miner stops prioritizing the streak;
+        - with ``window_minutes`` and ``required_final_checks``, the
+          streak_only window closed and that many final milestone checks
+          answered without confirming it. The pending flag stays set, so a
+          late confirmation or award still clears it.
+
+        The first caller to meet the condition marks the broadcast as
+        reported and returns ``(broadcast ID, watched minutes, cap minutes,
+        final checks)``; a changed broadcast, a condition that no longer
+        holds, or a second caller returns ``None``. Callers decide failure
+        from Twitch's milestone data, never from the absence of a
+        ``WATCH_STREAK`` points message: the first broadcast of a streak
+        advances the milestone without sending one.
+        """
+        cap_mode = max_minutes is not None
+        final_check_mode = (
+            window_minutes is not None and required_final_checks is not None
+        )
+        if cap_mode == final_check_mode:
+            raise ValueError(
+                "give either max_minutes or window_minutes with "
+                "required_final_checks"
+            )
+        with _WATCH_STREAK_LOCK:
+            if (
+                self.watch_streak_missing is not True
+                or self.watch_streak_missed_reported is True
+                or (self.watch_streak_broadcast_id or self.broadcast_id) != broadcast_id
+            ):
+                return None
+            if cap_mode:
+                if self.__watch_streak_minutes_locked() < max_minutes:
+                    return None
+                self.watch_streak_missing = False
+            elif (self.minute_watched or 0) < window_minutes or (
+                self.watch_streak_final_checks or 0
+            ) < required_final_checks:
+                return None
+            self.watch_streak_missed_reported = True
+            return (
+                self.watch_streak_broadcast_id or self.broadcast_id,
+                self.minute_watched or 0,
+                self.__watch_streak_minutes_locked(),
+                self.watch_streak_final_checks or 0,
+            )
 
     def watch_streak_minutes(self):
         """Minutes that count toward watch_streak_max_minutes."""
