@@ -354,23 +354,31 @@ class CategoryConsoleFilter(logging.Filter):
 
 
 class SensitiveUrlFilter(logging.Filter):
-    """Redact signed Twitch playback credentials from every log record.
+    """Redact signed Twitch playback credentials and webhook tokens from every
+    log record.
 
     Third-party loggers such as urllib3 log each request line at DEBUG, which
     for stream segment polling includes the usher playlist's ``sig`` and
-    ``token`` query values and the signed media playlist and segment paths.
-    Tracebacks and stack info are redacted too, since request exceptions
-    usually quote the full URL.
+    ``token`` query values and the signed media playlist and segment paths,
+    and for a Discord notification the webhook's token in its path
+    (``/api/webhooks/<id>/<token>``). Tracebacks and stack info are redacted
+    too, since request exceptions usually quote the full URL.
     """
 
     PATTERNS = (
         (re.compile(r"([?&](?:sig|token)=)[^&\s\"']+"), r"\1<redacted>"),
         (re.compile(r"(/v1/(?:playlist|segment)/)[^\s\"']+"), r"\1<redacted>"),
+        (
+            re.compile(r"(/webhooks/[^/\s\"'?#]+/)[^/\s\"'?#&]+"),
+            r"\1<redacted>",
+        ),
     )
 
     @classmethod
     def redact(cls, text):
-        if not text or ("=" not in text and "/v1/" not in text):
+        if not text or (
+            "=" not in text and "/v1/" not in text and "/webhooks/" not in text
+        ):
             return text
         for pattern, replacement in cls.PATTERNS:
             text = pattern.sub(replacement, text)

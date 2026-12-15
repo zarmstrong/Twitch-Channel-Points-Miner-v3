@@ -333,14 +333,43 @@ def test_notification_dropped_by_the_latch_is_not_remembered(server, clock):
 
 def test_notification_dropped_by_the_cap_is_not_remembered(server, clock):
     discord = make_discord(drop_repeats=True, rate_limit=True)
+    # Spread out, so the first slot frees up well inside the repeat window
+    # of the capped notification (a key wrongly kept would still drop it).
     for index in range(30):
         discord.send(f"Claim {index}", Events.DROP_CLAIM)
+        clock.advance(10)
 
     assert discord.send("Claim A", Events.DROP_CLAIM) == (False, CAPPED)
-    clock.advance(600)
+    # The first request (300 s ago) leaves the 10-minute window in 301 s.
+    clock.advance(301)
     assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
 
     assert server.count == 31
+
+
+def test_repeat_sent_meanwhile_by_another_send_is_dropped(server, clock):
+    # Two sends of the same notification both pass the first repeat check;
+    # the one that reaches its request second must still be dropped.
+    discord = make_discord(drop_repeats=True)
+    session = server.session
+    other = []
+
+    def session_with_other_send():
+        # Runs after this send's first check, before its request: the other
+        # send of the same notification goes out in between.
+        server_patch.side_effect = session
+        other.append(discord.send("Claim A", Events.DROP_CLAIM))
+        return session()
+
+    with patch(
+        "TwitchChannelPointsMiner.classes.Discord.requests.Session",
+        side_effect=session_with_other_send,
+    ) as server_patch:
+        result = discord.send("Claim A", Events.DROP_CLAIM)
+
+    assert other == [(True, None)]
+    assert result is None
+    assert server.count == 1
 
 
 def test_repeat_keys_stay_bounded(server, clock):
@@ -805,3 +834,67 @@ def test_details_with_only_a_campaign_post_text(server, clock):
     _send_with_details(discord, "Claim hat", {"campaign": "Winter"})
 
     assert server.posts == [text_payload("`Claim hat`")]
+
+
+def test_urllib3_request_line_does_not_log_the_webhook_token(monkeypatch):
+    """A real request through requests and urllib3 to a loopback server.
+
+    urllib3 logs each request line, path included, at DEBUG. The miner's
+    log filter (SensitiveUrlFilter, on the handler every record goes through)
+    must take the webhook token out of it.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from TwitchChannelPointsMiner.logger import SensitiveUrlFilter
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    capture = Capture(logging.DEBUG)
+    capture.addFilter(SensitiveUrlFilter())
+    root = logging.getLogger()
+    urllib3_logger = logging.getLogger("urllib3")
+    previous_level = urllib3_logger.level
+    root.addHandler(capture)
+    urllib3_logger.setLevel(logging.DEBUG)
+    try:
+        port = httpd.server_address[1]
+        webhook = f"http://127.0.0.1:{port}/api/webhooks/123456789/{WEBHOOK_TOKEN}"
+        discord = Discord(webhook, [Events.DROP_CLAIM])
+        assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    finally:
+        root.removeHandler(capture)
+        urllib3_logger.setLevel(previous_level)
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+    request_lines = [
+        record.getMessage()
+        for record in records
+        if record.name.startswith("urllib3") and "/api/webhooks/" in record.getMessage()
+    ]
+    # The request line was logged (so the check below means something).
+    assert request_lines
+    assert all("/api/webhooks/123456789/<redacted>" in line for line in request_lines)
+    for record in records:
+        assert WEBHOOK_TOKEN not in record.getMessage()

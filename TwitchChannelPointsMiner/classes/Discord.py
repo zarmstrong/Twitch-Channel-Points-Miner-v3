@@ -78,9 +78,13 @@ _UNSAFE_URL = re.compile(r"[\s()<>]")
 
 
 class _NotPosted(Exception):
-    """Raised by a part's post when a rule stops it before the request."""
+    """Raised by a part's post when a rule stops it before the request.
 
-    def __init__(self, reason: str):
+    ``reason`` is None for a repeat another send recorded first: it is dropped
+    like any repeat, with nothing to report.
+    """
+
+    def __init__(self, reason: str | None):
         super().__init__(reason)
         self.reason = reason
 
@@ -182,7 +186,7 @@ class Discord(object):
                 elif self._paused_until > now:
                     blocked = PAUSED_REASON
         if repeat:
-            logger.debug(f"Dropped a repeated Discord notification ({event}).")
+            _log_repeat(event)
             return None
         if blocked is not None:
             return SendResult(False, blocked)
@@ -207,6 +211,10 @@ class Discord(object):
             post = partial(self._post, session, url, attempt, len(parts))
             result = send_parts("Discord", parts, post)
         except _NotPosted as stopped:
+            if stopped.reason is None:
+                # A send of the same notification recorded it first.
+                _log_repeat(event)
+                return None
             result = SendResult(False, stopped.reason)
         finally:
             session.close()
@@ -259,10 +267,20 @@ class Discord(object):
         """
         warn_cap = False
         reason = None
+        repeat = False
         with self._lock:
             now = monotonic()
             if not attempt.test and self._latched_digest == attempt.url_digest:
                 reason = LATCHED_REASON
+            elif (
+                attempt.repeat_key is not None
+                and not attempt.requested
+                and self._is_repeat(attempt.repeat_key, now)
+            ):
+                # Checked again here, where the key is recorded: another
+                # send of the same notification may have passed the first
+                # check at the same time and gone out since.
+                repeat = True
             elif not attempt.test and self._paused_until > now:
                 reason = PAUSED_REASON
             elif self.rate_limit:
@@ -276,7 +294,7 @@ class Discord(object):
                 else:
                     self._request_times.append(now)
                     self._cap_warned = False
-            if reason is None:
+            if reason is None and not repeat:
                 if attempt.repeat_key is not None and not attempt.requested:
                     self._remember(attempt.repeat_key, now)
                 attempt.requested = True
@@ -286,6 +304,8 @@ class Discord(object):
                 f"{int(REQUEST_WINDOW // 60)} minutes; the rest are dropped "
                 "until the window frees up."
             )
+        if repeat:
+            raise _NotPosted(None)
         if reason is not None:
             if index > 1:
                 reason = f"{reason.rstrip('.')} (part {index} of {total})."
@@ -433,6 +453,10 @@ class Discord(object):
             notice_separator="\n" if multiline else " ",
         )
         return [f"{opening}{chunk}{closing}" for chunk in chunks]
+
+
+def _log_repeat(event: Events) -> None:
+    logger.debug(f"Dropped a repeated Discord notification ({event}).")
 
 
 def _digest(value: object) -> str:
