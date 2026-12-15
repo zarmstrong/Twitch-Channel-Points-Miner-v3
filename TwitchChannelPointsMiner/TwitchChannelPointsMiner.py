@@ -378,11 +378,12 @@ def _config_reload_locked(miner):
             _retire_deferred_chats(miner, retiring)
 
 
-def _ws_pool(miner) -> WebSocketsPool:
+def _ws_pool(miner: "TwitchChannelPointsMiner") -> WebSocketsPool:
     """The miner's ws_pool, for the code that runs only once run() has set
     it (see the note at its __init__ assignment). Reads it once, as the
     inline cast it replaces did. Module-level, so the tests that call these
-    methods on a SimpleNamespace miner reach it too."""
+    methods on a SimpleNamespace miner reach it too (the annotation is for
+    mypy only; nothing checks it at runtime)."""
     return cast(WebSocketsPool, miner.ws_pool)
 
 
