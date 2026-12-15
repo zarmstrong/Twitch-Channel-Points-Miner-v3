@@ -13500,8 +13500,8 @@ class Twitch(object):
         WATCH_REWARD_PROGRESS_REFRESH_SECONDS.
 
         Nothing else would notice a claimed repeat's next window opening
-        once the miner has left the category: only a channel listing reports
-        the progress. Categories in preferred_slugs are tried first, and a
+        once the miner has left the category: the progress is read only from
+        a channel listing. Categories in preferred_slugs are tried first, and a
         channel whose listing fails or omits the campaign is followed by
         another, up to WATCH_REWARD_REFRESH_CHANNEL_LIMIT. When none answers
         the record is returned as it is, and the read is not tried again for
@@ -13743,7 +13743,7 @@ class Twitch(object):
         """A channel listing's campaigns, with each watch-earned reward
         campaign stored and replaced by its stored record.
 
-        Their progress is only ever sent in a channel listing, so this is
+        Their progress is read only from a channel listing, so this is
         also where a reward is first seen waiting to be claimed. Its claim
         is started right away: the next full campaign sync can be minutes
         off, and the campaign may end before it."""
