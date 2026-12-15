@@ -189,7 +189,11 @@ where it counts, so the miner goes by the trays it reads:
     channel streamed another game says nothing about this game's quests, so
     a channel that switches to the quest's game can still be found taking
     part. When the miner doesn't know which game the channel streams, a
-    missing quest counts for nothing;
+    missing quest counts for nothing. For the search below, a channel streams
+    a game when the game's Drops-enabled directory lists it or the search's
+    live lookup found it in that game: a channel that listed a quest and then
+    left for another game is still read, but its tray leaving the quest out
+    doesn't keep it from being read again once it is back;
 - a tray that answers with no campaign list at all (Twitch sometimes
   withholds it) says nothing: what the miner knew about that channel stays
   as it was, so the channel watched for the quest keeps it;
@@ -226,8 +230,11 @@ whose tray listed the quest in the last 5 minutes counts as live.
 - it reads the channels known to have listed the quest first, then the
   first 30 channels of the game's Drops-enabled directory in Twitch's order.
   It skips your blacklisted channels (they never count as taking part), and
-  channels whose tray answered without the quest in the last hour. The
-  directory is loaded at most once a minute;
+  channels whose tray answered without the quest in the last hour. A channel
+  read while it wasn't known to stream the quest's game, whose tray left the
+  quest out, is skipped for that quest until the directory lists it or the
+  live lookup finds it in the game, for up to an hour. The directory is
+  loaded at most once a minute;
 - while no live channel takes part and some of those channels are still
   unread, the quest is searched again the next minute, so the search works
   down the list 4 channels a minute;
@@ -265,7 +272,8 @@ whose tray listed the quest in the last 5 minutes counts as live.
 game from every account-wide listing it reads: the Drops dashboard and the
 quest listing (read by a category refresh, by
 `print_open_drop_campaigns_on_load`, and by the campaign sync, which reads
-the quest listing too when the dashboard's fallback query lists no quests).
+the quest listing too when the dashboard's answer carries no quest list:
+its fallback query asks for none, or Twitch withholds the list).
 So a channel you list or follow has its tray read the quest as a quest even
 with Categories off.
 

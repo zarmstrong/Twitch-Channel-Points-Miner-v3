@@ -4329,7 +4329,9 @@ class Twitch(object):
             self.__quest_participation().note_logins(channels)
         return channels, channels is None
 
-    def __check_left_out_quest_participants(self, due, excluded) -> Tuple[int, set]:
+    def __check_left_out_quest_participants(
+        self, due, excluded
+    ) -> Tuple[int, set, dict]:
         """Look up on Helix, in one batch (100 logins a request), whether
         the channels whose tray listed a due game-tied quest (#563, due as
         in run_game_tied_quest_search) and that its game's directory, loaded
@@ -4340,8 +4342,9 @@ class Twitch(object):
         a stream in another game, is not live; a malformed login cannot be.
         A failed or rejected request answers for none of its logins, nor the
         ones after it: they stay unknown, which __live_participants takes as
-        live. Returns the requests made, and the quests left with a login
-        unknown."""
+        live. Returns the requests made, the quests left with a login
+        unknown, and {login (lowercased): game ID} for the logins it found
+        streaming, in whatever game."""
         search = self.__quest_search()
         participation = self.__quest_participation()
         # game ID: (directory loaded at, logins, quest IDs)
@@ -4366,7 +4369,7 @@ class Twitch(object):
                     logins.add(login)
                     campaign_ids.add(campaign_id)
         if not wanted:
-            return 0, set()
+            return 0, set(), {}
         logins = sorted(set().union(*(logins for _, logins, _ in wanted.values())))
         queried = [
             login
@@ -4410,7 +4413,7 @@ class Twitch(object):
             )
             if game_logins - answered:
                 unknown |= campaign_ids
-        return requests_made, unknown
+        return requests_made, unknown, stream_games
 
     def run_game_tied_quest_search(
         self, now=None, any_category=False, excluded_logins=(), tracked_logins=()
@@ -4493,16 +4496,47 @@ class Twitch(object):
             return
         directories: dict = {}
         failed = set()
-        candidates = {}
         for campaign_id, (game, _) in due.items():
             game_id = str(game.get("id") or "")
             if game_id not in directories:
                 directories[game_id] = self.__quest_directory(game, now)
-            directory, directory_failed = directories[game_id]
-            if directory_failed:
+            if directories[game_id][1]:
                 failed.add(campaign_id)
+        # Before the reads, which skip a quest with a live participant: the
+        # channels taking part that a partial directory left out. Not one of
+        # the QUEST_TRAY_READS_PER_REFRESH reads.
+        lookups, unknown, streaming = self.__check_left_out_quest_participants(
+            due, excluded
+        )
+        failed |= unknown
+
+        def streamed_game(channel_id, login):
+            # The game the channel is known to stream now: the one this
+            # run's live lookup found it in, else the one whose directory,
+            # as this run has it, names it; None when neither says (a
+            # channel taking part that has left the game, say: a whole
+            # directory needs no lookup). Only that game's quests are
+            # recorded absent from its tray, or a channel that left a
+            # quest's game would be passed over for an hour once back.
+            key = str(login or "").strip().lower()
+            if key in streaming:
+                return streaming[key] or None
+            named = {
+                game_id
+                for game_id, (directory, _) in directories.items()
+                if any(str(listed) == channel_id for listed, _ in directory or ())
+            }
+            return named.pop() if len(named) == 1 else None
+
+        def quest_game_id(campaign_id):
+            return str(due[campaign_id][0].get("id") or "") or None
+
+        candidates = {}
+        for campaign_id in due:
+            directory = directories[quest_game_id(campaign_id) or ""][0]
             # Once per serving (see QuestSearch.skipped_channels).
             skipped = search.skipped_channels(campaign_id, now)
+            unplaced = search.unplaced_channels(campaign_id, now)
             ordered: dict = {}
             # The channels known to list it first, whether or not the
             # directory names them: the loader returns what it got of a
@@ -4518,12 +4552,15 @@ class Twitch(object):
                 for channel_id, login in ordered.items()
                 if channel_id not in skipped
                 and str(login or "").strip().lower() not in excluded
+                # Read while not known to stream the quest's game, its tray
+                # left the quest out: not again until it is known to.
+                and (
+                    channel_id not in unplaced
+                    or quest_game_id(campaign_id)
+                    in [None, streamed_game(channel_id, login)]
+                )
             ]
-        # Before the reads, which skip a quest with a live participant: the
-        # channels taking part that a partial directory left out. Not one of
-        # the QUEST_TRAY_READS_PER_REFRESH reads.
-        lookups, unknown = self.__check_left_out_quest_participants(due, excluded)
-        failed |= unknown
+
         # A lane picked on a quest needs a tray answer requested after it: a
         # fresh listing from before holds only the lane selected then.
         after_orders = {}
@@ -4547,20 +4584,23 @@ class Twitch(object):
                 # An earlier read of this run answered for them.
                 continue
             reads += 1
-            # The game the channel streams: that of the quests it is a
-            # candidate for (their game's directory named it, or it listed
-            # one of them). Only that game's quests are recorded absent from
-            # its tray, none when they are of several games.
-            served_games = {
-                str(due[campaign_id][0].get("id") or "") for campaign_id in served
-            }
-            read = self.__read_quest_tray(
-                channel_id,
-                login,
-                list(due),
-                served_games.pop() if len(served_games) == 1 else None,
-            )
-            if read == _QUEST_TRAY_FAILED:
+            game_id = streamed_game(channel_id, login)
+            read = self.__read_quest_tray(channel_id, login, list(due), game_id)
+            if read == _QUEST_TRAY_ANSWERED:
+                for campaign_id in served:
+                    if (
+                        quest_game_id(campaign_id) != game_id
+                        and participation.state(channel_id, campaign_id) != TRAY_LISTED
+                    ):
+                        # Left out, but no absence recorded: passed over
+                        # until it is known to stream the quest's game.
+                        search.note_unplaced_read(campaign_id, channel_id, now)
+                        candidates[campaign_id] = [
+                            candidate
+                            for candidate in candidates[campaign_id]
+                            if candidate[0] != channel_id
+                        ]
+            elif read == _QUEST_TRAY_FAILED:
                 for campaign_id in served:
                     failed.add(campaign_id)
                     search.note_failed_read(campaign_id, channel_id, now)
@@ -12584,14 +12624,15 @@ class Twitch(object):
         _drops_dashboard_state.unavailable = unavailable
         # An answer that carries no quest listing (no
         # rewardCampaignsAvailableToUser key, as the raw query sent when
-        # Twitch rejects the persisted one asks for none) says nothing of
-        # any quest: the campaign sync reads the listing query for them then
-        # (#563). A failed request is no answer.
-        _drops_dashboard_state.quest_listings_missing = isinstance(data, dict) and not (
-            "rewardCampaignsAvailableToUser" in data
-            or (
-                isinstance(current_user, dict)
-                and "rewardCampaignsAvailableToUser" in current_user
+        # Twitch rejects the persisted one asks for none, or a null one, as
+        # when Twitch withholds the list) says nothing of any quest: the
+        # campaign sync reads the listing query for them then (#563). A
+        # failed request is no answer.
+        _drops_dashboard_state.quest_listings_missing = isinstance(data, dict) and (
+            data.get("rewardCampaignsAvailableToUser") is None
+            and (
+                not isinstance(current_user, dict)
+                or current_user.get("rewardCampaignsAvailableToUser") is None
             )
         )
         if not isinstance(data, dict):

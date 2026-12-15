@@ -2186,6 +2186,13 @@ class QuestSearch:
       that channel is passed over for the quest for QUEST_TRAY_RETRY_SECONDS
       and at the quest's next serving, however late that comes (see
       skipped_channels), so that serving reads the channels after it;
+    - when a tray read made for a quest answered without it while the
+      channel was not known to stream the quest's game, by (quest ID,
+      channel ID): such a tray records no absence (see
+      QuestParticipation.record_tray), so the search passes that channel
+      over for the quest until it is known to stream the game again, or for
+      QUEST_TRAY_KEEP_SECONDS (see unplaced_channels); else channels that
+      left the game would take every read of the quest;
     - each game's Drops-enabled directory as last loaded, by game ID:
       (loaded at, [(channel ID, login)]), the list None when it failed to
       load, which says nothing of which channels are live;
@@ -2206,6 +2213,7 @@ class QuestSearch:
         "_clock",
         "_next",
         "_failed",
+        "_unplaced",
         "_directories",
         "_asked",
     )
@@ -2215,6 +2223,8 @@ class QuestSearch:
         self._clock = clock
         self._next: dict = {}
         self._failed: dict = {}
+        # (quest ID, channel ID): the clock time of the read
+        self._unplaced: dict = {}
         self._directories: dict = {}
         # quest ID: the clock time it last asked for a category refresh
         self._asked: dict = {}
@@ -2255,6 +2265,26 @@ class QuestSearch:
                     skipped.add(key[1])
                     self._failed[key] = (failed_at, True)
             return skipped
+
+    def note_unplaced_read(self, campaign_id, channel_id, now) -> None:
+        with self._lock:
+            self._unplaced[(str(campaign_id), str(channel_id))] = now
+
+    def unplaced_channels(self, campaign_id, now) -> set:
+        """The channels whose tray, read for the quest within
+        QUEST_TRAY_KEEP_SECONDS of now, answered without it while they were
+        not known to stream its game (see note_unplaced_read). The search
+        passes them over for the quest while they still aren't; older ones
+        are forgotten."""
+        campaign_id = str(campaign_id)
+        with self._lock:
+            unplaced = set()
+            for key, read_at in list(self._unplaced.items()):
+                if now - read_at >= QUEST_TRAY_KEEP_SECONDS:
+                    del self._unplaced[key]
+                elif key[0] == campaign_id:
+                    unplaced.add(key[1])
+            return unplaced
 
     def directory(self, game_id) -> Optional[tuple]:
         """(loaded at, [(channel ID, login)] or None, whether that is the
@@ -2315,5 +2345,6 @@ class QuestSearch:
             for store in (self._next, self._asked):
                 for key in [key for key in store if key not in keep]:
                     del store[key]
-            for key in [key for key in self._failed if key[0] not in keep]:
-                del self._failed[key]
+            for failures in (self._failed, self._unplaced):
+                for key in [key for key in failures if key[0] not in keep]:
+                    del failures[key]

@@ -1847,6 +1847,64 @@ def test_campaign_sync_learns_game_tied_quests_when_the_dashboard_falls_back(
     assert is_game_tied_campaign(quest)
 
 
+@pytest.mark.parametrize("where", ["currentUser", "root"])
+def test_campaign_sync_reads_the_quest_listing_when_the_dashboard_nulls_it(
+    monkeypatch, where
+):
+    # The dashboard's persisted query is accepted and answers with usable
+    # dashboard data, but Twitch withholds the quest listing: its
+    # rewardCampaignsAvailableToUser is null. A null listing is no listing,
+    # as a missing one: campaign sync reads the listing query, and learns
+    # World Pets is tied to Fallout 76.
+    real_dashboard = Twitch._Twitch__get_drops_dashboard
+    loop = sync_tests.SyncLoop(monkeypatch)
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_dashboard", real_dashboard)
+    twitch = loop.twitch
+    participation = QuestParticipation(clock=Clock())
+    twitch.quest_participation = participation
+    listing = world_pets_listing()
+    del listing["_is_reward_campaign"]
+    dashboard = {"currentUser": {"dropCampaigns": []}}
+    if where == "currentUser":
+        dashboard["currentUser"]["rewardCampaignsAvailableToUser"] = None
+    else:
+        dashboard["rewardCampaignsAvailableToUser"] = None
+    sends = []
+
+    def post(url, json, headers):
+        operation = json.get("operationName")
+        sends.append(operation)
+        if operation == "ViewerDropsDashboard":
+            return HttpReply({"data": copy.deepcopy(dashboard)})
+        assert operation == "MinerRewardCampaignsRaw"
+        return HttpReply(
+            {"data": {"rewardCampaignsAvailableToUser": [copy.deepcopy(listing)]}}
+        )
+
+    login = SimpleNamespace(get_auth_token=lambda: "token", get_user_id=lambda: "1")
+    gql = GQL(
+        ClientSession(
+            login=login,
+            user_agent="test-agent",
+            version="test-version",
+            device_id="test-device",
+            session_id="test-session",
+        ),
+        attempt_strategy=AttemptStrategy(attempts=1, attempt_interval_seconds=0),
+        post_request=post,
+    )
+    for name in ("get_inventory", "get_drop_current_session", "claim_drop_rewards"):
+        setattr(gql, name, getattr(twitch.gql, name))
+    twitch.gql = gql
+
+    loop.run(1)
+
+    assert sends[0] == "ViewerDropsDashboard"
+    assert "MinerRewardCampaignsRaw" in sends
+    assert participation.sitewide(WORLD_PETS_ID) is False
+    assert participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+
+
 def test_a_tray_stored_after_a_newer_listing_keeps_the_listing_game_and_end():
     # tooniversal's tray is read (request order 1) and converted with World
     # Pets tied to Fallout 76, ending in an hour. Before it is stored,
@@ -2568,6 +2626,77 @@ def test_an_absence_read_in_one_game_does_not_hold_back_another_games_quest(
     assert participation.state(switcher, "quest-b") == TRAY_LISTED
 
 
+def test_a_participant_that_left_the_game_is_read_again_once_back(monkeypatch):
+    # chan-0's tray lists World Pets while it streams Fallout 76. It then
+    # switches to Other Game: the Fallout 76 directory, loaded whole, no
+    # longer names it, and no live lookup is made. Known to take part, it is
+    # still read, and its tray now leaves World Pets out; streaming another
+    # game, that is no absence. Back in Fallout 76, it is read again at the
+    # quest's next serving and found taking part.
+    calls = []
+    switcher = channels(1)
+    others = channels(3, "other", 7000)
+    directory = {"506246": switcher + others}
+    switcher_id = switcher[0][0]
+    trays = {channel_id: [] for channel_id, _ in switcher + others}
+    trays[switcher_id] = [world_pets_tray("IN_PROGRESS", 20)]
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    store_world_pets(twitch)
+    search = Search(monkeypatch, twitch, clock, calls, directory)
+    participation = twitch.quest_participation
+
+    assert search.run() == [switcher_id]
+    assert listed(twitch, switcher_id)
+
+    directory["506246"] = others
+    trays[switcher_id] = []
+    search.advance(QUEST_TRAY_LISTED_FRESH_SECONDS + 1)
+    assert search.run() == [switcher_id] + [channel_id for channel_id, _ in others]
+    assert participation.state(switcher_id, WORLD_PETS_ID) == TRAY_LISTED_STALE
+    assert [
+        participation.state(channel_id, WORLD_PETS_ID) for channel_id, _ in others
+    ] == [TRAY_ABSENT] * 3
+
+    directory["506246"] = switcher + others
+    trays[switcher_id] = [world_pets_tray("IN_PROGRESS", 20)]
+    search.advance(QUEST_TRAY_RETRY_SECONDS)
+    assert search.run() == [switcher_id]
+    assert listed(twitch, switcher_id)
+
+
+def test_participants_that_left_the_game_do_not_take_every_read(monkeypatch):
+    # Five channels listed World Pets ten minutes ago and have since left
+    # Fallout 76: its directory, loaded whole, names none of them. Read
+    # first, their trays leave World Pets out, which records no absence;
+    # still, each is passed over once read, so the next run reads the last
+    # of them and then the directory, down to chan-2, which takes part.
+    calls = []
+    directory = channels(8)
+    participant = directory[2]
+    known = channels(5, "known", 7100)
+    trays = {channel_id: [] for channel_id, _ in directory + known}
+    trays[participant[0]] = [world_pets_tray("IN_PROGRESS", 20)]
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    store_world_pets(twitch)
+    for order, (channel_id, login) in enumerate(known, start=1):
+        twitch.quest_participation.record_tray(
+            channel_id, login, [WORLD_PETS_ID], order
+        )
+    clock.now += 600
+    search = Search(monkeypatch, twitch, clock, calls, {"506246": directory})
+
+    assert search.run() == [channel_id for channel_id, _ in reversed(known[1:])]
+    search.advance(60)
+    assert search.run() == [known[0][0]] + [
+        channel_id for channel_id, _ in directory[:3]
+    ]
+    assert listed(twitch, participant[0])
+    assert [
+        twitch.quest_participation.state(channel_id, WORLD_PETS_ID)
+        for channel_id, _ in known
+    ] == [TRAY_LISTED_STALE] * 5
+
+
 def test_a_blacklisted_participant_does_not_end_the_search(monkeypatch):
     # banned-chan, the top Drops-enabled channel, takes part in World Pets
     # (the Drops checks read its tray), but it is blacklisted: discovery
@@ -3279,6 +3408,30 @@ def test_a_participant_a_partial_directory_left_out_is_looked_up_live(
         world.twitch.run_game_tied_quest_search()
         assert len(world.lookups) == 1
         assert world.participants() == [TOONIVERSAL]
+
+
+@pytest.mark.parametrize("game_id, absent", [("506246", True), ("999", False)])
+def test_a_left_out_participant_is_recorded_absent_only_in_the_game_it_streams(
+    monkeypatch, game_id, absent
+):
+    # tooniversal's listing of World Pets has gone stale, and the partial
+    # directory leaves it out: the run's live lookup finds it streaming
+    # game_id, and its tray, read next, leaves World Pets out. That is an
+    # absence only when the lookup found it in Fallout 76, World Pets' game.
+    world = DirectoryAndHelix(monkeypatch, PAGE_TWO_FAILS, tooniversal_streams(game_id))
+    participation = world.twitch.quest_participation
+    world.twitch.gql.get_channel_drop_campaigns_progress = tray_gql(
+        participation, {TOONIVERSAL_ID: []}, world.calls
+    ).get_channel_drop_campaigns_progress
+    world.clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS
+
+    world.twitch.run_game_tied_quest_search()
+
+    assert len(world.lookups) == 1
+    assert world.calls[0] == TOONIVERSAL_ID
+    assert participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == (
+        TRAY_ABSENT if absent else TRAY_LISTED_STALE
+    )
 
 
 def test_a_participant_past_the_directory_paging_cap_is_looked_up_live(monkeypatch):
