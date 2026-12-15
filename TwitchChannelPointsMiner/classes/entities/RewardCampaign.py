@@ -1712,7 +1712,15 @@ class QuestParticipation:
     tray answer of the channel said: listed or not, when that was taken (the
     clock's time) and the request order of the answer, so an older answer
     that lands later never replaces a newer one, a listing or an absence. A
-    tray read that failed is recorded nowhere.
+    tray read that failed, or that answered with a null list, is recorded
+    nowhere.
+
+    A tray answer is taken as an absence of a quest only when it can say
+    so (see record_tray): the quest was registered (noted game-tied) by a
+    listing or record requested before the tray was, so a tray request sent
+    before the quest opened can't hide it; and the channel was streaming the
+    quest's game when read, so an absence taken while it streamed another
+    game doesn't outlast a switch to the quest's.
 
     Each Twitch (account) owns one, and the channel-listing parser reads the
     quests from it. Every field is read and changed under its lock, a leaf
@@ -1731,6 +1739,7 @@ class QuestParticipation:
         "_lock",
         "_clock",
         "_games",
+        "_registered",
         "_words",
         "_ends",
         "_seen",
@@ -1743,6 +1752,11 @@ class QuestParticipation:
         self._clock = clock
         # {quest ID: its game as a category, or {} when not named}.
         self._games: dict = {}
+        # {quest ID: the request order it was registered (noted game-tied)
+        # as, the lowest one known while it stays registered; 0 when that
+        # is not known}: a tray answer requested before it says nothing of
+        # the quest's absence (see record_tray).
+        self._registered: dict = {}
         # {quest ID: (request order, game-tied)}: the newest listing word on
         # whether the quest is tied to one game (isSitewide false) or
         # sitewide (true), with the request order of its listing.
@@ -1779,10 +1793,32 @@ class QuestParticipation:
         if ends_at is not None:
             self._ends[key] = float(ends_at)
 
-    def note_game_tied(self, campaign_id, game=None, order=None, ends_at=None) -> None:
+    def _note_registered(self, key, order) -> None:
+        """The quest is registered (noted game-tied) as of request order
+        (None when not known: 0 for a quest not registered yet, else no
+        change): keep the lowest order known while it stays registered (see
+        _registered). Called with the lock held."""
+        current = self._registered.get(key)
+        if order is None:
+            if current is None:
+                self._registered[key] = 0
+        elif current is None or order < current:
+            self._registered[key] = order
+
+    def note_game_tied(
+        self,
+        campaign_id,
+        game=None,
+        order=None,
+        ends_at=None,
+        registered_order=None,
+    ) -> None:
         """Note a quest as tied to a game (game as a category, or {} or
         None when not known; a known game is not replaced by none), ending
         at ends_at (a Unix time, or None when not known; see forget_ended).
+        The quest counts as registered as of order, or, without one, as of
+        registered_order (the request order of the answer a stored record
+        came from), or of 0 when neither is given (see record_tray).
 
         order is the request order of the listing that said so. A listing
         requested before the newest word taken (see note_sitewide) changes
@@ -1805,12 +1841,15 @@ class QuestParticipation:
                         self._note_end(key, ends_at)
                     if category and not self._games.get(key):
                         self._games[key] = category
+                    if key in self._games:
+                        self._note_registered(key, registered_order)
                     return
             elif self._word_is_older(key, order):
                 return
             else:
                 self._words[key] = (order, True)
             self._note_end(key, ends_at)
+            self._note_registered(key, order if order is not None else registered_order)
             current = self._games.get(key)
             if current and not category:
                 return
@@ -1833,6 +1872,7 @@ class QuestParticipation:
             )
             self._note_end(key, ends_at)
             self._games.pop(key, None)
+            self._registered.pop(key, None)
             for seen in [seen for seen in self._seen if seen[1] == key]:
                 del self._seen[seen]
         return True
@@ -1851,6 +1891,7 @@ class QuestParticipation:
             ]
             for key in ended:
                 self._games.pop(key, None)
+                self._registered.pop(key, None)
                 self._words.pop(key, None)
                 del self._ends[key]
             ended_keys = set(ended)
@@ -1876,12 +1917,23 @@ class QuestParticipation:
         with self._lock:
             return frozenset(self._games)
 
-    def record_tray(self, channel_id, login, listed_ids, order) -> list:
+    def record_tray(
+        self, channel_id, login, listed_ids, order, absent_game_id=None
+    ) -> list:
         """Take a tray answer from channel_id (its login, or None),
-        requested as order: every game-tied quest noted is listed there when
-        its ID is in listed_ids and absent otherwise. An answer requested
-        before the one already taken for a pair changes nothing for it.
-        Returns the [(quest ID, listed)] it took.
+        requested as order (from the same counter as the listings' orders):
+        every game-tied quest noted is listed there when its ID is in
+        listed_ids. A quest left out is taken as absent only when both hold:
+        - it was registered (see _registered) as of an order before this
+          answer's: a tray request sent before a listing that learned of a
+          newly opened quest says nothing of that quest;
+        - its game is absent_game_id, the game the channel was streaming
+          when read (None when not known: no absence is taken). What a tray
+          says of another game's quest wouldn't outlast the channel
+          switching to that game.
+        Otherwise what is known of the pair stays as it is. An answer
+        requested before the one already taken for a pair changes nothing
+        for it. Returns the [(quest ID, listed)] it took.
 
         Then, when QUEST_TRAY_EXPIRY_SWEEP_SECONDS have passed since it last
         did, it forgets every observation older than QUEST_TRAY_KEEP_SECONDS,
@@ -1893,12 +1945,21 @@ class QuestParticipation:
         taken = []
         with self._lock:
             now = self._clock()
+            absent_game_id = (
+                None if absent_game_id in [None, ""] else str(absent_game_id)
+            )
             for campaign_id in sorted(self._games):
                 key = (channel_id, campaign_id)
                 current = self._seen.get(key)
                 if current is not None and current[2] >= order:
                     continue
                 listed = campaign_id in listed_ids
+                if not listed and (
+                    absent_game_id is None
+                    or str(self._games[campaign_id].get("id") or "") != absent_game_id
+                    or self._registered.get(campaign_id, 0) >= order
+                ):
+                    continue
                 self._seen[key] = (
                     listed,
                     now,

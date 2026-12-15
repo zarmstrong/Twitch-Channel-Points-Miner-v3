@@ -91,6 +91,9 @@ FALLOUT_76_CATEGORY = {
     "displayName": "Fallout 76",
     "name": "Fallout 76",
 }
+# The game the channels in these tests stream when their trays are read:
+# a tray that leaves a quest out is an absence only for that game's quests.
+FALLOUT_76_ID = FALLOUT_76["id"]
 TOONIVERSAL_ID = "198957240"
 TOONIVERSAL = "tooniversal"
 
@@ -412,9 +415,9 @@ def test_a_listing_is_fresh_for_five_minutes_and_kept_for_the_current_watch():
 def test_an_absence_is_fresh_for_an_hour():
     clock = Clock()
     store = registry(clock)
-    assert store.record_tray("1", "one", ["other-campaign"], order=1) == [
-        (WORLD_PETS_ID, False)
-    ]
+    assert store.record_tray(
+        "1", "one", ["other-campaign"], order=1, absent_game_id=FALLOUT_76_ID
+    ) == [(WORLD_PETS_ID, False)]
 
     clock.now += QUEST_TRAY_ABSENT_FRESH_SECONDS - 1
     assert store.state("1", WORLD_PETS_ID) == TRAY_ABSENT
@@ -432,15 +435,16 @@ def test_an_older_answer_landing_later_does_not_win(newer_listed):
     older = [] if newer_listed else [WORLD_PETS_ID]
     expected = TRAY_LISTED if newer_listed else TRAY_ABSENT
 
-    store.record_tray("1", "one", newer, order=7)
+    game = FALLOUT_76_ID
+    store.record_tray("1", "one", newer, order=7, absent_game_id=game)
     clock.now += 10
-    assert store.record_tray("1", "one", older, order=5) == []
+    assert store.record_tray("1", "one", older, order=5, absent_game_id=game) == []
 
     assert store.state("1", WORLD_PETS_ID) == expected
     # A first sighting keeps its order too: an older answer for a channel
     # seen once only can't replace it either.
-    store.record_tray("2", "two", older, order=9)
-    assert store.record_tray("2", "two", newer, order=8) == []
+    store.record_tray("2", "two", older, order=9, absent_game_id=game)
+    assert store.record_tray("2", "two", newer, order=8, absent_game_id=game) == []
 
 
 def test_a_quest_word_is_kept_until_a_day_after_the_quest_ended():
@@ -516,11 +520,16 @@ def test_live_tray_stores_the_quest_game_tied_and_its_channel_takes_part():
     assert participation.listing_channels(WORLD_PETS_ID) == [
         (TOONIVERSAL_ID, TOONIVERSAL, True)
     ]
-    # Another channel's tray, without it, is an absence.
+    # Another channel's tray, without it, is an absence when the channel
+    # streams the quest's game; with its game not known, nothing is recorded.
     twitch.gql.get_channel_drop_campaigns_progress = lambda channel_id: (
         Parser().parse_drop_channel_campaigns_progress(tray_answer(dog_badge_tray()))
     )
     twitch._Twitch__get_campaigns_from_channel_id("777", login="top-channel")
+    assert participation.state("777", WORLD_PETS_ID) is None
+    twitch._Twitch__get_campaigns_from_channel_id(
+        "777", login="top-channel", absent_game_id=FALLOUT_76_ID
+    )
     assert participation.state("777", WORLD_PETS_ID) == TRAY_ABSENT
 
 
@@ -584,7 +593,9 @@ def test_game_tied_quest_counts_only_on_a_channel_whose_tray_lists_it(checked):
     )
     participation = twitch.quest_participation
 
-    participation.record_tray("4242", "quest-channel", [], order=1)
+    participation.record_tray(
+        "4242", "quest-channel", [], order=1, absent_game_id=FALLOUT_76_ID
+    )
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
     participation.record_tray("4242", "quest-channel", [WORLD_PETS_ID], order=2)
@@ -624,7 +635,9 @@ def test_the_current_watch_survives_a_failed_read_but_not_a_fresh_absence():
     twitch.last_drop_pick_streamer = "quest-channel"
     assert twitch._Twitch__category_drops_condition(streamer) is True
 
-    twitch.quest_participation.record_tray("4242", "quest-channel", [], order=2)
+    twitch.quest_participation.record_tray(
+        "4242", "quest-channel", [], order=2, absent_game_id=FALLOUT_76_ID
+    )
     assert twitch._Twitch__category_drops_condition(streamer) is False
 
 
@@ -656,7 +669,11 @@ def test_channel_check_counts_a_game_tied_quest_only_where_it_takes_part(
         ]
     }
     twitch.quest_participation.record_tray(
-        "4242", "quest-channel", [WORLD_PETS_ID] if seen == "stale listing" else [], 1
+        "4242",
+        "quest-channel",
+        [WORLD_PETS_ID] if seen == "stale listing" else [],
+        1,
+        absent_game_id=FALLOUT_76_ID,
     )
     if seen == "stale listing":
         clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
@@ -666,6 +683,57 @@ def test_channel_check_counts_a_game_tied_quest_only_where_it_takes_part(
     ids = twitch._Twitch__get_campaign_ids_from_streamer(fallout_channel())
 
     assert (WORLD_PETS_ID in ids) is kept
+
+
+def quest_channel_check(tray):
+    """Twitch whose World Pets is stored and listed by quest-channel's tray
+    a while ago, quest-channel the Drops pick, and its tray now tray; with
+    the channel check's own allow-list naming quest-channel."""
+    twitch, clock = game_tied_twitch({"4242": tray})
+    store_world_pets(twitch)
+    twitch.active_drop_campaigns = {
+        "fallout-76": [
+            {
+                "id": WORLD_PETS_ID,
+                "name": "World Pets",
+                "all_channels": False,
+                "channels": ["quest-channel"],
+            }
+        ]
+    }
+    twitch.quest_participation.record_tray("4242", "quest-channel", [WORLD_PETS_ID], 1)
+    clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
+    twitch.last_drop_pick_streamer = "quest-channel"
+    return twitch
+
+
+def test_a_null_tray_keeps_the_channel_watched_for_a_game_tied_quest():
+    # Twitch withholds the channel's list (channelDropCampaignsProgress:
+    # null). That says nothing of the quests it takes part in: its listing
+    # stays as it was, and the Drops pick keeps the quest.
+    twitch = quest_channel_check(NULL_TRAY)
+
+    ids = twitch._Twitch__get_campaign_ids_from_streamer(fallout_channel())
+
+    participation = twitch.quest_participation
+    assert participation.state("4242", WORLD_PETS_ID) == TRAY_LISTED_STALE
+    assert participation.eligible("4242", WORLD_PETS_ID, current=True) is True
+    assert WORLD_PETS_ID in ids
+
+
+def test_the_channel_check_records_absences_only_for_the_game_it_streams():
+    # quest-channel streams Fallout 76; its tray answers without World Pets
+    # or Other Game's quest-b. World Pets is absent there; quest-b is not:
+    # what the tray says of another game's quest wouldn't outlast the
+    # channel switching to that game.
+    twitch = quest_channel_check([])
+    twitch.quest_participation.note_game_tied("quest-b", OTHER_GAME)
+
+    twitch._Twitch__get_campaign_ids_from_streamer(fallout_channel())
+
+    participation = twitch.quest_participation
+    assert participation.state("4242", WORLD_PETS_ID) == TRAY_ABSENT
+    assert participation.state("4242", "quest-b") is None
 
 
 # --- The search: planning tray reads ---
@@ -691,9 +759,9 @@ def test_plan_reads_shares_the_budget_round_robin():
 
 def test_plan_reads_skips_fresh_answers_and_shares_a_channel():
     store = QuestParticipation(clock=Clock())
-    store.note_game_tied("a", {})
-    store.note_game_tied("b", {})
-    store.record_tray("absent", None, [], order=1)
+    store.note_game_tied("a", FALLOUT_76)
+    store.note_game_tied("b", FALLOUT_76)
+    store.record_tray("absent", None, [], order=1, absent_game_id=FALLOUT_76_ID)
 
     planned = store.plan_reads(
         {
@@ -743,7 +811,9 @@ def test_selector_rescues_the_pick_only_while_its_tray_still_lists_the_quest(
     participation.record_tray("4242", "quest-channel", [WORLD_PETS_ID], 1)
     clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
     if last_tray == "fresh absence":
-        participation.record_tray("4242", "quest-channel", [], 2)
+        participation.record_tray(
+            "4242", "quest-channel", [], 2, absent_game_id=FALLOUT_76_ID
+        )
     streamer = selector_channel()
 
     selection = twitch._select_minute_watched_streamers(
@@ -782,7 +852,9 @@ def test_channel_listings_forget_expired_observations_without_an_evaluation():
     assert ("1", WORLD_PETS_ID) in participation._seen
 
     clock.now += QUEST_TRAY_KEEP_SECONDS
-    twitch._Twitch__get_campaigns_from_channel_id("2", login="two")
+    twitch._Twitch__get_campaigns_from_channel_id(
+        "2", login="two", absent_game_id=FALLOUT_76_ID
+    )
 
     assert set(participation._seen) == {("2", WORLD_PETS_ID)}
 
@@ -1120,7 +1192,9 @@ def test_a_configured_channel_watched_for_a_quest_keeps_it_when_its_reread_fails
     assert list(second.streamers_watching) == [0] and second.is_drop_stream(0)
     assert twitch._Twitch__drops_condition(streamer) is True
 
-    participation.record_tray("4242", "quest-channel", [], 2)
+    participation.record_tray(
+        "4242", "quest-channel", [], 2, absent_game_id=FALLOUT_76_ID
+    )
     third = select()
     assert not third.is_drop_stream(0)
     assert twitch._Twitch__drops_condition(streamer) is False
@@ -1571,7 +1645,9 @@ def test_a_channel_whose_quests_each_fail_another_way_is_not_eligible():
     # A fresh read of the tray leaves Pet Food out: World Pets, on the lane
     # selected, still keeps the channel.
     trays[TOONIVERSAL_ID] = [world_pets_lane_tray()]
-    twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    twitch._Twitch__get_campaigns_from_channel_id(
+        TOONIVERSAL_ID, login=TOONIVERSAL, absent_game_id=FALLOUT_76_ID
+    )
     participation = twitch.quest_participation
     assert participation.state(TOONIVERSAL_ID, PET_FOOD_ID) == TRAY_ABSENT
     assert participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == TRAY_LISTED
@@ -2353,30 +2429,143 @@ def test_a_run_with_no_quest_due_makes_no_request(monkeypatch):
 
 def test_with_every_candidate_read_the_search_waits_ten_minutes(monkeypatch, caplog):
     # Fallout 76's four Drops-enabled channels answer without World Pets,
-    # two with a null list (an answer, not a failed read). With no channel
-    # left to read, World Pets is left alone for ten minutes: then one
-    # directory load, and no tray read while the absences are fresh.
+    # two with a null list. A null list records nothing and is no failed
+    # read: World Pets is served again a minute on, which passes those two
+    # over. With no channel left to read, it is then left alone for ten
+    # minutes, and its next serving reads the two null ones again; no tray
+    # is read again while the absences are fresh.
     calls = []
     directory = channels(4)
     trays = {channel_id: [] for channel_id, _ in directory}
-    trays[directory[1][0]] = trays[directory[3][0]] = NULL_TRAY
+    nulls = [directory[1][0], directory[3][0]]
+    for channel_id in nulls:
+        trays[channel_id] = NULL_TRAY
     twitch, clock = game_tied_twitch(trays, calls=calls)
     twitch.log_drop_checks = True
     store_world_pets(twitch)
     search = Search(monkeypatch, twitch, clock, calls, {"506246": directory})
+    participation = twitch.quest_participation
 
     with caplog.at_level(logging.DEBUG):
         assert search.run() == [channel_id for channel_id, _ in directory]
-    assert all(
-        twitch.quest_participation.state(channel_id, WORLD_PETS_ID) == TRAY_ABSENT
-        for channel_id, _ in directory
-    )
+    assert [
+        participation.state(channel_id, WORLD_PETS_ID) for channel_id, _ in directory
+    ] == [TRAY_ABSENT, None, TRAY_ABSENT, None]
     assert "did not answer" not in caplog.text
+    assert "answered with no list; nothing recorded" in caplog.text
+    search.advance(60)
+    assert search.run() == []
     for _ in range(9):
         search.advance(60)
         assert search.run() == [] and search.loads == []
     search.advance(60)
-    assert search.run() == [] and search.loads == ["506246"]
+    assert search.run() == nulls and search.loads == ["506246"]
+
+
+def test_a_null_tray_keeps_a_participant_and_the_search_reads_on(monkeypatch):
+    # tooniversal listed World Pets a while ago; read again by the search,
+    # its tray answers with a null list. Nothing is recorded: it keeps its
+    # listing (still the channel to stay on, were it watched). The search
+    # reads the directory's channels after it in the same run, and World
+    # Pets does not back off for it: the next run, a minute on, reads on,
+    # passing tooniversal over.
+    calls = []
+    directory = channels(6)
+    trays = {channel_id: [] for channel_id, _ in directory}
+    trays[TOONIVERSAL_ID] = NULL_TRAY
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    store_world_pets(twitch)
+    participation = twitch.quest_participation
+    participation.record_tray(TOONIVERSAL_ID, TOONIVERSAL, [WORLD_PETS_ID], 1)
+    clock.now += QUEST_TRAY_LISTED_FRESH_SECONDS + 1
+    search = Search(monkeypatch, twitch, clock, calls, {"506246": directory})
+
+    assert search.run() == [TOONIVERSAL_ID] + [
+        channel_id for channel_id, _ in directory[:3]
+    ]
+    assert participation.state(TOONIVERSAL_ID, WORLD_PETS_ID) == TRAY_LISTED_STALE
+    assert participation.eligible(TOONIVERSAL_ID, WORLD_PETS_ID, current=True)
+    search.advance(60)
+    assert search.run() == [channel_id for channel_id, _ in directory[3:]]
+
+
+def test_a_tray_requested_before_a_quest_opened_does_not_hide_it(monkeypatch):
+    # The search's tray request for chan-0 is sent; campaign sync then
+    # learns of a newly opened quest of the same game; the tray's answer
+    # arrives without it. Requested before the quest was known, it says
+    # nothing of it: no absence that would keep the search off chan-0 for
+    # an hour. A tray requested after the listing is one.
+    calls = []
+    directory = channels(1)
+    channel_id = directory[0][0]
+    twitch, clock = game_tied_twitch({channel_id: []}, calls=calls)
+    store_world_pets(twitch)
+    search = Search(monkeypatch, twitch, clock, calls, {"506246": directory})
+    read_tray = twitch.gql.get_channel_drop_campaigns_progress
+
+    def sync_learns_a_quest_meanwhile(read_channel_id):
+        twitch._Twitch__note_listings(
+            [
+                (
+                    next(twitch_module._WATCH_REWARD_REQUEST_ORDER),
+                    [world_pets_listing(id="quest-new", name="New")],
+                )
+            ]
+        )
+        return read_tray(read_channel_id)
+
+    twitch.gql.get_channel_drop_campaigns_progress = sync_learns_a_quest_meanwhile
+
+    assert search.run() == [channel_id]
+    participation = twitch.quest_participation
+    assert participation.game_tied("quest-new") == FALLOUT_76_CATEGORY
+    assert participation.state(channel_id, WORLD_PETS_ID) == TRAY_ABSENT
+    assert participation.state(channel_id, "quest-new") is None
+
+    twitch.gql.get_channel_drop_campaigns_progress = read_tray
+    twitch._Twitch__get_campaigns_from_channel_id(
+        channel_id, absent_game_id=FALLOUT_76_ID
+    )
+    assert participation.state(channel_id, "quest-new") == TRAY_ABSENT
+
+
+def test_an_absence_read_in_one_game_does_not_hold_back_another_games_quest(
+    monkeypatch,
+):
+    # The search reads chan-0's tray for World Pets while chan-0 streams
+    # Fallout 76: it lists neither quest. Only World Pets is absent there.
+    # chan-0 then switches to Other Game, whose quest-b its tray lists: the
+    # next serving of quest-b reads it and finds it taking part.
+    fallout = channels(4)
+    switcher = fallout[0][0]
+    directories = {"506246": fallout, "999": []}
+    trays = {channel_id: [] for channel_id, _ in fallout}
+    calls = []
+    twitch, search = two_quests(monkeypatch, trays, directories, calls)
+    participation = twitch.quest_participation
+
+    assert search.run() == [channel_id for channel_id, _ in fallout]
+    assert participation.state(switcher, WORLD_PETS_ID) == TRAY_ABSENT
+    assert participation.state(switcher, "quest-b") is None
+
+    directories["506246"] = fallout[1:]
+    directories["999"] = fallout[:1]
+    trays[switcher] = [
+        {
+            **world_pets_tray(
+                "IN_PROGRESS",
+                20,
+                categories=[{"id": "999", "displayName": "Other Game"}],
+            ),
+            "id": "quest-b",
+            "name": "B",
+            "game": {"id": "999", "name": "Other Game"},
+        }
+    ]
+    search.advance(QUEST_TRAY_RETRY_SECONDS)
+
+    assert search.run() == [switcher]
+    assert participation.state(switcher, "quest-b") == TRAY_LISTED
 
 
 def test_a_blacklisted_participant_does_not_end_the_search(monkeypatch):

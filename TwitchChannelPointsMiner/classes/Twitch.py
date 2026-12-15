@@ -277,6 +277,11 @@ _WATCH_REWARD_FALLBACK_LOCK = Lock()
 # Numbers the channel listings in the order they were requested. A clock can
 # stamp two requests alike.
 _WATCH_REWARD_REQUEST_ORDER = itertools.count(1)
+# What one tray read of the game-tied quest search came to (see
+# Twitch.__read_quest_tray).
+_QUEST_TRAY_ANSWERED = "answered"
+_QUEST_TRAY_WITHHELD = "withheld"  # a null list: nothing recorded
+_QUEST_TRAY_FAILED = "failed"
 
 
 def _reward_claim_already_sent(drop, **kwargs) -> bool:
@@ -4542,9 +4547,28 @@ class Twitch(object):
                 # An earlier read of this run answered for them.
                 continue
             reads += 1
-            if not self.__read_quest_tray(channel_id, login, list(due)):
+            # The game the channel streams: that of the quests it is a
+            # candidate for (their game's directory named it, or it listed
+            # one of them). Only that game's quests are recorded absent from
+            # its tray, none when they are of several games.
+            served_games = {
+                str(due[campaign_id][0].get("id") or "") for campaign_id in served
+            }
+            read = self.__read_quest_tray(
+                channel_id,
+                login,
+                list(due),
+                served_games.pop() if len(served_games) == 1 else None,
+            )
+            if read == _QUEST_TRAY_FAILED:
                 for campaign_id in served:
                     failed.add(campaign_id)
+                    search.note_failed_read(campaign_id, channel_id, now)
+            elif read == _QUEST_TRAY_WITHHELD:
+                # A null list: passed over for these quests like a failed
+                # read, but the quests don't back off for it, so the search
+                # goes on with their other candidates.
+                for campaign_id in served:
                     search.note_failed_read(campaign_id, channel_id, now)
         for campaign_id, (game, _) in due.items():
             live = self.__live_participants(campaign_id, game)
@@ -4598,16 +4622,19 @@ class Twitch(object):
                 self.__note_watch_reward_starts({utc_now()})
                 self.quest_search_refresh_asked = True
 
-    def __read_quest_tray(self, channel_id, login, campaign_ids) -> bool:
+    def __read_quest_tray(self, channel_id, login, campaign_ids, game_id=None) -> str:
         """Read one channel's tray for the game-tied quests campaign_ids
-        (see __get_campaigns_from_channel_id, which records what it says),
-        log what it said of each, and return whether it answered. A read
-        that raises is a failed read: it is logged and records nothing more,
-        so the search's other reads still go ahead."""
+        (see __get_campaigns_from_channel_id, which records what it says;
+        game_id is the game the channel streams, whose quests alone a tray
+        leaving them out is recorded absent from, or None), log what it said
+        of each, and return _QUEST_TRAY_ANSWERED, _QUEST_TRAY_WITHHELD (a
+        null list: nothing recorded) or _QUEST_TRAY_FAILED. A read that
+        raises is a failed read: it is logged and records nothing more, so
+        the search's other reads still go ahead."""
         label = login or channel_id
         try:
-            _, _, answered = self.__get_campaigns_from_channel_id(
-                channel_id, login=login, fallback=False
+            _, available, answered = self.__get_campaigns_from_channel_id(
+                channel_id, login=login, fallback=False, absent_game_id=game_id
             )
         except Exception as error:
             # Only the error's type: a request error's text can hold its URL.
@@ -4616,14 +4643,21 @@ class Twitch(object):
                 f"failed ({type(error).__name__}); nothing recorded",
                 extra={"emoji": ":warning:"},
             )
-            return False
+            return _QUEST_TRAY_FAILED
         if not answered:
             self.__log_drop_check(
                 f"game-tied quest search: the tray of '{label}' did not "
                 "answer; nothing recorded",
                 level=logging.DEBUG,
             )
-            return False
+            return _QUEST_TRAY_FAILED
+        if not available:
+            self.__log_drop_check(
+                f"game-tied quest search: the tray of '{label}' answered "
+                "with no list; nothing recorded",
+                level=logging.DEBUG,
+            )
+            return _QUEST_TRAY_WITHHELD
         participation = self.__quest_participation()
         for campaign_id in campaign_ids:
             state = participation.state(channel_id, campaign_id)
@@ -4633,7 +4667,7 @@ class Twitch(object):
                 + f" quest {campaign_id}",
                 level=logging.DEBUG,
             )
-        return True
+        return _QUEST_TRAY_ANSWERED
 
     def __active_drop_category_slugs_from_campaigns(
         self,
@@ -8384,7 +8418,9 @@ class Twitch(object):
                     # is settled by the channel's campaign sync once tracked.
                     channel_id = str(forced_stream.get("user_id") or "")
                     channel_campaigns, _, answered = (
-                        self.__get_campaigns_from_channel_id(channel_id)
+                        self.__get_campaigns_from_channel_id(
+                            channel_id, absent_game_id=game_id
+                        )
                         if channel_id
                         else ([], False, False)
                     )
@@ -9114,7 +9150,9 @@ class Twitch(object):
             pick_stream = live_streams.pop(unvetted_pick)
             channel_id = str(pick_stream.get("user_id") or "")
             channel_campaigns, _, answered = (
-                self.__get_campaigns_from_channel_id(channel_id)
+                self.__get_campaigns_from_channel_id(
+                    channel_id, absent_game_id=pick_stream.get("game_id")
+                )
                 if channel_id
                 else ([], False, False)
             )
@@ -10849,7 +10887,11 @@ class Twitch(object):
             campaign_data_available,
             channel_query_answered,
         ) = self.__get_campaigns_from_channel_id(
-            streamer.channel_id, login=streamer.username
+            streamer.channel_id,
+            login=streamer.username,
+            # The game it streams now: only its game-tied quests are absent
+            # from a tray that leaves them out.
+            absent_game_id=(getattr(streamer.stream, "game", None) or {}).get("id"),
         )
         if channel_query_answered:
             self.__reset_channel_query_failures(game_slug, streamer.username)
@@ -11552,7 +11594,7 @@ class Twitch(object):
         return result, stamp[0]
 
     def __get_campaigns_from_channel_id(
-        self, channel_id: str, login=None, fallback=True
+        self, channel_id: str, login=None, fallback=True, absent_game_id=None
     ) -> Tuple[List[dict], bool, bool]:
         """Return (campaigns, campaign_data_available, query_answered).
 
@@ -11577,14 +11619,17 @@ class Twitch(object):
         again, such a drop then reads as watchable, as it did before
         progress listings were read.
 
-        Every answer of the progress query (a null list included) is also
-        what the channel's tray says of the game-tied quests (#563): each is
+        Every answer of the progress query that holds a list is also what
+        the channel's tray says of the game-tied quests (#563): each is
         recorded as listed there or not, by the request order of the answer
         (see QuestParticipation.record_tray), under login (the channel's,
-        when known). A failed one records nothing. Without fallback, the
-        progress query is not followed by the drops listing: a failed one
-        answers ([], False, False), and a null list, which Twitch answered
-        (every game-tied quest absent there), ([], False, True).
+        when known). absent_game_id is the game the channel streams as it is
+        read: only that game's quests are recorded absent, and none when it
+        is None. A failed answer records nothing, and neither does a null
+        list: Twitch withheld the list, which says nothing of which quests
+        the channel takes part in. Without fallback, the progress query is
+        not followed by the drops listing: a failed one answers ([], False,
+        False), and a null list, which Twitch answered, ([], False, True).
         """
         # getattr keeps gql stubs that only implement get_available_drops working.
         progress_query = getattr(self.gql, "get_channel_drop_campaigns_progress", None)
@@ -11637,23 +11682,26 @@ class Twitch(object):
                             if isinstance(campaign, dict)
                         ]
                     self.__quest_participation().record_tray(
-                        channel_id, login, listed_ids, requested[1]
+                        channel_id,
+                        login,
+                        listed_ids,
+                        requested[1],
+                        absent_game_id=absent_game_id,
                     )
                     campaigns = self.__without_quests_named_closed(listed)
                     # The conversion noted its quests' tracks.
                     self.__refresh_track_selections()
                     return campaigns, True, True
-                # Nothing listed there: no game-tied quest either.
-                self.__quest_participation().record_tray(
-                    channel_id, login, [], requested[1]
-                )
-                # A null list is an answer too: the tracks earlier listings
-                # noted are read when due all the same, or a channel that
-                # keeps answering so would hold every read back.
+                # A null list: Twitch withheld what the channel lists, which
+                # says nothing of the game-tied quests there, so nothing is
+                # recorded and a channel taking part keeps its listing. It
+                # is an answer all the same: the tracks earlier listings
+                # noted are read when due, or a channel that keeps answering
+                # so would hold every read back.
                 self.__refresh_track_selections()
                 if not fallback:
-                    # Answered, with nothing listed: no failed read, so a
-                    # tray search doesn't back off for it.
+                    # Answered, with no list: no failed read, so a tray
+                    # search doesn't back off the quest for it.
                     return [], False, True
             except RetryError as error:
                 if is_persisted_query_not_found(error):
@@ -12897,6 +12945,9 @@ class Twitch(object):
                 campaign_id,
                 stored["_watch_reward"]["game"],
                 ends_at=self.__quest_end_time([stored]),
+                # Known as of the answer it came from: a tray requested
+                # before that says nothing of its absence.
+                registered_order=request_order,
             )
         # Outside every lock, like __record_finished_drops: the miner's
         # listener only wakes its saver.
@@ -14426,7 +14477,9 @@ class Twitch(object):
                 # The listing itself stores what it finds, as a new record:
                 # the same one still being stored means this channel's
                 # listing failed or left the campaign out.
-                self.__get_campaigns_from_channel_id(channel_id)
+                self.__get_campaigns_from_channel_id(
+                    channel_id, absent_game_id=category.get("id")
+                )
                 refreshed = known.get(campaign_id)
                 if (
                     refreshed is not None

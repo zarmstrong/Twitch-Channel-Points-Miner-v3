@@ -177,9 +177,22 @@ where it counts, so the miner goes by the trays it reads:
 
 - a channel takes part when its tray listed the quest in the last 5 minutes.
   The miner reads the tray of each channel it checks for Drops anyway, and
-  every tray read counts. A tray that answered without the quest (or with no
-  campaign list at all) isn't read again for that quest for an hour. What
-  the trays said is forgotten after an hour;
+  every tray read counts. A tray that answered without the quest isn't read
+  again for that quest for an hour. What the trays said is forgotten after
+  an hour;
+- a tray that leaves a quest out counts as "not taking part" only when it
+  can say so:
+  - the miner already knew of the quest when it asked for the tray. A tray
+    asked for before the miner learned that a quest had just opened says
+    nothing about that quest, even if its answer arrives later;
+  - the channel was streaming the quest's game. A tray read while the
+    channel streamed another game says nothing about this game's quests, so
+    a channel that switches to the quest's game can still be found taking
+    part. When the miner doesn't know which game the channel streams, a
+    missing quest counts for nothing;
+- a tray that answers with no campaign list at all (Twitch sometimes
+  withholds it) says nothing: what the miner knew about that channel stays
+  as it was, so the channel watched for the quest keeps it;
 - the channel holding the Drops watch slot (whatever brought it in: a
   streamer you list, one you follow, Categories, Drop badges or the wildcard
   fallback) keeps the quest while a re-read of its tray fails or is still
@@ -223,7 +236,9 @@ whose tray listed the quest in the last 5 minutes counts as live.
   page that isn't the game's counts as failing), or when no channel is left
   to read. A game nobody streams costs one directory load every 10 minutes.
   A channel whose read failed is passed over the next time, so the search
-  moves on to the channels after it. A directory that fails to load never
+  moves on to the channels after it. A tray with no campaign list is passed
+  over the same way for 10 minutes, but the quest doesn't wait for it: the
+  search goes on with the other channels the next minute. A directory that fails to load never
   makes a channel count as offline. Neither does a failed live lookup, which
   also has the search wait 10 minutes;
 - after its reads, each run looks at every quest it looks after, including
