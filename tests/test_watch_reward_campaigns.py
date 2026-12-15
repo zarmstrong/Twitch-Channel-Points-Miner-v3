@@ -10296,6 +10296,9 @@ def test_reconcile_of_a_closure_reopened_and_closed_again_meanwhile_gives_up(
     clock = [utc_now()]
     first_closure = clock[0]
     monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.classes.DropReport.utc_now", lambda: clock[0]
+    )
     twitch = closed_quest_report(
         monkeypatch,
         tmp_path,
@@ -10377,6 +10380,9 @@ def test_listing_word_waits_for_a_reconcile_past_its_check_to_write_its_row(
     clock = [utc_now()]
     first_closure = clock[0]
     monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.classes.DropReport.utc_now", lambda: clock[0]
+    )
     twitch = closed_quest_report(
         monkeypatch,
         tmp_path,
