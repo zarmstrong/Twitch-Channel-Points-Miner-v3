@@ -108,6 +108,9 @@ Discord(
 - **Embeds** (`embeds=True`): a claimed Drop is posted as an embed titled
   "Drop claimed" with the reward's name, its image as a thumbnail, the game,
   the campaign and when the campaign ends (in each reader's own time zone).
+  The end is shown only when the claim was made with the campaign at hand: a
+  claim from the Drops inventory or from a quest's claim pass shows none
+  rather than a drop's own, possibly earlier, end.
   Names from Twitch are shown as plain text: Markdown, mentions and links in
   them do nothing. The image is kept only when it is an `https` URL of at most
   512 characters. Every other notification, and a claim whose embed would
@@ -137,7 +140,8 @@ Discord(
 - The pause, the stop, the cap and the repeat drop are kept in memory, per
   webhook URL, for as long as the miner runs. The dashboard's **Send test**
   is sent even while posting is paused or stopped, and when it is delivered
-  it lifts the pause and the stop. It counts toward the cap and is never
+  it lifts the pause and the stop. A 429 answer to it pauses the
+  notifications like any other. It counts toward the cap and is never
   dropped as a repeat.
 
 Logs name only the event and the HTTP status: the webhook URL and its token

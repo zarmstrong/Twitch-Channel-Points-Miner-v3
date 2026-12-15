@@ -13,7 +13,8 @@ from typing import Any, TypedDict
 class NotificationDetails(TypedDict, total=False):
     """What a reward notification can show besides its text.
 
-    Every key is optional. ``ends_at`` is an aware UTC datetime.
+    Every key is optional. ``ends_at`` is the campaign's end, an aware UTC
+    datetime.
     """
 
     reward: str
@@ -32,8 +33,7 @@ def drop_claim_details(
     """Return the details of a claimed Drop, keeping only usable values.
 
     Reads ``drop.benefit`` (or ``drop.name``), ``drop.item_art_url``,
-    ``drop.end_at``, ``campaign.name``, ``campaign.game`` and
-    ``campaign.end_at``; ``campaign_name`` and ``game_name`` override the
+    ``campaign.name``, ``campaign.game`` and ``campaign.end_at``; ``campaign_name`` and ``game_name`` override the
     campaign's own. A naive end time is taken as UTC. Never raises: a value
     that can't be read is left out.
     """
@@ -53,9 +53,10 @@ def drop_claim_details(
         name = _text(campaign_name) or _text(getattr(campaign, "name", None))
         if name:
             details["campaign"] = name
-        ends_at = _utc(getattr(campaign, "end_at", None)) or _utc(
-            getattr(drop, "end_at", None)
-        )
+        # Only the campaign's own end: a drop's end_at can be an earlier
+        # window (a repeating quest reward's, say), and a claim made without
+        # the campaign (from the inventory, a quest's claim pass) shows none.
+        ends_at = _utc(getattr(campaign, "end_at", None))
         if ends_at is not None:
             details["ends_at"] = ends_at
     except Exception:

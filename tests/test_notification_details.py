@@ -40,7 +40,7 @@ def test_builds_details_from_drop_and_campaign():
         "image_url": "https://static-cdn.jtvnw.net/hat.png",
         "game": "Some Game",
         "campaign": "Winter Event",
-        # The campaign's end wins over the drop's; naive means UTC.
+        # The campaign's end, not the drop's; naive means UTC.
         "ends_at": datetime(2027, 1, 1, 18, 0, tzinfo=timezone.utc),
     }
 
@@ -53,11 +53,12 @@ def test_overrides_and_fallbacks():
         game_name="Category name",
     )
 
+    # No campaign end: the drop's own end (an earlier window, perhaps) is
+    # not shown in its place.
     assert details == {
         "reward": "Hat drop",
         "game": "Category name",
         "campaign": "Quest name",
-        "ends_at": datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc),
     }
     no_override = drop_claim_details(
         fake_drop(), fake_campaign(game={"name": "fallback game"})
@@ -68,10 +69,20 @@ def test_overrides_and_fallbacks():
 def test_aware_end_is_converted_to_utc():
     aware = datetime(2026, 12, 31, 20, 0, tzinfo=timezone(timedelta(hours=2)))
 
-    details = drop_claim_details(fake_drop(end_at=aware))
+    details = drop_claim_details(fake_drop(), fake_campaign(end_at=aware))
 
     assert details["ends_at"] == datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc)
     assert details["ends_at"].tzinfo is timezone.utc
+
+
+def test_a_claim_without_its_campaign_shows_no_end():
+    # The inventory and quest claim passes pass names only, no campaign.
+    details = drop_claim_details(
+        fake_drop(), campaign_name="Quest name", game_name="Category name"
+    )
+
+    assert "ends_at" not in details
+    assert details["campaign"] == "Quest name"
 
 
 def test_never_raises_on_junk():

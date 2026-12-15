@@ -629,12 +629,55 @@ def test_dashboard_test_404_sets_the_latch(server, clock):
     assert server.count == 1
 
 
-def test_dashboard_test_429_does_not_pause(server, clock, sleep):
+def test_dashboard_test_429_pauses_the_notifications(server, clock, sleep):
+    # The test skips a pause, but a 429 it gets holds for every post.
     discord = make_discord()
     server.answer(FakeResponse(429, retry_after="600"))
 
     assert send_test(discord)[0] is False
-    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("After", Events.DROP_CLAIM) == (False, PAUSED)
+    assert server.count == 1
+    clock.advance(600)
+    assert discord.send("Later", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 2
+
+
+def test_a_stop_answered_after_a_delivered_test_is_stale(server, clock):
+    # The miner's post is out when the dashboard's test goes out and is
+    # delivered; the post's older 404 then arrives and must not stop again.
+    running = make_discord()
+    server.hooks.append(lambda: send_test(make_discord()))
+    # Answers in the order they are given: the test's, then the post's.
+    server.answer(FakeResponse(204), FakeResponse(404))
+
+    assert running.send("Rejected", Events.DROP_CLAIM)[0] is False
+    assert running.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 3
+
+
+def test_a_pause_answered_after_a_delivered_test_is_stale(server, clock, sleep):
+    running = make_discord()
+    server.hooks.append(lambda: send_test(make_discord()))
+    server.answer(FakeResponse(204), FakeResponse(429, retry_after="600"))
+
+    assert running.send("Limited", Events.DROP_CLAIM)[0] is False
+    assert running.send("After", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 3
+
+
+def test_a_test_delivered_late_does_not_lift_a_newer_stop(server, clock):
+    # The test is out when a newer post is answered 404: the test's later
+    # success says nothing about that answer.
+    running = make_discord()
+    results = []
+    server.hooks.append(
+        lambda: results.append(running.send("Rejected", Events.DROP_CLAIM))
+    )
+    server.answer(FakeResponse(404), FakeResponse(204))
+
+    assert send_test(make_discord()) == (True, None)
+    assert results[0][0] is False
+    assert running.send("After", Events.DROP_CLAIM) == (False, LATCHED)
     assert server.count == 2
 
 
@@ -741,7 +784,10 @@ def test_embed_payload_shape(server, clock):
                         "value": "Winter \\[event\\]\\(https\\:\\/\\/evil\\.example\\)",
                         "inline": True,
                     },
-                    {"name": "Ends", "value": f"<t:{epoch}:f> (<t:{epoch}:R>)"},
+                    {
+                        "name": "Campaign ends",
+                        "value": f"<t:{epoch}:f> (<t:{epoch}:R>)",
+                    },
                 ],
             }
         ],

@@ -6999,13 +6999,46 @@ def test_drop_claim_notification_carries_reward_details(monkeypatch, caplog):
     drop.item_art_url = "https://static-cdn.jtvnw.net/hat.png"
     drop.end_at = datetime(2026, 12, 31, 18, 0)
 
+    campaign = Campaign(campaign_data())
+
     with caplog.at_level(logging.INFO):
-        assert twitch.claim_drop(drop) is True
+        assert twitch.claim_drop(drop, campaign=campaign) is True
 
     (record,) = drop_claim_events(caplog)
     assert record.getMessage() == f"Claim {drop}"
-    assert record.notification_details == {
+    details = dict(record.notification_details)
+    # The campaign's end, not the drop's.
+    assert details.pop("ends_at") == campaign.end_at.replace(tzinfo=timezone.utc)
+    assert campaign.end_at != drop.end_at
+    assert details == {
         "reward": "Golden Hat",
         "image_url": "https://static-cdn.jtvnw.net/hat.png",
-        "ends_at": datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc),
+        "game": _campaign_game_name(campaign),
+        "campaign": campaign.name,
     }
+
+
+def _campaign_game_name(campaign):
+    game = campaign.game or {}
+    return game.get("displayName") or game.get("name")
+
+
+def test_drop_claim_without_its_campaign_carries_no_end(monkeypatch, caplog):
+    # The inventory pass claims with names only: no campaign, so no end.
+    twitch, drop, _requests, _saved, _now = claim_recording_twitch(monkeypatch)
+    drop.end_at = datetime(2026, 12, 31, 18, 0)
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            twitch.claim_drop(
+                drop,
+                campaign_name_override="Quest name",
+                category_name_override="Some Game",
+            )
+            is True
+        )
+
+    (record,) = drop_claim_events(caplog)
+    assert "ends_at" not in record.notification_details
+    assert record.notification_details["campaign"] == "Quest name"
+    assert record.notification_details["game"] == "Some Game"
