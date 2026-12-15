@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import requests
 
+from TwitchChannelPointsMiner.classes import Discord as discord_module
 from TwitchChannelPointsMiner.classes.Discord import Discord
 from TwitchChannelPointsMiner.classes.Settings import Events
 
@@ -383,7 +384,8 @@ def test_repeat_keys_stay_bounded(server, clock):
     for index in range(300):
         discord.send(f"Claim {index}", Events.DROP_CLAIM)
 
-    assert len(getattr(discord, "_recent", {})) <= 256
+    states = getattr(discord_module, "_STATES", {})
+    assert all(len(state.recent) <= 256 for state in states.values())
     # The oldest were evicted, so they post again.
     assert discord.send("Claim 0", Events.DROP_CLAIM) == (True, None)
     assert discord.send("Claim 299", Events.DROP_CLAIM) is None
@@ -564,8 +566,16 @@ def test_latch_keeps_only_a_digest_of_the_url(server, clock):
     server.answer(FakeResponse(401))
     discord.send("Rejected", Events.DROP_CLAIM)
 
-    state = repr([getattr(discord, slot, None) for slot in Discord.__slots__[2:]])
+    states = getattr(discord_module, "_STATES", {})
+    state = repr(
+        [
+            (key, [getattr(record, slot) for slot in record.__slots__])
+            for key, record in states.items()
+        ]
+    )
+    assert states
     assert WEBHOOK_TOKEN not in state
+    assert "123456789" not in state
 
 
 # --- Dashboard test ---------------------------------------------------------
@@ -963,3 +973,75 @@ def test_a_redirect_is_not_followed(monkeypatch):
     assert success is False
     assert "redirect" in reason
     assert WEBHOOK_TOKEN not in reason
+
+
+# --- State per webhook URL ---------------------------------------------------
+
+
+def test_a_failed_notification_is_not_a_repeat(server, clock):
+    discord = make_discord(drop_repeats=True)
+    server.answer(FakeResponse(500))
+
+    assert discord.send("Claim A", Events.DROP_CLAIM)[0] is False
+    clock.advance(60)
+    # Nothing got through the first time: this one is news.
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", Events.DROP_CLAIM) is None
+
+    assert server.count == 2
+
+
+def test_a_notification_rate_limited_then_resent_after_the_pause_posts(
+    server, clock, sleep
+):
+    discord = make_discord(drop_repeats=True)
+    server.answer(FakeResponse(429, retry_after="30"))
+
+    assert discord.send("Claim A", Events.DROP_CLAIM)[0] is False
+    clock.advance(61)
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+
+    assert server.count == 2
+
+
+def test_a_part_that_got_through_keeps_the_repeat(server, clock):
+    discord = make_discord(drop_repeats=True)
+    message = multi_part_message(2)
+    server.answer(FakeResponse(204), FakeResponse(500))
+
+    assert discord.send(message, Events.DROP_CLAIM)[0] is False
+    # Its first part was posted: sending it all again is a repeat.
+    assert discord.send(message, Events.DROP_CLAIM) is None
+
+    assert server.count == 2
+
+
+def test_the_dashboards_own_notifier_shares_the_webhooks_state(server, clock):
+    # The dashboard's Send test builds a new Discord from config.py: it must
+    # see and clear the running miner's stop, and count toward its cap.
+    running = make_discord(rate_limit=True)
+    server.answer(FakeResponse(404))
+    running.send("Rejected", Events.DROP_CLAIM)
+
+    dashboard = make_discord(rate_limit=True)
+    assert dashboard.send("Other", Events.DROP_CLAIM) == (False, LATCHED)
+    assert send_test(dashboard) == (True, None)
+    assert running.send("After", Events.DROP_CLAIM) == (True, None)
+
+    for index in range(27):
+        running.send(f"Claim {index}", Events.DROP_CLAIM)
+    assert server.count == 30
+    assert send_test(make_discord(rate_limit=True)) == (False, CAPPED)
+    assert server.count == 30
+
+
+def test_the_rule_state_is_not_part_of_the_settings_snapshot():
+    # The config watcher compares _freeze() snapshots of the settings to
+    # spot edits that need a restart; identical Discord settings must match.
+    from TwitchChannelPointsMiner.runner import _freeze
+
+    first = make_discord(rate_limit=True, drop_repeats=True)
+    second = make_discord(rate_limit=True, drop_repeats=True)
+
+    assert _freeze(first) == _freeze(second)
+    assert _freeze(first) != _freeze(make_discord(rate_limit=True))

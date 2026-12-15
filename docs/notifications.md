@@ -127,17 +127,18 @@ Discord(
   as before.
 - **HTTP 401 / 404 stop** (always on): when Discord answers that the webhook
   is unauthorized or no longer exists, nothing more is posted to it until
-  `webhook_api` holds a different URL. A 403 is not treated this way. Like
+  `webhook_api` holds a different URL or a dashboard Send test is delivered.
+  A 403 is not treated this way. Like
   other `MINER_CONFIG` changes, a new URL applies after a restart, and a
   restart tries the webhook again whatever its URL.
 - **Redirects** (always on): a post Discord answers with a redirect is not
   followed, so every request goes through the rules above. It fails with a
   message asking for the webhook URL Discord shows.
-- The pause, the stop, the cap and the repeat drop are kept in memory by the
-  running miner. The dashboard's **Send test** builds its own Discord notifier
-  from the saved configuration, so it is sent even while the miner is paused
-  or stopped, and a delivered test doesn't lift the running miner's pause or
-  stop.
+- The pause, the stop, the cap and the repeat drop are kept in memory, per
+  webhook URL, for as long as the miner runs. The dashboard's **Send test**
+  is sent even while posting is paused or stopped, and when it is delivered
+  it lifts the pause and the stop. It counts toward the cap and is never
+  dropped as a repeat.
 
 Logs name only the event and the HTTP status: the webhook URL and its token
 are never logged.

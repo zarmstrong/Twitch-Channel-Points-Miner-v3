@@ -4,7 +4,7 @@ import math
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
@@ -46,6 +46,8 @@ REQUEST_WINDOW = 10 * 60.0
 # drop_repeats=True: the same event and text within this long is dropped.
 REPEAT_WINDOW = 10 * 60.0
 REPEAT_KEYS_LIMIT = 256
+# Webhook URLs whose rule state is kept (see _webhook_state).
+WEBHOOK_STATES_LIMIT = 16
 # How long an HTTP 429 that wasn't retried pauses the notifications. Without a
 # usable hint it is a minute.
 MIN_PAUSE = 60.0
@@ -93,16 +95,75 @@ class _NotPosted(Exception):
         self.reason = reason
 
 
+class _WebhookState:
+    """What the rules keep for one webhook URL. Guarded by _STATES_LOCK."""
+
+    __slots__ = ("latched", "paused_until", "request_times", "cap_warned", "recent")
+
+    def __init__(self) -> None:
+        # The URL answered HTTP 401 or 404.
+        self.latched = False
+        self.paused_until = -math.inf
+        # The latest requests; the cap needs no more than REQUEST_LIMIT.
+        self.request_times: deque[float] = deque(maxlen=REQUEST_LIMIT)
+        self.cap_warned = False
+        # SHA-256 of event and text -> when it stops counting as a repeat.
+        self.recent: dict[str, float] = {}
+
+
+# The rule state of each webhook URL, by the URL's SHA-256 (never the URL),
+# shared by every Discord notifier in the process: the running miner's and
+# the one the dashboard's Send test builds from config.py. Keeping it off the
+# notifier also keeps it out of the config watcher's settings snapshot. One
+# lock guards the table and every record in it; it is never held during a
+# request, a sleep or a log call.
+_STATES_LOCK = threading.Lock()
+_STATES: "OrderedDict[str, _WebhookState]" = OrderedDict()
+
+
+def _webhook_state(url_digest: str) -> _WebhookState:
+    """Return the record of a webhook URL. Call with _STATES_LOCK held.
+
+    The table keeps the WEBHOOK_STATES_LIMIT most recently used URLs; a
+    config has one Discord webhook, so an older one is dropped only after
+    that many different URLs were used in one run.
+    """
+    state = _STATES.get(url_digest)
+    if state is None:
+        state = _STATES[url_digest] = _WebhookState()
+        while len(_STATES) > WEBHOOK_STATES_LIMIT:
+            _STATES.popitem(last=False)
+    else:
+        _STATES.move_to_end(url_digest)
+    return state
+
+
+def _forget_webhook_states() -> None:
+    """Drop every webhook's rule state (for tests)."""
+    with _STATES_LOCK:
+        _STATES.clear()
+
+
 class _Attempt:
     """One delivery: what its requests did. Used by a single thread."""
 
-    __slots__ = ("test", "url_digest", "repeat_key", "requested", "status", "hint")
+    __slots__ = (
+        "test",
+        "url_digest",
+        "repeat_key",
+        "requested",
+        "delivered",
+        "status",
+        "hint",
+    )
 
     def __init__(self, test: bool, url_digest: str, repeat_key: str | None):
         self.test = test
         self.url_digest = url_digest
         self.repeat_key = repeat_key
         self.requested = False
+        # Parts Discord accepted.
+        self.delivered = 0
         # The HTTP status and Retry-After hint of the last failed request.
         self.status: int | None = None
         self.hint: float | None = None
@@ -115,12 +176,6 @@ class Discord(object):
         "embeds",
         "rate_limit",
         "drop_repeats",
-        "_lock",
-        "_latched_digest",
-        "_paused_until",
-        "_request_times",
-        "_cap_warned",
-        "_recent",
     ]
 
     # The notification handler passes reward details to send().
@@ -139,16 +194,6 @@ class Discord(object):
         self.embeds = embeds
         self.rate_limit = rate_limit
         self.drop_repeats = drop_repeats
-        # Guards the state below. Never held during a request or a sleep:
-        # the notification thread and a dashboard test can send at once.
-        self._lock = threading.Lock()
-        # SHA-256 of the webhook URL that answered HTTP 401 or 404.
-        self._latched_digest: str | None = None
-        self._paused_until = -math.inf
-        self._request_times: deque[float] = deque()
-        self._cap_warned = False
-        # SHA-256 of event and text -> when it stops counting as a repeat.
-        self._recent: dict[str, float] = {}
 
     def send(
         self, message: str, event: Events, details: Mapping[str, Any] | None = None
@@ -163,6 +208,8 @@ class Discord(object):
 
         It skips the 401/404 stop, the 429 pause and the repeat drop, but
         counts toward the rate cap. Delivered, it ends the stop and the pause.
+        The rule state belongs to the webhook URL, so the notifier the
+        dashboard builds shares it with the running miner's.
         """
         if str(event) not in self.events:
             return SendResult(False, "This event is not enabled for Discord.")
@@ -178,16 +225,17 @@ class Discord(object):
         if not test and self.drop_repeats:
             repeat_key = _digest(f"{event}\0{text}")
         attempt = _Attempt(test, _digest(url), repeat_key)
-        with self._lock:
+        with _STATES_LOCK:
+            state = _webhook_state(attempt.url_digest)
             now = monotonic()
             blocked = None
             repeat = False
             if not test:
-                if self._latched_digest == attempt.url_digest:
+                if state.latched:
                     blocked = LATCHED_REASON
-                elif repeat_key is not None and self._is_repeat(repeat_key, now):
+                elif repeat_key is not None and _is_repeat(state, repeat_key, now):
                     repeat = True
-                elif self._paused_until > now:
+                elif state.paused_until > now:
                     blocked = PAUSED_REASON
         if repeat:
             _log_repeat(event)
@@ -271,6 +319,7 @@ class Discord(object):
             attempt.status = status if isinstance(status, int) else None
             attempt.hint = _retry_after_seconds(error)
             raise
+        attempt.delivered += 1
 
     def _reserve(self, attempt: _Attempt, index: int, total: int) -> None:
         """Let one request go out, or raise _NotPosted to stop the rest.
@@ -281,35 +330,34 @@ class Discord(object):
         warn_cap = False
         reason = None
         repeat = False
-        with self._lock:
+        with _STATES_LOCK:
+            state = _webhook_state(attempt.url_digest)
             now = monotonic()
-            if not attempt.test and self._latched_digest == attempt.url_digest:
+            window_start = now - REQUEST_WINDOW
+            while state.request_times and state.request_times[0] <= window_start:
+                state.request_times.popleft()
+            if not attempt.test and state.latched:
                 reason = LATCHED_REASON
             elif (
                 attempt.repeat_key is not None
                 and not attempt.requested
-                and self._is_repeat(attempt.repeat_key, now)
+                and _is_repeat(state, attempt.repeat_key, now)
             ):
                 # Checked again here, where the key is recorded: another
                 # send of the same notification may have passed the first
                 # check at the same time and gone out since.
                 repeat = True
-            elif not attempt.test and self._paused_until > now:
+            elif not attempt.test and state.paused_until > now:
                 reason = PAUSED_REASON
-            elif self.rate_limit:
-                window_start = now - REQUEST_WINDOW
-                while self._request_times and self._request_times[0] <= window_start:
-                    self._request_times.popleft()
-                if len(self._request_times) >= REQUEST_LIMIT:
-                    reason = CAPPED_REASON
-                    warn_cap = not self._cap_warned
-                    self._cap_warned = True
-                else:
-                    self._request_times.append(now)
-                    self._cap_warned = False
+            elif self.rate_limit and len(state.request_times) >= REQUEST_LIMIT:
+                reason = CAPPED_REASON
+                warn_cap = not state.cap_warned
+                state.cap_warned = True
             if reason is None and not repeat:
+                state.request_times.append(now)
+                state.cap_warned = False
                 if attempt.repeat_key is not None and not attempt.requested:
-                    self._remember(attempt.repeat_key, now)
+                    _remember(state, attempt.repeat_key, now)
                 attempt.requested = True
         if warn_cap:
             logger.warning(
@@ -328,20 +376,29 @@ class Discord(object):
         """Apply what the delivery's requests answered to the shared state."""
         latched_status = None
         paused_for = None
-        with self._lock:
+        with _STATES_LOCK:
+            state = _webhook_state(attempt.url_digest)
             now = monotonic()
+            if (
+                attempt.repeat_key is not None
+                and attempt.requested
+                and attempt.delivered == 0
+            ):
+                # Nothing got through, so a later identical notification is
+                # news, not a repeat: give the key back.
+                state.recent.pop(attempt.repeat_key, None)
             if attempt.status in (401, 404):
-                if self._latched_digest != attempt.url_digest:
+                if not state.latched:
                     latched_status = attempt.status
-                self._latched_digest = attempt.url_digest
+                state.latched = True
             elif attempt.test and result.success:
-                self._latched_digest = None
-                self._paused_until = -math.inf
+                state.latched = False
+                state.paused_until = -math.inf
             elif not attempt.test and not result.success and attempt.status == 429:
                 hint = MIN_PAUSE if attempt.hint is None else attempt.hint
                 until = now + min(max(hint, MIN_PAUSE), MAX_PAUSE)
-                if until > self._paused_until:
-                    self._paused_until = until
+                if until > state.paused_until:
+                    state.paused_until = until
                     paused_for = math.ceil(until - now)
         if latched_status is not None:
             logger.warning(
@@ -353,28 +410,6 @@ class Discord(object):
                 "Discord rate limited notifications (HTTP 429); "
                 f"not posting for {paused_for}s."
             )
-
-    def _is_repeat(self, key: str, now: float) -> bool:
-        """Return True for a key seen within the window, refreshing it.
-
-        Call with the lock held.
-        """
-        self._prune_recent(now)
-        if key not in self._recent:
-            return False
-        self._recent[key] = now + REPEAT_WINDOW
-        return True
-
-    def _remember(self, key: str, now: float) -> None:
-        """Record a key that was sent. Call with the lock held."""
-        self._prune_recent(now)
-        self._recent[key] = now + REPEAT_WINDOW
-        while len(self._recent) > REPEAT_KEYS_LIMIT:
-            del self._recent[min(self._recent, key=self._recent.__getitem__)]
-
-    def _prune_recent(self, now: float) -> None:
-        for key in [key for key, expiry in self._recent.items() if expiry <= now]:
-            del self._recent[key]
 
     @staticmethod
     def _embed(text: str, details: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -466,6 +501,31 @@ class Discord(object):
             notice_separator="\n" if multiline else " ",
         )
         return [f"{opening}{chunk}{closing}" for chunk in chunks]
+
+
+def _is_repeat(state: _WebhookState, key: str, now: float) -> bool:
+    """Return True for a key seen within the window, refreshing it.
+
+    Call with _STATES_LOCK held.
+    """
+    _prune_recent(state, now)
+    if key not in state.recent:
+        return False
+    state.recent[key] = now + REPEAT_WINDOW
+    return True
+
+
+def _remember(state: _WebhookState, key: str, now: float) -> None:
+    """Record a key that is being sent. Call with _STATES_LOCK held."""
+    _prune_recent(state, now)
+    state.recent[key] = now + REPEAT_WINDOW
+    while len(state.recent) > REPEAT_KEYS_LIMIT:
+        del state.recent[min(state.recent, key=state.recent.__getitem__)]
+
+
+def _prune_recent(state: _WebhookState, now: float) -> None:
+    for key in [key for key, expiry in state.recent.items() if expiry <= now]:
+        del state.recent[key]
 
 
 def _log_repeat(event: Events) -> None:
