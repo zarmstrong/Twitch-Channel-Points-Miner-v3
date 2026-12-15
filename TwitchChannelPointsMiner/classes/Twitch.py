@@ -18747,6 +18747,7 @@ class Twitch(object):
         campaign_link=None,
         campaign_name_override=None,
         category_name_override=None,
+        defer_report=False,
     ):
         # Twitch accepted the claim but will not deliver the reward until the
         # campaign's game account is linked, and the inventory keeps listing
@@ -18834,7 +18835,8 @@ class Twitch(object):
                     ),
                 },
             }
-        self.__mark_drop_accepted(drop)
+        # defer_report: the quest claim pass's, as for an accepted claim.
+        self.__mark_drop_accepted(drop, defer_report=defer_report)
         if not already_warned:
             logger.warning(
                 f'Can\'t claim Drops from "{campaign_name or "Unknown campaign"}" '
@@ -18956,7 +18958,8 @@ class Twitch(object):
         # one tied to a game (#563, see __game_tied_quest; which
         # channels count is decided before watching, not here). Either's
         # claim is judged as Twitch's own drops page judges it (see the
-        # response checks below), with no game account link asked for.
+        # response checks below). Only a game-tied quest's claim answered
+        # with isUserAccountConnected false asks for a game account link.
         reward_group = reward_group is True or bool(
             getattr(campaign, "reward_categories", None)
         )
@@ -19142,26 +19145,47 @@ class Twitch(object):
             # Checked before the accepted statuses: an unlinked response is
             # accepted by Twitch but delivers nothing, and must not re-stamp
             # the accepted claim or count as one. An already-claimed drop is
-            # delivered whatever the flag says. A quest's reward group, of a
-            # sitewide quest or of one tied to a game (#563), is accepted
-            # whatever its flag says: a sitewide one has no game account to
-            # link, and a game-tied one's CODE reward (World Pets, Fallout
-            # 76) went from CLAIMABLE to CLAIMED with its tray still saying
-            # isAccountConnected false. No ClaimDropRewards answer for a
-            # game-tied group has been captured.
+            # delivered whatever the flag says. A sitewide quest's reward
+            # group is accepted whatever its flag says: it has no game
+            # account to link. A game-tied quest's (#563) is handled like a
+            # Drop's, as its game can hold the reward for a link. Only the
+            # answer's flag says so, not the tray's: a game-tied CODE reward
+            # (World Pets, Fallout 76) went from CLAIMABLE to CLAIMED with
+            # its tray still saying isAccountConnected false. No
+            # ClaimDropRewards answer for a game-tied group has been
+            # captured.
             if (
                 status == "ELIGIBLE_FOR_ALL"
                 and getattr(response, "is_user_account_connected", None) is False
-                and not reward_group
             ):
-                return self.__record_unlinked_claim(
-                    drop,
-                    now,
-                    campaign=campaign,
-                    campaign_link=campaign_link,
-                    campaign_name_override=campaign_name_override,
-                    category_name_override=category_name_override,
+                if not reward_group:
+                    return self.__record_unlinked_claim(
+                        drop,
+                        now,
+                        campaign=campaign,
+                        campaign_link=campaign_link,
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                    )
+                quest_id = (
+                    self.__link_campaign_id(campaign, campaign_link)
+                    or campaign_id_override
                 )
+                if quest_id and self.__game_tied_quest(str(quest_id)):
+                    return self.__record_unlinked_claim(
+                        drop,
+                        now,
+                        campaign=campaign,
+                        # The claim pass names the quest by its ID alone.
+                        campaign_link=(
+                            campaign_link
+                            if campaign_link is not None
+                            else {"campaign_id": str(quest_id)}
+                        ),
+                        campaign_name_override=campaign_name_override,
+                        category_name_override=category_name_override,
+                        defer_report=defer_report,
+                    )
             if status in [
                 "ELIGIBLE_FOR_ALL",
                 "DROP_INSTANCE_ALREADY_CLAIMED",

@@ -302,8 +302,23 @@ with Categories off.
   incomplete, not as a reward open to every channel;
 - a reward waiting to be claimed is claimed like any other quest reward. A
   game code reward of such a quest (World Pets' is one) was seen claimed on
-  Twitch while the tray still said no game account was linked, so the miner
-  neither asks you to link one nor holds the claim for it.
+  Twitch while the tray still said no game account was linked, so the tray
+  alone never makes the miner ask you to link one. When Twitch answers the
+  claim itself saying the game account isn't linked, the miner handles it as
+  it does for an ordinary Drop: it warns you to link the account, doesn't
+  count the reward as claimed, and tries the claim again later.
+
+**Known limitations.**
+
+- New channels are found only in the game's Drops-enabled directory (the
+  channels with the Drops tag). A channel that takes part without the tag is
+  used once the miner already knows it takes part, for example because it is
+  a channel the miner watches or checks anyway, but the search doesn't find
+  it on its own. Twitch's own reward listing works from that directory too.
+- If a channel switches games in the few seconds between the search
+  confirming its game and reading its tray, the tray can come back without
+  the quest, and that channel can then be skipped for that quest for up to
+  an hour.
 
 #### Quests outside your categories
 
