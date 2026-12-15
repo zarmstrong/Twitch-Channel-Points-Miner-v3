@@ -104,24 +104,12 @@ class _WebhookState:
         "request_times",
         "cap_warned",
         "recent",
-        "requests_made",
-        "latched_by",
-        "paused_by",
-        "cleared_by",
     )
 
     def __init__(self) -> None:
         # The URL answered HTTP 401 or 404.
         self.latched = False
         self.paused_until = -math.inf
-        # Requests are numbered as they go out, so an answer is applied only
-        # if no newer one has spoken already: a stop or pause from a request
-        # older than a delivered test is dropped, and a test lifts only a
-        # stop or pause from older requests.
-        self.requests_made = 0
-        self.latched_by = 0
-        self.paused_by = 0
-        self.cleared_by = 0
         # The latest requests; the cap needs no more than REQUEST_LIMIT.
         self.request_times: deque[float] = deque(maxlen=REQUEST_LIMIT)
         self.cap_warned = False
@@ -171,7 +159,6 @@ class _Attempt:
         "repeat_key",
         "requested",
         "delivered",
-        "request_number",
         "status",
         "hint",
     )
@@ -183,8 +170,6 @@ class _Attempt:
         self.requested = False
         # Parts Discord accepted.
         self.delivered = 0
-        # The number (_WebhookState.requests_made) of its latest request.
-        self.request_number = 0
         # The HTTP status and Retry-After hint of the last failed request.
         self.status: int | None = None
         self.hint: float | None = None
@@ -227,11 +212,13 @@ class Discord(object):
     def send_test(self, message: str, event: Events) -> SendResult:
         """Post the dashboard's test notification.
 
-        It skips the 401/404 stop, the 429 pause and the repeat drop, but
-        counts toward the rate cap. Delivered, it ends the stop and the pause
-        that older requests caused; a 429 it gets pauses the notifications.
-        The rule state belongs to the webhook URL, so the notifier the
-        dashboard builds shares it with the running miner's.
+        It is sent past the 401/404 stop, the 429 pause and the repeat drop,
+        so it reports what Discord answers now, but it counts toward the rate
+        cap, and a 401/404 or 429 it gets stops or pauses the notifications.
+        A delivered test lifts neither: the stop lasts until the miner
+        restarts and the pause until it ends. The rule state belongs to the
+        webhook URL, so the notifier the dashboard builds shares it with the
+        running miner's.
         """
         if str(event) not in self.events:
             return SendResult(False, "This event is not enabled for Discord.")
@@ -335,6 +322,11 @@ class Discord(object):
                 reason = f"{reason.rstrip('.')} (part {index} of {total})."
             raise _NotPosted(reason) from None
         try:
+            status = getattr(response, "status_code", None)
+            if isinstance(status, int) and not 200 <= status < 300:
+                # Not delivered, though raise_for_status() lets it through
+                # (a redirect requests didn't follow, a 1xx).
+                raise requests.HTTPError(f"HTTP {status}", response=response)
             response.raise_for_status()
         except requests.HTTPError as error:
             status = getattr(getattr(error, "response", None), "status_code", None)
@@ -378,8 +370,6 @@ class Discord(object):
             if reason is None and not repeat:
                 state.request_times.append(now)
                 state.cap_warned = False
-                state.requests_made += 1
-                attempt.request_number = state.requests_made
                 if attempt.repeat_key is not None and not attempt.requested:
                     _remember(state, attempt.repeat_key, now)
                 attempt.requested = True
@@ -411,26 +401,18 @@ class Discord(object):
                 # Nothing got through, so a later identical notification is
                 # news, not a repeat: give the key back.
                 state.recent.pop(attempt.repeat_key, None)
-            number = attempt.request_number
-            # Answered after a delivered test that went out later: stale.
-            stale = number <= state.cleared_by
-            if attempt.status in (401, 404) and not stale:
+            # Both only ever tighten (a stop is never lifted, a pause only
+            # extended), so answers arriving out of order on two threads
+            # end in the same state.
+            if attempt.status in (401, 404):
                 if not state.latched:
                     latched_status = attempt.status
                 state.latched = True
-                state.latched_by = max(state.latched_by, number)
-            elif attempt.test and result.success and number > state.cleared_by:
-                state.cleared_by = number
-                if state.latched_by < number:
-                    state.latched = False
-                if state.paused_by < number:
-                    state.paused_until = -math.inf
-            elif not result.success and attempt.status == 429 and not stale:
+            elif not result.success and attempt.status == 429:
                 # A test's 429 pauses the notifications too: it skips a
                 # pause, but Discord's answer holds for every post.
                 hint = MIN_PAUSE if attempt.hint is None else attempt.hint
                 until = now + min(max(hint, MIN_PAUSE), MAX_PAUSE)
-                state.paused_by = max(state.paused_by, number)
                 if until > state.paused_until:
                     state.paused_until = until
                     paused_for = math.ceil(until - now)

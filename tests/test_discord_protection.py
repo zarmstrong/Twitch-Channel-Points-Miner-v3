@@ -581,24 +581,30 @@ def test_latch_keeps_only_a_digest_of_the_url(server, clock):
 # --- Dashboard test ---------------------------------------------------------
 
 
-def test_dashboard_test_bypasses_the_latch_and_clears_it(server, clock):
+def test_dashboard_test_is_sent_past_the_stop_but_does_not_lift_it(server, clock):
     discord = make_discord()
     server.answer(FakeResponse(404))
     discord.send("Rejected", Events.DROP_CLAIM)
 
+    # It goes out and says what Discord answers now...
     assert send_test(discord) == (True, None)
-    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
-    assert server.count == 3
+    # ...but the stop stays until the miner restarts.
+    assert discord.send("After", Events.DROP_CLAIM) == (False, LATCHED)
+    assert server.count == 2
 
 
-def test_dashboard_test_bypasses_the_pause_and_clears_it(server, clock, sleep):
+def test_dashboard_test_is_sent_past_the_pause_but_does_not_lift_it(
+    server, clock, sleep
+):
     discord = make_discord()
     server.answer(FakeResponse(429, retry_after="600"))
     discord.send("Limited", Events.DROP_CLAIM)
     assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
 
     assert send_test(discord) == (True, None)
-    assert discord.send("After", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("After", Events.DROP_CLAIM) == (False, PAUSED)
+    clock.advance(600)
+    assert discord.send("Later", Events.DROP_CLAIM) == (True, None)
     assert server.count == 3
 
 
@@ -642,43 +648,35 @@ def test_dashboard_test_429_pauses_the_notifications(server, clock, sleep):
     assert server.count == 2
 
 
-def test_a_stop_answered_after_a_delivered_test_is_stale(server, clock):
+def test_a_stop_answered_after_a_delivered_test_holds(server, clock):
     # The miner's post is out when the dashboard's test goes out and is
-    # delivered; the post's older 404 then arrives and must not stop again.
+    # delivered; the post's 404 then arrives. A stop is never lifted, so the
+    # order the answers arrive in doesn't matter.
     running = make_discord()
     server.hooks.append(lambda: send_test(make_discord()))
     # Answers in the order they are given: the test's, then the post's.
     server.answer(FakeResponse(204), FakeResponse(404))
 
     assert running.send("Rejected", Events.DROP_CLAIM)[0] is False
-    assert running.send("After", Events.DROP_CLAIM) == (True, None)
-    assert server.count == 3
-
-
-def test_a_pause_answered_after_a_delivered_test_is_stale(server, clock, sleep):
-    running = make_discord()
-    server.hooks.append(lambda: send_test(make_discord()))
-    server.answer(FakeResponse(204), FakeResponse(429, retry_after="600"))
-
-    assert running.send("Limited", Events.DROP_CLAIM)[0] is False
-    assert running.send("After", Events.DROP_CLAIM) == (True, None)
-    assert server.count == 3
-
-
-def test_a_test_delivered_late_does_not_lift_a_newer_stop(server, clock):
-    # The test is out when a newer post is answered 404: the test's later
-    # success says nothing about that answer.
-    running = make_discord()
-    results = []
-    server.hooks.append(
-        lambda: results.append(running.send("Rejected", Events.DROP_CLAIM))
-    )
-    server.answer(FakeResponse(404), FakeResponse(204))
-
-    assert send_test(make_discord()) == (True, None)
-    assert results[0][0] is False
     assert running.send("After", Events.DROP_CLAIM) == (False, LATCHED)
     assert server.count == 2
+
+
+def test_pauses_answered_out_of_order_keep_the_latest_end(server, clock, sleep):
+    # A post is out when another is answered 429 with a short wait; the
+    # first one's longer 429 then arrives: the longer pause wins.
+    running = make_discord()
+    server.hooks.append(lambda: running.send("Second", Events.DROP_CLAIM))
+    server.answer(
+        FakeResponse(429, retry_after="60"), FakeResponse(429, retry_after="3000")
+    )
+
+    assert running.send("First", Events.DROP_CLAIM)[0] is False
+    clock.advance(61)
+    assert running.send("After", Events.DROP_CLAIM) == (False, PAUSED)
+    clock.advance(3000)
+    assert running.send("Later", Events.DROP_CLAIM) == (True, None)
+    assert server.count == 3
 
 
 # --- Secrets ----------------------------------------------------------------
@@ -699,11 +697,13 @@ def test_no_rule_path_logs_or_returns_the_webhook_url(server, clock, sleep, capl
         results.append(discord.send("B", Events.DROP_CLAIM))
         results.append(discord.send("C", Events.DROP_CLAIM))
         clock.advance(60)
-        # 401 latch and latch skip; test send clears it.
+        # 401 latch, latch skip, and a test sent past it.
         server.answer(FakeResponse(401))
         results.append(discord.send("D", Events.DROP_CLAIM))
         results.append(discord.send("E", Events.DROP_CLAIM))
         results.append(send_test(discord))
+        # The stop lasts: go on with another webhook carrying the same token.
+        discord.webhook_api = f"https://discord.com/api/webhooks/555/{WEBHOOK_TOKEN}"
         # A request error whose message quotes the URL.
         server.answer(FakeResponse(500))
         results.append(discord.send("F", Events.DROP_CLAIM))
@@ -1062,23 +1062,36 @@ def test_a_part_that_got_through_keeps_the_repeat(server, clock):
     assert server.count == 2
 
 
-def test_the_dashboards_own_notifier_shares_the_webhooks_state(server, clock):
-    # The dashboard's Send test builds a new Discord from config.py: it must
-    # see and clear the running miner's stop, and count toward its cap.
-    running = make_discord(rate_limit=True)
+def test_the_dashboards_own_notifier_shares_the_webhooks_stop(server, clock):
+    # The dashboard's Send test builds a new Discord from config.py: it sees
+    # the running miner's stop, and a 404 it gets stops the running miner.
+    running = make_discord()
     server.answer(FakeResponse(404))
     running.send("Rejected", Events.DROP_CLAIM)
 
-    dashboard = make_discord(rate_limit=True)
-    assert dashboard.send("Other", Events.DROP_CLAIM) == (False, LATCHED)
-    assert send_test(dashboard) == (True, None)
-    assert running.send("After", Events.DROP_CLAIM) == (True, None)
+    assert make_discord().send("Other", Events.DROP_CLAIM) == (False, LATCHED)
 
-    for index in range(27):
+    other_running = make_discord(webhook=OTHER_WEBHOOK)
+    server.answer(FakeResponse(404))
+    assert send_test(make_discord(webhook=OTHER_WEBHOOK))[0] is False
+    assert other_running.send("After", Events.DROP_CLAIM) == (False, LATCHED)
+    assert server.count == 2
+
+
+def test_the_dashboards_own_notifier_shares_the_webhooks_cap_and_pause(
+    server, clock, sleep
+):
+    running = make_discord(rate_limit=True)
+    for index in range(30):
         running.send(f"Claim {index}", Events.DROP_CLAIM)
-    assert server.count == 30
     assert send_test(make_discord(rate_limit=True)) == (False, CAPPED)
     assert server.count == 30
+
+    clock.advance(600)
+    server.answer(FakeResponse(429, retry_after="120"))
+    assert send_test(make_discord(rate_limit=True))[0] is False
+    assert running.send("After", Events.DROP_CLAIM) == (False, PAUSED)
+    assert server.count == 31
 
 
 def test_the_rule_state_is_not_part_of_the_settings_snapshot():
@@ -1091,3 +1104,50 @@ def test_the_rule_state_is_not_part_of_the_settings_snapshot():
 
     assert _freeze(first) == _freeze(second)
     assert _freeze(first) != _freeze(make_discord(rate_limit=True))
+
+
+def test_a_redirect_without_a_location_is_not_delivered(monkeypatch):
+    # requests doesn't follow it and raise_for_status() lets it through, but
+    # Discord didn't take the post.
+    from requests.adapters import BaseAdapter
+
+    class FoundAdapter(BaseAdapter):
+        def __init__(self):
+            super().__init__()
+            self.sent = 0
+
+        def send(self, request, **kwargs):
+            self.sent += 1
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            response.raw = None
+            response._content = b""
+            response.status_code = 302 if self.sent == 1 else 204
+            return response
+
+        def close(self):
+            pass
+
+    adapter = FoundAdapter()
+    real_session = requests.Session
+
+    def session_with_adapter():
+        session = real_session()
+        session.mount("https://", adapter)
+        return session
+
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.classes.Discord.requests.Session",
+        session_with_adapter,
+    )
+    discord = make_discord(drop_repeats=True)
+
+    success, reason = discord.send("Claim A", Events.DROP_CLAIM)
+
+    assert success is False
+    assert "302" in reason
+    assert WEBHOOK_TOKEN not in reason
+    # Not delivered, so sending it again is not a repeat.
+    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert adapter.sent == 2
