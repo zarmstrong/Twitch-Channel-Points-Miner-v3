@@ -304,9 +304,11 @@ with Categories off.
   game code reward of such a quest (World Pets' is one) was seen claimed on
   Twitch while the tray still said no game account was linked, so the tray
   alone never makes the miner ask you to link one. When Twitch answers the
-  claim itself saying the game account isn't linked, the miner handles it as
-  it does for an ordinary Drop: it warns you to link the account, doesn't
-  count the reward as claimed, and tries the claim again later.
+  claim itself saying the game account isn't linked, the miner warns you
+  once to link the account, doesn't count the reward as claimed, and sends
+  the claim again by itself six hours later (channel listings in between
+  don't send it sooner). Once the account is linked, that next try claims
+  it.
 
 **Known limitations.**
 

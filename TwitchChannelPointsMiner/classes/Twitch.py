@@ -617,6 +617,8 @@ class Twitch(object):
         "watch_reward_claim_retries",
         "watch_reward_claim_taken_retries",
         "watch_reward_claim_wake",
+        "watch_reward_unlinked_holds",
+        "watch_reward_unlinked_warned",
         "watch_reward_pending_starts",
         "watch_reward_opening_unevaluated",
         "watch_reward_finished_rows",
@@ -966,6 +968,12 @@ class Twitch(object):
         # The moments it took for the pass it is making (see
         # __take_due_reward_claim_retries).
         self.watch_reward_claim_taken_retries = {}
+        # Game-tied quest claims Twitch answered as needing a linked game
+        # account: when each is sent again, by __reward_claim_key, and the
+        # (campaign ID, drop ID) already warned about (see
+        # __hold_unlinked_quest_claim).
+        self.watch_reward_unlinked_holds = {}
+        self.watch_reward_unlinked_warned = frozenset()
         self.watch_reward_pending_starts = set()
         self.watch_reward_finished_rows = frozenset()
         self.watch_reward_earned_rows = frozenset()
@@ -15679,6 +15687,82 @@ class Twitch(object):
             (drop_dict.get("self") or {}).get("dropInstanceID"),
         )
 
+    def __unlinked_claim_held_until(self, campaign, drop_dict, now):
+        """The moment a waiting reward of the stored campaign is sent again,
+        if its claim was answered as needing a linked game account and that
+        moment is still ahead (see __hold_unlinked_quest_claim); else None.
+        The holds are replaced, never changed, so this reads them without
+        the watch-reward lock."""
+        holds = getattr(self, "watch_reward_unlinked_holds", None) or {}
+        held_until = holds.get(self.__reward_claim_key(campaign, drop_dict))
+        return held_until if held_until is not None and held_until > now else None
+
+    def __hold_unlinked_quest_claim(
+        self, drop, campaign_id, campaign_name, category_name, url=None
+    ):
+        """A game-tied quest's (#563) claim Twitch answered with
+        isUserAccountConnected false: Twitch holds the reward until the
+        game account is linked. Called under the claim lock.
+
+        Not an accepted claim: the stored record keeps the claim ID, and the
+        claim is sent again by itself UNLINKED_CLAIM_RETRY_SECONDS from now
+        (__note_reward_claim_retry notes that moment for the claim thread),
+        whatever channel listings come before; a pass, a listing or a sync
+        meanwhile leaves it be (see __claim_drop). Unlike a Drop's
+        (__record_unlinked_claim), it is not kept with the inventory's
+        unlinked claims: the inventory never lists a quest, so their cleanup
+        would forget it. Warned about once per reward."""
+        self.accepted_drop_claims.pop(drop.drop_instance_id, None)
+        now = utc_now()
+        key = (campaign_id, str(drop.id), drop.drop_instance_id)
+        warn_key = (campaign_id, str(drop.id))
+        with _watch_reward_lock(self):
+            # Holds already over are let go. The rewards warned about are
+            # kept: one small entry per reward that ever needed a link.
+            self.watch_reward_unlinked_holds = {
+                **{
+                    other: moment
+                    for other, moment in (
+                        getattr(self, "watch_reward_unlinked_holds", None) or {}
+                    ).items()
+                    if moment > now
+                },
+                key: now + timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS),
+            }
+            warned = frozenset(
+                getattr(self, "watch_reward_unlinked_warned", None) or ()
+            )
+            already_warned = warn_key in warned
+            self.watch_reward_unlinked_warned = warned | {warn_key}
+        # Noted here as well as by the claim pass: a sync's claim of the
+        # quest is followed by no pass.
+        self.__note_reward_claim_retry(campaign_id)
+        if not already_warned:
+            logger.warning(
+                f'Can\'t claim Drops from "{campaign_name or "Unknown campaign"}" '
+                f"({category_name or 'Unknown game'}): link your game account"
+                + (f" at {url}" if url else "")
+                + ". Earned Drops stay claimable for a while after linking.",
+                extra={"emoji": ":warning:", "event": Events.DROP_LINK_REQUIRED},
+            )
+        return False
+
+    def __release_unlinked_quest_claim(self, campaign_id, drop):
+        """A held game-tied quest claim (see __hold_unlinked_quest_claim)
+        Twitch has now accepted: it is no longer held, and warned about again
+        should a later claim of it need a link."""
+        key = (campaign_id, str(drop.id), drop.drop_instance_id)
+        warn_key = (campaign_id, str(drop.id))
+        with _watch_reward_lock(self):
+            holds = getattr(self, "watch_reward_unlinked_holds", None) or {}
+            if key in holds:
+                self.watch_reward_unlinked_holds = {
+                    other: moment for other, moment in holds.items() if other != key
+                }
+            warned = getattr(self, "watch_reward_unlinked_warned", None) or frozenset()
+            if warn_key in warned:
+                self.watch_reward_unlinked_warned = frozenset(warned) - {warn_key}
+
     def __reward_claim_ends_at(self, stored, drop_dict, now):
         """The moment a waiting drop of the stored campaign can be claimed
         until: the campaign's end, or the moment the repeat after it opens,
@@ -15728,6 +15812,9 @@ class Twitch(object):
         for campaign in campaigns:
             for drop_dict in self.__waiting_reward_claims(campaign, now)[0]:
                 if self.__reward_claim_key(campaign, drop_dict) in tried:
+                    continue
+                if self.__unlinked_claim_held_until(campaign, drop_dict, now):
+                    # Its moment is noted (see __note_reward_claim_retry).
                     continue
                 ends_at = self.__reward_claim_ends_at(campaign, drop_dict, now)
                 # Compared as they are: the moments are UTC without a
@@ -15813,8 +15900,23 @@ class Twitch(object):
             retry_at = None
             if stored is not None and self.__is_open_drop_campaign(stored) is True:
                 now = utc_now()
-                waiting, ends_at = self.__waiting_reward_claims(stored, now)
-                if waiting:
+                waiting = self.__waiting_reward_claims(stored, now)[0]
+                # A claim held for a game account link is sent again when
+                # its hold ends, not before (see __hold_unlinked_quest_claim).
+                held = [
+                    self.__unlinked_claim_held_until(stored, drop, now)
+                    for drop in waiting
+                ]
+                free = [drop for drop, until in zip(waiting, held) if until is None]
+                ends = [
+                    ends_at
+                    for ends_at in (
+                        self.__reward_claim_ends_at(stored, drop, now) for drop in free
+                    )
+                    if ends_at is not None
+                ]
+                ends_at = min(ends) if ends else None
+                if free:
                     retry_at = now + timedelta(
                         seconds=WATCH_REWARD_PROGRESS_REFRESH_SECONDS
                     )
@@ -15824,6 +15926,9 @@ class Twitch(object):
                             - timedelta(seconds=WATCH_REWARD_LAST_CLAIM_SECONDS),
                             now + min(timedelta(seconds=60), (ends_at - now) / 2),
                         )
+                held_until = [until for until in held if until is not None]
+                if held_until and (retry_at is None or min(held_until) < retry_at):
+                    retry_at = min(held_until)
             retries = self.__reward_claim_retries()
             if retry_at is not None:
                 if not retries or retry_at < min(retries.values()):
@@ -18747,7 +18852,6 @@ class Twitch(object):
         campaign_link=None,
         campaign_name_override=None,
         category_name_override=None,
-        defer_report=False,
     ):
         # Twitch accepted the claim but will not deliver the reward until the
         # campaign's game account is linked, and the inventory keeps listing
@@ -18835,8 +18939,7 @@ class Twitch(object):
                     ),
                 },
             }
-        # defer_report: the quest claim pass's, as for an accepted claim.
-        self.__mark_drop_accepted(drop, defer_report=defer_report)
+        self.__mark_drop_accepted(drop)
         if not already_warned:
             logger.warning(
                 f'Can\'t claim Drops from "{campaign_name or "Unknown campaign"}" '
@@ -18966,6 +19069,27 @@ class Twitch(object):
         if getattr(self, "accepted_drop_claims", None) is None:
             self.accepted_drop_claims = {}
         now = time.monotonic()
+        # The quest a reward group's claim is of, for a hold of its claim.
+        quest_id = None
+        if reward_group:
+            quest_id = (
+                self.__link_campaign_id(campaign, campaign_link) or campaign_id_override
+            )
+            quest_id = str(quest_id) if quest_id else None
+        if quest_id is not None and getattr(drop, "id", None):
+            held_until = (getattr(self, "watch_reward_unlinked_holds", None) or {}).get(
+                (quest_id, str(drop.id), drop.drop_instance_id)
+            )
+            if held_until is not None and held_until > utc_now():
+                # Held for a game account link (see
+                # __hold_unlinked_quest_claim): a listing or sync before the
+                # moment noted for it does not send it sooner.
+                self.__log_drop_check(
+                    f"skipping claim of drop {drop.id}; the game account for "
+                    f"quest {quest_id} is not linked",
+                    level=logging.DEBUG,
+                )
+                return False
         self.unlinked_drop_claims = self.__unlinked_drop_claims_alive(now)
         instance_id = drop.drop_instance_id
         inventory_connected = (
@@ -19145,47 +19269,50 @@ class Twitch(object):
             # Checked before the accepted statuses: an unlinked response is
             # accepted by Twitch but delivers nothing, and must not re-stamp
             # the accepted claim or count as one. An already-claimed drop is
-            # delivered whatever the flag says. A sitewide quest's reward
-            # group is accepted whatever its flag says: it has no game
-            # account to link. A game-tied quest's (#563) is handled like a
-            # Drop's, as its game can hold the reward for a link. Only the
-            # answer's flag says so, not the tray's: a game-tied CODE reward
-            # (World Pets, Fallout 76) went from CLAIMABLE to CLAIMED with
-            # its tray still saying isAccountConnected false. No
-            # ClaimDropRewards answer for a game-tied group has been
-            # captured.
+            # delivered whatever the flag says. A sitewide reward group has
+            # no game account to link, so its flag says nothing about
+            # delivery: the claim is accepted.
             if (
                 status == "ELIGIBLE_FOR_ALL"
                 and getattr(response, "is_user_account_connected", None) is False
+                and not reward_group
             ):
-                if not reward_group:
-                    return self.__record_unlinked_claim(
-                        drop,
-                        now,
-                        campaign=campaign,
-                        campaign_link=campaign_link,
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                    )
-                quest_id = (
-                    self.__link_campaign_id(campaign, campaign_link)
-                    or campaign_id_override
+                return self.__record_unlinked_claim(
+                    drop,
+                    now,
+                    campaign=campaign,
+                    campaign_link=campaign_link,
+                    campaign_name_override=campaign_name_override,
+                    category_name_override=category_name_override,
                 )
-                if quest_id and self.__game_tied_quest(str(quest_id)):
-                    return self.__record_unlinked_claim(
-                        drop,
-                        now,
-                        campaign=campaign,
-                        # The claim pass names the quest by its ID alone.
-                        campaign_link=(
-                            campaign_link
-                            if campaign_link is not None
-                            else {"campaign_id": str(quest_id)}
-                        ),
-                        campaign_name_override=campaign_name_override,
-                        category_name_override=category_name_override,
-                        defer_report=defer_report,
-                    )
+            # A game-tied quest's (#563) game can hold the reward for a link:
+            # its claim is held and sent again later, not accepted (see
+            # __hold_unlinked_quest_claim). Only the answer's flag says so,
+            # not the tray's: a game-tied CODE reward (World Pets, Fallout
+            # 76) went from CLAIMABLE to CLAIMED with its tray still saying
+            # isAccountConnected false. No ClaimDropRewards answer for a
+            # game-tied group has been captured.
+            if (
+                status == "ELIGIBLE_FOR_ALL"
+                and getattr(response, "is_user_account_connected", None) is False
+                and quest_id is not None
+                and self.__game_tied_quest(quest_id)
+            ):
+                category_name = category_name_override
+                if category_name is None and campaign is not None:
+                    game = getattr(campaign, "game", None) or {}
+                    category_name = game.get("displayName") or game.get("name")
+                return self.__hold_unlinked_quest_claim(
+                    drop,
+                    quest_id,
+                    campaign_name_override or getattr(campaign, "name", None),
+                    category_name,
+                    url=(
+                        campaign_link.get("url")
+                        if isinstance(campaign_link, dict)
+                        else None
+                    ),
+                )
             if status in [
                 "ELIGIBLE_FOR_ALL",
                 "DROP_INSTANCE_ALREADY_CLAIMED",
@@ -19197,6 +19324,8 @@ class Twitch(object):
                     for instance_id, stamp in self.accepted_drop_claims.items()
                     if (now - stamp) < 2 * ACCEPTED_CLAIM_RETRY_SECONDS
                 }
+                if quest_id is not None and getattr(drop, "id", None):
+                    self.__release_unlinked_quest_claim(quest_id, drop)
                 self.accepted_drop_claims[drop.drop_instance_id] = now
                 self.accepted_claim_drop_ids = {
                     **{
