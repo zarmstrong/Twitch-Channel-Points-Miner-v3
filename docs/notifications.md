@@ -130,6 +130,9 @@ Discord(
   `webhook_api` holds a different URL. A 403 is not treated this way. Like
   other `MINER_CONFIG` changes, a new URL applies after a restart, and a
   restart tries the webhook again whatever its URL.
+- **Redirects** (always on): a post Discord answers with a redirect is not
+  followed, so every request goes through the rules above. It fails with a
+  message asking for the webhook URL Discord shows.
 - The pause, the stop, the cap and the repeat drop are kept in memory by the
   running miner. The dashboard's **Send test** builds its own Discord notifier
   from the saved configuration, so it is sent even while the miner is paused

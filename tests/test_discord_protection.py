@@ -784,10 +784,14 @@ def test_oversize_description_falls_back_to_text(server, clock):
     discord = make_discord(embeds=True)
     message = "!" * 2100  # 4200 once escaped
 
-    _send_with_details(discord, message, _details())
+    result = _send_with_details(discord, message, _details())
 
-    assert all("json" not in post for post in server.posts)
-    assert all("data" in post for post in server.posts)
+    assert result == (True, None)
+    # Today's text post: the message split over two code-fenced posts.
+    assert server.posts == [
+        text_payload("`" + "!" * 1998 + "`"),
+        text_payload("`" + "!" * 102 + "`"),
+    ]
 
 
 def test_embed_over_6000_falls_back_to_text(server, clock):
@@ -898,3 +902,57 @@ def test_urllib3_request_line_does_not_log_the_webhook_token(monkeypatch):
     assert all("/api/webhooks/123456789/<redacted>" in line for line in request_lines)
     for record in records:
         assert WEBHOOK_TOKEN not in record.getMessage()
+
+
+def test_a_redirect_is_not_followed(monkeypatch):
+    """A real requests Session with an in-memory adapter that answers 308.
+
+    A followed redirect would be a second POST that none of the rules saw
+    (the cap counts one), so it must not be sent.
+    """
+    from requests.adapters import BaseAdapter
+
+    class RedirectingAdapter(BaseAdapter):
+        def __init__(self):
+            super().__init__()
+            self.sent = []
+
+        def send(self, request, **kwargs):
+            self.sent.append(request.url)
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            response.raw = None
+            response._content = b""
+            if len(self.sent) == 1:
+                response.status_code = 308
+                response.headers["Location"] = (
+                    "https://discord.com/api/webhooks/123456789/other"
+                )
+            else:
+                response.status_code = 204
+            return response
+
+        def close(self):
+            pass
+
+    adapter = RedirectingAdapter()
+    real_session = requests.Session
+
+    def session_with_adapter():
+        session = real_session()
+        session.mount("https://", adapter)
+        return session
+
+    monkeypatch.setattr(
+        "TwitchChannelPointsMiner.classes.Discord.requests.Session",
+        session_with_adapter,
+    )
+    discord = make_discord(rate_limit=True)
+
+    success, reason = discord.send("Claim A", Events.DROP_CLAIM)
+
+    assert len(adapter.sent) == 1
+    assert success is False
+    assert "redirect" in reason
+    assert WEBHOOK_TOKEN not in reason

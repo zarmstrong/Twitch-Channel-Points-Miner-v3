@@ -59,6 +59,10 @@ PAUSED_REASON = (
     "Discord rate limited the notifications (HTTP 429); "
     "skipping them until the pause ends."
 )
+REDIRECT_REASON = (
+    "Discord answered with a redirect, which isn't followed; "
+    "set webhook_api to the webhook URL Discord shows."
+)
 CAPPED_REASON = (
     f"Discord notifications are capped at {REQUEST_LIMIT} per "
     f"{int(REQUEST_WINDOW // 60)} minutes; this one was not sent."
@@ -207,6 +211,9 @@ class Discord(object):
                 for index, content in enumerate(self._format_contents(text), start=1)
             ]
         session = requests.Session()
+        # A redirect is not followed (lurkloot's redirect: "error"): each
+        # request must pass the rules above, and a followed POST wouldn't.
+        session.max_redirects = 0
         try:
             post = partial(self._post, session, url, attempt, len(parts))
             result = send_parts("Discord", parts, post)
@@ -245,12 +252,18 @@ class Discord(object):
             }
         # ``wait=true`` makes Discord confirm each part before the next is sent,
         # so split notifications are neither dropped nor reordered.
-        response = session.post(
-            url=_without_wait(url),
-            params={"wait": "true"},
-            timeout=(5, 15),
-            **payload,
-        )
+        try:
+            response = session.post(
+                url=_without_wait(url),
+                params={"wait": "true"},
+                timeout=(5, 15),
+                **payload,
+            )
+        except requests.TooManyRedirects:
+            reason = REDIRECT_REASON
+            if total > 1:
+                reason = f"{reason.rstrip('.')} (part {index} of {total})."
+            raise _NotPosted(reason) from None
         try:
             response.raise_for_status()
         except requests.HTTPError as error:
