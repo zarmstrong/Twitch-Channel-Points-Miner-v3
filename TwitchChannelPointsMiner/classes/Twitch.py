@@ -4122,30 +4122,43 @@ class Twitch(object):
         """The channels taking part in a game-tied quest (#563) that are
         live in its game, as [(channel ID, login)], newest tray answer
         first: those whose tray listed the quest under their login within
-        QUEST_TRAY_LISTED_FRESH_SECONDS and that the game's Drops-enabled
-        directory, as the search last loaded it, names. A directory that
-        failed to load says nothing of who is live: a fresh listing is
-        taken at its word then, as for a game with no ID to load one by.
-        Before the search first loads it, no channel is known live. A
-        blacklisted login (see __quest_search_excluded) never counts."""
+        QUEST_TRAY_LISTED_FRESH_SECONDS and that are live in the game's
+        Drops-enabled directory, as the search last loaded it: named in it,
+        or, when the loader got only part of it (a later page failed, its
+        paging cap was reached, or Twitch re-ranked it between pages), left
+        out of it but not found offline or in another game by the search's
+        Helix live lookup since that load (see
+        __check_left_out_quest_participants). Left out of a directory the
+        loader got whole, a channel is offline. A directory that failed to
+        load, a live lookup not made yet or that failed, say nothing of who
+        is live: a fresh listing is taken at its word then, as for a game
+        with no ID to load a directory by. Before the search first loads
+        it, no channel is known live. A blacklisted login (see
+        __quest_search_excluded) never counts."""
         excluded = self.__quest_search_excluded()
         game_id = str(game.get("id") or "")
         live = None
+        complete = False
+        checked: dict = {}
         if game_id:
             entry = self.__quest_search().directory(game_id)
             if entry is None:
                 return []
-            if entry[1] is not None:
-                live = {str(channel_id) for channel_id, _ in entry[1]}
+            _, listed, complete, checked = entry
+            if listed is not None:
+                live = {str(channel_id) for channel_id, _ in listed}
+
+        def is_live(channel_id, login):
+            if live is None or str(channel_id) in live:
+                return True
+            return not complete and checked.get(login, True)
+
         return [
             (channel_id, login)
             for channel_id, login, fresh in (
                 self.__quest_participation().listing_channels(campaign_id)
             )
-            if fresh
-            and login
-            and login not in excluded
-            and (live is None or str(channel_id) in live)
+            if fresh and login and login not in excluded and is_live(channel_id, login)
         ]
 
     def __quest_participant_logins(self, campaign_id, game) -> list:
@@ -4278,8 +4291,11 @@ class Twitch(object):
         if entry is not None and now - entry[0] < QUEST_DIRECTORY_FRESH_SECONDS:
             return entry[1], entry[1] is None
         channels: Optional[list] = []
+        complete = False
         try:
-            self.__get_drops_enabled_directory(
+            # Whether that is all of it: a partial list leaves live channels
+            # out (see __live_participants).
+            _, complete = self.__get_drops_enabled_directory(
                 self.__slugify(name), game_id=game_id, channels=channels
             )
         except Exception as error:
@@ -4290,10 +4306,93 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
             channels = None
-        search.note_directory(game_id, now, channels)
+        search.note_directory(game_id, now, channels, complete)
         if channels is not None:
             self.__quest_participation().note_logins(channels)
         return channels, channels is None
+
+    def __check_left_out_quest_participants(self, due, excluded) -> Tuple[int, set]:
+        """Look up on Helix, in one batch (100 logins a request), whether
+        the channels whose tray listed a due game-tied quest (#563, due as
+        in run_game_tied_quest_search) and that its game's directory, loaded
+        but not whole (see __quest_directory), left out are live in that
+        game. Not the blacklisted ones, nor those already looked up since
+        the directory was loaded. What is answered is kept with the
+        directory (QuestSearch.note_live_checks): a login with no stream, or
+        a stream in another game, is not live; a malformed login cannot be.
+        A failed or rejected request answers for none of its logins, nor the
+        ones after it: they stay unknown, which __live_participants takes as
+        live. Returns the requests made, and the quests left with a login
+        unknown."""
+        search = self.__quest_search()
+        participation = self.__quest_participation()
+        # game ID: (directory loaded at, logins, quest IDs)
+        wanted: dict = {}
+        for campaign_id, (game, _) in due.items():
+            game_id = str(game.get("id") or "")
+            entry = search.directory(game_id) if game_id else None
+            if entry is None or entry[1] is None or entry[2]:
+                continue
+            loaded_at, listed, _, checked = entry
+            listed_ids = {str(channel_id) for channel_id, _ in listed}
+            for channel_id, login, _ in participation.listing_channels(campaign_id):
+                if (
+                    login
+                    and login not in excluded
+                    and str(channel_id) not in listed_ids
+                    and login not in checked
+                ):
+                    _, logins, campaign_ids = wanted.setdefault(
+                        game_id, (loaded_at, set(), set())
+                    )
+                    logins.add(login)
+                    campaign_ids.add(campaign_id)
+        if not wanted:
+            return 0, set()
+        logins = sorted(set().union(*(logins for _, logins, _ in wanted.values())))
+        queried = [
+            login
+            for login in logins
+            if TWITCH_LOGIN_PATTERN.fullmatch(str(login).lower().strip())
+        ]
+        answered = set(logins) - set(queried)
+        stream_games: dict = {}
+        requests_made = 0
+        for login_chunk in create_chunks(queried, 100):
+            requests_made += 1
+            response = self.__helix_get(
+                "streams",
+                {
+                    "user_login": [str(login).lower().strip() for login in login_chunk],
+                    "first": 100,
+                },
+            )
+            if self.__helix_request_failed(response) or "rejected_status" in response:
+                self.__log_drop_check(
+                    "game-tied quest search: the live lookup of channels taking "
+                    "part that the Drops directory left out failed",
+                    level=logging.DEBUG,
+                )
+                break
+            answered.update(login_chunk)
+            for stream in response.get("data", []) or []:
+                if isinstance(stream, dict):
+                    stream_login = str(stream.get("user_login") or "").lower().strip()
+                    stream_games[stream_login] = str(stream.get("game_id") or "")
+        unknown = set()
+        for game_id, (loaded_at, game_logins, campaign_ids) in wanted.items():
+            search.note_live_checks(
+                game_id,
+                loaded_at,
+                {
+                    login: stream_games.get(str(login).lower().strip()) == game_id
+                    for login in game_logins
+                    if login in answered
+                },
+            )
+            if game_logins - answered:
+                unknown |= campaign_ids
+        return requests_made, unknown
 
     def run_game_tied_quest_search(
         self, now=None, any_category=False, excluded_logins=()
@@ -4313,7 +4412,10 @@ class Twitch(object):
         __game_tied_progress_due). With none due, no request is made.
 
         For the due quests, each game's directory is loaded (see
-        __quest_directory) and at most QUEST_TRAY_READS_PER_REFRESH trays
+        __quest_directory), the channels known to list them that a partial
+        directory left out are looked up live in one Helix batch (see
+        __check_left_out_quest_participants), and at most
+        QUEST_TRAY_READS_PER_REFRESH trays
         are read, planned round-robin over the quests (see
         QuestParticipation.plan_reads): each quest's candidates are the
         channels known to list it, then the directory's first
@@ -4324,7 +4426,8 @@ class Twitch(object):
         the tray says (see __read_quest_tray).
 
         Each due quest is then served again: QUEST_TRAY_RETRY_SECONDS on
-        when a read for it failed (its directory, or a tray), or when it has
+        when a read for it failed (its directory, a tray, or the live lookup
+        of a channel it needed), or when it has
         no live participant and no candidate left to read; else
         QUEST_SEARCH_INTERVAL_SECONDS on, when it is due again only as said
         above. A quest whose live participants were not all published by
@@ -4389,6 +4492,11 @@ class Twitch(object):
                 if channel_id not in skipped
                 and str(login or "").strip().lower() not in excluded
             ]
+        # Before the reads, which skip a quest with a live participant: the
+        # channels taking part that a partial directory left out. Not one of
+        # the QUEST_TRAY_READS_PER_REFRESH reads.
+        lookups, unknown = self.__check_left_out_quest_participants(due, excluded)
+        failed |= unknown
         # A lane picked on a quest needs a tray answer requested after it: a
         # fresh listing from before holds only the lane selected then.
         after_orders = {}
@@ -4438,7 +4546,8 @@ class Twitch(object):
             if live and search.take_refresh(campaign_id, [login for _, login in live]):
                 refresh = True
         self.__log_drop_check(
-            f"game-tied quest search: {len(due)} quest(s) due, {reads} tray(s) read",
+            f"game-tied quest search: {len(due)} quest(s) due, {reads} tray(s) "
+            f"read, {lookups} live lookup request(s)",
             level=logging.DEBUG,
         )
         if refresh:

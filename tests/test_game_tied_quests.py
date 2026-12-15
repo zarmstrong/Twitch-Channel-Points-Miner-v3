@@ -2384,6 +2384,240 @@ def test_a_lane_switch_has_the_participant_read_again_though_its_listing_is_fres
     assert search.run() == []
 
 
+def test_a_participant_dropped_from_the_allow_list_is_asked_for_again(monkeypatch):
+    # tooniversal is found, a refresh is asked and the evaluation publishes
+    # it. It goes offline: the directory no longer has it and the next
+    # evaluation publishes no channel. Found live again, it asks for another
+    # refresh (the one asked first was made); found once more before any
+    # evaluation, it asks for none.
+    calls = []
+    directory = [(TOONIVERSAL_ID, TOONIVERSAL)] + channels(3)
+    twitch, clock = game_tied_twitch(
+        {TOONIVERSAL_ID: [world_pets_tray("IN_PROGRESS", 20)]}, calls=calls
+    )
+    forget_every_quest(twitch)
+    twitch.gql.post_gql_request_raw = world_pets_details_lookup
+    directories = {"506246": directory}
+    search = Search(monkeypatch, twitch, clock, calls, directories)
+
+    def published():
+        reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [world_pets_listing()],
+            requested=("fallout-76",),
+            channels=("2",),
+        )
+        return [
+            login
+            for campaign in twitch.active_drop_campaigns.get("fallout-76", [])
+            for login in campaign["channels"]
+        ]
+
+    assert published() == []
+    assert search.run() == [TOONIVERSAL_ID]
+    assert search.refresh_asked() is True
+    assert published() == [TOONIVERSAL]
+
+    # Offline: read again once its listing is stale, and not live.
+    directories["506246"] = channels(3)
+    search.advance(QUEST_TRAY_LISTED_FRESH_SECONDS)
+    assert search.run() == [TOONIVERSAL_ID] + [
+        channel_id for channel_id, _ in channels(3)
+    ]
+    assert search.refresh_asked() is False
+    assert published() == []
+
+    # Live again.
+    directories["506246"] = directory
+    search.advance(QUEST_TRAY_RETRY_SECONDS)
+    assert search.run() == [TOONIVERSAL_ID]
+    assert search.refresh_asked() is True
+
+    # The same channel found again, with no evaluation since.
+    search.advance(QUEST_TRAY_LISTED_FRESH_SECONDS)
+    assert search.run() == [TOONIVERSAL_ID]
+    assert search.refresh_asked() is False
+    assert published() == [TOONIVERSAL]
+
+
+class DirectoryAndHelix:
+    """Twitch's game-tied quest search over the real Drops directory loader
+    and the real Helix live lookup: pages are the directory's pages for
+    Fallout 76 ([(channel ID, login)], or an exception the request raises),
+    each but the last saying a next page follows (all of them with
+    has_more); streams answers a Helix live lookup's params with its
+    streams, or raises. tooniversal's tray listed World Pets just now."""
+
+    def __init__(self, monkeypatch, pages, streams, has_more=False):
+        self.calls = []
+        self.directory_requests = []
+        self.lookups = []
+        twitch, clock = game_tied_twitch(
+            {TOONIVERSAL_ID: [world_pets_tray("IN_PROGRESS", 20)]}, calls=self.calls
+        )
+        self.twitch, self.clock = twitch, clock
+        store_world_pets(twitch)
+        twitch.quest_search = QuestSearch(clock=clock)
+        twitch.configured_category_slugs = {"fallout-76"}
+        twitch.user_agent = "test-agent"
+        twitch.twitch_login.get_auth_token = lambda: "token"
+        twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+        assert listed(twitch, TOONIVERSAL_ID)
+
+        def post(operation_name, payload):
+            assert operation_name == "DirectoryPage_Game"
+            cursor = payload["variables"].get("cursor")
+            index = 0 if cursor is None else int(cursor.split("-")[0][1:]) + 1
+            self.directory_requests.append(index)
+            page = pages[index]
+            if isinstance(page, BaseException):
+                raise page
+            has_next = has_more or index < len(pages) - 1
+            return {
+                "data": {
+                    "game": {
+                        "id": "506246",
+                        "streams": {
+                            "edges": [
+                                {
+                                    "cursor": f"p{index}-{position}",
+                                    "node": {
+                                        "broadcaster": {
+                                            "id": channel_id,
+                                            "login": login,
+                                        }
+                                    },
+                                }
+                                for position, (channel_id, login) in enumerate(page)
+                            ],
+                            "pageInfo": {"hasNextPage": has_next},
+                        },
+                    }
+                }
+            }
+
+        twitch.gql.post_gql_request_raw = post
+
+        class Reply:
+            def __init__(self, body):
+                self.body = body
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return self.body
+
+        def helix_get(url, params=None, headers=None, timeout=None):
+            assert url == "https://api.twitch.tv/helix/streams"
+            self.lookups.append(params)
+            return Reply({"data": streams(params)})
+
+        monkeypatch.setattr(twitch_module.HttpSession, "get", helix_get)
+        clock.now += 60
+        self.calls.clear()
+
+    def participants(self):
+        return self.twitch._Twitch__quest_participant_logins(
+            WORLD_PETS_ID, FALLOUT_76_CATEGORY
+        )
+
+
+def tooniversal_streams(game_id):
+    def streams(params):
+        assert params["user_login"] == [TOONIVERSAL]
+        if game_id is None:
+            return []
+        return [{"user_login": TOONIVERSAL, "game_id": game_id}]
+
+    return streams
+
+
+PAGE_TWO_FAILS = [
+    channels(3),
+    RetryError("DirectoryPage_Game", []),
+]
+
+
+@pytest.mark.parametrize(
+    "game_id, live", [("506246", True), ("999", False), (None, False)]
+)
+def test_a_participant_a_partial_directory_left_out_is_looked_up_live(
+    monkeypatch, game_id, live
+):
+    # The directory's second page fails: the loader returns the first
+    # page's channels, which do not include tooniversal. Its fresh listing
+    # is not taken as offline: one Helix lookup says whether it is live in
+    # Fallout 76 (else offline, or in another game), before any tray read.
+    world = DirectoryAndHelix(monkeypatch, PAGE_TWO_FAILS, tooniversal_streams(game_id))
+
+    world.twitch.run_game_tied_quest_search()
+
+    assert world.directory_requests == [0, 1]
+    assert len(world.lookups) == 1
+    assert listed(world.twitch, TOONIVERSAL_ID)
+    assert world.participants() == ([TOONIVERSAL] if live else [])
+    assert world.twitch.take_opened_watch_reward_start() is live
+    if live:
+        assert world.calls == []
+        # Not looked up again for the same directory.
+        world.clock.now += 30
+        world.twitch.run_game_tied_quest_search()
+        assert len(world.lookups) == 1
+        assert world.participants() == [TOONIVERSAL]
+
+
+def test_a_participant_past_the_directory_paging_cap_is_looked_up_live(monkeypatch):
+    # Every page says another follows: the loader stops at its page cap,
+    # tooniversal not among the channels it got.
+    pages = [
+        channels(3, f"page{index}", 6000 + 100 * index)
+        for index in range(twitch_module.DROPS_DIRECTORY_MAX_PAGES)
+    ]
+    world = DirectoryAndHelix(
+        monkeypatch, pages, tooniversal_streams("506246"), has_more=True
+    )
+
+    world.twitch.run_game_tied_quest_search()
+
+    assert world.directory_requests == list(range(len(pages)))
+    assert len(world.lookups) == 1
+    assert world.participants() == [TOONIVERSAL]
+    assert world.calls == []
+
+
+def test_a_failed_live_lookup_leaves_a_left_out_participant_live(monkeypatch):
+    # The second page fails, and so does the Helix lookup: nothing says
+    # tooniversal is offline, so its fresh listing is taken at its word,
+    # and the quest is served again in ten minutes, when it is looked up
+    # again.
+    def streams(params):
+        raise requests.exceptions.ConnectionError("helix down")
+
+    world = DirectoryAndHelix(monkeypatch, PAGE_TWO_FAILS, streams)
+
+    world.twitch.run_game_tied_quest_search()
+
+    assert len(world.lookups) == 1
+    assert world.participants() == [TOONIVERSAL]
+    search = world.twitch.quest_search
+    assert search.waiting(WORLD_PETS_ID, world.clock.now + QUEST_TRAY_RETRY_SECONDS - 1)
+    assert not search.waiting(WORLD_PETS_ID, world.clock.now + QUEST_TRAY_RETRY_SECONDS)
+
+
+def test_a_participant_a_whole_directory_left_out_is_offline(monkeypatch):
+    # One page, the last: absent from it, tooniversal is offline, with no
+    # live lookup.
+    world = DirectoryAndHelix(monkeypatch, [channels(3)], tooniversal_streams(None))
+
+    world.twitch.run_game_tied_quest_search()
+
+    assert world.directory_requests == [0]
+    assert world.lookups == []
+    assert world.participants() == []
+
+
 def test_the_search_does_nothing_once_the_miner_stops(monkeypatch):
     calls = []
     twitch, clock = game_tied_twitch(calls=calls)

@@ -194,11 +194,18 @@ looks after each unfinished quest of this kind in a category the miner
 covers: one you list, or any category while the wildcard fallback runs
 (`wildcard_categories` or `wildcard_quests`, see
 [Quests outside your categories](#quests-outside-your-categories)). A quest
-needs the search when no channel taking part is live (its tray listed the
-quest in the last 5 minutes, and it is in the game's Drops-enabled directory
-as the search last loaded it), or when its progress must be read again, for
-example after you pick a lane on one of its tracks. Otherwise the search
-sends no request at all.
+needs the search when no channel taking part is live, or when its progress
+must be read again, for example after you pick a lane on one of its tracks.
+Otherwise the search sends no request at all. A channel taking part is live
+when its tray listed the quest in the last 5 minutes and the game's
+Drops-enabled directory, as the search last loaded it, lists it. Twitch's
+directory can come back incomplete: a later page fails, the miner stops
+after 5 pages, or Twitch reorders it between pages and skips channels. Then
+a channel taking part that the directory left out isn't taken as offline:
+the search looks such channels up live on Twitch's API, all of them in one
+request per run (not counted in the 4 tray reads below), and counts each one
+live only when it is streaming that game. When that lookup fails, a channel
+whose tray listed the quest in the last 5 minutes counts as live.
 
 - each run reads at most 4 trays, shared in turn between the quests that
   need them, with the first turn moving on every run, so no quest can take
@@ -217,10 +224,13 @@ sends no request at all.
   to read. A game nobody streams costs one directory load every 10 minutes.
   A channel whose read failed is passed over the next time, so the search
   moves on to the channels after it. A directory that fails to load never
-  makes a channel count as offline;
+  makes a channel count as offline. Neither does a failed live lookup, which
+  also has the search wait 10 minutes;
 - when it finds a live channel taking part that the last category refresh
   didn't publish, it asks for one category refresh, so the miner can watch
-  it. It asks once for each new set of channels found;
+  it. It asks once for each new set of channels found, until the next
+  category refresh publishes the quest's channels: a channel dropped then
+  (it went offline, say) asks for another refresh when it is found again;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
   Drops-slot channel kept as above. With none, the quest is skipped with the

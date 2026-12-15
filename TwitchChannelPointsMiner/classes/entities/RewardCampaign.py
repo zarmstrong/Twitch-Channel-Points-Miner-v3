@@ -2114,9 +2114,13 @@ class QuestSearch:
     - each game's Drops-enabled directory as last loaded, by game ID:
       (loaded at, [(channel ID, login)]), the list None when it failed to
       load, which says nothing of which channels are live;
+      Kept with it: whether the loader found the whole directory (see
+      Twitch.__get_drops_enabled_directory), and what the Helix live lookup
+      said, since that load, of channels taking part that a directory not
+      whole left out (login: live in the game or not);
     - the logins the last category evaluation published for each quest, and
-      the logins a run last asked a category refresh for, so a refresh is
-      asked once per new set of channels found.
+      the logins a run asked a category refresh for since then, so a refresh
+      is asked once per new set of channels found per publication.
 
     Each Twitch owns one. Every field is read and changed under its lock, a
     leaf lock: only the clock is called under it, so pass it only
@@ -2180,32 +2184,59 @@ class QuestSearch:
             return skipped
 
     def directory(self, game_id) -> Optional[tuple]:
-        """(loaded at, [(channel ID, login)] or None) as the game's
-        directory was last loaded, or None when it never was."""
+        """(loaded at, [(channel ID, login)] or None, whether that is the
+        whole directory, {login: live in the game} from the live lookups
+        since) as the game's directory was last loaded, or None when it
+        never was."""
         with self._lock:
             entry = self._directories.get(str(game_id))
             if entry is None:
                 return None
-            return entry[0], None if entry[1] is None else list(entry[1])
+            loaded_at, channels, complete, checked = entry
+            return (
+                loaded_at,
+                None if channels is None else list(channels),
+                complete,
+                dict(checked),
+            )
 
-    def note_directory(self, game_id, now, channels) -> None:
+    def note_directory(self, game_id, now, channels, complete=False) -> None:
         """The game's directory as loaded now: [(channel ID, login)], or
-        None when it failed to load."""
+        None when it failed to load; complete when the loader found all of
+        it. The live lookups made against the one before are forgotten."""
         with self._lock:
             self._directories[str(game_id)] = (
                 now,
                 None if channels is None else list(channels),
+                channels is not None and bool(complete),
+                {},
             )
 
-    def note_published(self, campaign_id, logins) -> None:
+    def note_live_checks(self, game_id, loaded_at, checked) -> None:
+        """What a live lookup said ({login: live in the game}) of channels
+        the game's directory, loaded at loaded_at, left out. Dropped when
+        the directory was loaded again since."""
         with self._lock:
-            self._published[str(campaign_id)] = frozenset(logins)
+            entry = self._directories.get(str(game_id))
+            if entry is not None and entry[0] == loaded_at:
+                entry[3].update(checked)
+
+    def note_published(self, campaign_id, logins) -> None:
+        """The allow-list an evaluation published for the quest. What a run
+        asked for before it is forgotten: that refresh was made, so a set
+        found again (a channel that went offline, was dropped from the list
+        and is live again, say) asks for another."""
+        campaign_id = str(campaign_id)
+        with self._lock:
+            self._published[campaign_id] = frozenset(logins)
+            self._asked.pop(campaign_id, None)
 
     def take_refresh(self, campaign_id, logins) -> bool:
         """Whether a run that found logins (the quest's live channels taking
-        part) is to ask for a category refresh: some of them were not
-        published by the last evaluation, and no refresh was asked for this
-        same set yet. Taken: it is not asked again for this set."""
+        part) is to ask for a category refresh: some of them are not in the
+        allow-list the last evaluation published, and no refresh was asked
+        for this same set since that evaluation (see note_published). Taken:
+        it is not asked again for this set until the next publication."""
         found = frozenset(logins)
         campaign_id = str(campaign_id)
         with self._lock:
