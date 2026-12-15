@@ -6,6 +6,7 @@ are set afterwards, so these tests fail on their request counts (not on a
 missing keyword) against a Discord without the rules.
 """
 
+import inspect
 import logging
 import threading
 from contextlib import contextmanager
@@ -118,9 +119,13 @@ def sleep():
 def make_discord(webhook=WEBHOOK, events=None, **switches):
     discord = Discord(webhook, events or [Events.DROP_CLAIM, Events.CONFIGURATION])
     for name, value in switches.items():
+        # A misspelt switch must fail here, not leave the rule off unseen.
+        assert name in ("embeds", "rate_limit", "drop_repeats"), name
         try:
             setattr(discord, name, value)
         except AttributeError:
+            # Master's Discord has no slot for the switches: its tests then
+            # fail on their request counts and payloads.
             pass
     return discord
 
@@ -688,10 +693,12 @@ def _details(**overrides):
 
 
 def _send_with_details(discord, message, details):
-    try:
-        return discord.send(message, Events.DROP_CLAIM, details=details)
-    except TypeError:
+    # A Discord without the details parameter (master's) is sent the message
+    # alone, so these tests fail on its payload; with the parameter, any
+    # exception reaches the test.
+    if "details" not in inspect.signature(discord.send).parameters:
         return discord.send(message, Events.DROP_CLAIM)
+    return discord.send(message, Events.DROP_CLAIM, details=details)
 
 
 def test_embed_payload_shape(server, clock):
