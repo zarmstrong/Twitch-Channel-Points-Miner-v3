@@ -3071,7 +3071,7 @@ function drawNotificationCard(container, provider, config) {
 
 function buildNotificationField(name, value, secret, configured, eventOptions) {
     var label = $('<label>').addClass('label').text(name.replace(/_/g, ' '));
-    var booleanFields = ['disable_notification', 'use_ssl', 'starttls'];
+    var booleanFields = ['disable_notification', 'use_ssl', 'starttls', 'embeds', 'rate_limit', 'drop_repeats'];
     var arrayFields = ['events', 'recipients', 'tags'];
     var numberFields = ['chat_id', 'message_thread_id', 'port', 'priority'];
     var input;

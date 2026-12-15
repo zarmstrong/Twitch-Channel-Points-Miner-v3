@@ -1033,8 +1033,11 @@ def test_web_notification(provider):
         event_name = str(Events.CONFIGURATION)
         if event_name not in notification.events:
             notification.events.append(event_name)
+        # A notifier with send_test (Discord) sends past its delivery pauses.
+        send_test = getattr(notification, "send_test", None)
+        send = send_test if callable(send_test) else notification.send
         # Notifiers return a SendResult; a bare False is still handled.
-        result: SendResult | bool = notification.send(
+        result: SendResult | bool = send(
             "This is a test notification from Twitch Channel Points Miner.",
             Events.CONFIGURATION,
         )

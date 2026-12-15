@@ -184,6 +184,133 @@ def test_configured_loggers_redact_urllib3_request_lines(tmp_path, monkeypatch):
     assert "leaked-token" not in contents
 
 
+def test_configured_loggers_redact_a_webhook_token_in_urllib3_lines(
+    tmp_path, monkeypatch
+):
+    # urllib3 logs each request line at DEBUG, the webhook's token in its
+    # path. Its logger propagates to the root, whose only handler of ours is
+    # the redacting queue handler; the listener's handlers read that queue.
+    monkeypatch.chdir(tmp_path)
+    settings = LoggerSettings(file_level=logging.DEBUG)
+
+    with _configured_loggers(settings) as (log_file, listener):
+        ours = [
+            handler
+            for handler in logging.getLogger().handlers
+            if isinstance(handler, QueueHandler)
+        ]
+        assert len(ours) == 1
+        assert any(isinstance(f, SensitiveUrlFilter) for f in ours[0].filters)
+        assert ours[0].queue is listener.queue
+        logging.getLogger("urllib3.connectionpool").debug(
+            '%s://%s:%s "%s %s %s" %s %s',
+            "https",
+            "discord.com",
+            443,
+            "POST",
+            "/api/webhooks/123456789/leaked-webhook-token?wait=true",
+            "HTTP/1.1",
+            204,
+            0,
+        )
+
+    contents = Path(log_file).read_text(encoding="utf-8")
+    assert "/api/webhooks/123456789/<redacted>?wait=true" in contents
+    assert "leaked-webhook-token" not in contents
+
+
+_PACKAGE = Path(str(logger_module.__file__)).resolve().parent
+_HANDLER_SETUP_CALLS = {"addHandler", "basicConfig", "dictConfig", "fileConfig"}
+
+
+def test_no_package_code_gives_a_logger_its_own_way_out():
+    # SensitiveUrlFilter sits on the root's queue handler only. That covers
+    # every record as long as no logger stops propagating or gets a handler
+    # of its own; configure_loggers is the one place that adds one.
+    import ast
+
+    found = []
+    for path in sorted(_PACKAGE.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        allowed = set()
+        if path.name == "logger.py" and path.parent == _PACKAGE:
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and node.name == "configure_loggers"
+                ):
+                    allowed.update(id(child) for child in ast.walk(node))
+        for node in ast.walk(tree):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                targets = [node.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr in (
+                    "propagate",
+                    "handlers",
+                ):
+                    found.append(f"{path.name}:{target.lineno} sets .{target.attr}")
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _HANDLER_SETUP_CALLS
+                and id(node) not in allowed
+            ):
+                found.append(f"{path.name}:{node.lineno} calls {node.func.attr}")
+
+    assert found == []
+
+
+def test_no_logger_stops_propagating_once_the_package_is_imported():
+    # A fresh interpreter, so other tests' handlers don't count: after every
+    # module of the package (and the libraries they import, urllib3 and
+    # requests among them) is loaded, every logger still hands its records
+    # to the root, and holds no handler but a NullHandler.
+    import subprocess
+    import textwrap
+
+    code = textwrap.dedent("""
+        import importlib
+        import logging
+        import pkgutil
+
+        import TwitchChannelPointsMiner
+
+        for module in pkgutil.walk_packages(
+            TwitchChannelPointsMiner.__path__, "TwitchChannelPointsMiner."
+        ):
+            importlib.import_module(module.name)
+        import urllib3  # noqa: F401
+
+        bypass = [
+            name
+            for name, item in sorted(logging.root.manager.loggerDict.items())
+            if isinstance(item, logging.Logger)
+            and (
+                not item.propagate
+                or any(
+                    not isinstance(handler, logging.NullHandler)
+                    for handler in item.handlers
+                )
+            )
+        ]
+        assert "urllib3.connectionpool" in logging.root.manager.loggerDict
+        print(bypass)
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=_PACKAGE.parent,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
 def test_sensitive_url_filter_redacts_tracebacks_and_stack_info():
     url = "https://usher.ttvnw.net/api/channel/hls/x.m3u8?sig=leaked-sig&token=leaked"
     try:

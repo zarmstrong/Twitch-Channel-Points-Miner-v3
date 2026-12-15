@@ -44,7 +44,9 @@ def test_send_result_is_the_plain_success_reason_tuple():
 
 @pytest.mark.parametrize("notifier_class", NOTIFIER_CLASSES)
 def test_every_notifier_send_is_annotated_to_return_send_result(notifier_class):
-    assert typing.get_type_hints(notifier_class.send)["return"] is SendResult
+    # Discord's send() returns None for a repeat it drops on purpose.
+    expected = SendResult | None if notifier_class is Discord else SendResult
+    assert typing.get_type_hints(notifier_class.send)["return"] == expected
 
 
 def test_send_parts_returns_send_result():

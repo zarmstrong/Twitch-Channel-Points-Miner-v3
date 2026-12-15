@@ -41,3 +41,17 @@ def isolated_prediction_credits():
     WebSocketsPool._prediction_credits.clear()
     yield
     WebSocketsPool._prediction_credits.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolated_discord_webhook_states():
+    """Discord keeps its rate cap, pause, stop and repeat state per webhook
+    URL, process-wide: none may carry over to another test."""
+    from TwitchChannelPointsMiner.classes import Discord
+
+    forget = getattr(Discord, "_forget_webhook_states", None)
+    if forget is not None:
+        forget()
+    yield
+    if forget is not None:
+        forget()
