@@ -715,7 +715,12 @@ def test_on_message_passes_a_payloadless_drop_claim_to_twitch_without_raising(
     assert streamers[0].calls == []
 
 
-def _points_earned(reason_code, total_points, timestamp="2026-12-14T19:00:00.123456Z"):
+def _points_earned(
+    reason_code,
+    total_points,
+    timestamp="2026-12-14T19:00:00.123456Z",
+    balance=None,
+):
     return _pubsub(
         "community-points-user-v1",
         "2",
@@ -724,7 +729,10 @@ def _points_earned(reason_code, total_points, timestamp="2026-12-14T19:00:00.123
             "data": {
                 "timestamp": timestamp,
                 "channel_id": "2",
-                "balance": {"balance": 1000 + total_points, "channel_id": "2"},
+                "balance": {
+                    "balance": 1000 + total_points if balance is None else balance,
+                    "channel_id": "2",
+                },
                 "point_gain": {
                     "channel_id": "2",
                     "total_points": total_points,
@@ -802,6 +810,82 @@ def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "timestamp",
+    [
+        pytest.param("2026-12-14T19:00:00.123456Z", id="sub-second"),
+        pytest.param("2026-12-14T19:00:00Z", id="whole-second"),
+    ],
+)
+def test_on_message_handles_two_alike_payouts_sent_together(
+    logger, monkeypatch, timestamp
+):
+    # Same timestamp, reason and points: the balance after each payout still
+    # tells them apart.
+    target, awards = _payout_streamer(monkeypatch)
+    websocket = _websocket([target])
+
+    WebSocketsPool.on_message(
+        websocket, _points_earned("WATCH", 10, timestamp=timestamp, balance=1010)
+    )
+    WebSocketsPool.on_message(
+        websocket, _points_earned("WATCH", 10, timestamp=timestamp, balance=1020)
+    )
+
+    assert awards == [("WATCH", 10), ("WATCH", 10)]
+    assert target.channel_points == 1020
+    assert target.series == ["WATCH", "WATCH"]
+    assert target.annotations == ["+10 - WATCH", "+10 - WATCH"]
+    assert len(_payout_logs(logger)) == 2
+
+
+def _points_earned_identifier(data):
+    return Message(
+        {
+            "topic": "community-points-user-v1.1",
+            "message": json.dumps({"type": "points-earned", "data": data}),
+        }
+    ).identifier
+
+
+def test_message_identifier_of_alike_payouts_without_a_balance_matches():
+    # The documented trade-off: with no balance, two payouts sharing the
+    # timestamp, reason and points can't be told apart from a copy.
+    data = {
+        "channel_id": "2",
+        "timestamp": "2026-12-14T19:00:00Z",
+        "point_gain": {"reason_code": "WATCH", "total_points": 10},
+    }
+
+    assert _points_earned_identifier(data) == _points_earned_identifier(dict(data))
+    assert _points_earned_identifier(data).endswith(".gain:WATCH:10")
+
+
+@pytest.mark.parametrize(
+    "balance, suffix",
+    [
+        pytest.param({"balance": 1020}, ".balance:1020", id="balance"),
+        pytest.param({"balance": 0}, ".balance:0", id="zero-balance"),
+        pytest.param({"balance": 1020.0}, ".balance:1020", id="float-balance"),
+        pytest.param({"balance": True}, "", id="bool-balance"),
+        pytest.param({"balance": "1020"}, "", id="text-balance"),
+        pytest.param({}, "", id="no-balance-field"),
+        pytest.param(1020, "", id="not-a-dict"),
+    ],
+)
+def test_message_identifier_names_the_balance(balance, suffix):
+    data = {
+        "channel_id": "2",
+        "timestamp": "2026-12-14T19:00:00Z",
+        "point_gain": {"reason_code": "WATCH", "total_points": 10},
+        "balance": balance,
+    }
+
+    assert _points_earned_identifier(data) == (
+        f"points-earned.community-points-user-v1.2.gain:WATCH:10{suffix}"
+    )
+
+
+@pytest.mark.parametrize(
     "point_gain, suffix",
     [
         pytest.param(
@@ -809,6 +893,21 @@ def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
         ),
         pytest.param({"reason_code": "CLAIM"}, ".gain:CLAIM:None", id="no-points"),
         pytest.param({"total_points": 0}, ".gain:None:0", id="zero-points-only"),
+        pytest.param(
+            {"reason_code": "WATCH", "total_points": 10.0},
+            ".gain:WATCH:10",
+            id="float-points",
+        ),
+        pytest.param(
+            {"reason_code": "WATCH", "total_points": 2.5},
+            ".gain:WATCH:2.5",
+            id="fractional-points",
+        ),
+        pytest.param(
+            {"reason_code": "WATCH", "total_points": float("nan")},
+            ".gain:WATCH:None",
+            id="nan-points",
+        ),
         pytest.param(
             {"reason_code": [], "total_points": False}, "", id="unusable-fields"
         ),
