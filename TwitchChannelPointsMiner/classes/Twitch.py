@@ -4107,15 +4107,6 @@ class Twitch(object):
             search = self.quest_search = QuestSearch()
         return search
 
-    def settle_quest_publication(self, completed) -> None:
-        """Called when a category refresh ends: completed when its discovery
-        went through, so the channels its evaluation named for the game-tied
-        quests (#563) are tracked now and count as published; else (cut
-        short by an error, or the Drops inventory did not load) they do not,
-        and the search asks for another refresh at a later run (see
-        QuestSearch.settle_refresh)."""
-        self.__quest_search().settle_refresh(completed is True)
-
     def take_quest_search_refresh(self) -> bool:
         """Whether the game-tied quest search (#563) asked for a category
         refresh since this was last asked (see run_game_tied_quest_search).
@@ -4205,14 +4196,11 @@ class Twitch(object):
         """The allow-list the category evaluation publishes for a game-tied
         quest (#563, campaign its record or view): __quest_participant_logins,
         from what the trays and the search said, with no request of its own.
-        Noted for the search, which counts it published only once the
-        refresh's discovery has gone through with it (see
-        settle_quest_publication). A quest left with no channel is logged at
-        INFO once, until one is found again."""
+        A quest left with no channel is logged at INFO once, until one is
+        found again."""
         campaign_id = str(campaign.get("id") or "")
         game = self.__quest_game(campaign)
         logins = self.__quest_participant_logins(campaign_id, game)
-        self.__quest_search().note_evaluated(campaign_id, logins)
         logged = getattr(self, "quest_participation_logged", None)
         if logged is None:
             logged = self.quest_participation_logged = {}
@@ -4420,7 +4408,7 @@ class Twitch(object):
         return requests_made, unknown
 
     def run_game_tied_quest_search(
-        self, now=None, any_category=False, excluded_logins=()
+        self, now=None, any_category=False, excluded_logins=(), tracked_logins=()
     ):
         """One run of the search for the channels taking part in the quests
         tied to one game (#563). The miner's main loop makes one at each of
@@ -4429,7 +4417,8 @@ class Twitch(object):
         search's clock time (QuestSearch.now when None); any_category and
         the quests served are as for __game_tied_search_quests;
         excluded_logins is the blacklist, whose channels never count (see
-        __quest_search_excluded). Nothing is done once the miner stops.
+        __quest_search_excluded); tracked_logins are the channels the miner
+        tracks now. Nothing is done once the miner stops.
 
         A quest is due unless a run set a later time for it, and then only
         when it has something left to watch for and no live participant
@@ -4457,12 +4446,11 @@ class Twitch(object):
         QUEST_SEARCH_INTERVAL_SECONDS on, when it is due again only as said
         above.
 
-        Last, due or not, every quest served whose live participants are not
-        all published (see QuestSearch.settle_refresh) asks for one category
-        refresh per new set of them (see __ask_quest_refreshes): a tray read
+        Last, due or not, every quest served that has a live participant the
+        miner does not track asks for a category refresh, at most once every
+        QUEST_REFRESH_ASK_SECONDS (see __ask_quest_refreshes): a tray read
         for one quest records what it says of every quest, so a run serving
-        one can find the channels of another that waits, and a refresh cut
-        short leaves its quests unpublished, asking again at a later run."""
+        one can find the channels of another that waits."""
         if getattr(self, "running", True) is not True:
             return
         search = self.__quest_search()
@@ -4471,6 +4459,9 @@ class Twitch(object):
             str(login).strip().lower() for login in excluded_logins or ()
         )
         self.quest_search_excluded_logins = excluded
+        tracked = frozenset(
+            str(login).strip().lower() for login in tracked_logins or ()
+        )
         participation = self.__quest_participation()
         quests = self.__game_tied_search_quests(any_category)
         search.forget_others(quests)
@@ -4493,7 +4484,7 @@ class Twitch(object):
             if not search.waiting(campaign_id, now) and needs_read(campaign_id):
                 due[campaign_id] = games[campaign_id]
         if not due:
-            self.__ask_quest_refreshes(games, now)
+            self.__ask_quest_refreshes(games, tracked, now)
             return
         directories: dict = {}
         failed = set()
@@ -4578,24 +4569,29 @@ class Twitch(object):
             f"read, {lookups} live lookup request(s)",
             level=logging.DEBUG,
         )
-        self.__ask_quest_refreshes(games, now)
+        self.__ask_quest_refreshes(games, tracked, now)
 
-    def __ask_quest_refreshes(self, games, now) -> None:
+    def __ask_quest_refreshes(self, games, tracked, now) -> None:
         """The last step of a search run (#563): ask for one category refresh
         when a game-tied quest the run serves ({quest ID: (its game, whether
-        it has something left to watch for)}) has a live participant that
-        was not published (see QuestSearch.take_refresh, which allows one
-        ask per quest and set of channels). The next pass of the main loop
-        makes it, also with category refreshes off (see
-        take_quest_search_refresh), so the evaluation publishes the channels
-        found (see take_opened_watch_reward_start)."""
+        it has something left to watch for)}) has a live participant whose
+        login is not in tracked (the logins the miner tracks now), at most
+        once every QUEST_REFRESH_ASK_SECONDS per quest (see
+        QuestSearch.take_refresh). Whether the channel is tracked is read
+        anew at each run, so a refresh that did not add it (a lookup failed,
+        or discovery left it out for now) is asked again once that time is
+        up. The next pass of the main loop makes it, also with category
+        refreshes off (see take_quest_search_refresh), so the evaluation
+        names the channels found (see take_opened_watch_reward_start)."""
         search = self.__quest_search()
         refresh = False
         for campaign_id, (game, _) in games.items():
-            live = self.__live_participants(campaign_id, game)
-            if live and search.take_refresh(
-                campaign_id, [login for _, login in live], now
-            ):
+            untracked = [
+                login
+                for _, login in self.__live_participants(campaign_id, game)
+                if str(login).strip().lower() not in tracked
+            ]
+            if untracked and search.take_refresh(campaign_id, now):
                 refresh = True
         if refresh:
             with _watch_reward_lock(self):

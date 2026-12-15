@@ -2052,7 +2052,9 @@ class TwitchChannelPointsMiner:
         Twitch.run_game_tied_quest_search), at every pass. It covers the
         configured categories, or every category while the wildcard pass
         runs (for every category or for quests, see _wildcard_pass_on), and
-        leaves the blacklisted channels out, as category discovery does.
+        leaves the blacklisted channels out, as category discovery does. It
+        is given the logins the miner tracks now, so a quest whose live
+        participant is not among them asks for a category refresh.
         Each quest is served at most once a minute, and a run with no quest
         due makes no request. Nothing runs with category Drops off, which
         evaluates no campaign, nor once the miner stops. A run that fails is
@@ -2062,7 +2064,9 @@ class TwitchChannelPointsMiner:
             return
         try:
             self.twitch.run_game_tied_quest_search(
-                any_category=self._wildcard_pass_on(), excluded_logins=blacklist
+                any_category=self._wildcard_pass_on(),
+                excluded_logins=blacklist,
+                tracked_logins=[streamer.username for streamer in self.streamers],
             )
         except Exception:
             logger.error(
@@ -2114,7 +2118,7 @@ class TwitchChannelPointsMiner:
         does not end every wait of the loop, and no refresh is made, unless
         the game-tied quest search asked for it (#563, see
         Twitch.take_quest_search_refresh): the channels taking part in those
-        quests are watched only once a refresh publishes them, so it is made
+        quests are watched only once a refresh adds them, so it is made
         once (see __refresh_categories_when_due)."""
         if self.twitch.take_opened_watch_reward_start() is not True:
             return next_category_refresh_at
@@ -3572,25 +3576,7 @@ class TwitchChannelPointsMiner:
                 **options,
             )
 
-    def __refresh_category_streamers(self, *args, **kwargs):
-        """Rediscover category streamers and retire stale ones (see
-        __rediscover_category_streamers, which takes the same arguments).
-        Then tell the game-tied quest search (#563) whether discovery went
-        through: only then are the channels the evaluation named for those
-        quests tracked, and count as published (see
-        Twitch.settle_quest_publication). A refresh cut short, by an error
-        (GetIDFromLogin failing for a channel to add, say) or a Drops
-        inventory that did not load, leaves them to be asked for again."""
-        completed = False
-        try:
-            completed = self.__rediscover_category_streamers(*args, **kwargs)
-        finally:
-            # Absent from the stand-ins of tests that drive discovery alone.
-            settle = getattr(self.twitch, "settle_quest_publication", None)
-            if settle is not None:
-                settle(completed is True)
-
-    def __rediscover_category_streamers(
+    def __refresh_category_streamers(
         self,
         categories,
         blacklist,
@@ -3607,9 +3593,7 @@ class TwitchChannelPointsMiner:
         count_failures=True,
         wildcard_quests=False,
     ):
-        """Rediscover category streamers and retire stale ones. Returns
-        whether discovery went through: False when it was skipped because
-        the Drops inventory or the campaign lookup failed.
+        """Rediscover category streamers and retire stale ones.
 
         count_failures=False for a refresh a config change triggered: its
         lookup failures do not count toward CATEGORY_LOOKUP_FAILURE_LIMIT
@@ -3904,7 +3888,7 @@ class TwitchChannelPointsMiner:
                 "streamers from enabled category settings are kept until the next refresh",
                 extra={"emoji": ":pause_button:", "category_log": True},
             )
-            return False
+            return
 
         unique_wildcard_discovered = len(dict.fromkeys(wildcard_discovered_usernames))
         wildcard_summary = (
@@ -3923,7 +3907,6 @@ class TwitchChannelPointsMiner:
             f"{wildcard_summary}, {added} new streamers",
             extra={"emoji": ":white_check_mark:", "category_log": True},
         )
-        return True
 
     def add_streamers(self, streamers):
         """Add explicitly configured streamers to a running miner."""

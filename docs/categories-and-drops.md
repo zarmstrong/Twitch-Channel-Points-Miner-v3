@@ -229,16 +229,14 @@ whose tray listed the quest in the last 5 minutes counts as live.
 - after its reads, each run looks at every quest it looks after, including
   one waiting after a failure: a tray read for one quest records what the
   tray says of all of them. When a quest has a live channel taking part that
-  the last category refresh didn't publish, the search asks for one category
-  refresh, so the miner can watch it. A channel counts as published only once
-  that refresh has gone through: one that stops early (Twitch fails to give a
-  new channel's ID, say, or the Drops inventory doesn't load) publishes
-  nothing, and the search asks again a minute later. It asks once for each
-  new set of channels found, until a category refresh publishes the quest's
-  channels: a channel dropped then (it went offline, say) asks for another
-  refresh when it is found again. The refresh it asks for is made even with
+  the miner isn't tracking, the search asks for a category refresh, so the
+  miner can watch it. It asks at most once every 10 minutes per quest, and
+  keeps asking while that channel is live and still not tracked: a refresh
+  that didn't add it (a lookup failed, or the wildcard fallback stood down
+  because your own categories had channels) is followed by another 10
+  minutes later. The refresh it asks for is made even with
   `category_refresh_interval_hours` set to `0`, as a one-time refresh: the
-  channels taking part are watched only once a refresh publishes them;
+  channels taking part are watched only once a refresh adds them;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
   Drops-slot channel kept as above. With none, the quest is skipped with the
