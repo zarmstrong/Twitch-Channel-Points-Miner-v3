@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.30.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.2...3.30.0) (2026-12-15)
+
+
+### Features
+
+* **notifications:** add discord embeds and webhook protection ([#578](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/578)) ([261b750](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/261b750a3e3b9dfc71651a5e1cad7352d3b27d8d))
+* **watch-streak:** report streaks that could not be earned ([#561](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/561)) ([1a117cb](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/1a117cbeb481ba163c715be64c8e9ff732ec6dbf))
+* **watch:** detect uncredited watch time and add a GQL sendSpadeEvents transport ([#568](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/568)) ([07d56b8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/07d56b82a80c95b29898161cbdafb9f2f364b1d0))
+
+
+### Bug Fixes
+
+* **drops:** judge a quest drop's badge under every category it counts in ([#559](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/559)) ([5c7f33d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5c7f33dd508fc98b2551df909c0176814c7ecc9d))
+* **drops:** stop the quest reward-claim thread on stop_drop_claim_workers ([#577](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/577)) ([8da52e7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/8da52e7bdfa6a05dfca69aa3caf82b23f1530111))
+* **pubsub:** handle distinct payouts that share a timestamp ([#572](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/572)) ([0e1fe29](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0e1fe29f2da9c222a5fcba29494c02efe50440c9))
+
+
+### Documentation
+
+* **agents:** list the Stream watch locks and the _WATCH_CREDIT_LOCK leaf rule ([#571](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/571)) ([4d4f39e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4d4f39ec2c3bf12d14b1171ef6b545bcf6760459))
+* **quests:** say which inventory query lists reward campaigns in progress ([#573](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/573)) ([539acc0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/539acc00c0053add160771b97715866b67d99c30))
+
 ## [3.29.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.1...3.29.2) (2026-12-14)
 
 
