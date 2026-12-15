@@ -15467,6 +15467,8 @@ class Twitch(object):
                 restore_captured_drops=self.restore_captured_drops,
                 log_drop_check=self.__log_drop_check,
                 parse_twitch_datetime=self.__parse_twitch_datetime,
+                # Looked up per call, so a patched twitch_module.utc_now is used.
+                utc_now=utc_now,
             )
         )
 

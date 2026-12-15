@@ -12,6 +12,7 @@ import pytest
 from TwitchChannelPointsMiner.classes import DropReport as drop_report_module
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
 from TwitchChannelPointsMiner.classes.DropReport import DropReport, DropReportHooks
+from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
 from TwitchChannelPointsMiner.classes.Settings import DROPS_FILE_MUTEX, Settings
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
@@ -76,6 +77,7 @@ class Hooks:
                     datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ") if value else None
                 ),
             ),
+            utc_now=self.hook("utc_now", utc_now),
         )
 
     def hook(self, name, default=None):
@@ -279,11 +281,8 @@ def test_the_awaiting_claim_hook_is_asked_only_for_captured_rows(analytics):
     assert "awaiting_claim" not in state.drop_report_state["id|d1|Example Game"]
 
 
-def test_a_failed_drop_uses_the_report_modules_clock(monkeypatch, analytics):
-    monkeypatch.setattr(
-        drop_report_module, "utc_now", lambda: datetime(2099, 1, 1, 0, 0, 0)
-    )
-    report, state, fake = make_report()
+def test_a_failed_drop_uses_the_clock_hook(analytics):
+    report, state, fake = make_report(utc_now=lambda: datetime(2099, 1, 1, 0, 0, 0))
 
     report.save_drop_claim_analytics(
         drop(end_at=datetime(2098, 1, 1)), campaign=campaign(), status="in_progress"
@@ -734,6 +733,7 @@ def test_each_delegate_builds_a_report_over_its_twitch(
         bound = getattr(hooks, hook)
         assert bound.__self__ is twitch, hook
         assert bound.__func__ is getattr(Twitch, twitch_method), hook
+    assert hooks.utc_now is twitch_module.utc_now
     # Each argument as given, defaults included.
     named = dict(zip(inspect_parameters(getattr(Twitch, delegate)), passed_args))
     named.update(passed_kwargs)
@@ -744,6 +744,21 @@ def test_each_delegate_builds_a_report_over_its_twitch(
 
 def inspect_parameters(function):
     return [name for name in inspect.signature(function).parameters][1:]
+
+
+def test_a_patched_twitch_clock_reaches_the_failed_check(monkeypatch, analytics):
+    # Tests fix the clock through twitch_module.utc_now; the report's
+    # failed_to_achieve check must read that clock, not its own module's.
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: datetime(2099, 1, 1))
+    twitch = bare_twitch()
+    twitch.track_drop_item_art = False
+
+    twitch._Twitch__save_drop_claim_analytics(
+        drop(end_at=datetime(2098, 1, 1)), campaign=campaign(), status="in_progress"
+    )
+
+    [row] = twitch.drop_report_state.values()
+    assert row["failed_to_achieve"] is True
 
 
 @pytest.mark.parametrize(

@@ -18,7 +18,6 @@ from datetime import timezone
 from threading import Lock, RLock
 from typing import Any, Callable
 
-from TwitchChannelPointsMiner.classes.entities.Drop import utc_now
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import is_repeat_drop_id
 from TwitchChannelPointsMiner.classes.Settings import DROPS_FILE_MUTEX, Settings
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
@@ -74,7 +73,11 @@ class DropReportHooks:
     - ``restore_captured_drops``: ``Twitch.restore_captured_drops``. Side
       effects: it records the snapshot's captured drops as finished;
     - ``log_drop_check``: ``Twitch.__log_drop_check``. Side effects: it logs;
-    - ``parse_twitch_datetime``: ``Twitch.__parse_twitch_datetime``.
+    - ``parse_twitch_datetime``: ``Twitch.__parse_twitch_datetime``;
+    - ``utc_now``: the clock the ``failed_to_achieve`` check reads. In
+      production it is ``Twitch.py``'s module-level ``utc_now``, looked up each
+      time a delegate builds the hooks, so a test that patches
+      ``twitch_module.utc_now`` also fixes this clock.
     """
 
     __slots__ = (
@@ -85,6 +88,7 @@ class DropReportHooks:
         "restore_captured_drops",
         "log_drop_check",
         "parse_twitch_datetime",
+        "utc_now",
     )
 
     def __init__(
@@ -97,6 +101,7 @@ class DropReportHooks:
         restore_captured_drops: Callable[..., Any],
         log_drop_check: Callable[..., Any],
         parse_twitch_datetime: Callable[..., Any],
+        utc_now: Callable[[], Any],
     ) -> None:
         self.state = state
         self.watch_reason = watch_reason
@@ -105,6 +110,7 @@ class DropReportHooks:
         self.restore_captured_drops = restore_captured_drops
         self.log_drop_check = log_drop_check
         self.parse_twitch_datetime = parse_twitch_datetime
+        self.utc_now = utc_now
 
 
 class DropReport:
@@ -299,7 +305,7 @@ class DropReport:
                 or (
                     status != "captured"
                     and getattr(drop, "end_at", None) is not None
-                    and utc_now() > drop.end_at
+                    and self._hooks.utc_now() > drop.end_at
                     and drop.current_minutes_watched < drop.minutes_required
                 )
             ),
