@@ -46,6 +46,9 @@ REQUEST_WINDOW = 10 * 60.0
 # drop_repeats=True: the same event and text within this long is dropped.
 REPEAT_WINDOW = 10 * 60.0
 REPEAT_KEYS_LIMIT = 256
+# Events never dropped as repeats: each DROP_CLAIM line is a claim Twitch
+# accepted, and two claims of the same reward read the same ("Claim <drop>").
+NEVER_REPEATS = frozenset({str(Events.DROP_CLAIM)})
 # Webhook URLs whose rule state is kept (see _webhook_state).
 WEBHOOK_STATES_LIMIT = 16
 # How long an HTTP 429 that wasn't retried pauses the notifications. Without a
@@ -212,13 +215,14 @@ class Discord(object):
     def send_test(self, message: str, event: Events) -> SendResult:
         """Post the dashboard's test notification.
 
-        It is sent past the 401/404 stop, the 429 pause and the repeat drop,
-        so it reports what Discord answers now, but it counts toward the rate
-        cap, and a 401/404 or 429 it gets stops or pauses the notifications.
-        A delivered test lifts neither: the stop lasts until the miner
-        restarts and the pause until it ends. The rule state belongs to the
-        webhook URL, so the notifier the dashboard builds shares it with the
-        running miner's.
+        It is sent past the 401/404 stop and the repeat drop, so it reports
+        what Discord answers now, but not during a 429 pause: it then returns
+        the pause reason without a request, since another 429 would only
+        lengthen the pause. It counts toward the rate cap, and a 401/404 or
+        429 it gets stops or pauses the notifications. A delivered test lifts
+        neither: the stop lasts until the miner restarts and the pause until
+        it ends. The rule state belongs to the webhook URL, so the notifier
+        the dashboard builds shares it with the running miner's.
         """
         if str(event) not in self.events:
             return SendResult(False, "This event is not enabled for Discord.")
@@ -231,7 +235,7 @@ class Discord(object):
         text = dedent(message).strip()
         url = self.webhook_api
         repeat_key = None
-        if not test and self.drop_repeats:
+        if not test and self.drop_repeats and str(event) not in NEVER_REPEATS:
             repeat_key = _digest(f"{event}\0{text}")
         attempt = _Attempt(test, _digest(url), repeat_key)
         with _STATES_LOCK:
@@ -239,13 +243,14 @@ class Discord(object):
             now = monotonic()
             blocked = None
             repeat = False
-            if not test:
-                if state.latched:
-                    blocked = LATCHED_REASON
-                elif repeat_key is not None and _is_repeat(state, repeat_key, now):
-                    repeat = True
-                elif state.paused_until > now:
-                    blocked = PAUSED_REASON
+            if not test and state.latched:
+                blocked = LATCHED_REASON
+            elif repeat_key is not None and _is_repeat(state, repeat_key, now):
+                repeat = True
+            elif state.paused_until > now:
+                # A test waits for the pause too: a request now would only
+                # get another 429 and lengthen the pause.
+                blocked = PAUSED_REASON
         if repeat:
             _log_repeat(event)
             return None
@@ -361,7 +366,7 @@ class Discord(object):
                 # send of the same notification may have passed the first
                 # check at the same time and gone out since.
                 repeat = True
-            elif not attempt.test and state.paused_until > now:
+            elif state.paused_until > now:
                 reason = PAUSED_REASON
             elif self.rate_limit and len(state.request_times) >= REQUEST_LIMIT:
                 reason = CAPPED_REASON
@@ -409,8 +414,8 @@ class Discord(object):
                     latched_status = attempt.status
                 state.latched = True
             elif not result.success and attempt.status == 429:
-                # A test's 429 pauses the notifications too: it skips a
-                # pause, but Discord's answer holds for every post.
+                # A test's 429 pauses the notifications too: Discord's
+                # answer holds for every post.
                 hint = MIN_PAUSE if attempt.hint is None else attempt.hint
                 until = now + min(max(hint, MIN_PAUSE), MAX_PAUSE)
                 if until > state.paused_until:
@@ -522,15 +527,15 @@ class Discord(object):
 
 
 def _is_repeat(state: _WebhookState, key: str, now: float) -> bool:
-    """Return True for a key seen within the window, refreshing it.
+    """Return True for a key sent within the window.
 
+    Only reads: a dropped repeat leaves the expiry alone, so the window runs
+    from the last post that went out (_remember) and a notification recurring
+    more often than the window still posts once per window.
     Call with _STATES_LOCK held.
     """
     _prune_recent(state, now)
-    if key not in state.recent:
-        return False
-    state.recent[key] = now + REPEAT_WINDOW
-    return True
+    return key in state.recent
 
 
 def _remember(state: _WebhookState, key: str, now: float) -> None:

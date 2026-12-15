@@ -91,7 +91,7 @@ create a webhook, and copy its URL.
 | `events` | list | Required | Events to send. |
 | `embeds` | bool | `False` | Post claimed Drops as an embed with the reward's image, game, campaign and end time. Other notifications stay text. |
 | `rate_limit` | bool | `False` | Send at most 30 requests to the webhook in any 10 minutes. |
-| `drop_repeats` | bool | `False` | Drop a notification whose event and text match one sent in the last 10 minutes. |
+| `drop_repeats` | bool | `False` | Drop a notification whose event and text match one sent in the last 10 minutes. Claimed Drops (`DROP_CLAIM`) are never dropped. |
 
 ```python
 Discord(
@@ -120,9 +120,13 @@ Discord(
   Notifications past the cap are dropped, not queued, and a warning is logged
   once each time the cap is reached.
 - **Repeat drop** (`drop_repeats=True`): a notification with the same event
-  and text as one sent in the last 10 minutes is dropped. Each dropped repeat
-  starts the 10 minutes again. A notification that wasn't sent (for example
-  because of the cap) doesn't count.
+  and text as one sent in the last 10 minutes is dropped. The 10 minutes run
+  from the last post that went out, so a dropped repeat doesn't extend them:
+  a notification that recurs every few minutes still goes out once every 10
+  minutes. A notification that wasn't sent (for example because of the cap)
+  doesn't count. Claimed Drops (`DROP_CLAIM`) are never dropped as repeats:
+  each is a claim Twitch accepted, and two claims of the same reward read the
+  same.
 - **HTTP 429 pause** (always on): when Discord rate limits a post and asks to
   wait more than 10 seconds, or gives no wait or limits the retry again,
   notifications are dropped until the wait ends: at least 1 minute (also when
@@ -139,11 +143,12 @@ Discord(
   `2xx` counts as not delivered.
 - The pause, the stop, the cap and the repeat drop are kept in memory, per
   webhook URL, for as long as the miner runs. The dashboard's **Send test**
-  is sent even while posting is paused or stopped, so it shows what Discord
-  answers now, but a delivered test lifts neither: the stop lasts until a
-  restart and the pause until it ends. A 401, 404 or 429 answer to the test
-  stops or pauses the notifications like any other. It counts toward the cap
-  and is never dropped as a repeat.
+  is sent even while posting is stopped, so it shows what Discord answers
+  now, but a delivered test doesn't lift the stop: it lasts until a restart.
+  During a pause the test isn't sent and reports the pause, since another
+  429 would only lengthen it. A 401, 404 or 429 answer to the test stops or
+  pauses the notifications like any other. It counts toward the cap and is
+  never dropped as a repeat.
 
 Logs name only the event and the HTTP status: the webhook URL and its token
 are never logged.

@@ -33,6 +33,8 @@ LATCHED = (
     "Discord rejected the webhook (HTTP 401 or 404); "
     "not posting until its URL changes."
 )
+# An event the repeat drop applies to (DROP_CLAIM is exempt from it).
+REPEATING = Events.DROP_STATUS
 
 
 class FakeResponse:
@@ -118,7 +120,9 @@ def sleep():
 
 
 def make_discord(webhook=WEBHOOK, events=None, **switches):
-    discord = Discord(webhook, events or [Events.DROP_CLAIM, Events.CONFIGURATION])
+    discord = Discord(
+        webhook, events or [Events.DROP_CLAIM, Events.CONFIGURATION, REPEATING]
+    )
     for name, value in switches.items():
         # A misspelt switch must fail here, not leave the rule off unseen.
         assert name in ("embeds", "rate_limit", "drop_repeats"), name
@@ -132,7 +136,7 @@ def make_discord(webhook=WEBHOOK, events=None, **switches):
 
 
 def send_test(discord, message="Test", event=Events.CONFIGURATION):
-    return getattr(discord, "send_test", discord.send)(message, event)
+    return discord.send_test(message, event)
 
 
 def multi_part_message(parts):
@@ -250,9 +254,9 @@ def test_threads_sending_at_once_make_exactly_30_requests(server, clock):
 def test_repeat_within_10_minutes_is_dropped_without_a_request(server, clock):
     discord = make_discord(drop_repeats=True)
 
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
     clock.advance(60)
-    assert discord.send("  Claim A\n", Events.DROP_CLAIM) is None
+    assert discord.send("  Claim A\n", REPEATING) is None
 
     assert server.count == 1
 
@@ -260,9 +264,9 @@ def test_repeat_within_10_minutes_is_dropped_without_a_request(server, clock):
 def test_repeat_of_other_event_or_text_still_posts(server, clock):
     discord = make_discord(drop_repeats=True)
 
-    discord.send("Claim A", Events.DROP_CLAIM)
+    discord.send("Claim A", REPEATING)
     assert discord.send("Claim A", Events.CONFIGURATION) == (True, None)
-    assert discord.send("Claim B", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim B", REPEATING) == (True, None)
 
     assert server.count == 3
 
@@ -270,57 +274,77 @@ def test_repeat_of_other_event_or_text_still_posts(server, clock):
 def test_repeat_posts_again_after_10_minutes(server, clock):
     discord = make_discord(drop_repeats=True)
 
-    discord.send("Claim A", Events.DROP_CLAIM)
+    discord.send("Claim A", REPEATING)
     clock.advance(600)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 2
 
 
-def test_dropped_repeat_restarts_the_window(server, clock):
+def test_repeat_window_runs_from_the_last_sent_post(server, clock):
+    # A notification recurring every 5 minutes still goes out once per
+    # window: a dropped repeat doesn't push the window on.
     discord = make_discord(drop_repeats=True)
 
-    discord.send("Claim A", Events.DROP_CLAIM)
-    clock.advance(500)
-    assert discord.send("Claim A", Events.DROP_CLAIM) is None
-    clock.advance(500)
-    # 1000 s after the post, but only 500 s after the dropped repeat.
-    assert discord.send("Claim A", Events.DROP_CLAIM) is None
-    clock.advance(600)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
+    clock.advance(300)
+    assert discord.send("Claim A", REPEATING) is None
+    clock.advance(299)
+    assert discord.send("Claim A", REPEATING) is None
+    clock.advance(2)
+    # 601 s after the sent post, though only 2 s after the last drop.
+    assert discord.send("Claim A", REPEATING) == (True, None)
+    clock.advance(300)
+    # The window now runs from that second post.
+    assert discord.send("Claim A", REPEATING) is None
 
     assert server.count == 2
+
+
+def test_drop_claims_are_never_dropped_as_repeats(server, clock):
+    # Each claim line is a claim Twitch accepted; the same reward claimed
+    # twice reads the same, and both are news.
+    discord = make_discord(drop_repeats=True)
+
+    assert discord.send("Claim X", Events.DROP_CLAIM) == (True, None)
+    clock.advance(60)
+    assert discord.send("Claim X", Events.DROP_CLAIM) == (True, None)
+    # Another event with the same text twice is still dropped.
+    assert discord.send("Claim X", REPEATING) == (True, None)
+    assert discord.send("Claim X", REPEATING) is None
+
+    assert server.count == 3
 
 
 def test_repeat_drop_off_by_default(server, clock):
     discord = make_discord()
 
-    discord.send("Claim A", Events.DROP_CLAIM)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    discord.send("Claim A", REPEATING)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 2
 
 
 def test_repeat_logs_only_the_event(server, clock, caplog):
     discord = make_discord(drop_repeats=True)
-    discord.send("Secret text", Events.DROP_CLAIM)
+    discord.send("Secret text", REPEATING)
 
     with caplog.at_level(logging.DEBUG):
-        discord.send("Secret text", Events.DROP_CLAIM)
+        discord.send("Secret text", REPEATING)
 
     messages = [r.getMessage() for r in caplog.records]
-    assert any("DROP_CLAIM" in m for m in messages)
+    assert any("DROP_STATUS" in m for m in messages)
     assert not any("Secret text" in m for m in messages)
 
 
 def test_notification_dropped_by_the_pause_is_not_remembered(server, clock, sleep):
     discord = make_discord(drop_repeats=True)
     server.answer(FakeResponse(429))
-    discord.send("First", Events.DROP_CLAIM)
+    discord.send("First", REPEATING)
 
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, PAUSED)
+    assert discord.send("Claim A", REPEATING) == (False, PAUSED)
     clock.advance(60)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 2
 
@@ -328,11 +352,11 @@ def test_notification_dropped_by_the_pause_is_not_remembered(server, clock, slee
 def test_notification_dropped_by_the_latch_is_not_remembered(server, clock):
     discord = make_discord(drop_repeats=True)
     server.answer(FakeResponse(404))
-    discord.send("First", Events.DROP_CLAIM)
+    discord.send("First", REPEATING)
 
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, LATCHED)
+    assert discord.send("Claim A", REPEATING) == (False, LATCHED)
     discord.webhook_api = OTHER_WEBHOOK
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 2
 
@@ -342,13 +366,13 @@ def test_notification_dropped_by_the_cap_is_not_remembered(server, clock):
     # Spread out, so the first slot frees up well inside the repeat window
     # of the capped notification (a key wrongly kept would still drop it).
     for index in range(30):
-        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+        discord.send(f"Claim {index}", REPEATING)
         clock.advance(10)
 
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (False, CAPPED)
+    assert discord.send("Claim A", REPEATING) == (False, CAPPED)
     # The first request (300 s ago) leaves the 10-minute window in 301 s.
     clock.advance(301)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 31
 
@@ -364,14 +388,14 @@ def test_repeat_sent_meanwhile_by_another_send_is_dropped(server, clock):
         # Runs after this send's first check, before its request: the other
         # send of the same notification goes out in between.
         server_patch.side_effect = session
-        other.append(discord.send("Claim A", Events.DROP_CLAIM))
+        other.append(discord.send("Claim A", REPEATING))
         return session()
 
     with patch(
         "TwitchChannelPointsMiner.classes.Discord.requests.Session",
         side_effect=session_with_other_send,
     ) as server_patch:
-        result = discord.send("Claim A", Events.DROP_CLAIM)
+        result = discord.send("Claim A", REPEATING)
 
     assert other == [(True, None)]
     assert result is None
@@ -382,13 +406,14 @@ def test_repeat_keys_stay_bounded(server, clock):
     discord = make_discord(drop_repeats=True)
 
     for index in range(300):
-        discord.send(f"Claim {index}", Events.DROP_CLAIM)
+        discord.send(f"Claim {index}", REPEATING)
 
-    states = getattr(discord_module, "_STATES", {})
+    states = discord_module._STATES
+    assert states
     assert all(len(state.recent) <= 256 for state in states.values())
     # The oldest were evicted, so they post again.
-    assert discord.send("Claim 0", Events.DROP_CLAIM) == (True, None)
-    assert discord.send("Claim 299", Events.DROP_CLAIM) is None
+    assert discord.send("Claim 0", REPEATING) == (True, None)
+    assert discord.send("Claim 299", REPEATING) is None
 
 
 # --- HTTP 429 pause --------------------------------------------------------
@@ -566,7 +591,7 @@ def test_latch_keeps_only_a_digest_of_the_url(server, clock):
     server.answer(FakeResponse(401))
     discord.send("Rejected", Events.DROP_CLAIM)
 
-    states = getattr(discord_module, "_STATES", {})
+    states = discord_module._STATES
     state = repr(
         [
             (key, [getattr(record, slot) for slot in record.__slots__])
@@ -593,19 +618,41 @@ def test_dashboard_test_is_sent_past_the_stop_but_does_not_lift_it(server, clock
     assert server.count == 2
 
 
-def test_dashboard_test_is_sent_past_the_pause_but_does_not_lift_it(
-    server, clock, sleep
-):
+def test_dashboard_test_waits_out_the_pause_without_a_request(server, clock, sleep):
     discord = make_discord()
     server.answer(FakeResponse(429, retry_after="600"))
     discord.send("Limited", Events.DROP_CLAIM)
     assert discord.send("During", Events.DROP_CLAIM) == (False, PAUSED)
 
-    assert send_test(discord) == (True, None)
-    assert discord.send("After", Events.DROP_CLAIM) == (False, PAUSED)
+    # No request: another 429 would only lengthen the pause.
+    assert send_test(discord) == (False, PAUSED)
+    assert server.count == 1
     clock.advance(600)
+    assert send_test(discord) == (True, None)
     assert discord.send("Later", Events.DROP_CLAIM) == (True, None)
     assert server.count == 3
+
+
+def test_dashboard_test_stopped_by_a_pause_set_meanwhile(server, clock, sleep):
+    # The test passes the first check; the running miner's post is answered
+    # 429 before the test's request: the test is stopped before it goes out.
+    running = make_discord()
+    session = server.session
+
+    def session_with_a_429_meanwhile():
+        server_patch.side_effect = session
+        server.answer(FakeResponse(429, retry_after="600"))
+        assert running.send("Limited", Events.DROP_CLAIM)[0] is False
+        return session()
+
+    with patch(
+        "TwitchChannelPointsMiner.classes.Discord.requests.Session",
+        side_effect=session_with_a_429_meanwhile,
+    ) as server_patch:
+        result = send_test(make_discord())
+
+    assert result == (False, PAUSED)
+    assert server.count == 1
 
 
 def test_dashboard_test_bypasses_the_repeat_drop(server, clock):
@@ -636,7 +683,7 @@ def test_dashboard_test_404_sets_the_latch(server, clock):
 
 
 def test_dashboard_test_429_pauses_the_notifications(server, clock, sleep):
-    # The test skips a pause, but a 429 it gets holds for every post.
+    # A 429 the test gets holds for every post.
     discord = make_discord()
     server.answer(FakeResponse(429, retry_after="600"))
 
@@ -691,8 +738,8 @@ def test_no_rule_path_logs_or_returns_the_webhook_url(server, clock, sleep, capl
     results = []
     with caplog.at_level(logging.DEBUG, logger=""):
         # Repeat drop, then 429 short retry, 429 pause, pause skip.
-        results.append(discord.send("A", Events.DROP_CLAIM))
-        results.append(discord.send("A", Events.DROP_CLAIM))
+        results.append(discord.send("A", REPEATING))
+        results.append(discord.send("A", REPEATING))
         server.answer(FakeResponse(429, retry_after="2"), FakeResponse(429))
         results.append(discord.send("B", Events.DROP_CLAIM))
         results.append(discord.send("C", Events.DROP_CLAIM))
@@ -1028,11 +1075,11 @@ def test_a_failed_notification_is_not_a_repeat(server, clock):
     discord = make_discord(drop_repeats=True)
     server.answer(FakeResponse(500))
 
-    assert discord.send("Claim A", Events.DROP_CLAIM)[0] is False
+    assert discord.send("Claim A", REPEATING)[0] is False
     clock.advance(60)
     # Nothing got through the first time: this one is news.
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
-    assert discord.send("Claim A", Events.DROP_CLAIM) is None
+    assert discord.send("Claim A", REPEATING) == (True, None)
+    assert discord.send("Claim A", REPEATING) is None
 
     assert server.count == 2
 
@@ -1043,9 +1090,9 @@ def test_a_notification_rate_limited_then_resent_after_the_pause_posts(
     discord = make_discord(drop_repeats=True)
     server.answer(FakeResponse(429, retry_after="30"))
 
-    assert discord.send("Claim A", Events.DROP_CLAIM)[0] is False
+    assert discord.send("Claim A", REPEATING)[0] is False
     clock.advance(61)
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
 
     assert server.count == 2
 
@@ -1055,9 +1102,9 @@ def test_a_part_that_got_through_keeps_the_repeat(server, clock):
     message = multi_part_message(2)
     server.answer(FakeResponse(204), FakeResponse(500))
 
-    assert discord.send(message, Events.DROP_CLAIM)[0] is False
+    assert discord.send(message, REPEATING)[0] is False
     # Its first part was posted: sending it all again is a repeat.
-    assert discord.send(message, Events.DROP_CLAIM) is None
+    assert discord.send(message, REPEATING) is None
 
     assert server.count == 2
 
@@ -1143,11 +1190,11 @@ def test_a_redirect_without_a_location_is_not_delivered(monkeypatch):
     )
     discord = make_discord(drop_repeats=True)
 
-    success, reason = discord.send("Claim A", Events.DROP_CLAIM)
+    success, reason = discord.send("Claim A", REPEATING)
 
     assert success is False
     assert "302" in reason
     assert WEBHOOK_TOKEN not in reason
     # Not delivered, so sending it again is not a repeat.
-    assert discord.send("Claim A", Events.DROP_CLAIM) == (True, None)
+    assert discord.send("Claim A", REPEATING) == (True, None)
     assert adapter.sent == 2
