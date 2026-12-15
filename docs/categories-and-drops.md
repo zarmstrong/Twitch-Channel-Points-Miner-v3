@@ -226,11 +226,19 @@ whose tray listed the quest in the last 5 minutes counts as live.
   moves on to the channels after it. A directory that fails to load never
   makes a channel count as offline. Neither does a failed live lookup, which
   also has the search wait 10 minutes;
-- when it finds a live channel taking part that the last category refresh
-  didn't publish, it asks for one category refresh, so the miner can watch
-  it. It asks once for each new set of channels found, until the next
-  category refresh publishes the quest's channels: a channel dropped then
-  (it went offline, say) asks for another refresh when it is found again;
+- after its reads, each run looks at every quest it looks after, including
+  one waiting after a failure: a tray read for one quest records what the
+  tray says of all of them. When a quest has a live channel taking part that
+  the last category refresh didn't publish, the search asks for one category
+  refresh, so the miner can watch it. A channel counts as published only once
+  that refresh has gone through: one that stops early (Twitch fails to give a
+  new channel's ID, say, or the Drops inventory doesn't load) publishes
+  nothing, and the search asks again a minute later. It asks once for each
+  new set of channels found, until a category refresh publishes the quest's
+  channels: a channel dropped then (it went offline, say) asks for another
+  refresh when it is found again. The refresh it asks for is made even with
+  `category_refresh_interval_hours` set to `0`, as a one-time refresh: the
+  channels taking part are watched only once a refresh publishes them;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
   Drops-slot channel kept as above. With none, the quest is skipped with the
@@ -315,7 +323,7 @@ pass checks it and doesn't find it in a quest category, or doesn't run.
 | `category_campaign_order` | `CategoryCampaignOrder.ORDER` | Preserves configured category order or prioritizes the nearest viable campaign deadline. |
 | `category_chat` | `None` | Chat policy for category-discovered streamers. `None` inherits the default streamer setting. |
 | `category_log_level` | `logging.INFO` | Severity used for category discovery and refresh messages. |
-| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh. |
+| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh, except the one-time refresh the [game-tied quest search](#quests-tied-to-one-game) asks for when it finds a channel taking part. |
 | `drop_progress_stall_minutes` | `10` | Rotate to another eligible category channel when authenticated Drop progress remains unchanged for this many minutes. The minimum is `5`; `0` disables stall detection. |
 | `drop_pick_stickiness_minutes` | `15` | Keep watching the currently picked drop channel unless another eligible campaign's deadline is at least this many minutes closer, the channel goes offline, its campaign finishes/ends, or the in-progress drop can no longer complete before its campaign deadline. While the in-progress drop can still finish in time, the pick is held even past the margin. `0` disables stickiness (always switch to the soonest-expiring campaign). |
 | `watch_status_interval_minutes` | `15` | The *Watching for points* status line is logged only when the watched streams, their watch reasons, or their Drop campaigns change. An unchanged line is repeated after this many minutes as a sign of life; `0` logs it only on change. Repeats in between are logged at `DEBUG`, so a file log at `file_level=logging.DEBUG` keeps the full timeline. |

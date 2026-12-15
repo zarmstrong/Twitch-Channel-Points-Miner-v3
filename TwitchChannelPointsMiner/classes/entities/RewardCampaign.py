@@ -2118,9 +2118,14 @@ class QuestSearch:
       Twitch.__get_drops_enabled_directory), and what the Helix live lookup
       said, since that load, of channels taking part that a directory not
       whole left out (login: live in the game or not);
-    - the logins the last category evaluation published for each quest, and
-      the logins a run asked a category refresh for since then, so a refresh
-      is asked once per new set of channels found per publication.
+    - the logins the category evaluation of a refresh still running named
+      for each quest (staged), and those of the last refresh that went
+      through with them (published: discovery has added or kept those
+      channels, see settle_refresh), and the logins a run asked a category
+      refresh for since then, so a refresh is asked once per new set of
+      channels found per publication. A refresh that did not go through
+      publishes nothing, and its quests may ask again
+      QUEST_SEARCH_INTERVAL_SECONDS after it.
 
     Each Twitch owns one. Every field is read and changed under its lock, a
     leaf lock: only the clock is called under it, so pass it only
@@ -2133,6 +2138,7 @@ class QuestSearch:
         "_next",
         "_failed",
         "_directories",
+        "_staged",
         "_published",
         "_asked",
     )
@@ -2143,7 +2149,10 @@ class QuestSearch:
         self._next: dict = {}
         self._failed: dict = {}
         self._directories: dict = {}
+        self._staged: dict = {}
         self._published: dict = {}
+        # quest ID: (the logins asked for, the clock time from which the
+        # same set may be asked again, None until the next publication)
         self._asked: dict = {}
 
     def now(self) -> float:
@@ -2221,30 +2230,53 @@ class QuestSearch:
             if entry is not None and entry[0] == loaded_at:
                 entry[3].update(checked)
 
-    def note_published(self, campaign_id, logins) -> None:
-        """The allow-list an evaluation published for the quest. What a run
-        asked for before it is forgotten: that refresh was made, so a set
-        found again (a channel that went offline, was dropped from the list
-        and is live again, say) asks for another."""
-        campaign_id = str(campaign_id)
+    def note_evaluated(self, campaign_id, logins) -> None:
+        """The allow-list a category evaluation named for the quest. Staged
+        until its refresh ends (see settle_refresh): the quest counts as
+        published only once discovery has gone through with it."""
         with self._lock:
-            self._published[campaign_id] = frozenset(logins)
-            self._asked.pop(campaign_id, None)
+            self._staged[str(campaign_id)] = frozenset(logins)
 
-    def take_refresh(self, campaign_id, logins) -> bool:
-        """Whether a run that found logins (the quest's live channels taking
-        part) is to ask for a category refresh: some of them are not in the
-        allow-list the last evaluation published, and no refresh was asked
-        for this same set since that evaluation (see note_published). Taken:
-        it is not asked again for this set until the next publication."""
+    def settle_refresh(self, completed) -> None:
+        """A category refresh ended: completed when its discovery went
+        through (it added or kept the channels found), else it was cut short
+        (a request raised, say GetIDFromLogin for a channel to add, or the
+        Drops inventory did not load). Completed, the allow-lists its
+        evaluation named are published, and what a run asked for before is
+        forgotten: that refresh was made, so a set found again (a channel
+        that went offline, was dropped from the list and is live again, say)
+        asks for another. Cut short, they are dropped, nothing is published,
+        and a quest that asked may ask again for the same set
+        QUEST_SEARCH_INTERVAL_SECONDS on, rather than wait for the ordinary
+        refresh."""
+        with self._lock:
+            staged, self._staged = self._staged, {}
+            if completed:
+                for campaign_id, logins in staged.items():
+                    self._published[campaign_id] = logins
+                    self._asked.pop(campaign_id, None)
+                return
+            retry_at = self._clock() + QUEST_SEARCH_INTERVAL_SECONDS
+            for campaign_id, (found, _) in list(self._asked.items()):
+                self._asked[campaign_id] = (found, retry_at)
+
+    def take_refresh(self, campaign_id, logins, now) -> bool:
+        """Whether a run at now that found logins (the quest's live channels
+        taking part) is to ask for a category refresh: some of them are not
+        in the allow-list last published (see settle_refresh), and no
+        refresh was asked for this same set since that publication, unless
+        the one asked was cut short at least QUEST_SEARCH_INTERVAL_SECONDS
+        before now. Taken: it is not asked again for this set until the
+        next publication, or that refresh is cut short."""
         found = frozenset(logins)
         campaign_id = str(campaign_id)
         with self._lock:
             if not found or found <= self._published.get(campaign_id, frozenset()):
                 return False
-            if self._asked.get(campaign_id) == found:
+            asked, retry_at = self._asked.get(campaign_id) or (None, None)
+            if asked == found and (retry_at is None or now < retry_at):
                 return False
-            self._asked[campaign_id] = found
+            self._asked[campaign_id] = (found, None)
             return True
 
     def forget_others(self, campaign_ids) -> None:
@@ -2252,7 +2284,7 @@ class QuestSearch:
         still serves): ended, finished or no longer covered."""
         keep = {str(campaign_id) for campaign_id in campaign_ids}
         with self._lock:
-            for store in (self._next, self._published, self._asked):
+            for store in (self._next, self._staged, self._published, self._asked):
                 for key in [key for key in store if key not in keep]:
                     del store[key]
             for key in [key for key in self._failed if key[0] not in keep]:
