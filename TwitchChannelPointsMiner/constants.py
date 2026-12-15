@@ -211,8 +211,9 @@ class GQLOperations:
         ),
     }
     # The reward groups of a reward campaign (a quest, sitewide or tied to
-    # one game), which name the categories it counts in. Hand-written: Twitch's web client only has
-    # it as a fragment of campaign-specific operations.
+    # one game), which name the categories it counts in. Hand-written:
+    # Twitch's web client only has it as a fragment of campaign-specific
+    # operations.
     RewardCampaignDetails: dict[str, Any] = {
         "operationName": "RewardCampaignDetails",
         "query": (
