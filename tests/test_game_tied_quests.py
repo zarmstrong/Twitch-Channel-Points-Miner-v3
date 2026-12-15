@@ -68,7 +68,7 @@ from TwitchChannelPointsMiner.classes.gql.data.Parser import Parser
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.gql.Integration import GQL
 from TwitchChannelPointsMiner.utils import AttemptStrategy
-from TwitchChannelPointsMiner.classes.Settings import Priority, Settings
+from TwitchChannelPointsMiner.classes.Settings import Priority, Settings, StreamerSource
 from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
@@ -1976,7 +1976,10 @@ class Search:
     """Twitch's game-tied quest search on clock, the store's: directories
     maps a game ID to its Drops-enabled directory ([(channel ID, login)])
     or to the exception its load raises. Each load's game ID is appended to
-    loads; calls gets each tray read (see tray_gql)."""
+    loads; calls gets each tray read (see tray_gql). The Helix live lookup
+    of channels a directory leaves out answers from live ({login: the game
+    ID it streams}; a login not in it is offline); each lookup's logins are
+    appended to lookups."""
 
     def __init__(
         self, monkeypatch, twitch, clock, calls, directories, configured=("fallout-76",)
@@ -1985,9 +1988,27 @@ class Search:
         self.clock = clock
         self.calls = calls
         self.loads = []
+        self.live: dict = {}
+        self.lookups: list = []
         twitch.quest_search = QuestSearch(clock=clock)
         twitch.configured_category_slugs = set(configured)
+        twitch.user_agent = "test-agent"
+        twitch.twitch_login.get_auth_token = lambda: "token"
         loads = self.loads
+
+        def helix_get(url, params=None, headers=None, timeout=None):
+            assert url == "https://api.twitch.tv/helix/streams"
+            self.lookups.append(list(params["user_login"]))
+            body = {
+                "data": [
+                    {"user_login": login, "game_id": self.live[login]}
+                    for login in params["user_login"]
+                    if login in self.live
+                ]
+            }
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+        monkeypatch.setattr(twitch_module.HttpSession, "get", helix_get)
 
         def drops_directory(_, game_slug, game_id=None, channels=None):
             loads.append(str(game_id))
@@ -2810,13 +2831,15 @@ def test_a_participant_dropped_from_the_allow_list_is_asked_for_again(monkeypatc
     assert search.refresh_asked() is True
     assert published() == [TOONIVERSAL]
 
-    # Offline: read again once its listing is stale, and not live.
+    # Offline: read again once its listing is stale, and not live (left out
+    # of the directory, and the live lookup finds no stream).
     directories["506246"] = channels(3)
     search.advance(QUEST_TRAY_LISTED_FRESH_SECONDS)
     assert search.run(tracked_logins=[TOONIVERSAL]) == [TOONIVERSAL_ID] + [
         channel_id for channel_id, _ in channels(3)
     ]
     assert search.refresh_asked() is False
+    assert search.lookups == [[TOONIVERSAL]]
     assert published() == []
 
     # Live again, and no longer tracked.
@@ -3453,15 +3476,18 @@ def test_a_participant_past_the_directory_paging_cap_is_looked_up_live(monkeypat
     assert world.calls == []
 
 
-def test_a_failed_live_lookup_leaves_a_left_out_participant_live(monkeypatch):
-    # The second page fails, and so does the Helix lookup: nothing says
-    # tooniversal is offline, so its fresh listing is taken at its word,
-    # and the quest is served again in ten minutes, when it is looked up
-    # again.
+@pytest.mark.parametrize(
+    "pages", [PAGE_TWO_FAILS, [channels(3)]], ids=["partial", "whole"]
+)
+def test_a_failed_live_lookup_leaves_a_left_out_participant_live(monkeypatch, pages):
+    # The directory leaves tooniversal out (its second page fails, or it is
+    # whole), and the Helix lookup fails: nothing says tooniversal is
+    # offline, so its fresh listing is taken at its word, and the quest is
+    # served again in ten minutes, when it is looked up again.
     def streams(params):
         raise requests.exceptions.ConnectionError("helix down")
 
-    world = DirectoryAndHelix(monkeypatch, PAGE_TWO_FAILS, streams)
+    world = DirectoryAndHelix(monkeypatch, pages, streams)
 
     world.twitch.run_game_tied_quest_search()
 
@@ -3472,16 +3498,51 @@ def test_a_failed_live_lookup_leaves_a_left_out_participant_live(monkeypatch):
     assert not search.waiting(WORLD_PETS_ID, world.clock.now + QUEST_TRAY_RETRY_SECONDS)
 
 
-def test_a_participant_a_whole_directory_left_out_is_offline(monkeypatch):
-    # One page, the last: absent from it, tooniversal is offline, with no
-    # live lookup.
-    world = DirectoryAndHelix(monkeypatch, [channels(3)], tooniversal_streams(None))
+@pytest.mark.parametrize(
+    "game_id, live", [("506246", True), ("999", False), (None, False)]
+)
+def test_a_participant_a_whole_directory_left_out_is_looked_up_live(
+    monkeypatch, game_id, live
+):
+    # This test used to be test_a_participant_a_whole_directory_left_out_
+    # is_offline, which pinned the old rule: absent from a directory the
+    # loader got whole, a participant was offline, with no live lookup.
+    # That rule was wrong: the directory lists only Drops-tagged channels,
+    # and a quest needs no tag, so tooniversal can be live in Fallout 76
+    # with its tray listing World Pets and no tag on its broadcast.
+    #
+    # One page, the last, without tooniversal: one Helix lookup says
+    # whether it is live in Fallout 76 (else offline, or in another game).
+    world = DirectoryAndHelix(monkeypatch, [channels(3)], tooniversal_streams(game_id))
 
     world.twitch.run_game_tied_quest_search()
 
     assert world.directory_requests == [0]
+    assert len(world.lookups) == 1
+    assert world.participants() == ([TOONIVERSAL] if live else [])
+    assert world.twitch.take_opened_watch_reward_start() is live
+    if live:
+        # Live without the tag: no tray read needed, and not looked up
+        # again for the same directory.
+        assert world.calls == []
+        world.clock.now += 30
+        world.twitch.run_game_tied_quest_search()
+        assert len(world.lookups) == 1
+        assert world.participants() == [TOONIVERSAL]
+
+
+def test_a_participant_the_directory_names_is_not_looked_up_live(monkeypatch):
+    # Only presence in the directory skips the lookup.
+    world = DirectoryAndHelix(
+        monkeypatch,
+        [[(TOONIVERSAL_ID, TOONIVERSAL)] + channels(2)],
+        tooniversal_streams(None),
+    )
+
+    world.twitch.run_game_tied_quest_search()
+
     assert world.lookups == []
-    assert world.participants() == []
+    assert world.participants() == [TOONIVERSAL]
 
 
 def test_the_search_does_nothing_once_the_miner_stops(monkeypatch):
@@ -3539,6 +3600,74 @@ def test_the_evaluation_reads_no_tray_and_logs_a_quest_with_no_channel_once(
         ]
     # Logged once per change.
     assert caplog.text.count("no live channel found takes part") == 1
+
+
+@pytest.mark.parametrize(
+    "listing, blacklist, reason",
+    [
+        ((), (), "(no Drops tray read lists it)"),
+        (
+            ("other-listing",),
+            (),
+            "(the channels whose Drops tray lists it are offline or not "
+            "streaming Fallout 76)",
+        ),
+        (
+            (TOONIVERSAL,),
+            (TOONIVERSAL,),
+            "(the channels whose Drops tray lists it are blacklisted)",
+        ),
+        (
+            (TOONIVERSAL, "other-listing"),
+            (TOONIVERSAL,),
+            "(the channels whose Drops tray lists it are blacklisted, offline "
+            "or not streaming Fallout 76)",
+        ),
+    ],
+    ids=["no listing", "offline", "blacklisted", "both"],
+)
+def test_the_no_channel_log_says_why(monkeypatch, caplog, listing, blacklist, reason):
+    # The channels whose tray freshly lists World Pets (listing) are all
+    # left out of what the evaluation publishes: tooniversal is live in
+    # Fallout 76 (its directory names it) but blacklisted when it is in
+    # blacklist; other-listing went offline (the live lookup found no
+    # stream). The log names the reason, and never says no tray lists the
+    # quest when one does.
+    twitch, clock = game_tied_twitch()
+    store_world_pets(twitch)
+    fallout_directory(monkeypatch, [("1", "top-channel")])
+    ids = {TOONIVERSAL: TOONIVERSAL_ID, "other-listing": "7001"}
+    for login in listing:
+        twitch.quest_participation.record_tray(
+            ids[login], login, [WORLD_PETS_ID], 1, absent_game_id=FALLOUT_76_ID
+        )
+    search = twitch.quest_search = QuestSearch(clock=clock)
+    search.note_directory(
+        FALLOUT_76_ID, clock.now, [(TOONIVERSAL_ID, TOONIVERSAL)], complete=True
+    )
+    search.note_live_checks(FALLOUT_76_ID, clock.now, {"other-listing": False})
+    twitch.quest_search_excluded_logins = frozenset(blacklist)
+
+    with caplog.at_level(logging.INFO, logger=twitch_module.__name__):
+        (deadlines, _), entries = reward_tests.evaluation_entries(
+            monkeypatch,
+            twitch,
+            [world_pets_listing()],
+            requested=("fallout-76",),
+            channels=("1",),
+        )
+
+    assert deadlines == {}
+    assert [entry.get("skip_reason") for entry in entries] == [
+        "no_participating_channel"
+    ]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "no live channel found takes part" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert messages[0].endswith(f"{reason}; not watching for it until one does")
 
 
 def test_a_known_participant_past_the_directory_candidates_is_read_first(
@@ -3608,3 +3737,187 @@ def test_a_failing_search_run_does_not_end_the_main_loop_pass(monkeypatch, caplo
         miner._TwitchChannelPointsMiner__search_game_tied_quests(True, [])
 
     assert "Error in the search for channels taking part" in caplog.text
+
+
+# --- Fourth cold review follow-ups ---
+
+
+def selector_campaign(campaign_id):
+    """A campaign of a Stream as the selector reads it, open to every
+    channel, earned whole."""
+    return SimpleNamespace(
+        id=campaign_id,
+        name=campaign_id,
+        channels=[],
+        drops=[],
+        reward_categories=None,
+        has_watchable_drops=lambda: True,
+        watchable_drops=lambda: [],
+    )
+
+
+def test_a_nonparticipant_does_not_replace_the_participant_for_a_game_tied_quest():
+    # configured-a, a configured channel, offered World Pets and the Drop
+    # campaign other-drop; its stream objects still hold both. Its tray read
+    # since left World Pets out. tooniversal, discovered for Fallout 76,
+    # still lists it and holds the one watch slot (Categories ranked
+    # first). configured-a earns other-drop, so it is a Drops stream, but it
+    # does not earn World Pets: it must not replace tooniversal as earning
+    # the same rewards, and is evicted from the Drops slot.
+    twitch, _ = game_tied_twitch()
+    store_world_pets(twitch)
+    twitch._Twitch__cache_drop_inventory_progress({})
+    assert "fallout-76" in twitch.drop_inventory_progress
+    twitch.category_campaign_deadlines = {}
+    twitch.drop_watch_health = {}
+    twitch.drop_slot_covering_streamer = None
+    participation = twitch.quest_participation
+    participation.record_tray("4242", "configured-a", [WORLD_PETS_ID], 1)
+    participation.record_tray(
+        TOONIVERSAL_ID, TOONIVERSAL, [WORLD_PETS_ID], 1, absent_game_id=FALLOUT_76_ID
+    )
+    participation.record_tray(
+        "4242", "configured-a", [], 2, absent_game_id=FALLOUT_76_ID
+    )
+    twitch.category_campaign_eligibility = {("fallout-76", TOONIVERSAL): (1, 1)}
+
+    configured = _watch_streamer(
+        "configured-a", drops_eligible=True, explicitly_configured=True
+    )
+    discovered = _watch_streamer(TOONIVERSAL, from_category=True, drops_eligible=True)
+    for streamer, channel_id, campaign_ids in (
+        (configured, "4242", [WORLD_PETS_ID, "other-drop"]),
+        (discovered, TOONIVERSAL_ID, [WORLD_PETS_ID]),
+    ):
+        streamer.channel_id = channel_id
+        streamer.stream.game_name = lambda: "Fallout 76"
+        streamer.stream.game = {"id": FALLOUT_76_ID, "displayName": "Fallout 76"}
+        streamer.stream.campaigns = [selector_campaign(c) for c in campaign_ids]
+        streamer.stream.campaigns_ids = list(campaign_ids)
+        streamer.stream.campaigns_ids_game_slug = "fallout-76"
+        streamer.stream.channel_campaign_ids = list(campaign_ids)
+        streamer.stream.broadcast_id = f"broadcast-{channel_id}"
+    assert twitch._Twitch__drops_condition(configured) is True
+    assert twitch._Twitch__drops_condition(discovered) is True
+
+    selection = twitch._select_minute_watched_streamers(
+        [discovered, configured],
+        [Priority.DROPS],
+        Twitch._MinuteWatchedLoopState(
+            [StreamerSource.CATEGORIES, StreamerSource.STREAMERS]
+        ),
+        streams_watched=1,
+        drop_progress_stall_minutes=10,
+        drop_pick_stickiness_minutes=0,
+        watch_streak_max_minutes=30,
+    )
+
+    assert list(selection.streamers_watching) == [0]
+    assert twitch.drop_slot_covering_streamer is None
+    assert twitch.drops_slot_streamers == {TOONIVERSAL}
+
+
+FALLOUT_DROP = {
+    "id": "fallout-drop",
+    "name": "Fallout Drop",
+    "all_channels": True,
+    "channels": [],
+    "endAt": END_AT,
+}
+
+
+def test_an_untagged_participant_is_found_tracked_and_watched(monkeypatch):
+    # Fallout 76 runs the Drop campaign fallout-drop, open to every channel,
+    # beside World Pets. tooniversal's tray lists World Pets, and it is live
+    # in Fallout 76 without the Drops tag: the Drops-enabled directory,
+    # loaded whole, leaves it out. The search's live lookup finds it live,
+    # and the refresh it asks for (the real live-channel lookup, down to
+    # Helix) adds it although the directory does not list it: a quest needs
+    # no tag. The minute watcher then watches it for Drops.
+    search, discovery = world_pets_discovery(monkeypatch, real_lookup=True)
+    directories_without_tooniversal = channels(3)
+    # The directory's channels are live in Fallout 76 too, with the tag, and
+    # Helix lists them (only them: the lookup by login finds tooniversal).
+    discovery.ids.update(
+        {login: channel_id for channel_id, login in directories_without_tooniversal}
+    )
+    by_login = discovery.helix_get
+
+    def helix_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/helix/streams") and "game_id" in (params or {}):
+            discovery.helix_requests.append("streams?game_id")
+            body = {
+                "data": [
+                    {
+                        "user_login": login,
+                        "user_id": channel_id,
+                        "game_id": FALLOUT_76_ID,
+                        "viewer_count": 100,
+                    }
+                    for channel_id, login in directories_without_tooniversal
+                ]
+            }
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+        return by_login(url, params, headers, timeout)
+
+    monkeypatch.setattr(twitch_module.HttpSession, "get", helix_get)
+
+    def drops_directory(_, game_slug, game_id=None, channels=None):
+        if channels is not None:
+            channels.extend(directories_without_tooniversal)
+        return {login for _, login in directories_without_tooniversal}, True
+
+    monkeypatch.setattr(Twitch, "_Twitch__get_drops_enabled_directory", drops_directory)
+    evaluated = Twitch.filter_categories_with_active_drops
+
+    def with_fallout_drop(self, categories, *args, **kwargs):
+        found = evaluated(self, categories, *args, **kwargs)
+        if "fallout-76" in categories:
+            self.active_drop_campaigns.setdefault("fallout-76", []).append(
+                dict(FALLOUT_DROP)
+            )
+            if "fallout-76" not in found:
+                found.append("fallout-76")
+        return found
+
+    monkeypatch.setattr(
+        Twitch, "filter_categories_with_active_drops", with_fallout_drop
+    )
+    twitch = discovery.miner.twitch
+    discovery.startup()
+    # tooniversal's tray, read before (when it was tracked, say).
+    twitch._Twitch__get_campaigns_from_channel_id(TOONIVERSAL_ID, login=TOONIVERSAL)
+    assert listed(twitch, TOONIVERSAL_ID)
+
+    next_refresh_at = discovery.main_loop_pass(None, 0)
+    assert twitch._Twitch__quest_participant_logins(
+        WORLD_PETS_ID, FALLOUT_76_CATEGORY
+    ) == [TOONIVERSAL]
+    discovery.passes(search, 1, next_refresh_at, 0)
+
+    assert discovery.refreshes == 1
+    # Allow-listed first, then the tagged channels found for fallout-drop.
+    assert discovery.tracked() == [TOONIVERSAL] + [
+        login for _, login in directories_without_tooniversal
+    ]
+    streamer = discovery.miner.streamers[0]
+    # What the channel check of a channel live in Fallout 76 sets.
+    streamer.stream.game = {
+        "id": FALLOUT_76_ID,
+        "name": "Fallout 76",
+        "displayName": "Fallout 76",
+    }
+    twitch.category_campaign_deadlines = {}
+    twitch.drop_watch_health = {}
+    twitch.drop_slot_covering_streamer = None
+    selection = twitch._select_minute_watched_streamers(
+        [streamer],
+        [Priority.DROPS],
+        Twitch._MinuteWatchedLoopState(),
+        streams_watched=1,
+        drop_progress_stall_minutes=0,
+        drop_pick_stickiness_minutes=0,
+        watch_streak_max_minutes=30,
+    )
+    assert list(selection.streamers_watching) == [0] and selection.is_drop_stream(0)
+    assert twitch.drops_slot_streamers == {TOONIVERSAL}

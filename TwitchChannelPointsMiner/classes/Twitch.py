@@ -4143,34 +4143,32 @@ class Twitch(object):
         first: those whose tray listed the quest under their login within
         QUEST_TRAY_LISTED_FRESH_SECONDS and that are live in the game's
         Drops-enabled directory, as the search last loaded it: named in it,
-        or, when the loader got only part of it (a later page failed, its
-        paging cap was reached, or Twitch re-ranked it between pages), left
-        out of it but not found offline or in another game by the search's
-        Helix live lookup since that load (see
-        __check_left_out_quest_participants). Left out of a directory the
-        loader got whole, a channel is offline. A directory that failed to
-        load, a live lookup not made yet or that failed, say nothing of who
-        is live: a fresh listing is taken at its word then, as for a game
-        with no ID to load a directory by. Before the search first loads
-        it, no channel is known live. A blacklisted login (see
-        __quest_search_excluded) never counts."""
+        or left out of it but not found offline or in another game by the
+        search's Helix live lookup since that load (see
+        __check_left_out_quest_participants). Being left out is no proof of
+        being offline, even from a directory the loader got whole: the
+        directory lists only channels with the Drops tag, and a quest needs
+        none. A directory that failed to load, a live lookup not made yet or
+        that failed, say nothing of who is live: a fresh listing is taken at
+        its word then, as for a game with no ID to load a directory by.
+        Before the search first loads it, no channel is known live. A
+        blacklisted login (see __quest_search_excluded) never counts."""
         excluded = self.__quest_search_excluded()
         game_id = str(game.get("id") or "")
         live = None
-        complete = False
         checked: dict = {}
         if game_id:
             entry = self.__quest_search().directory(game_id)
             if entry is None:
                 return []
-            _, listed, complete, checked = entry
+            _, listed, _, checked = entry
             if listed is not None:
                 live = {str(channel_id) for channel_id, _ in listed}
 
         def is_live(channel_id, login):
             if live is None or str(channel_id) in live:
                 return True
-            return not complete and checked.get(login, True)
+            return checked.get(login, True)
 
         return [
             (channel_id, login)
@@ -4202,7 +4200,7 @@ class Twitch(object):
         quest (#563, campaign its record or view): __quest_participant_logins,
         from what the trays and the search said, with no request of its own.
         A quest left with no channel is logged at INFO once, until one is
-        found again."""
+        found again, with the reason (see __no_quest_channel_reason)."""
         campaign_id = str(campaign.get("id") or "")
         game = self.__quest_game(campaign)
         logins = self.__quest_participant_logins(campaign_id, game)
@@ -4216,14 +4214,44 @@ class Twitch(object):
             logged[campaign_id] = bool(logins)
             return logins
         logged[campaign_id] = False
+        game_name = game.get("displayName") or game.get("name") or "one game"
         logger.info(
             f'Reward campaign "{campaign.get("name") or campaign_id}" is tied '
-            f"to {game.get('displayName') or game.get('name') or 'one game'}"
-            " and no live channel found takes part in it (no Drops tray "
-            "read lists it); not watching for it until one does",
+            f"to {game_name} and no live channel found takes part in it "
+            f"({self.__no_quest_channel_reason(campaign_id, game_name)}); "
+            "not watching for it until one does",
             extra={"emoji": ":mag:"},
         )
         return logins
+
+    def __no_quest_channel_reason(self, campaign_id, game_name) -> str:
+        """Why a game-tied quest (#563) has no channel to publish (see
+        __published_quest_logins), from the channels whose tray listed it
+        within QUEST_TRAY_LISTED_FRESH_SECONDS: none; or each is blacklisted
+        (see __quest_search_excluded), or not live in the game (see
+        __live_participants), or some of each."""
+        excluded = self.__quest_search_excluded()
+        listing = {
+            login
+            for _, login, fresh in (
+                self.__quest_participation().listing_channels(campaign_id)
+            )
+            if fresh and login
+        }
+        if not listing:
+            return "no Drops tray read lists it"
+        blacklisted = listing & excluded
+        if not blacklisted:
+            return (
+                "the channels whose Drops tray lists it are offline or not "
+                f"streaming {game_name}"
+            )
+        if blacklisted == listing:
+            return "the channels whose Drops tray lists it are blacklisted"
+        return (
+            "the channels whose Drops tray lists it are blacklisted, offline "
+            f"or not streaming {game_name}"
+        )
 
     def __game_tied_progress_due(self, record) -> bool:
         """Whether a game-tied quest's progress is to be read (#563), from
@@ -4334,10 +4362,11 @@ class Twitch(object):
     ) -> Tuple[int, set, dict]:
         """Look up on Helix, in one batch (100 logins a request), whether
         the channels whose tray listed a due game-tied quest (#563, due as
-        in run_game_tied_quest_search) and that its game's directory, loaded
-        but not whole (see __quest_directory), left out are live in that
-        game. Not the blacklisted ones, nor those already looked up since
-        the directory was loaded. What is answered is kept with the
+        in run_game_tied_quest_search) and that its game's directory, as
+        loaded (see __quest_directory), left out are live in that game:
+        whole or not, it lists only channels with the Drops tag, which a
+        quest does not need (see __live_participants). Not the blacklisted
+        ones, nor those already looked up since the directory was loaded. What is answered is kept with the
         directory (QuestSearch.note_live_checks): a login with no stream, or
         a stream in another game, is not live; a malformed login cannot be.
         A failed or rejected request answers for none of its logins, nor the
@@ -4352,7 +4381,7 @@ class Twitch(object):
         for campaign_id, (game, _) in due.items():
             game_id = str(game.get("id") or "")
             entry = search.directory(game_id) if game_id else None
-            if entry is None or entry[1] is None or entry[2]:
+            if entry is None or entry[1] is None:
                 continue
             loaded_at, listed, _, checked = entry
             listed_ids = {str(channel_id) for channel_id, _ in listed}
@@ -4434,7 +4463,7 @@ class Twitch(object):
         __game_tied_progress_due). With none due, no request is made.
 
         For the due quests, each game's directory is loaded (see
-        __quest_directory), the channels known to list them that a partial
+        __quest_directory), the channels known to list them that the
         directory left out are looked up live in one Helix batch (see
         __check_left_out_quest_participants), and at most
         QUEST_TRAY_READS_PER_REFRESH trays
@@ -4503,7 +4532,7 @@ class Twitch(object):
             if directories[game_id][1]:
                 failed.add(campaign_id)
         # Before the reads, which skip a quest with a live participant: the
-        # channels taking part that a partial directory left out. Not one of
+        # channels taking part that the directory left out. Not one of
         # the QUEST_TRAY_READS_PER_REFRESH reads.
         lookups, unknown, streaming = self.__check_left_out_quest_participants(
             due, excluded
@@ -4514,8 +4543,8 @@ class Twitch(object):
             # The game the channel is known to stream now: the one this
             # run's live lookup found it in, else the one whose directory,
             # as this run has it, names it; None when neither says (a
-            # channel taking part that has left the game, say: a whole
-            # directory needs no lookup). Only that game's quests are
+            # channel looked up before this directory load, say). Only that
+            # game's quests are
             # recorded absent from its tray, or a channel that left a
             # quest's game would be passed over for an hour once back.
             key = str(login or "").strip().lower()
@@ -8299,6 +8328,12 @@ class Twitch(object):
                 # current Drops pick is still looked up, unvetted: the
                 # restricted lookup keeps it only when its own channel lists a
                 # campaign for this game.
+                #
+                # A game-tied quest's allow-list (#563) is not vetted: it
+                # names the channels whose tray lists the quest, live in the
+                # game (see __published_quest_logins), and a quest needs no
+                # Drops tag, so the directory, which lists only tagged
+                # channels, says nothing of them.
                 lookup_logins = campaign_logins
                 lookup_login_sets = campaign_login_sets
                 unvetted_pick = None
@@ -8307,6 +8342,14 @@ class Twitch(object):
                     and drops_enabled is True
                     and game_slug != "special-events"
                 ):
+                    # One entry per entry of campaign_logins, built the same
+                    # way (see __campaign_logins_by_campaign).
+                    game_tied = [
+                        self.__game_tied_quest(str(campaign.get("id") or ""))
+                        for campaign in fallback_campaigns
+                        if campaign_channel_scope(campaign)[0]
+                        is not CampaignChannelScope.UNKNOWN
+                    ]
                     drops_logins, complete = drops_directory() or (set(), False)
                     if not (complete and drops_logins):
                         self.__log_drop_check(
@@ -8320,8 +8363,8 @@ class Twitch(object):
                         drop_pick = getattr(self, "last_drop_pick_streamer", None)
                         if drop_pick is not None and drop_pick not in drops_logins:
                             if any(
-                                logins is not None and drop_pick in logins
-                                for logins in campaign_login_sets
+                                logins is not None and not tied and drop_pick in logins
+                                for logins, tied in zip(campaign_login_sets, game_tied)
                             ):
                                 unvetted_pick = drop_pick
                                 self.__log_drop_check(
@@ -8333,15 +8376,15 @@ class Twitch(object):
                                 )
                         lookup_logins = [
                             (
-                                None
-                                if logins is None
+                                logins
+                                if logins is None or tied
                                 else [
                                     login
                                     for login in logins
                                     if login in drops_logins or login == unvetted_pick
                                 ]
                             )
-                            for logins in campaign_logins
+                            for logins, tied in zip(campaign_logins, game_tied)
                         ]
                         # The lookup builds the matching sets itself.
                         lookup_login_sets = None
@@ -10241,6 +10284,7 @@ class Twitch(object):
             in_progress_drop_needs=self.__in_progress_drop_needs,
             log_category_drop_pick=self.__log_category_drop_pick,
             report_drop_conflict=self.__report_drop_conflict,
+            quest_participates=self.__quest_participates,
         )
         return MinuteWatchedSelector(hooks).select(
             streamers_snapshot,

@@ -2198,8 +2198,9 @@ class QuestSearch:
       load, which says nothing of which channels are live;
       Kept with it: whether the loader found the whole directory (see
       Twitch.__get_drops_enabled_directory), and what the Helix live lookup
-      said, since that load, of channels taking part that a directory not
-      whole left out (login: live in the game or not);
+      said, since that load, of channels taking part that the directory
+      left out (login: live in the game or not): whole or not, it lists
+      only channels with the Drops tag, which a quest does not need;
     - when each quest last asked for a category refresh, so it asks at most
       once every QUEST_REFRESH_ASK_SECONDS (see take_refresh).
 

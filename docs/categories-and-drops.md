@@ -205,6 +205,10 @@ where it counts, so the miner goes by the trays it reads:
 - a channel checked for several campaigns is kept only while one of them can
   still be earned there: a quest its tray no longer lists counts for nothing
   there, like a quest whose rewards all wait for a lane you haven't picked.
+  Nor does it count when the minute watcher compares what channels earn for
+  the one Drops slot, so a streamer you list or follow that earns another
+  campaign of the game never takes the slot of the channel taking part as
+  "earning the same Drops".
 
 **The search.** The main loop runs a small search about once a minute. It
 looks after each unfinished quest of this kind in a category the miner
@@ -214,15 +218,18 @@ covers: one you list, or any category while the wildcard fallback runs
 needs the search when no channel taking part is live, or when its progress
 must be read again, for example after you pick a lane on one of its tracks.
 Otherwise the search sends no request at all. A channel taking part is live
-when its tray listed the quest in the last 5 minutes and the game's
-Drops-enabled directory, as the search last loaded it, lists it. Twitch's
-directory can come back incomplete: a later page fails, the miner stops
-after 5 pages, or Twitch reorders it between pages and skips channels. Then
-a channel taking part that the directory left out isn't taken as offline:
-the search looks such channels up live on Twitch's API, all of them in one
-request per run (not counted in the 4 tray reads below), and counts each one
-live only when it is streaming that game. When that lookup fails, a channel
-whose tray listed the quest in the last 5 minutes counts as live.
+when its tray listed the quest in the last 5 minutes and it is live in the
+game. The game's Drops-enabled directory, as the search last loaded it,
+settles that for the channels it lists. A channel it leaves out isn't taken
+as offline, even when the miner got the whole directory: the directory lists
+only channels with the Drops tag, and a quest needs no tag. It can also come
+back incomplete: a later page fails, the miner stops after 5 pages, or
+Twitch reorders it between pages and skips channels. So the search looks the
+channels taking part that the directory left out up live on Twitch's API,
+all of them in one request per run (not counted in the 4 tray reads below),
+and counts each one live only when it is streaming that game. When that
+lookup fails, a channel whose tray listed the quest in the last 5 minutes
+counts as live.
 
 - each run reads at most 4 trays, shared in turn between the quests that
   need them, with the first turn moving on every run, so no quest can take
@@ -261,10 +268,15 @@ whose tray listed the quest in the last 5 minutes counts as live.
   channels taking part are watched only once a refresh adds them;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
-  Drops-slot channel kept as above. With none, the quest is skipped with the
-  reason `no_participating_channel`, and the miner logs once that it isn't
-  watching for it (`Reward campaign "World Pets" is tied to Fallout 76 and
-  no live channel found takes part in it ...`);
+  Drops-slot channel kept as above, and looks them up live even when the
+  game also runs a Drop campaign and they are missing from its Drops-enabled
+  directory: a quest needs no Drops tag. With none, the quest is skipped
+  with the reason `no_participating_channel`, and the miner logs once that
+  it isn't watching for it, with the reason: no tray read lists it, the
+  channels whose tray lists it are offline or not streaming the game, or
+  they are blacklisted (`Reward campaign "World Pets" is tied to Fallout 76
+  and no live channel found takes part in it (no Drops tray read lists it);
+  ...`);
 - the quest's progress comes only from those trays, never from other
   channels of its category.
 

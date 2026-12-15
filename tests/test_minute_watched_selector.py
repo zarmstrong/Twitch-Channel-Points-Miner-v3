@@ -453,6 +453,7 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
         "in_progress_drop_needs": Twitch._Twitch__in_progress_drop_needs,
         "log_category_drop_pick": Twitch._Twitch__log_category_drop_pick,
         "report_drop_conflict": Twitch._Twitch__report_drop_conflict,
+        "quest_participates": Twitch._Twitch__quest_participates,
     }
     assert set(bound) | {"drop_state"} == set(MinuteWatchedSelectionHooks.__slots__)
     # These three are staticmethods, so the instance hands out the function.
