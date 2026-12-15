@@ -14356,13 +14356,22 @@ class Twitch(object):
             # start_unattended_watch_reward_claims).
             self.__note_reward_claim_retry(str(campaign.get("id")))
 
+    def __reward_claims_stopping(self) -> bool:
+        """The miner is stopping, for the reward campaign claims: `running`
+        is no longer True, or the claim workers were told to stop
+        (stop_drop_claim_workers), as every other claim thread is (see
+        __claims_stopping). Then no claim thread starts, the one at work
+        stops waiting and ends, and the claim pass sends no further claim.
+        Takes no lock, so it can be asked under the watch-reward locks."""
+        return getattr(self, "running", True) is not True or self.__claims_stopping()
+
     def __start_reward_claim_thread(self, requested=False) -> bool:
         """Have a claim thread at work: started here, unless one is there
         already or the miner is stopping. `requested` asks it for a pass
         over the waiting rewards now; without it the thread only waits for
         the claims to send again. False when no thread could be started."""
         with _watch_reward_lock(self):
-            if getattr(self, "running", True) is not True:
+            if self.__reward_claims_stopping():
                 # Shutting down: a thread started now would not be waited
                 # for. The first listing of the next run claims it.
                 return True
@@ -14440,7 +14449,7 @@ class Twitch(object):
                     if self.watch_reward_claim_requested is True:
                         continue
                     retries = self.__reward_claim_retries()
-                    if not retries or getattr(self, "running", True) is not True:
+                    if not retries or self.__reward_claims_stopping():
                         # Checked and cleared under the lock a listing asks
                         # under, so none is told a thread is at work that has
                         # already decided to stop.
@@ -14457,7 +14466,7 @@ class Twitch(object):
                 with _watch_reward_lock(self):
                     if (
                         self.watch_reward_claim_requested is True
-                        and getattr(self, "running", True) is True
+                        and not self.__reward_claims_stopping()
                     ):
                         continue
                     self.watch_reward_claim_thread = None
@@ -14514,13 +14523,14 @@ class Twitch(object):
     def __wait_for_reward_claim_retry(self, retry_at, wake) -> bool:
         """Wait on the claim thread until `retry_at`, or until `wake` is
         set: a pass was asked for, or a sooner moment noted. False once the
-        miner is stopping, which ends the thread.
+        miner is stopping (see __reward_claims_stopping), which ends the
+        thread.
 
         The stop is looked for every WATCH_REWARD_CLAIM_STOP_CHECK_SECONDS
         rather than signalled: `running` is cleared in several places, by a
         shutdown, a restart and a login that failed, and a thread that slept
         on would hold the shutdown up until the moment it waits for."""
-        while getattr(self, "running", True) is True:
+        while not self.__reward_claims_stopping():
             left = (retry_at - utc_now()).total_seconds()
             if left <= 0 or wake.wait(min(left, WATCH_REWARD_CLAIM_STOP_CHECK_SECONDS)):
                 return True
@@ -14574,13 +14584,13 @@ class Twitch(object):
         # Shutting down waits for the claim being sent and no longer than
         # that: what is left is claimed from the first listing of the next
         # run.
-        while getattr(self, "running", True) is True:
+        while not self.__reward_claims_stopping():
             # One sender at a time chooses and claims. Chosen while another
             # was still waiting for its answer, a claim would go out behind
             # that one whatever was listed meanwhile: a second try of the
             # same slow claim, say, ahead of a reward about to end.
             with _watch_reward_claim_pass_lock(self):
-                if getattr(self, "running", True) is not True:
+                if self.__reward_claims_stopping():
                     break
                 # Read again after every claim, which can take over a
                 # minute: a reward listed meanwhile may have less time left
