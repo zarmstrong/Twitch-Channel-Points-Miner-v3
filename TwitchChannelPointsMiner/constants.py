@@ -47,7 +47,7 @@ WATCH_STREAK_MAX_MINUTES_MAX = 60
 # "spade" posts them to the channel's spade URL, "gql" sends them through the
 # sendSpadeEvents GQL mutation Twitch's web client uses.
 WATCH_EVENT_TRANSPORTS = ("spade", "gql")
-WATCH_EVENT_TRANSPORT_DEFAULT = "spade"
+WATCH_EVENT_TRANSPORT_DEFAULT = "gql"
 
 USER_AGENTS = {
     "Windows": {

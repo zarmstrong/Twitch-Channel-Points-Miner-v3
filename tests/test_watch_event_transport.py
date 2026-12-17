@@ -1,5 +1,5 @@
 """MINE_CONFIG["watch_event_transport"] (#564): minute-watched events sent to
-the spade URL (default) or through the SendEvents GQL mutation."""
+the SendEvents GQL mutation (default) or to the spade URL."""
 
 import base64
 import copy
@@ -362,13 +362,19 @@ def test_a_failed_gql_event_is_sent_once(journal, spade_posts, monkeypatch):
     assert alice.counted == []
 
 
-def test_an_accepted_gql_event_through_the_real_client_counts(journal, spade_posts):
+@pytest.mark.parametrize("transport", [None, "gql"], ids=["default", "explicit-gql"])
+def test_an_accepted_gql_event_through_the_real_client_counts(
+    journal, spade_posts, transport
+):
     posts = []
     gql = _real_gql(posts, [ACCEPTED])
     alice = _streamer("alice")
 
-    _cycle(_twitch(gql), [alice], "gql")
+    alice.stream.spade_url = None
+    state = _cycle(_twitch(gql), [alice], transport)
 
+    assert state.watch_event_transport == "gql"
+    assert spade_posts == []
     assert posts == ["SendEvents"]
     assert journal.attempts == [("alice", True, "b1")]
     assert alice.counted == [{"broadcast_id": "b1"}]
@@ -402,11 +408,11 @@ def test_spade_transport_still_skips_without_a_spade_url(journal, spade_posts, c
     assert state.spade_url_warned == {"alice"}
 
 
-def test_spade_is_the_default_and_posts_as_before(journal, spade_posts):
+def test_explicit_spade_posts_as_before(journal, spade_posts):
     gql = FakeGQL()
     alice = _streamer("alice")
 
-    state = _cycle(_twitch(gql), [alice])
+    state = _cycle(_twitch(gql), [alice], "spade")
 
     assert state.watch_event_transport == "spade"
     assert gql.requests == []
@@ -436,25 +442,38 @@ def test_watch_event_transport_values_are_normalized(caplog, value, expected):
 
 @pytest.mark.parametrize("value", ["http", "", "spade gql", None, 1, True, ["gql"]])
 def test_invalid_watch_event_transport_uses_the_default(caplog, value):
-    assert _normalize_watch_event_transport(value) == "spade"
+    assert _normalize_watch_event_transport(value) == "gql"
     assert (
         'watch_event_transport must be "spade" or "gql"; '
-        'using the default value "spade"'
+        'using the default value "gql"'
     ) in caplog.text
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
 
 
-def test_watch_event_transport_defaults_to_spade():
+def test_watch_event_transport_defaults_to_gql():
     for function in (
         TwitchChannelPointsMiner.mine,
         TwitchChannelPointsMiner.run,
         Twitch.send_minute_watched_events,
     ):
         parameter = inspect.signature(function).parameters["watch_event_transport"]
-        assert parameter.default == "spade"
-    assert Twitch._MinuteWatchedLoopState().watch_event_transport == "spade"
+        assert parameter.default == "gql"
+    assert Twitch._MinuteWatchedLoopState().watch_event_transport == "gql"
 
 
-def test_mine_passes_watch_event_transport_to_run(monkeypatch):
+def test_twitch_initializes_with_gql_transport(monkeypatch, tmp_path):
+    # Twitch creates its cookie directory relative to the working directory.
+    monkeypatch.chdir(tmp_path)
+    factory = SimpleNamespace(create=lambda session: FakeGQL())
+
+    twitch = Twitch("someone", "test-agent", gql_factory=factory)
+
+    assert twitch.watch_event_transport == "gql"
+    assert twitch._spade_url_needed() is False
+
+
+@pytest.mark.parametrize("transport", [None, "spade", "gql"])
+def test_mine_passes_watch_event_transport_to_run(monkeypatch, transport):
     received = {}
     miner = TwitchChannelPointsMiner.__new__(TwitchChannelPointsMiner)
     miner.running = False
@@ -465,9 +484,10 @@ def test_mine_passes_watch_event_transport_to_run(monkeypatch):
         lambda self, **kwargs: received.update(kwargs),
     )
 
-    miner.mine(watch_event_transport="gql")
+    kwargs = {} if transport is None else {"watch_event_transport": transport}
+    miner.mine(**kwargs)
 
-    assert received["watch_event_transport"] == "gql"
+    assert received["watch_event_transport"] == (transport or "gql")
 
 
 def test_run_normalizes_the_transport_and_hands_it_to_the_minute_watcher():
@@ -501,9 +521,11 @@ def _offline_streamer():
 
 
 @pytest.mark.parametrize("online", [False, True], ids=["going-online", "online"])
-def test_gql_transport_does_not_scrape_the_spade_url(monkeypatch, online):
+@pytest.mark.parametrize("transport", [None, "gql"], ids=["default", "explicit-gql"])
+def test_gql_transport_does_not_scrape_the_spade_url(monkeypatch, online, transport):
     twitch = object.__new__(_TwitchWithTransport)
-    twitch.watch_event_transport = "gql"
+    if transport is not None:
+        twitch.watch_event_transport = transport
     streamer = _offline_streamer()
     streamer.is_online = online
     calls = []
@@ -536,7 +558,8 @@ def test_spade_transport_still_scrapes_the_spade_url(monkeypatch, online):
     assert calls == ["example"]
 
 
-def test_minute_watcher_carries_the_transport_to_the_post_step(monkeypatch):
+@pytest.mark.parametrize("transport", [None, "spade", "gql"])
+def test_minute_watcher_carries_the_transport_to_the_post_step(monkeypatch, transport):
     seen = []
     twitch = Twitch.__new__(Twitch)
     twitch.running = True
@@ -554,12 +577,13 @@ def test_minute_watcher_carries_the_transport_to_the_post_step(monkeypatch):
         Twitch, "_Twitch__chuncked_sleep", lambda self, *args, **kwargs: None
     )
 
-    twitch.send_minute_watched_events([], [Priority.ORDER], watch_event_transport="gql")
+    kwargs = {} if transport is None else {"watch_event_transport": transport}
+    twitch.send_minute_watched_events([], [Priority.ORDER], **kwargs)
 
     assert seen == [
         (
             "selection",
-            "gql",
+            transport or "gql",
             {"chunk_size": 3, "watch_status_interval_minutes": 15},
         )
     ]
