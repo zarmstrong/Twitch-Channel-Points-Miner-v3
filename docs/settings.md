@@ -68,10 +68,17 @@ minute-watched event for each watched stream about every 20 seconds.
 Twitch accepts both with status 204 even when it credits nothing, so the miner
 also watches what it is paid: see
 [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time).
-`"gql"` has not yet been verified with this miner's TV or Android login, so
-`"spade"` stays the default until a live comparison of the two. Other values
-are logged as an error and `"spade"` is used. A change applies after a
-restart.
+In a [live comparison on December 14, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/pull/568#issuecomment-7717885526)
+using this miner's TV login, the same account watched the same two channels for
+one hour with `"gql"`, then one hour with `"spade"`. Each transport had 356 watch
+events accepted and earned 12 `WATCH` payouts per channel during its hour.
+There were no spade posts during the `"gql"` hour. This confirms WATCH crediting
+with the TV login in that run; it does not verify `"gql"` with the Android
+login. No control run without watch events was performed.
+
+`"spade"` remains the default, with `"gql"` available as an alternative if the
+warning appears. Other values are logged as an error and `"spade"` is used.
+A change applies after a restart.
 
 ## Android login
 
