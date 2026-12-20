@@ -153,6 +153,7 @@ MINE_CONFIG_DEFAULTS = (
     ("wildcard_category_pin_active", "True"),
     ("wildcard_quests", "False"),
     ("watch_event_transport", '"spade"'),
+    ("watch_pause_schedule", "None"),
 )
 ANALYTICS_CONFIG_DEFAULTS = (
     ("host", '"127.0.0.1"'),
