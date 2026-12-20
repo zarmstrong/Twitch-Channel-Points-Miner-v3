@@ -68,10 +68,33 @@ minute-watched event for each watched stream about every 20 seconds.
 Twitch accepts both with status 204 even when it credits nothing, so the miner
 also watches what it is paid: see
 [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time).
-`"gql"` has not yet been verified with this miner's TV or Android login, so
-`"spade"` stays the default until a live comparison of the two. Other values
-are logged as an error and `"spade"` is used. A change applies after a
-restart.
+In a [live comparison on December 14, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/pull/568#issuecomment-7717885526)
+using this miner's TV login, the same account watched the same two channels for
+one hour with `"gql"`, then one hour with `"spade"`. Each transport had 356 watch
+events accepted and earned 12 `WATCH` payouts per channel during its hour.
+There were no spade posts during the `"gql"` hour.
+
+A separate [Android-login run on December 17, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/564#issuecomment-7819726742)
+used `"gql"` for **12 hours 21 minutes**, ending early at the owner's request
+rather than completing the planned 24 hours. It recorded 4,002 accepted GQL
+watch-event replies, 172 `WATCH` payouts across six channels, and five
+`WATCH_STREAK` payouts. No GQL send failures, HTTP 401s or uncredited-watch
+warnings were observed; seven PubSub connection resets were logged.
+Twitch-reported Drop progress reached four watch-time thresholds with the
+normal HLS segment watcher still active. This verifies Drop progress with
+`"gql"` selected, not that GQL events alone are sufficient for Drops or that
+items were delivered in-game.
+
+These observations demonstrate WATCH crediting with both login types in
+those runs, not a guarantee of long-term reliability. The Android run changed
+channels and was not a matched-channel A/B; its first payout may include time
+from the preceding spade session. Neither run included a control without
+watch events, and the Android run did not exercise token-expiration or
+reauthentication failures.
+
+`"spade"` remains the default, with `"gql"` available as an alternative if the
+warning appears. Other values are logged as an error and `"spade"` is used.
+A change applies after a restart.
 
 ## Android login
 
