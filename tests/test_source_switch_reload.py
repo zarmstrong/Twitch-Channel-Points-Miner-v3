@@ -1205,3 +1205,81 @@ def test_shutdown_waits_for_every_badge_check():
     # One deadline for all of them.
     assert all(0 <= timeout <= 30 for _, timeout in joins)
     assert joins[1][1] <= joins[0][1]
+
+
+def test_blacklisting_retires_a_channel_whatever_loaded_it():
+    twitch = _followers_twitch()
+    listed = _explicit("listed")
+    found = _category("found")
+    alpha = _followed("alpha")
+    badge = _badge("badge")
+    kept = _explicit("kept")
+    miner = _miner(twitch, [listed, found, alpha, badge, kept], followers=True)
+    miner.badge_drop_blacklist = set()
+
+    miner.apply_blacklist(["Listed", " found ", "alpha", "badge", ""])
+
+    assert _names(miner) == ["kept"]
+    assert miner.original_streamers == [104]
+    assert miner.ws_pool.removed == ["listed", "found", "alpha", "badge"]
+    # Discovery reads the new list from now on.
+    assert miner.badge_drop_blacklist == {"listed", "found", "alpha", "badge"}
+    assert miner.followed_usernames == frozenset()
+
+
+def test_an_unchanged_blacklist_retires_nothing():
+    twitch = _followers_twitch()
+    miner = _miner(twitch, [_explicit("listed")])
+    miner.badge_drop_blacklist = {"old"}
+
+    miner.apply_blacklist([])
+
+    assert _names(miner) == ["listed"]
+    assert miner.ws_pool.removed == []
+    assert miner.badge_drop_blacklist == set()
+
+
+def test_a_followed_channel_that_left_the_blacklist_is_loaded_again():
+    twitch = _followers_twitch()
+    alpha = _followed("alpha")
+    found = _category("found")
+    miner = _miner(twitch, [alpha, found], followers=True)
+
+    miner.refresh_followers(
+        {"followers": True, "blacklist": ["banned", "listed"]}, reload=True
+    )
+
+    assert twitch.follower_requests == [FollowersOrder.ASC]
+    assert _names(miner) == ["alpha", "found", "beta"]
+    assert miner.followed_usernames == frozenset({"alpha", "beta", "found"})
+    # Tracked by a category, now followed too, as startup would build it.
+    assert found.from_followers is True
+    assert miner.streamers[2].from_followers is True
+
+
+def test_a_follow_list_reload_while_followers_is_off_loads_nothing():
+    twitch = _followers_twitch()
+    miner = _miner(twitch, [_category("found")])
+
+    miner.refresh_followers({"followers": False, "blacklist": []}, reload=True)
+
+    assert twitch.follower_requests == []
+    assert _names(miner) == ["found"]
+
+
+def test_a_failed_follow_list_reload_keeps_followers_on(caplog):
+    twitch = _followers_twitch()
+    twitch.get_followers = lambda order=None, none_on_error=False: None
+    alpha = _followed("alpha")
+    miner = _miner(twitch, [alpha], followers=True)
+
+    with caplog.at_level("WARNING"):
+        applied = miner.refresh_followers(
+            {"followers": True, "blacklist": []}, reload=True
+        )
+
+    assert applied is True
+    assert miner.followers_enabled is True
+    assert _names(miner) == ["alpha"]
+    assert miner.followed_usernames == frozenset({"alpha"})
+    assert "after the blacklist changed" in caplog.text
