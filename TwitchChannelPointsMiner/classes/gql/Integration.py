@@ -486,10 +486,17 @@ class GQL:
         )
         return self.__handle_result(result, operation_name)
 
-    def post_gql_request_raw(self, operation_name: str, request_json: dict) -> dict:
-        """Post a variable-schema operation while retaining its raw response."""
+    def post_gql_request_raw(
+        self,
+        operation_name: str,
+        request_json: dict,
+        before_send: Callable[[], object] | None = None,
+    ) -> dict:
+        """Post a variable-schema operation while retaining its raw response.
+        :param before_send: Called right before each send (see post_gql_request_single).
+        """
         return self.post_gql_request_single(
-            operation_name, request_json, parse_raw_response
+            operation_name, request_json, parse_raw_response, before_send=before_send
         )
 
     def post_gql_request_batch_raw(
@@ -894,9 +901,12 @@ class GQL:
             self.parser.parse_inventory_response,
         )
 
-    def get_viewer_drops_dashboard(self) -> ViewerDropsDashboardResponse:
+    def get_viewer_drops_dashboard(
+        self, before_send: Callable[[], object] | None = None
+    ) -> ViewerDropsDashboardResponse:
         """
         Gets the viewer drops dashboard.
+        :param before_send: Called right before each send (see post_gql_request_single).
         :return: The response.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -904,6 +914,7 @@ class GQL:
             GQLOperations.ViewerDropsDashboard["operationName"],
             GQLOperations.ViewerDropsDashboard,
             self.parser.parse_viewer_drops_dashboard_response,
+            before_send=before_send,
         )
 
     def get_drop_campaign_details(
