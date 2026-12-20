@@ -64,6 +64,7 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
 )
 from TwitchChannelPointsMiner.classes.entities.CommunityGoal import CommunityGoal
 from TwitchChannelPointsMiner.classes.entities.Drop import (
+    DROPS_INVENTORY_URL,
     Drop,
     drop_required_subs,
     drop_sub_requirement_unmet,
@@ -17507,8 +17508,17 @@ class Twitch(object):
                         extra={"emoji": ":package:"},
                     )
                 else:
+                    message = f"Claim {drop}"
+                    has_code_reward = getattr(drop, "has_code_reward", None)
+                    if callable(has_code_reward) and has_code_reward():
+                        # The code isn't in the claim's answer: the user has
+                        # to fetch it from the inventory and redeem it.
+                        message += (
+                            " - the code is ready to redeem in your Twitch Drops "
+                            f"inventory: {DROPS_INVENTORY_URL}"
+                        )
                     logger.info(
-                        f"Claim {drop}",
+                        message,
                         extra={
                             "emoji": ":package:",
                             "event": Events.DROP_CLAIM,
