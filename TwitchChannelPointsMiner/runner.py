@@ -328,6 +328,9 @@ def _watch_config(path, miner, initial_config, interval):
     # bytes are those last applied, so restoring them repairs those values
     # (#598).
     reload_incomplete = False
+    # The badge check a category or settings refresh asked for: kept until
+    # it has run, as the refresh that asked isn't run again (#599).
+    badge_check_pending = False
     initial_streamers = _mined_streamers(initial_config)
     known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
     # A channel that left STREAMERS, Followers or the badge campaigns is
@@ -495,14 +498,18 @@ def _watch_config(path, miner, initial_config, interval):
                 # so look again now instead of waiting for the next scheduled
                 # refresh.
                 miner.refresh_categories(initial_config.MINE_CONFIG)
+            if categories_refreshed:
+                badge_check_pending = True
             if badges_on and (
-                badges_switched or source_recheck_pending or categories_refreshed
+                badges_switched or source_recheck_pending or badge_check_pending
             ):
                 # Last, so the check sees what the other sources kept. Badge
                 # discovery skips a channel another source has loaded, so one
                 # those sources just retired may be a badge channel now, as
                 # startup would load it.
                 miner.refresh_badge_drops(initial_config.MINE_CONFIG, check=True)
+            # Run, or nothing to check with the badge campaigns off.
+            badge_check_pending = False
             # Once applied: a reload that fails before retries it.
             live_badges = updated_badges
 
