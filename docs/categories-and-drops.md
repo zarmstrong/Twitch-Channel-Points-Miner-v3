@@ -272,7 +272,10 @@ counts as live.
   covers (the campaign sync reads the listings, for example, when a quest
   opens while the miner runs) is looked after only once a category refresh
   has stored it. Until one has, the search asks for that one-time refresh
-  too, at most once every 10 minutes per quest, also with
+  too, unless a newer listing's explicit requirements say it no longer asks
+  for watch time (a subscription-only update, for example). The newest
+  request wins; missing requirements do not change that answer. It asks
+  at most once every 10 minutes per quest, also with
   `category_refresh_interval_hours` set to `0`. That ask counts as the
   quest's ask, so a channel taking part that the search finds right after
   the quest is stored waits for the rest of those 10 minutes;

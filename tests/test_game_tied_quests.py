@@ -4195,6 +4195,78 @@ def test_a_subscription_only_listing_asks_for_no_refresh(monkeypatch):
     assert twitch.take_quest_search_refresh() is False
 
 
+def test_a_newer_subscription_only_word_stops_bootstrap_refreshes(monkeypatch):
+    twitch, search = unstored_world_pets(monkeypatch)
+    no_watch = world_pets_listing(
+        unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0}
+    )
+    campaign_sync_lists(twitch, no_watch)
+
+    assert search.run() == [] and search.loads == []
+    assert search.refresh_asked() is False
+    assert twitch.take_quest_search_refresh() is False
+    search.advance(QUEST_REFRESH_ASK_SECONDS)
+    search.run()
+    assert search.refresh_asked() is False
+
+    # Restoring watch time makes the registry-only quest ask again.
+    campaign_sync_lists(twitch, world_pets_listing())
+    search.run()
+    assert search.refresh_asked() is True
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("watching", [False, True])
+def test_bootstrap_requirements_follow_send_order(monkeypatch, batched, watching):
+    twitch, search = unstored_world_pets(monkeypatch)
+    no_watch = world_pets_listing(
+        unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0}
+    )
+    older = no_watch if watching else world_pets_listing()
+    newer = world_pets_listing() if watching else no_watch
+    order = next(twitch_module._WATCH_REWARD_REQUEST_ORDER)
+    newer_order = next(twitch_module._WATCH_REWARD_REQUEST_ORDER)
+    if batched:
+        twitch._Twitch__note_listings([(order, [older]), (newer_order, [newer])])
+    else:
+        twitch._Twitch__note_listings([(newer_order, [newer])])
+        twitch._Twitch__note_listings([(order, [older])])
+
+    # A newer listing with no explicit watch goal doesn't undo the answer.
+    for missing in (None, {}, {"subsGoal": 1}):
+        campaign_sync_lists(twitch, world_pets_listing(unlockRequirements=missing))
+    assert search.run() == [] and search.loads == []
+    assert search.refresh_asked() is watching
+    assert twitch.take_quest_search_refresh() is watching
+
+
+def test_bootstrap_requirements_work_without_a_sitewide_word(monkeypatch):
+    twitch, search = unstored_world_pets(monkeypatch)
+    campaign_sync_lists(
+        twitch,
+        world_pets_listing(
+            isSitewide=None,
+            unlockRequirements={"subsGoal": 1, "minuteWatchedGoal": 0},
+        ),
+    )
+    search.run()
+    assert search.refresh_asked() is False
+    campaign_sync_lists(twitch, world_pets_listing(isSitewide=None))
+    search.run()
+    assert search.refresh_asked() is True
+
+
+def test_bootstrap_requirements_are_pruned_with_the_quest_word():
+    participation = registry()
+    participation.note_game_tied(WORLD_PETS_ID, FALLOUT_76, order=1, ends_at=100)
+    participation.note_watch_time(WORLD_PETS_ID, False, 2, ends_at=100)
+    assert WORLD_PETS_ID not in participation.listed_game_tied()
+    participation.forget_ended(100 + QUEST_WORD_GRACE_SECONDS + 1)
+    # The old negative must not survive when this ID is learned anew.
+    participation.note_game_tied(WORLD_PETS_ID, FALLOUT_76, order=3, ends_at=200000)
+    assert WORLD_PETS_ID in participation.listed_game_tied()
+
+
 def test_an_ended_or_closed_quest_not_stored_yet_asks_for_no_refresh(monkeypatch):
     # The listing gave World Pets an end a minute off; two minutes on, it
     # asks nothing. Listed open again with a later end, it asks; a newer

@@ -1758,6 +1758,7 @@ class QuestParticipation:
         "_games",
         "_registered",
         "_words",
+        "_watch_time",
         "_ends",
         "_seen",
         "_turn",
@@ -1778,6 +1779,9 @@ class QuestParticipation:
         # whether the quest is tied to one game (isSitewide false) or
         # sitewide (true), with the request order of its listing.
         self._words: dict = {}
+        # {quest ID: (request order, asks for watch time)}: explicit listing
+        # requirements only; bootstrap refreshes need the newest such word.
+        self._watch_time: dict = {}
         # {quest ID: when it ends, as a Unix time}, when a listing or stored
         # record said (see forget_ended).
         self._ends: dict = {}
@@ -1910,6 +1914,7 @@ class QuestParticipation:
                 self._games.pop(key, None)
                 self._registered.pop(key, None)
                 self._words.pop(key, None)
+                self._watch_time.pop(key, None)
                 del self._ends[key]
             ended_keys = set(ended)
             for seen in [seen for seen in self._seen if seen[1] in ended_keys]:
@@ -1934,17 +1939,32 @@ class QuestParticipation:
         with self._lock:
             return frozenset(self._games)
 
+    def note_watch_time(self, campaign_id, watching, order, ends_at=None) -> None:
+        """Keep explicit listing requirements by send order for bootstrap
+        refreshes only. Missing requirements make no observation. This does
+        not change classification or existing records' eligibility."""
+        key = str(campaign_id)
+        with self._lock:
+            current = self._watch_time.get(key)
+            if current is None or order > current[0]:
+                self._watch_time[key] = (order, watching)
+                if key not in self._ends:
+                    self._note_end(key, ends_at)
+
     def listed_game_tied(self) -> dict:
         """{quest ID: (its game (a copy; {} when not named), when it ends
         as a Unix time or None when no listing or record said)} for every
-        quest whose newest listing word ties it to a game. Only a listing
-        gives a word (see note_game_tied): a stored record's mark alone
-        doesn't count here."""
+        quest whose newest listing word ties it to a game, unless its newest
+        explicit requirements say it no longer asks for watch time. Only a
+        listing gives a word (see note_game_tied): a stored record's mark
+        alone doesn't count here."""
         with self._lock:
             return {
                 key: (dict(self._games.get(key) or {}), self._ends.get(key))
                 for key, word in self._words.items()
-                if word[1] and key in self._games
+                if word[1]
+                and key in self._games
+                and self._watch_time.get(key, (0, True))[1]
             }
 
     def record_tray(

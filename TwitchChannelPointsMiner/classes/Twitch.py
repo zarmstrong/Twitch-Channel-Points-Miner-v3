@@ -15053,7 +15053,10 @@ class Twitch(object):
         __note_quest_game_tied), true makes it sitewide (see
         __note_quest_sitewide); either way its stored record takes the word
         (see __apply_quest_word). The game is the newest listing's to
-        name one, and its end the newest listing's to give one.
+        name one, and its end the newest listing's to give one. Explicit
+        watch-time requirements are also kept by request order, separately:
+        a newer subscription-only listing prevents bootstrap refreshes for
+        an unstored quest without changing stored records or classification.
 
         A quest these listings leave out keeps its word (a listing requested
         earlier can finish after a newer one that named it); only quests
@@ -15076,6 +15079,18 @@ class Twitch(object):
             ):
                 continue
             listed.sort(key=lambda entry: entry[0], reverse=True)
+            for listing_order, campaign in listed:
+                requirements = campaign.get("unlockRequirements")
+                if (
+                    isinstance(requirements, dict)
+                    and "minuteWatchedGoal" in requirements
+                ):
+                    participation.note_watch_time(
+                        campaign_id,
+                        is_watch_reward_listing(campaign),
+                        listing_order,
+                        self.__quest_end_time([campaign]),
+                    )
             word = next(
                 (
                     (order, campaign["isSitewide"])
