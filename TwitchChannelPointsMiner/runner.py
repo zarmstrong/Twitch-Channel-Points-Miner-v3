@@ -346,8 +346,9 @@ def _watch_config(path, miner, initial_config, interval):
     live_blacklist = initial_config.MINE_CONFIG.setdefault("blacklist", [])
     # What the miner was last given: the shared list is changed by the
     # miner under its lock, so this is the watcher's own record.
-    applied_blacklist = _blacklist(initial_config.MINE_CONFIG)
-    blocked = set(applied_blacklist)
+    # None after a failed apply: the next pass applies what the file says.
+    applied_blacklist: list[str] | None = _blacklist(initial_config.MINE_CONFIG)
+    blocked = set(applied_blacklist or ())
     # Channels that left the blacklist are loaded again by their sources.
     # Kept until that is done: the refreshes until a reload goes through
     # to the end, the follow list until Twitch returns it.
@@ -427,12 +428,27 @@ def _watch_config(path, miner, initial_config, interval):
             # left the list is loaded again by its sources below: STREAMERS
             # through the additions, the others through their refreshes.
             if updated_blacklist != applied_blacklist:
-                miner.apply_blacklist(updated_blacklist, live_blacklist)
+                try:
+                    miner.apply_blacklist(updated_blacklist, live_blacklist)
+                except Exception:
+                    # It may have published the new names and retired some
+                    # channels before it raised. Count them as blocked, so a
+                    # save that takes them off again reloads their sources,
+                    # and apply whatever the next save says, even the list
+                    # last applied. A STREAMERS entry among them is added
+                    # again once unblocked (one still tracked is adopted).
+                    applied_blacklist = None
+                    blocked |= updated_blocked
+                    known_streamers -= updated_blocked
+                    raise
                 # Once applied: a reload that fails before retries it.
                 if blocked - updated_blocked:
                     pending_unblock = pending_follow_reload = True
                 applied_blacklist = updated_blacklist
                 blocked = updated_blocked
+                # Retired now: a STREAMERS entry it names is added again once
+                # unblocked, even if this pass fails before its end.
+                known_streamers -= updated_blocked
             unblocked = pending_unblock
             additions = [
                 streamer
@@ -464,13 +480,21 @@ def _watch_config(path, miner, initial_config, interval):
                 followers_turned_off = _switch_on(live_followers) and not _switch_on(
                     updated_followers
                 )
-                if applied is not False:
+                turned_on = not _switch_on(live_followers) and _switch_on(
+                    updated_followers
+                )
+                if applied is not False or not turned_on:
+                    # The settings are applied whatever the follow list did,
+                    # unless Followers was turned on and the list didn't
+                    # load: it stays off, and the next reload sees the
+                    # change again and retries.
                     live_followers = updated_followers
+                if applied is not False:
                     # Turned on, it loaded the whole list; turned off, there
                     # is nothing to load.
                     pending_follow_reload = False
-                # else the follow list couldn't be loaded: the next reload
-                # sees the change again and retries.
+                # else the reload a channel left the blacklist for stays
+                # pending, for the next reload to try again.
             elif pending_follow_reload:
                 # A followed channel that left the blacklist.
                 if not _switch_on(live_followers) or (

@@ -1314,6 +1314,9 @@ def test_a_category_refresh_after_the_blacklist_change_skips_the_channel():
     # The refresh that got the lock right after the retirement reads the new
     # list: the channel stays out.
     twitch = FakeTwitch(eligible_categories=["rust"], wildcard_categories=[])
+    # The category lists the blacklisted channel, so the refresh would load
+    # it back without the new list.
+    twitch.get_live_streamers_for_category = lambda *args, **kwargs: ["found"]
     found = _category("found")
     miner = _miner(twitch, [found])
     miner.badge_drop_blacklist = set()
@@ -1321,5 +1324,125 @@ def test_a_category_refresh_after_the_blacklist_change_skips_the_channel():
 
     miner.apply_blacklist(["found"], live)
     miner.refresh_categories({"categories": ["rust"], "blacklist": live})
-
     assert "found" not in _names(miner)
+
+    # Without the list, the same refresh loads it.
+    live[:] = []
+    miner.refresh_categories({"categories": ["rust"], "blacklist": live})
+    assert "found" in _names(miner)
+
+
+# --- The config watcher through a real miner, with a step failing ---------
+
+
+def _raise_once(function, error=RuntimeError("Twitch is down")):
+    calls = []
+
+    def wrapped(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise error
+        return function(*args, **kwargs)
+
+    return wrapped
+
+
+def test_a_reverted_blacklist_comes_back_after_a_failed_apply(monkeypatch):
+    # The apply publishes the list, then a retirement step raises. The next
+    # save takes the name off again: the shared list, the badge blacklist
+    # and the channel all come back.
+    from tests.test_runner import _blacklist_config, _drive_watcher
+
+    twitch = FakeTwitch(eligible_categories=["rust"], wildcard_categories=[])
+    twitch.get_live_streamers_for_category = lambda *args, **kwargs: ["found"]
+    miner = _miner(twitch, [_category("found")])
+    miner.badge_drop_blacklist = set()
+    miner.ws_pool.remove_streamer_topics = _raise_once(
+        miner.ws_pool.remove_streamer_topics
+    )
+    mine = {"categories": ["rust"]}
+    initial = _blacklist_config([], (), **mine)
+
+    _drive_watcher(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            _blacklist_config(["found"], (), **mine),
+            _blacklist_config([], (), **mine),
+            _blacklist_config([], (), **mine),
+        ],
+    )
+
+    assert initial.MINE_CONFIG["blacklist"] == []
+    assert miner.badge_drop_blacklist == set()
+    assert "found" in _names(miner)
+
+
+def test_a_streamers_entry_unblocked_after_a_failed_pass_is_added_again(
+    monkeypatch,
+):
+    # The save that blacklists "one" also adds "new", whose addition fails;
+    # the next save unblocks "one": it is tracked again.
+    from tests.test_runner import _blacklist_config, _drive_watcher
+
+    miner = _miner(_followers_twitch(followed=()), [_explicit("one")])
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "add_streamers",
+        _raise_once(TwitchChannelPointsMiner.add_streamers),
+    )
+    initial = _blacklist_config([], ("one",))
+
+    _drive_watcher(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            _blacklist_config(["one"], ("one", "new")),
+            _blacklist_config([], ("one",)),
+            _blacklist_config([], ("one",)),
+        ],
+    )
+
+    assert _names(miner) == ["one"]
+
+
+def test_a_reverted_watch_streak_edit_survives_a_failed_follow_reload(monkeypatch):
+    # The save that unblocks "beta" also turns followers_watch_streak off;
+    # the follow list doesn't load. The next save turns it back on: the
+    # latest setting holds everywhere once the list loads.
+    from tests.test_runner import _blacklist_config, _drive_watcher
+
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    answers = [None, ["alpha", "beta"]]
+    twitch.get_followers = lambda **kwargs: (
+        answers.pop(0)
+        if answers
+        else [
+            "alpha",
+            "beta",
+        ]
+    )
+    miner = _miner(twitch, [_followed("alpha")], followers=True, watch_streak=True)
+    miner.badge_drop_blacklist = {"beta"}
+    initial = _blacklist_config(
+        ["beta"], (), followers=True, followers_watch_streak=True
+    )
+
+    _drive_watcher(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            _blacklist_config([], (), followers=True, followers_watch_streak=False),
+            _blacklist_config([], (), followers=True, followers_watch_streak=True),
+            _blacklist_config([], (), followers=True, followers_watch_streak=True),
+        ],
+    )
+
+    assert initial.MINE_CONFIG["followers_watch_streak"] is True
+    assert miner.followers_watch_streak is True
+    assert sorted(_names(miner)) == ["alpha", "beta"]
+    assert all(streamer.settings.watch_streak is True for streamer in miner.streamers)

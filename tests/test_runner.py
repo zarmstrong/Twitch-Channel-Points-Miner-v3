@@ -246,8 +246,9 @@ def test_config_watcher_applies_a_reloaded_blacklist_without_a_restart(
             monkeypatch, initial, _blacklist_config([" Two ", "two"])
         )
 
-    # Retired from every source first; STREAMERS then no longer lists it.
-    assert calls == [("blacklist", ["two"]), ("remove", {"two"})]
+    # Retired from every source, its STREAMERS entry included: nothing is
+    # left for the removals to do.
+    assert calls == [("blacklist", ["two"])]
     # The list mine() reads, changed in place (by the miner, under its lock).
     assert initial.MINE_CONFIG["blacklist"] is live
     assert live == ["two"]
