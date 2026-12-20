@@ -25,6 +25,15 @@ messages while retaining the important event details.
 14/07 12:06:00 - 🎁 Claiming the bonus for streamer-name (12k points)!
 ```
 
+## Bonus claims without PubSub
+
+Twitch announces a channel's bonus on PubSub (`community-points-user-v1`).
+If that topic has no open connection, or Twitch refuses it, for 3 minutes (a
+routine reconnect takes about one), the miner logs a warning and reads each
+watched, online channel's points once a minute instead, which claims a bonus
+waiting there. It logs again and stops as soon as PubSub can deliver claims.
+Raids, predictions, moments and stream-down still need PubSub.
+
 ## Graceful-shutdown report
 
 During a controlled shutdown—such as `Ctrl+C` or Docker's normal stop signal—the

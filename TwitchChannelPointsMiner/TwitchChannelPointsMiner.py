@@ -1856,6 +1856,9 @@ class TwitchChannelPointsMiner:
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
                     "watch_event_transport": watch_event_transport,
+                    # Read each cycle: the pool starts after this thread.
+                    "claims_push_available": lambda: self.ws_pool is None
+                    or self.ws_pool.claims_push_available(),
                 },
             )
             self.minute_watcher_thread.name = "Minute watcher"

@@ -502,6 +502,13 @@ def _send_spade_events_status(response):
     return status == 204, str(status)
 
 
+# The bonus-claim fallback (Twitch._poll_bonus_claims_without_push): how long
+# PubSub must be unable to deliver claims before the watched channels are
+# checked instead, and how often they are checked then.
+BONUS_POLL_AFTER_SECONDS = 3 * 60
+BONUS_POLL_SECONDS = 60
+
+
 class Twitch(object):
     __slots__ = [
         "cookies_file",
@@ -9247,7 +9254,14 @@ class Twitch(object):
         ``watch_event_transport`` (how ``_post_minute_watched`` sends
         minute-watched events: ``"spade"`` or ``"gql"``)."""
 
-        __slots__ = ("spade_url_warned", "source_priority", "watch_event_transport")
+        __slots__ = (
+            "spade_url_warned",
+            "source_priority",
+            "watch_event_transport",
+            "claims_push_down_since",
+            "bonus_polling",
+            "bonus_polled_at",
+        )
 
         def __init__(
             self,
@@ -9259,6 +9273,12 @@ class Twitch(object):
             self.spade_url_warned = set()
             self.source_priority = source_priority
             self.watch_event_transport = watch_event_transport
+            # The bonus-claim fallback (see _poll_bonus_claims_without_push):
+            # since when PubSub couldn't deliver claims (monotonic), whether
+            # the watched channels are being checked instead, and when last.
+            self.claims_push_down_since = None
+            self.bonus_polling = False
+            self.bonus_polled_at = None
 
     _MinuteWatchedSelection = MinuteWatchedSelection
 
@@ -9274,12 +9294,16 @@ class Twitch(object):
         watch_status_interval_minutes=15,
         watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
         watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
+        claims_push_available=None,
     ):
         """Run the minute watcher until the miner stops.
 
         This loop owns the timing: the stop check, the exception guard and
         the per-cycle 20 s floor sleep in ``finally``.
         ``_send_minute_watched_cycle`` does one iteration.
+        ``claims_push_available``, a callable, says whether PubSub can
+        deliver bonus claims; while it can't, the watched channels are
+        checked for a bonus instead (``_poll_bonus_claims_without_push``).
         """
         state = self._MinuteWatchedLoopState(source_priority, watch_event_transport)
         while self.running:
@@ -9298,6 +9322,14 @@ class Twitch(object):
                 )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
+            try:
+                self._poll_bonus_claims_without_push(
+                    streamers, state, claims_push_available
+                )
+            except Exception:
+                logger.error(
+                    "Unable to check the watched channels for a bonus", exc_info=True
+                )
             finally:
                 # Early failures raise out of the cycle before its per-stream
                 # sleeps. Keep the watcher from hammering Twitch when an
@@ -9305,6 +9337,61 @@ class Twitch(object):
                 self.__chuncked_sleep(
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
+                )
+
+    def _poll_bonus_claims_without_push(self, streamers, state, claims_push_available):
+        """Claim the watched channels' bonuses without PubSub (#565).
+
+        PubSub announces a bonus on community-points-user-v1. Once that
+        topic has had no open socket, or been refused, for
+        BONUS_POLL_AFTER_SECONDS (a routine reconnect takes about a minute),
+        each watched, online channel's points context is read every
+        BONUS_POLL_SECONDS, which claims a bonus waiting there. It stops as
+        soon as PubSub can deliver claims again.
+        """
+        if claims_push_available is None:
+            return
+        now = time.monotonic()
+        if claims_push_available():
+            if state.bonus_polling:
+                logger.info(
+                    "PubSub delivers bonus claims again; no longer checking "
+                    "the watched channels for a bonus",
+                    extra={"emoji": ":gift:"},
+                )
+            state.claims_push_down_since = None
+            state.bonus_polling = False
+            state.bonus_polled_at = None
+            return
+        if state.claims_push_down_since is None:
+            state.claims_push_down_since = now
+        if now - state.claims_push_down_since < BONUS_POLL_AFTER_SECONDS:
+            return
+        if not state.bonus_polling:
+            state.bonus_polling = True
+            logger.warning(
+                "PubSub hasn't been able to deliver bonus claims for "
+                f"{BONUS_POLL_AFTER_SECONDS // 60} minutes; checking the "
+                "watched channels for a bonus every minute until it can",
+                extra={"emoji": ":warning:"},
+            )
+        if (
+            state.bonus_polled_at is not None
+            and now - state.bonus_polled_at < BONUS_POLL_SECONDS
+        ):
+            return
+        state.bonus_polled_at = now
+        for streamer in list(streamers):
+            if not self.running:
+                return
+            if streamer.is_watching is not True or streamer.is_online is not True:
+                continue
+            try:
+                self.load_channel_points_context(streamer)
+            except Exception:
+                logger.debug(
+                    f"Unable to check {streamer.username} for a bonus",
+                    exc_info=True,
                 )
 
     def _send_minute_watched_cycle(
