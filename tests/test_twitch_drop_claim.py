@@ -7018,6 +7018,34 @@ def test_drop_claim_notification_carries_reward_details(monkeypatch, caplog):
     }
 
 
+def test_drop_claim_notification_says_where_a_code_reward_is(monkeypatch, caplog):
+    # Twitch delivers a code to the Drops inventory, not in the claim's answer.
+    twitch, drop, _requests, _saved, _now = claim_recording_twitch(monkeypatch)
+    drop.has_code_reward = lambda: True
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, campaign=Campaign(campaign_data())) is True
+
+    (record,) = drop_claim_events(caplog)
+    assert record.getMessage() == (
+        f"Claim {drop} - the code is ready to redeem in your Twitch Drops "
+        "inventory: https://www.twitch.tv/drops/inventory"
+    )
+
+
+def test_drop_claim_notification_of_another_reward_has_no_code_note(
+    monkeypatch, caplog
+):
+    twitch, drop, _requests, _saved, _now = claim_recording_twitch(monkeypatch)
+    drop.has_code_reward = lambda: False
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, campaign=Campaign(campaign_data())) is True
+
+    (record,) = drop_claim_events(caplog)
+    assert record.getMessage() == f"Claim {drop}"
+
+
 def _campaign_game_name(campaign):
     game = campaign.game or {}
     return game.get("displayName") or game.get("name")
