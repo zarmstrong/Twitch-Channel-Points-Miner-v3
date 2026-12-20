@@ -353,6 +353,101 @@ def test_config_watcher_retries_a_source_recheck_that_failed(
     assert calls[-2:] == ["categories", ("badges", True)]
 
 
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["rust"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["rust"], "wildcard_categories": False},
+            {"categories": ["rust"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
+    monkeypatch, before, after
+):
+    # #598/#600: d0, then d1 whose refresh fails after the live values took
+    # it, then the exact bytes of d0 again (the same digest).
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append(
+            (list(config["categories"]), config.get("wildcard_categories", False))
+        )
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG=copy.deepcopy(mine),
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    live = initial.MINE_CONFIG["categories"]
+    # By pass: the file saved then. Two more passes over the restored file.
+    files = [(b"d1", config(after))] + [(b"d0", config(before))] * 3
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+
+    runner._watch_config("config.py", miner, initial, 1)
+
+    original = (before["categories"], before.get("wildcard_categories", False))
+    # The failed refresh, then one repair, and nothing once it went through.
+    assert attempts == [
+        (after["categories"], after.get("wildcard_categories", False)),
+        original,
+    ]
+    assert live == before["categories"]
+    assert initial.MINE_CONFIG["categories"] is live
+    assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
+
+
+def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
+    monkeypatch,
+):
+    # The fast path stays: with nothing failed, the same bytes aren't loaded.
+    loads = []
+    miner = SimpleNamespace(running=True, ws_pool=object())
+    initial = SimpleNamespace(
+        STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+    )
+    initial.__loaded_digest__ = b"d0"
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > 3:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: b"d0")
+    monkeypatch.setattr(runner, "_load_config", lambda _path: loads.append(1))
+
+    runner._watch_config("config.py", miner, initial, 1)
+
+    assert loads == []
+
+
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
