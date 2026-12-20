@@ -610,6 +610,15 @@ def _stop_drop_claims_before_restart(miner):
                 logger.warning(
                     "Reward campaign claim thread did not stop before the restart"
                 )
+        # The campaign sync and the category evaluation send these claims on
+        # their own threads too, which the restart doesn't stop: a claim one
+        # of them is still sending is finished, and its report rows queued
+        # for the claim threads joined below, before History stops.
+        wait_for_claim_pass = getattr(twitch, "wait_for_reward_claim_pass", None)
+        if wait_for_claim_pass is not None and not wait_for_claim_pass(timeout=60):
+            logger.warning(
+                "A reward campaign claim was still being sent at the restart"
+            )
     except Exception:
         logger.warning(
             "Unable to stop the reward campaign claim thread before restarting",
