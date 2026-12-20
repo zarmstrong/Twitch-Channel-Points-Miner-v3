@@ -64,6 +64,7 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
 )
 from TwitchChannelPointsMiner.classes.entities.CommunityGoal import CommunityGoal
 from TwitchChannelPointsMiner.classes.entities.Drop import (
+    DROPS_INVENTORY_URL,
     Drop,
     drop_required_subs,
     drop_sub_requirement_unmet,
@@ -17507,8 +17508,16 @@ class Twitch(object):
                         extra={"emoji": ":package:"},
                     )
                 else:
+                    message = f"Claim {drop}"
+                    if drop.has_code_reward():
+                        # The code isn't in the claim's answer: the user has
+                        # to fetch it from the inventory and redeem it.
+                        message += (
+                            " - the code is ready to redeem in your Twitch Drops "
+                            f"inventory: {DROPS_INVENTORY_URL}"
+                        )
                     logger.info(
-                        f"Claim {drop}",
+                        message,
                         extra={
                             "emoji": ":package:",
                             "event": Events.DROP_CLAIM,
@@ -17832,6 +17841,22 @@ class Twitch(object):
             if event is None:
                 event = self.drop_claim_stop_event = Event()
         event.set()
+
+    def wait_for_reward_claim_pass(self, timeout) -> bool:
+        """Wait, up to ``timeout`` seconds, for a quest reward claim still
+        being sent by any caller of the claim pass: the claim thread, the
+        campaign sync or the category evaluation (all send under
+        ``watch_reward_claim_pass_lock``, see
+        __claim_waiting_watch_rewards_by_deadline). Call it after
+        stop_drop_claim_workers(): a pass that gets the lock then sends no
+        further claim. False when one was still being sent at the timeout.
+        """
+
+        lock = _watch_reward_claim_pass_lock(self)
+        if not lock.acquire(timeout=max(0.0, timeout)):
+            return False
+        lock.release()
+        return True
 
     def join_drop_claim_workers(self, timeout):
         """Stop the claim threads and wait for them, up to ``timeout`` seconds
