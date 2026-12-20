@@ -298,7 +298,8 @@ mark, still stops, because that change is saved first.
   campaign), including one being watched, and discovery skips it from then
   on. A channel taken off it is loaded again by the sources that would load
   it at startup: its `STREAMERS` entry, the follow list (read again from
-  Twitch while `followers` is on), the mined categories and the badge Drop
+  Twitch while `followers` is on; if Twitch doesn't return it, the next
+  config change tries again), the mined categories and the badge Drop
   check. Names are compared in lowercase.
 - `followers_order` and the order in `streamer_source_priority` apply after
   a restart.

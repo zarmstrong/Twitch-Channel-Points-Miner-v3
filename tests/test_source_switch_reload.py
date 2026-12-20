@@ -1278,8 +1278,48 @@ def test_a_failed_follow_list_reload_keeps_followers_on(caplog):
             {"followers": True, "blacklist": []}, reload=True
         )
 
-    assert applied is True
+    # False: the config watcher tries again at the next reload.
+    assert applied is False
     assert miner.followers_enabled is True
     assert _names(miner) == ["alpha"]
     assert miner.followed_usernames == frozenset({"alpha"})
     assert "after the blacklist changed" in caplog.text
+
+
+def test_the_shared_blacklist_changes_under_the_retirement_lock(monkeypatch):
+    # A scheduled category refresh waiting for the lock reads the new list
+    # as soon as it gets the lock, so it can't add a retired channel back.
+    twitch = _followers_twitch()
+    found = _category("found")
+    miner = _miner(twitch, [found, _explicit("kept")])
+    miner.badge_drop_blacklist = set()
+    live = []
+    seen = []
+
+    def retire(streamer):
+        lock = miner.config_reload_lock
+        held = lock._is_owned() if hasattr(lock, "_is_owned") else lock.locked()
+        seen.append((list(live), held))
+
+    monkeypatch.setattr(miner_module.history_journal.JOURNAL, "retire", retire)
+
+    miner.apply_blacklist(["Found"], live)
+
+    assert seen == [(["found"], True)]
+    assert live == ["found"]
+    assert _names(miner) == ["kept"]
+
+
+def test_a_category_refresh_after_the_blacklist_change_skips_the_channel():
+    # The refresh that got the lock right after the retirement reads the new
+    # list: the channel stays out.
+    twitch = FakeTwitch(eligible_categories=["rust"], wildcard_categories=[])
+    found = _category("found")
+    miner = _miner(twitch, [found])
+    miner.badge_drop_blacklist = set()
+    live = []
+
+    miner.apply_blacklist(["found"], live)
+    miner.refresh_categories({"categories": ["rust"], "blacklist": live})
+
+    assert "found" not in _names(miner)

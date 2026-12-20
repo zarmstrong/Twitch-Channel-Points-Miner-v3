@@ -3984,21 +3984,33 @@ class TwitchChannelPointsMiner:
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
 
-    def apply_blacklist(self, blacklist):
+    def apply_blacklist(self, blacklist, live=None):
         """Apply a reloaded MINE_CONFIG["blacklist"] to a running miner.
 
         Every tracked channel the list names is retired, whatever source
         loaded it (STREAMERS, Followers, a category or a badge campaign),
         and a watch in progress on it ends: startup would not load it.
-        Discovery reads the list from then on. A channel that left the list
-        is loaded again by its sources: the caller reloads them.
+        ``live``, the list mine() passes to the scheduled discovery, is
+        given the new names under the same lock, so a refresh waiting for
+        the lock reads the new list and can't add a retired channel back.
+        A channel that left the list is loaded again by its sources: the
+        caller reloads them.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
-        blocked = {str(username).lower().strip() for username in blacklist or []} - {""}
+        names = [
+            username
+            for username in dict.fromkeys(
+                str(username).lower().strip() for username in blacklist or []
+            )
+            if username
+        ]
+        blocked = set(names)
         with _config_reload_locked(self):
             if self._stopping():
                 return
+            if live is not None:
+                live[:] = names
             self.badge_drop_blacklist = set(blocked)
             followed = getattr(self, "followed_usernames", None)
             if followed:
@@ -4211,7 +4223,9 @@ class TwitchChannelPointsMiner:
 
         ``reload`` loads the follow list again while Followers stays on, as
         when channels left the blacklist: the ones followed are loaded, and
-        the ones another source loaded are marked followed.
+        the ones another source loaded are marked followed. It only adds:
+        a tracked channel Twitch no longer lists as followed keeps
+        from_followers until Followers is turned off (or a restart).
 
         Turned on, it loads the followed channels that aren't tracked yet and
         marks the ones another source already loaded as followed. Turned off,
@@ -4219,9 +4233,9 @@ class TwitchChannelPointsMiner:
         still loads stays under that source. Followed channels that aren't
         in STREAMERS get their watch streak from the current setting.
 
-        Returns False when Followers was turned on but the follow list
-        couldn't be loaded: Followers stays off, with nothing loaded, so the
-        next reload tries again. True otherwise.
+        Returns False when the follow list couldn't be loaded, so the next
+        reload tries again: turned on, Followers stays off with nothing
+        loaded; reloaded, it stays on with what it had. True otherwise.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
@@ -4244,15 +4258,14 @@ class TwitchChannelPointsMiner:
                 none_on_error=True,
             )
             if followers_array is None and reload:
-                # Followers stays on with what it loaded: a channel that left
-                # the blacklist is loaded by the next restart, or the next
-                # time Followers is turned on.
+                # Followers stays on with what it loaded; False tells the
+                # watcher to try again at the next config reload.
                 logger.warning(
                     "Unable to load the followed channels again after the "
-                    "blacklist changed",
+                    "blacklist changed; the next config reload tries again",
                     extra={"emoji": ":warning:"},
                 )
-                reload = False
+                reload = applied = False
             elif followers_array is None:
                 # Unlike startup, which goes on with none: turned on with
                 # nothing loaded, the switch would show no change to the
