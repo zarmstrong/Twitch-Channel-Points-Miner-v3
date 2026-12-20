@@ -464,3 +464,117 @@ def test_attempts_stop_after_a_wait_a_stop_ended(monkeypatch):
     assert isinstance(result, attempt_module.ErrorResult)
     assert len(attempts) == 1
     assert stopped == [7]
+
+
+def _quest_claim_twitch(monkeypatch, answer, sent, sending=None):
+    """A Twitch whose stored quests hold one reward waiting to be claimed;
+    its claim request (the network boundary) sets `sending`, then waits for
+    `answer`."""
+    from threading import RLock
+
+    twitch = object.__new__(Twitch)
+    twitch.running = True
+    twitch.drop_claim_stop_event = Event()
+    twitch.watch_reward_claim_pass_lock = RLock()
+    campaign = {"id": "quest-1"}
+    drop_dict = {"id": "group-1", "self": {"dropInstanceID": "i-1"}}
+    monkeypatch.setattr(
+        Twitch, "_Twitch__watch_reward_campaigns", lambda self: {"quest-1": campaign}
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__is_open_drop_campaign", lambda self, campaign: True
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__waiting_reward_claims_by_deadline",
+        lambda self, campaigns, tried: [
+            (stored, drop_dict)
+            for stored in campaigns
+            if self._Twitch__reward_claim_key(stored, drop_dict) not in tried
+        ],
+    )
+
+    def claim(self, campaign, drop_dict):
+        sent.append("sent")
+        if sending is not None:
+            sending.set()
+        assert answer.wait(5)
+        sent.append("accepted")
+
+    monkeypatch.setattr(Twitch, "_Twitch__claim_watch_reward_drop", claim)
+    monkeypatch.setattr(
+        Twitch, "_Twitch__retry_unaccepted_reward_claims", lambda self, _id: None
+    )
+    monkeypatch.setattr(
+        Twitch, "_Twitch__watch_reward_progress_entries", lambda self: []
+    )
+    return twitch
+
+
+def test_a_restart_waits_for_a_quest_claim_the_campaign_sync_is_sending(monkeypatch):
+    # #584: the campaign sync sends quest claims itself, on its own thread,
+    # which a requested restart doesn't stop. A claim it is still sending is
+    # finished before the restart goes on to stop History.
+    from threading import Thread
+
+    from TwitchChannelPointsMiner import runner
+
+    answer = Event()
+    sending = Event()
+    sent = []
+    twitch = _quest_claim_twitch(monkeypatch, answer, sent, sending)
+    sync = Thread(
+        target=lambda: list(
+            twitch._Twitch__watch_reward_entries_after_their_claims([{"entry": 1}])
+        ),
+        daemon=True,
+    )
+    sync.start()
+    assert sending.wait(5)
+    assert sent == ["sent"]
+
+    restart = Thread(
+        target=runner._stop_drop_claims_before_restart,
+        args=(SimpleNamespace(twitch=twitch),),
+        daemon=True,
+    )
+    restart.start()
+    restart.join(0.2)
+    # Held while Twitch is still answering.
+    assert restart.is_alive()
+
+    answer.set()
+    restart.join(5)
+    sync.join(5)
+    assert not restart.is_alive()
+    assert not sync.is_alive()
+    # Accepted before the restart went on; no further claim once stopping.
+    assert sent == ["sent", "accepted"]
+
+
+def test_waiting_for_the_quest_claim_pass_gives_up_at_the_timeout(monkeypatch):
+    from threading import Thread
+
+    answer = Event()
+    sending = Event()
+    sent = []
+    twitch = _quest_claim_twitch(monkeypatch, answer, sent, sending)
+    sender = Thread(
+        target=twitch._Twitch__claim_waiting_watch_rewards_by_deadline, daemon=True
+    )
+    sender.start()
+    try:
+        assert sending.wait(5)
+        twitch.stop_drop_claim_workers()
+        assert twitch.wait_for_reward_claim_pass(timeout=0.05) is False
+    finally:
+        answer.set()
+    sender.join(5)
+    assert twitch.wait_for_reward_claim_pass(timeout=5) is True
+    assert sent == ["sent", "accepted"]
+
+
+def test_waiting_for_the_quest_claim_pass_returns_at_once_when_none_runs(monkeypatch):
+    twitch = _quest_claim_twitch(monkeypatch, Event(), [])
+
+    assert twitch.wait_for_reward_claim_pass(timeout=0) is True
