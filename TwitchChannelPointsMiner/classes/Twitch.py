@@ -17843,6 +17843,22 @@ class Twitch(object):
                 event = self.drop_claim_stop_event = Event()
         event.set()
 
+    def wait_for_reward_claim_pass(self, timeout) -> bool:
+        """Wait, up to ``timeout`` seconds, for a quest reward claim still
+        being sent by any caller of the claim pass: the claim thread, the
+        campaign sync or the category evaluation (all send under
+        ``watch_reward_claim_pass_lock``, see
+        __claim_waiting_watch_rewards_by_deadline). Call it after
+        stop_drop_claim_workers(): a pass that gets the lock then sends no
+        further claim. False when one was still being sent at the timeout.
+        """
+
+        lock = _watch_reward_claim_pass_lock(self)
+        if not lock.acquire(timeout=max(0.0, timeout)):
+            return False
+        lock.release()
+        return True
+
     def join_drop_claim_workers(self, timeout):
         """Stop the claim threads and wait for them, up to ``timeout`` seconds
         in all; a claim Twitch is answering is finished first.  Returns the
