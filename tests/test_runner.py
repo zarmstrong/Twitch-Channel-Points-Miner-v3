@@ -1209,6 +1209,23 @@ def test_requested_restart_waits_for_the_reward_claim_thread(monkeypatch, tmp_pa
     ]
 
 
+def test_requested_restart_warns_when_a_quest_claim_is_still_being_sent(caplog):
+    calls = []
+    twitch = SimpleNamespace(
+        stop_drop_claim_workers=lambda: calls.append("stop"),
+        wait_for_reward_claim_pass=lambda timeout: calls.append(("pass", timeout))
+        or False,
+        join_drop_claim_workers=lambda timeout: calls.append(("claims", timeout)) or [],
+    )
+
+    with caplog.at_level("WARNING", logger=runner.logger.name):
+        runner._stop_drop_claims_before_restart(SimpleNamespace(twitch=twitch))
+
+    # Still stopped in order, and the restart goes on.
+    assert calls == ["stop", ("pass", 60), ("claims", 60)]
+    assert "still being sent at the restart" in caplog.text
+
+
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(
     monkeypatch, tmp_path
 ):

@@ -1455,6 +1455,7 @@ def test_partial_channel_points_without_balance_preserves_state():
 
 def test_claim_drop_uses_typed_claim_status(monkeypatch):
     drop = SimpleNamespace(
+        has_code_reward=lambda: False,
         drop_instance_id="instance-1",
         id="drop-1",
         dt_match=True,
@@ -1482,7 +1483,7 @@ def test_claim_drop_uses_typed_claim_status(monkeypatch):
 
 
 def test_claim_drop_returns_false_for_typed_errors():
-    drop = SimpleNamespace(drop_instance_id="instance-1")
+    drop = SimpleNamespace(has_code_reward=lambda: False, drop_instance_id="instance-1")
     twitch = twitch_with_gql(
         SimpleNamespace(
             claim_drop_rewards=lambda drop_instance_id: SimpleNamespace(

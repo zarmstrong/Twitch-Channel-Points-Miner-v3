@@ -202,7 +202,7 @@ of these values in each provider's `events` list.
 | `BONUS_CLAIM` | The periodic channel-points bonus is claimed. |
 | `MOMENT_CLAIM` | A Twitch Moment is claimed. |
 | `JOIN_RAID` | The miner follows a raid to another channel. |
-| `DROP_CLAIM` | A completed Drop reward is claimed. A reward that is a code adds that the code is ready to redeem in the Twitch Drops inventory, with its link. |
+| `DROP_CLAIM` | A completed Drop reward is claimed. A freshly claimed reward that is a code adds that the code is ready to redeem in the Twitch Drops inventory, with its link; the quest "Reward earned" lines for rewards Twitch grants by itself don't. |
 | `DROP_STATUS` | Drop discovery, eligibility, or progress status is reported. This can be verbose. |
 | `DROP_LINK_REQUIRED` | A finished Drop can't be claimed because the campaign's game account isn't linked to Twitch. Sent once per campaign per run (so again after a restart) with the link URL, and once more when its Drops have been claimed. |
 | `CHAT_MENTION` | The configured username is mentioned in joined chat. Chat presence must be enabled. |
