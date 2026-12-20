@@ -66,11 +66,10 @@ def test_without_a_time_zone_it_follows_local_time():
 
     assert schedule is not None
     assert schedule.zone is None
-    local_one_thirty = (
-        datetime.now().astimezone().replace(hour=1, minute=30, second=0, microsecond=0)
-    )
-    assert schedule.paused(local_one_thirty) is True
-    assert schedule.paused(local_one_thirty + timedelta(hours=6)) is False
+    # Fixed local wall times on a date with no DST change in either
+    # hemisphere, so the test doesn't depend on when it runs.
+    assert schedule.paused(datetime(2026, 12, 15, 1, 30).astimezone()) is True
+    assert schedule.paused(datetime(2026, 12, 15, 7, 30).astimezone()) is False
     assert schedule.describe() == "01:00-07:00 (local time)"
 
 
@@ -230,3 +229,118 @@ def test_run_reads_the_schedule_and_hands_it_to_the_minute_watcher():
         in source
     )
     assert '"pause_schedule": pause_schedule,' in source
+
+
+def _paused_loop(monkeypatch, twitch, streamers, passes, during_pause=None):
+    """Run the minute watcher over `passes` (True for a paused pass), with
+    the real cycle replaced by one that only marks the first streamer
+    watched and holds its slot. `during_pause` runs on each paused pass."""
+    schedule = _Clock(passes)
+    twitch.running = True
+
+    def cycle(self, streamers, *args, **kwargs):
+        for streamer in streamers:
+            streamer.is_watching = True
+            streamer.stream.hold_watch_slot()
+
+    def sleep(self, delay, chunk_size=None):
+        if during_pause is not None and twitch_watch_paused[0]:
+            during_pause()
+        if not schedule.paused_passes:
+            self.running = False
+
+    twitch_watch_paused = [False]
+    original_paused = schedule.paused
+
+    def paused(now=None):
+        twitch_watch_paused[0] = original_paused(now)
+        return twitch_watch_paused[0]
+
+    schedule.paused = paused
+    monkeypatch.setattr(Twitch, "_send_minute_watched_cycle", cycle)
+    monkeypatch.setattr(Twitch, "_Twitch__chuncked_sleep", sleep)
+    twitch.send_minute_watched_events(
+        streamers, [Priority.ORDER], pause_schedule=schedule
+    )
+
+
+def test_the_pause_is_not_watch_streak_slot_time(monkeypatch):
+    # A stream in its slot when the pause starts: six hours of pause must
+    # not count toward watch_streak_max_minutes when watching resumes.
+    from types import SimpleNamespace
+
+    from TwitchChannelPointsMiner.classes.entities import Stream as stream_module
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+
+    clock = {"now": 10_000.0}
+    monkeypatch.setattr(stream_module.time, "monotonic", lambda: clock["now"])
+    streamer = SimpleNamespace(username="alpha", is_watching=False, stream=Stream())
+    seen_during_pause = []
+
+    def during_pause():
+        seen_during_pause.append(streamer.is_watching)
+        clock["now"] += 3 * 60 * 60
+
+    twitch = object.__new__(Twitch)
+    _paused_loop(monkeypatch, twitch, [streamer], [False, True, True], during_pause)
+
+    # Out of its slot for the whole pause, and none of it counted.
+    assert seen_during_pause == [False, False]
+    assert streamer.stream.watch_streak_minutes() < 1
+
+
+def test_the_pause_clears_what_history_and_the_dashboard_show_watched(monkeypatch):
+    from types import SimpleNamespace
+
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+    from TwitchChannelPointsMiner.history import journal as history_journal
+
+    selections = []
+    saved = []
+    monkeypatch.setattr(
+        history_journal.JOURNAL,
+        "watch_selection",
+        lambda chosen: selections.append(chosen),
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__save_now_watching_analytics",
+        lambda self, snapshot, watching, source, streak_selected_indexes=None: saved.append(
+            list(watching)
+        ),
+    )
+    streamer = SimpleNamespace(username="alpha", is_watching=False, stream=Stream())
+
+    _paused_loop(monkeypatch, object.__new__(Twitch), [streamer], [False, True, True])
+
+    # Once, as the pause starts.
+    assert selections == [{}]
+    assert saved == [[]]
+
+
+def test_drop_stalls_count_from_the_end_of_the_pause(monkeypatch):
+    from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+
+    clock = {"now": 50_000.0}
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock["now"])
+    twitch = object.__new__(Twitch)
+    twitch.drop_watch_health = {
+        "rust": {
+            "username": "alpha",
+            "progress": [("c", "Campaign", "d", "Drop", 5, 15, None)],
+            "last_progress_at": 1_000.0,
+            "blocked_until": {"beta": 99_999.0},
+            "rotation_from": None,
+            "waiting_for_alternative": None,
+        }
+    }
+
+    def during_pause():
+        clock["now"] += 6 * 60 * 60
+
+    _paused_loop(monkeypatch, twitch, [], [False, True, False], during_pause)
+
+    state = twitch.drop_watch_health["rust"]
+    # Counted from the end of the pause; cooldowns already running are kept.
+    assert state["last_progress_at"] == clock["now"]
+    assert state["blocked_until"] == {"beta": 99_999.0}
