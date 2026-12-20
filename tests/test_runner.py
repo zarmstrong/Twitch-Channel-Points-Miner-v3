@@ -162,6 +162,70 @@ def test_config_watcher_preserves_wildcard_defaults_when_keys_missing(
     assert refreshed_with[0]["wildcard_category_pin_active"] is True
 
 
+def _watch_same_file_twice(monkeypatch, miner, initial, updated):
+    """Run the config watcher for two passes over the same saved file: the
+    second sees the same digest, as after a reload that raised."""
+    tick = [0]
+    initial.__loaded_digest__ = b"initial"
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > 2:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner, "_config_digest", lambda _path: b"initial" if tick[0] == 0 else b"saved"
+    )
+    monkeypatch.setattr(runner, "_load_config", lambda _path: updated)
+    runner._watch_config("config.py", miner, initial, 1)
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["old"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["old"], "wildcard_categories": False},
+            {"categories": ["old"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_retries_a_category_refresh_that_failed(
+    monkeypatch, caplog, before, after
+):
+    # #593: a refresh that raised is tried again on the next pass over the
+    # same file, for a categories change and a hot-reloaded setting alike.
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append((list(config["categories"]), config.get("wildcard_categories")))
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+    config = lambda mine: SimpleNamespace(  # noqa: E731
+        STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG=dict(mine)
+    )
+    initial = config(before)
+    live = initial.MINE_CONFIG["categories"]
+
+    _watch_same_file_twice(monkeypatch, miner, initial, config(after))
+
+    expected = (after["categories"], after.get("wildcard_categories", False))
+    assert attempts == [expected, expected]
+    # The list the scheduled refresh reads, still changed in place.
+    assert initial.MINE_CONFIG["categories"] is live
+    assert live == after["categories"]
+    assert "Unable to reload configuration: Twitch is down" in caplog.text
+
+
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
