@@ -621,6 +621,7 @@ class Twitch(object):
         "prompt_claim_last",
         "accepted_drop_claims",
         "unlinked_drop_claims",
+        "drops_exhausted",
         "claim_requests_sent",
         "claim_drop_lock",
         "campaign_game_slugs",
@@ -887,6 +888,9 @@ class Twitch(object):
         # always replaced wholesale, so unlinked_drop_report() reads it
         # without the lock.
         self.unlinked_drop_claims = {}
+        # Whether the last complete campaign refresh left nothing to earn:
+        # None until one has run (see __note_drops_exhausted).
+        self.drops_exhausted = None
         # Claim requests actually sent, so claim passes only pace requests.
         self.claim_requests_sent = 0
         # Serializes claims: the sync and prompt-claim passes can reach the
@@ -18485,6 +18489,30 @@ class Twitch(object):
             self.__remove_ineligible_badge_drops(campaigns)
         return campaigns, last_full_success, now
 
+    def __note_drops_exhausted(self, campaigns):
+        """Send DROPS_EXHAUSTED once when no running campaign has a drop left
+        to earn by watching, and again only after one has had something
+        to earn. A drop counts while it is in its dates, unclaimed, short
+        of its minutes and not waiting for a subscription; a finished drop
+        waiting for its claim or a game account link doesn't.
+        """
+        earnable = any(
+            campaign.has_watchable_drops()
+            for campaign in self.__without_unclaimable_finished_drops(campaigns)
+        )
+        previous = getattr(self, "drops_exhausted", None)
+        self.drops_exhausted = not earnable
+        if earnable:
+            if previous is True:
+                logger.debug("A Drops campaign has something to earn again")
+            return
+        if previous is True:
+            return
+        logger.info(
+            "No Drops campaign has anything left to earn by watching",
+            extra={"emoji": ":package:", "event": Events.DROPS_EXHAUSTED},
+        )
+
     def __without_unclaimable_finished_drops(self, campaigns):
         """`campaigns` without the drops a channel's progress listing reports
         finished (see __remember_finished_reward_groups) that Twitch has
@@ -18714,6 +18742,7 @@ class Twitch(object):
             try:
                 held_campaigns = list(campaigns)
                 campaign_refresh = time.time() >= next_campaigns_refresh
+                refresh_complete = False
                 if campaign_refresh:
                     # Stays at the retry delay unless the refresh completes.
                     next_campaigns_refresh = time.time() + CAMPAIGNS_RETRY_SECONDS
@@ -18856,6 +18885,7 @@ class Twitch(object):
                     refreshed_reward_ids = reward_ids | (
                         refreshed_reward_ids if dashboard_unavailable else set()
                     )
+                    refresh_complete = not (dashboard_unavailable or failed_detail_ids)
                     if dashboard_unavailable or failed_detail_ids:
                         logger.warning(
                             "Drops campaign refresh was incomplete; keeping the "
@@ -18897,6 +18927,12 @@ class Twitch(object):
                         previous_progress_step,
                     )
                 )
+                # Only from a complete list with the inventory's progress: a
+                # failed request must not read as nothing left.
+                if refresh_complete and getattr(
+                    self, "drop_full_inventory_loaded", False
+                ):
+                    self.__note_drops_exhausted(campaigns)
 
                 # Check if user It's currently streaming the same game present in campaigns_details
                 for streamer in list(streamers):

@@ -148,6 +148,7 @@ MINER_CONFIG = {
                 Events.CHAT_MENTION,
                 Events.DROP_CLAIM,
                 Events.DROP_LINK_REQUIRED,
+                Events.DROPS_EXHAUSTED,
             ],  # Only these events will be sent
         ),
         gotify=Gotify(

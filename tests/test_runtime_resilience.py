@@ -131,7 +131,7 @@ def _campaign_payload(campaign_id):
     return campaign
 
 
-def _sync_campaigns_harness(monkeypatch, dashboards, details, passes):
+def _sync_campaigns_harness(monkeypatch, dashboards, details, passes, on_sync=None):
     """Run sync_campaigns for `passes` 60-second passes on a fake clock.
 
     The real dashboard and campaign-details helpers run against a fake GQL
@@ -198,6 +198,8 @@ def _sync_campaigns_harness(monkeypatch, dashboards, details, passes):
         # Model a successful full read; intervening passes use the light path.
         self.drop_full_inventory_loaded = True
         synced.append(sorted(campaign.id for campaign in campaigns))
+        if on_sync is not None:
+            on_sync(len(synced), campaigns)
         return campaigns
 
     monkeypatch.setattr(Twitch, "_Twitch__sync_campaigns", fake_sync)
@@ -316,3 +318,84 @@ def test_minute_watcher_warns_again_only_after_spade_url_recovers(monkeypatch, c
         if "spade URL not loaded yet" in record.getMessage()
     ]
     assert levels == [logging.WARNING, logging.DEBUG, logging.WARNING]
+
+
+def _exhausted_records(caplog):
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == twitch_module.Events.DROPS_EXHAUSTED
+    ]
+
+
+def _claim_every_drop(campaigns):
+    for campaign in campaigns:
+        for drop in campaign.drops:
+            drop.is_claimed = True
+
+
+def test_drops_exhausted_is_sent_once_while_nothing_is_left(monkeypatch, caplog):
+    # Three complete refreshes, every drop already claimed: one event.
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"]] * 3,
+            details=[["campaign-1"]] * 3,
+            passes=31,
+            on_sync=lambda _count, campaigns: _claim_every_drop(campaigns),
+        )
+
+    records = _exhausted_records(caplog)
+    assert [record.getMessage() for record in records] == [
+        "No Drops campaign has anything left to earn by watching"
+    ]
+
+
+def test_drops_exhausted_is_sent_again_after_something_was_earnable(
+    monkeypatch, caplog
+):
+    # Nothing left, then a new campaign with a drop to watch, then nothing
+    # again: two events.
+    def on_sync(count, campaigns):
+        if count != 2:
+            _claim_every_drop(campaigns)
+
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"], ["campaign-2"], ["campaign-2"]],
+            details=[["campaign-1"], ["campaign-2"], ["campaign-2"]],
+            passes=31,
+            on_sync=on_sync,
+        )
+
+    assert len(_exhausted_records(caplog)) == 2
+
+
+def test_drops_exhausted_is_not_sent_while_a_drop_is_left(monkeypatch, caplog):
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"]] * 2,
+            details=[["campaign-1"]] * 2,
+            passes=16,
+        )
+
+    assert _exhausted_records(caplog) == []
+
+
+def test_drops_exhausted_is_not_sent_from_an_incomplete_refresh(monkeypatch, caplog):
+    # The dashboard fails: no campaign at all must not read as nothing left.
+    # Its thread-local failure flag is put back afterwards for later tests.
+    monkeypatch.setattr(
+        twitch_module._drops_dashboard_state, "unavailable", False, raising=False
+    )
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[_retry_error()],
+            details=[],
+            passes=1,
+        )
+
+    assert _exhausted_records(caplog) == []
