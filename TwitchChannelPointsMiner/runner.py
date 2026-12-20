@@ -595,7 +595,37 @@ def _stop_drop_claims_before_restart(miner):
     from History, and ``os.execv`` would cut off one still being sent.
     """
 
-    join_claims = getattr(miner.twitch, "join_drop_claim_workers", None)
+    twitch = miner.twitch
+    # Signalled first: the quest reward-claim thread stops at its next check
+    # once the claim workers are told to stop, and is then waited for as the
+    # worker shutdown does, before the claims it may have started.
+    stop_claims = getattr(twitch, "stop_drop_claim_workers", None)
+    try:
+        if stop_claims is not None:
+            stop_claims()
+        reward_claim_thread = getattr(twitch, "watch_reward_claim_thread", None)
+        if reward_claim_thread is not None and reward_claim_thread.is_alive():
+            reward_claim_thread.join(timeout=60)
+            if reward_claim_thread.is_alive():
+                logger.warning(
+                    "Reward campaign claim thread did not stop before the restart"
+                )
+        # The campaign sync and the category evaluation send these claims on
+        # their own threads too, which the restart doesn't stop: a claim one
+        # of them is still sending is finished, and its report rows queued
+        # for the claim threads joined below, before History stops.
+        wait_for_claim_pass = getattr(twitch, "wait_for_reward_claim_pass", None)
+        if wait_for_claim_pass is not None and not wait_for_claim_pass(timeout=60):
+            logger.warning(
+                "A reward campaign claim was still being sent at the restart"
+            )
+    except Exception:
+        logger.warning(
+            "Unable to stop the reward campaign claim thread before restarting",
+            exc_info=True,
+        )
+
+    join_claims = getattr(twitch, "join_drop_claim_workers", None)
     if join_claims is None:
         return
     try:
