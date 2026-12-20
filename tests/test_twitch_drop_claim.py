@@ -13,6 +13,9 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
     Campaign,
     campaign_from_channel_progress,
 )
+from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    QuestParticipation,
+)
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.Twitch import (
@@ -6995,6 +6998,99 @@ def test_sitewide_reward_group_claim_needs_no_game_account_link(
     assert twitch.unlinked_drop_claims == {}
     assert link_required_events(caplog) == []
     assert not getattr(twitch, "reward_group_link_warned", None)
+
+
+def game_tied_claim(from_sync):
+    # Sent by a game-tied quest's (#563) sync, or by __claim_watch_reward_drop.
+    if from_sync:
+        return {"campaign": reward_campaign_entity()}
+    return {
+        "campaign_id_override": "quest-1",
+        "category_name_override": "Example Game",
+        "reward_group": True,
+        "defer_report": True,
+    }
+
+
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_game_tied_reward_group_claim_for_an_unlinked_account_is_held(
+    monkeypatch, caplog, from_sync
+):
+    from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=False)
+    )
+    clock = [utc_now()]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    twitch.quest_participation = QuestParticipation()
+    twitch.quest_participation.note_game_tied("quest-1", {"id": "777"})
+    claim = game_tied_claim(from_sync)
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            twitch.claim_drop(
+                drop, campaign_name_override="Launch Celebration", **claim
+            )
+            is False
+        )
+
+    # Not an accepted claim, and not kept with a Drop's unlinked claims (the
+    # inventory's cleanup would forget it): warned about once.
+    assert requests == [("reward_group", "instance-1")]
+    assert (getattr(twitch, "unlinked_drop_claims", None) or {}) == {}
+    assert not getattr(twitch, "reward_group_link_warned", None)
+    warnings = link_required_events(caplog)
+    assert len(warnings) == 1
+    assert "link your game account" in warnings[0].getMessage()
+    assert '"Launch Celebration" (Example Game)' in warnings[0].getMessage()
+    assert twitch.accepted_drop_claims == {}
+    assert drop_claim_events(caplog) == []
+    assert saved == []
+
+    # Not sent again before its moment, by a pass or a sync.
+    clock[0] += timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS - 1)
+    with caplog.at_level(logging.INFO):
+        for other in (game_tied_claim(False), game_tied_claim(True)):
+            assert twitch.claim_drop(drop, **other) is False
+    assert requests == [("reward_group", "instance-1")]
+
+    # Then sent: refused again, it is held again with no second warning;
+    # accepted with the account linked, it counts as a claim.
+    clock[0] += timedelta(seconds=1)
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, **claim) is False
+        clock[0] += timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS)
+        twitch.gql.claim_reward_group_rewards = lambda instance_id: (
+            requests.append(("reward_group", instance_id))
+            or claim_answer("ELIGIBLE_FOR_ALL", connected=True)
+        )
+        assert twitch.claim_drop(drop, **claim) is True
+
+    assert len(requests) == 3
+    assert len(link_required_events(caplog)) == 1
+    assert_claim_accepted(twitch, saved, caplog)
+
+
+@pytest.mark.parametrize("connected", [None, True])
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_game_tied_reward_group_claim_without_an_unlinked_flag_is_accepted(
+    monkeypatch, caplog, connected, from_sync
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=connected)
+    )
+    twitch.quest_participation = QuestParticipation()
+    twitch.quest_participation.note_game_tied("quest-1", {"id": "777"})
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, **game_tied_claim(from_sync)) is True
+
+    assert requests == [("reward_group", "instance-1")]
+    assert_claim_accepted(twitch, saved, caplog)
+    assert twitch.unlinked_drop_claims == {}
+    assert link_required_events(caplog) == []
 
 
 @pytest.mark.parametrize(

@@ -184,9 +184,16 @@ def _sync_campaigns_harness(monkeypatch, dashboards, details, passes):
             for item in json_data
         ]
 
+    def post_gql_request_raw(operation_name, json_data):
+        # The quest listing the sync reads when the dashboard's answer has
+        # none (as these do): no quest.
+        assert operation_name == "MinerRewardCampaignsRaw"
+        return {"data": {"rewardCampaignsAvailableToUser": []}}
+
     twitch.gql = SimpleNamespace(
         get_viewer_drops_dashboard=get_viewer_drops_dashboard,
         post_gql_request_batch_raw=post_gql_request_batch_raw,
+        post_gql_request_raw=post_gql_request_raw,
     )
     monkeypatch.setattr(twitch_module.time, "time", lambda: clock["now"])
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["now"])

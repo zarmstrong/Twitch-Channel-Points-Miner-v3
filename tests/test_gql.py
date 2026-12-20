@@ -2550,7 +2550,7 @@ def test_forced_streamer_without_the_drops_tag_is_kept_for_a_reward_campaign(
     monkeypatch.setattr(
         Twitch,
         "_Twitch__get_campaigns_from_channel_id",
-        lambda self, channel_id: (
+        lambda self, channel_id, login=None, absent_game_id=None: (
             [twitch.watch_reward_campaigns[key] for key in channel_campaign_ids],
             True,
             True,
@@ -2810,7 +2810,9 @@ def _unvetted_pick_twitch(
     twitch.last_drop_pick_streamer = "pick"
     channel_queries = []
 
-    def get_campaigns_from_channel_id(self, channel_id):
+    def get_campaigns_from_channel_id(
+        self, channel_id, login=None, absent_game_id=None
+    ):
         channel_queries.append(channel_id)
         return channel_campaigns
 
