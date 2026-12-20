@@ -13460,3 +13460,70 @@ def test_wildcard_quests_finds_a_quest_outside_the_configured_categories(
 
     assert quests == ["other-game"]
     assert sorted(everything) == ["drop-game", "other-game"]
+
+
+# --- DROPS_EXHAUSTED follows what the miner watches for ---------------------
+
+
+def drops_exhausted(caplog):
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) is twitch_module.Events.DROPS_EXHAUSTED
+    ]
+
+
+def test_drops_exhausted_counts_an_open_quest_the_dashboard_leaves_out(
+    monkeypatch, caplog
+):
+    # The dashboard doesn't list the quest, but its stored record is open
+    # and unfinished: the miner still watches for it in its category.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=5)))]
+    )
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.campaigns == [[], []]
+    assert drops_exhausted(caplog) == []
+    assert twitch.drops_exhausted is False
+
+
+def test_drops_exhausted_leaves_out_a_stored_quest_named_closed(monkeypatch, caplog):
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=5)))]
+    )
+    name_closed(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    with caplog.at_level(logging.INFO):
+        loop.run(1)
+
+    assert len(drops_exhausted(caplog)) == 1
+
+
+def test_drops_exhausted_leaves_out_a_completed_campaign_still_listed(
+    monkeypatch, caplog
+):
+    # The account completed the campaign; Twitch still lists it, with drops
+    # an empty in-progress inventory never updates. The miner no longer
+    # watches for it, so nothing is left.
+    twitch = bare_twitch(channel_listing()[0])
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    loop.inventory = []
+    twitch.log_drop_checks = False
+    twitch._Twitch__merge_completed_drop_campaigns(
+        {"completedRewardCampaigns": [{"id": "campaign-1"}]}
+    )
+
+    with caplog.at_level(logging.INFO):
+        loop.run(1)
+
+    assert "campaign-1" in twitch.completed_drop_campaigns
+    assert len(drops_exhausted(caplog)) == 1

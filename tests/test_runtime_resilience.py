@@ -131,7 +131,9 @@ def _campaign_payload(campaign_id):
     return campaign
 
 
-def _sync_campaigns_harness(monkeypatch, dashboards, details, passes, on_sync=None):
+def _sync_campaigns_harness(
+    monkeypatch, dashboards, details, passes, on_sync=None, inventory_loaded=True
+):
     """Run sync_campaigns for `passes` 60-second passes on a fake clock.
 
     The real dashboard and campaign-details helpers run against a fake GQL
@@ -196,7 +198,7 @@ def _sync_campaigns_harness(monkeypatch, dashboards, details, passes, on_sync=No
 
     def fake_sync(self, campaigns):
         # Model a successful full read; intervening passes use the light path.
-        self.drop_full_inventory_loaded = True
+        self.drop_full_inventory_loaded = inventory_loaded
         synced.append(sorted(campaign.id for campaign in campaigns))
         if on_sync is not None:
             on_sync(len(synced), campaigns)
@@ -396,6 +398,38 @@ def test_drops_exhausted_is_not_sent_from_an_incomplete_refresh(monkeypatch, cap
             dashboards=[_retry_error()],
             details=[],
             passes=1,
+        )
+
+    assert _exhausted_records(caplog) == []
+
+
+def test_drops_exhausted_is_not_sent_when_a_campaign_got_no_details(
+    monkeypatch, caplog
+):
+    # Twitch answers the detail lookup without the campaign (an error, or
+    # null): what is left to earn is unknown, so nothing is sent.
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"]],
+            details=[[]],
+            passes=1,
+        )
+
+    assert _exhausted_records(caplog) == []
+
+
+def test_drops_exhausted_is_not_sent_when_the_inventory_did_not_load(
+    monkeypatch, caplog
+):
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"]],
+            details=[["campaign-1"]],
+            passes=1,
+            on_sync=lambda _count, campaigns: _claim_every_drop(campaigns),
+            inventory_loaded=False,
         )
 
     assert _exhausted_records(caplog) == []

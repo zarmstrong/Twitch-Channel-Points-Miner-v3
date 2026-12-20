@@ -14988,10 +14988,13 @@ class Twitch(object):
         campaign_channel_id_by_id: Optional[Dict[str, str]] = None,
         may_be_stale: bool = False,
         failed_ids: Optional[set] = None,
+        missed_ids: Optional[set] = None,
     ):
         # failed_ids, when given, collects the IDs whose request failed (as
         # opposed to Twitch answering with no campaign), so a caller can keep
         # what it already knew about them instead of dropping them.
+        # missed_ids, when given, collects every ID with no campaign in the
+        # answer, for whatever reason: failed, errored, withheld or null.
         def extract_drop_campaign(response_item):
             if not isinstance(response_item, dict):
                 return None
@@ -15080,6 +15083,8 @@ class Twitch(object):
                 misses += len(chunk)
                 if failed_ids is not None:
                     failed_ids.update(str(campaign.get("id")) for campaign in chunk)
+                if missed_ids is not None:
+                    missed_ids.update(str(campaign.get("id")) for campaign in chunk)
                 continue
             retry_campaigns = []
             for index, campaign in enumerate(chunk):
@@ -15092,6 +15097,8 @@ class Twitch(object):
                 else:
                     misses += 1
                     withheld_misses += withheld(response_item)
+                    if missed_ids is not None:
+                        missed_ids.add(str(campaign.get("id")))
 
             if retry_campaigns:
                 retry_data = []
@@ -15114,6 +15121,10 @@ class Twitch(object):
                         failed_ids.update(
                             str(campaign.get("id")) for campaign in retry_campaigns
                         )
+                    if missed_ids is not None:
+                        missed_ids.update(
+                            str(campaign.get("id")) for campaign in retry_campaigns
+                        )
                     continue
                 for index in range(len(retry_campaigns)):
                     response_item = (
@@ -15125,6 +15136,8 @@ class Twitch(object):
                     else:
                         misses += 1
                         withheld_misses += withheld(response_item)
+                        if missed_ids is not None:
+                            missed_ids.add(str(retry_campaigns[index].get("id")))
 
         if self.log_drop_checks is True and misses > 0:
             self.__log_drop_check(
@@ -18490,15 +18503,36 @@ class Twitch(object):
         return campaigns, last_full_success, now
 
     def __note_drops_exhausted(self, campaigns):
-        """Send DROPS_EXHAUSTED once when no running campaign has a drop left
-        to earn by watching, and again only after one has had something
-        to earn. A drop counts while it is in its dates, unclaimed, short
-        of its minutes and not waiting for a subscription; a finished drop
-        waiting for its claim or a game account link doesn't.
+        """Send DROPS_EXHAUSTED once when nothing is left for the miner to
+        watch for, and again only after a complete refresh has seen
+        something to earn.
+
+        Read with the rules the watching follows: the synced campaigns and
+        the stored quest records still open (a quest the dashboard leaves
+        out is still watched for in its categories), without a campaign
+        the account has completed, a quest drop on a lane not selected on
+        Twitch, or a drop a channel listing reports finished. A drop counts
+        while it is in its dates, unclaimed, short of its minutes and not
+        waiting for a subscription; a finished drop waiting for its claim
+        or a game account link doesn't.
         """
+        completed = getattr(self, "completed_drop_campaigns", None) or set()
+        selections = getattr(self, "reward_track_selections", None)
+        candidates = list(campaigns) + self.__open_stored_quest_entities(
+            {str(campaign.id) for campaign in campaigns}
+        )
+        candidates = [
+            (
+                campaign.without_unselected_lanes(selections)
+                if getattr(campaign, "reward_categories", None)
+                else campaign
+            )
+            for campaign in candidates
+            if str(campaign.id) not in completed
+        ]
         earnable = any(
             campaign.has_watchable_drops()
-            for campaign in self.__without_unclaimable_finished_drops(campaigns)
+            for campaign in self.__without_unclaimable_finished_drops(candidates)
         )
         previous = getattr(self, "drops_exhausted", None)
         self.drops_exhausted = not earnable
@@ -18512,6 +18546,23 @@ class Twitch(object):
             "No Drops campaign has anything left to earn by watching",
             extra={"emoji": ":package:", "event": Events.DROPS_EXHAUSTED},
         )
+
+    def __open_stored_quest_entities(self, held_ids):
+        """Campaign entities for the open stored quest records
+        (__open_stored_quests) not in `held_ids`, built and synced from the
+        record as __with_opened_watch_reward_drops does."""
+        entities = []
+        for stored in self.__open_stored_quests():
+            if str(stored.get("id")) in held_ids:
+                continue
+            details = copy.deepcopy(stored)
+            entity = self.__running_campaign_entity(details)
+            if entity is None:
+                continue
+            entity.sync_drops(details["timeBasedDrops"], _reward_claim_already_sent)
+            entity.clear_drops()
+            entities.append(entity)
+        return entities
 
     def __without_unclaimable_finished_drops(self, campaigns):
         """`campaigns` without the drops a channel's progress listing reports
@@ -18788,10 +18839,12 @@ class Twitch(object):
                         if campaign_id in campaign_channel_ids
                     }
                     failed_detail_ids = set()
+                    missed_detail_ids = set()
                     campaigns_details = self.__get_campaigns_details(
                         campaign_candidate_list,
                         campaign_channel_id_by_id=detail_contexts,
                         failed_ids=failed_detail_ids,
+                        missed_ids=missed_detail_ids,
                     )
                     detailed_ids = {
                         str(campaign.get("id"))
@@ -18885,7 +18938,11 @@ class Twitch(object):
                     refreshed_reward_ids = reward_ids | (
                         refreshed_reward_ids if dashboard_unavailable else set()
                     )
-                    refresh_complete = not (dashboard_unavailable or failed_detail_ids)
+                    # Every campaign answered: a detail lookup that errored
+                    # or came back empty leaves what is earnable unknown.
+                    refresh_complete = not (
+                        dashboard_unavailable or failed_detail_ids or missed_detail_ids
+                    )
                     if dashboard_unavailable or failed_detail_ids:
                         logger.warning(
                             "Drops campaign refresh was incomplete; keeping the "
@@ -18932,7 +18989,14 @@ class Twitch(object):
                 if refresh_complete and getattr(
                     self, "drop_full_inventory_loaded", False
                 ):
-                    self.__note_drops_exhausted(campaigns)
+                    try:
+                        self.__note_drops_exhausted(campaigns)
+                    except Exception as error:
+                        # The pass's streamer campaigns still get assigned.
+                        logger.debug(
+                            f"Unable to tell whether any Drop is left: {error}",
+                            exc_info=True,
+                        )
 
                 # Check if user It's currently streaming the same game present in campaigns_details
                 for streamer in list(streamers):
