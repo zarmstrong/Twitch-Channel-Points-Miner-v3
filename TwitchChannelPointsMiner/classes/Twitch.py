@@ -9290,11 +9290,14 @@ class Twitch(object):
             iteration_started_at = time.time()
             try:
                 paused = self.__watch_paused(pause_schedule, was_paused)
-                if paused and not was_paused:
-                    self.__release_watch_slots(streamers)
-                elif was_paused and not paused:
-                    self.__restart_drop_stall_clocks()
+                entered, left = paused and not was_paused, was_paused and not paused
+                # Recorded first: a transition step that raises must not
+                # make the next pass see the same transition again.
                 was_paused = paused
+                if entered:
+                    self.__release_watch_slots(streamers)
+                elif left:
+                    self.__restart_drop_stall_clocks()
                 if paused:
                     continue
                 self._send_minute_watched_cycle(
@@ -9354,10 +9357,20 @@ class Twitch(object):
             )
             if callable(pause):
                 pause()
-        history_journal.JOURNAL.watch_selection({})
-        self.__save_now_watching_analytics(
-            streamers_snapshot, [], lambda _index: None, streak_selected_indexes=set()
-        )
+        # Published last, and never raising out of the pause: the slots
+        # are released whatever happens to the files.
+        try:
+            history_journal.JOURNAL.watch_selection({})
+            self.__save_now_watching_analytics(
+                streamers_snapshot,
+                [],
+                lambda _index: None,
+                streak_selected_indexes=set(),
+            )
+        except Exception as error:
+            logger.warning(
+                f"Unable to show nothing watched during the watch pause: {error}"
+            )
 
     def __restart_drop_stall_clocks(self):
         """Count Drop progress stalls from the end of the pause: no progress

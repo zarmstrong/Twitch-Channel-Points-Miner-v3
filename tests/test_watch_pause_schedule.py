@@ -344,3 +344,50 @@ def test_drop_stalls_count_from_the_end_of_the_pause(monkeypatch):
     # Counted from the end of the pause; cooldowns already running are kept.
     assert state["last_progress_at"] == clock["now"]
     assert state["blocked_until"] == {"beta": 99_999.0}
+
+
+def test_a_failed_publish_still_records_the_pause_and_its_end(monkeypatch, caplog):
+    # now_watching.json can't be written as the pause starts: the slots are
+    # released, the pause is entered and left once each, and the Drops
+    # stall clocks still restart when it ends.
+    from types import SimpleNamespace
+
+    from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+    from TwitchChannelPointsMiner.classes.entities.Stream import Stream
+
+    clock = {"now": 50_000.0}
+    monkeypatch.setattr(twitch_module.time, "time", lambda: clock["now"])
+
+    def unwritable(self, *args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(Twitch, "_Twitch__save_now_watching_analytics", unwritable)
+    twitch = object.__new__(Twitch)
+    twitch.drop_watch_health = {
+        "rust": {
+            "username": "alpha",
+            "progress": [("c", "Campaign", "d", "Drop", 5, 15, None)],
+            "last_progress_at": 1_000.0,
+            "blocked_until": {},
+            "rotation_from": None,
+            "waiting_for_alternative": None,
+        }
+    }
+    streamer = SimpleNamespace(username="alpha", is_watching=False, stream=Stream())
+    released = []
+
+    def during_pause():
+        released.append(streamer.is_watching)
+        clock["now"] += 3 * 60 * 60
+
+    with caplog.at_level(logging.INFO):
+        _paused_loop(
+            monkeypatch, twitch, [streamer], [False, True, True, False], during_pause
+        )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert released == [False, False]
+    assert sum("no watch events until it ends" in m for m in messages) == 1
+    assert sum("ended: watching again" in m for m in messages) == 1
+    assert any("Unable to show nothing watched" in m for m in messages)
+    assert twitch.drop_watch_health["rust"]["last_progress_at"] == clock["now"]
