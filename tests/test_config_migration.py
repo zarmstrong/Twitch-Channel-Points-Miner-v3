@@ -794,12 +794,13 @@ ANALYTICS_CONFIG = None
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
 
 
-def test_version_fifteen_migration_adds_watch_event_transport():
-    source = """\
-CONFIG_VERSION = 15
-MINER_CONFIG = {"username": "alice"}
+@pytest.mark.parametrize("version", [0, 15, 16])
+def test_migration_adds_missing_gql_watch_event_transport(version):
+    source = f"""\
+CONFIG_VERSION = {version}
+MINER_CONFIG = {{"username": "alice"}}
 STREAMERS = []
-MINE_CONFIG = {"wildcard_quests": True}
+MINE_CONFIG = {{"wildcard_quests": True}}
 ANALYTICS_CONFIG = None
 """
 
@@ -807,19 +808,22 @@ ANALYTICS_CONFIG = None
     namespace = {}
     exec(migrated, namespace)
 
-    assert old_version == 15
-    assert new_version == CONFIG_VERSION == 16
-    assert namespace["CONFIG_VERSION"] == 16
+    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "gql"
+    assert old_version == version
+    assert new_version == CONFIG_VERSION == 17
+    assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
-    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "spade"
+    assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
 
 
-def test_version_fifteen_migration_keeps_existing_watch_event_transport():
-    source = """\
-CONFIG_VERSION = 15
-MINER_CONFIG = {"username": "alice"}
+@pytest.mark.parametrize("version", [0, 15, 16, CONFIG_VERSION])
+@pytest.mark.parametrize("transport", ["spade", "gql"])
+def test_migration_keeps_existing_watch_event_transport(version, transport):
+    source = f"""\
+CONFIG_VERSION = {version}
+MINER_CONFIG = {{"username": "alice"}}
 STREAMERS = []
-MINE_CONFIG = {"watch_event_transport": "gql"}
+MINE_CONFIG = {{"watch_event_transport": "{transport}"}}  # My explicit choice.
 ANALYTICS_CONFIG = None
 """
 
@@ -827,7 +831,11 @@ ANALYTICS_CONFIG = None
     namespace = {}
     exec(migrated, namespace)
 
-    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "gql"
+    assert namespace["MINE_CONFIG"]["watch_event_transport"] == transport
+    assert "# My explicit choice." in migrated
+    assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
+    if version == CONFIG_VERSION:
+        assert migrated == source
 
 
 def test_migration_leaves_positional_streamer_settings_alone():

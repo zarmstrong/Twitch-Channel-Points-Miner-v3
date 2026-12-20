@@ -13,6 +13,9 @@ from TwitchChannelPointsMiner.classes.entities.Campaign import (
     Campaign,
     campaign_from_channel_progress,
 )
+from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    QuestParticipation,
+)
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.Twitch import (
@@ -930,7 +933,9 @@ def test_accepted_claim_stops_applying_inventory_progress(monkeypatch):
     monkeypatch.setattr(
         Twitch, "_Twitch__save_drop_claim_analytics", lambda *args, **kwargs: None
     )
-    drop = SimpleNamespace(id="drop-1", drop_instance_id="instance-1")
+    drop = SimpleNamespace(
+        has_code_reward=lambda: False, id="drop-1", drop_instance_id="instance-1"
+    )
 
     assert twitch.claim_drop(drop) is True
     assert twitch.drop_inventory_minutes_by_drop_id == {"drop-2": 5}
@@ -976,7 +981,9 @@ def claim_recording_twitch(monkeypatch, statuses=("ELIGIBLE_FOR_ALL",)):
     twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
     now = [1_000.0]
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: now[0])
-    drop = SimpleNamespace(id="drop-1", drop_instance_id="instance-1")
+    drop = SimpleNamespace(
+        has_code_reward=lambda: False, id="drop-1", drop_instance_id="instance-1"
+    )
     return twitch, drop, requests, saved, now
 
 
@@ -1118,8 +1125,18 @@ def test_unlinked_claim_warns_once_without_claim_event(monkeypatch, caplog):
         monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
     )
     link = unlinked_campaign_link()
-    sibling = SimpleNamespace(id="drop-2", drop_instance_id="instance-2", name="Crate")
-    other = SimpleNamespace(id="drop-3", drop_instance_id="instance-3", name="Skin")
+    sibling = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-2",
+        drop_instance_id="instance-2",
+        name="Crate",
+    )
+    other = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-3",
+        drop_instance_id="instance-3",
+        name="Skin",
+    )
     other_link = {"campaign_id": "campaign-2", "connected": False, "url": None}
 
     with caplog.at_level(logging.INFO):
@@ -1235,7 +1252,12 @@ def test_linked_campaign_logs_once_after_its_last_drop(monkeypatch, caplog):
             ("ELIGIBLE_FOR_ALL", True),
         ),
     )
-    sibling = SimpleNamespace(id="drop-2", drop_instance_id="instance-2", name="Crate")
+    sibling = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-2",
+        drop_instance_id="instance-2",
+        name="Crate",
+    )
 
     with caplog.at_level(logging.INFO):
         twitch.claim_drop(drop, campaign_link=unlinked_campaign_link())
@@ -1428,7 +1450,12 @@ def test_unlinked_entries_age_out(monkeypatch):
     # The campaign left the inventory, so nothing claims the drop again.
     now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
     assert twitch.unlinked_drop_report() == []
-    other = SimpleNamespace(id="drop-9", drop_instance_id="instance-9", name="Other")
+    other = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-9",
+        drop_instance_id="instance-9",
+        name="Other",
+    )
     twitch.claim_drop(
         other, campaign_link={"campaign_id": "campaign-9", "connected": False}
     )
@@ -1451,7 +1478,10 @@ def test_unlinked_drop_report_groups_drops_by_campaign(monkeypatch):
     def claim(name, instance, link, campaign, category):
         return twitch.claim_drop(
             SimpleNamespace(
-                id=f"drop-{instance}", drop_instance_id=instance, name=name
+                has_code_reward=lambda: False,
+                id=f"drop-{instance}",
+                drop_instance_id=instance,
+                name=name,
             ),
             campaign_link=link,
             campaign_name_override=campaign,
@@ -1495,7 +1525,12 @@ def test_unlinked_drop_report_without_campaign_id_keeps_drops_apart(monkeypatch)
 
     for instance, name in [("a1", "Badge"), ("b1", "Crate")]:
         twitch.claim_drop(
-            SimpleNamespace(id=f"drop-{instance}", drop_instance_id=instance, name=name)
+            SimpleNamespace(
+                has_code_reward=lambda: False,
+                id=f"drop-{instance}",
+                drop_instance_id=instance,
+                name=name,
+            )
         )
 
     report = twitch.unlinked_drop_report()
@@ -1514,9 +1549,24 @@ def test_sync_pass_forgets_unlinked_claims_the_inventory_stopped_listing(
         monkeypatch, statuses=(("ELIGIBLE_FOR_ALL", False),)
     )
     twitch.log_drop_checks = True
-    sibling = SimpleNamespace(id="drop-2", drop_instance_id="instance-2", name="Crate")
-    ended = SimpleNamespace(id="drop-9", drop_instance_id="instance-9", name="Badge")
-    kept = SimpleNamespace(id="drop-5", drop_instance_id="instance-5", name="Skin")
+    sibling = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-2",
+        drop_instance_id="instance-2",
+        name="Crate",
+    )
+    ended = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-9",
+        drop_instance_id="instance-9",
+        name="Badge",
+    )
+    kept = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="drop-5",
+        drop_instance_id="instance-5",
+        name="Skin",
+    )
     hunt = {"campaign_link": unlinked_campaign_link(), "campaign_name_override": "Hunt"}
     twitch.claim_drop(drop, **hunt)
     twitch.claim_drop(sibling, **hunt)
@@ -1760,7 +1810,9 @@ def test_failed_claim_is_retried_on_next_pass(monkeypatch):
         claim_drop_rewards=lambda drop_instance_id: requests.append(drop_instance_id)
         or SimpleNamespace(status="DROP_INSTANCE_NOT_FOUND", errors=[])
     )
-    drop = SimpleNamespace(id="drop-1", drop_instance_id="instance-1")
+    drop = SimpleNamespace(
+        has_code_reward=lambda: False, id="drop-1", drop_instance_id="instance-1"
+    )
 
     assert twitch.claim_drop(drop) is False
     assert twitch.claim_drop(drop) is False
@@ -2317,7 +2369,11 @@ def test_accepted_drop_stays_finished_across_inventory_syncs(monkeypatch):
     # The inventory may keep listing the drop unclaimed, under minutes, after
     # its accepted_drop_claims entry was pruned; it must not look earnable.
     twitch, campaign = _finished_daily_campaign_twitch(monkeypatch)
-    drop = SimpleNamespace(id="daily-drop", drop_instance_id="instance-daily")
+    drop = SimpleNamespace(
+        has_code_reward=lambda: False,
+        id="daily-drop",
+        drop_instance_id="instance-daily",
+    )
     twitch.gql.claim_drop_rewards = lambda drop_instance_id: SimpleNamespace(
         status="ELIGIBLE_FOR_ALL", errors=[]
     )
@@ -2603,7 +2659,10 @@ def test_link_warning_waits_for_a_listing_that_names_the_link(monkeypatch, caplo
 def _unlinked_claim_of_listed_campaign(twitch):
     return twitch.claim_drop(
         SimpleNamespace(
-            id="campaign-link-group", drop_instance_id="instance-1", name="Drops"
+            has_code_reward=lambda: False,
+            id="campaign-link-group",
+            drop_instance_id="instance-1",
+            name="Drops",
         ),
         campaign_link={
             "campaign_id": "campaign-link",
@@ -2660,7 +2719,10 @@ def _sibling_listing(twitch, order, connected=False):
 def _sibling_unlinked_claim(twitch, instance_id="instance-2"):
     return twitch.claim_drop(
         SimpleNamespace(
-            id="campaign-link-group-3", drop_instance_id=instance_id, name="Crate"
+            has_code_reward=lambda: False,
+            id="campaign-link-group-3",
+            drop_instance_id=instance_id,
+            name="Crate",
         ),
         campaign_link={
             "campaign_id": "campaign-link",
@@ -2860,7 +2922,11 @@ def test_linked_claim_of_another_campaign_keeps_the_warning(monkeypatch, caplog)
     now[0] += 2 * UNLINKED_CLAIM_RETRY_SECONDS
     assert (
         twitch.claim_drop(
-            SimpleNamespace(id="other-drop", drop_instance_id="other-instance"),
+            SimpleNamespace(
+                has_code_reward=lambda: False,
+                id="other-drop",
+                drop_instance_id="other-instance",
+            ),
             campaign_link={"campaign_id": "campaign-other", "connected": True},
         )
         is True
@@ -2900,7 +2966,11 @@ def test_refused_claim_warning_of_an_ended_campaign_is_pruned(monkeypatch, end_f
 
     assert (
         twitch.claim_drop(
-            SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+            SimpleNamespace(
+                has_code_reward=lambda: False,
+                id="drop-a",
+                drop_instance_id="instance-a",
+            ),
             campaign=campaign,
             campaign_link=link,
         )
@@ -2908,7 +2978,11 @@ def test_refused_claim_warning_of_an_ended_campaign_is_pruned(monkeypatch, end_f
     )
     assert (
         twitch.claim_drop(
-            SimpleNamespace(id="drop-b", drop_instance_id="instance-b"),
+            SimpleNamespace(
+                has_code_reward=lambda: False,
+                id="drop-b",
+                drop_instance_id="instance-b",
+            ),
             campaign_link=unknown_end,
         )
         is False
@@ -2955,7 +3029,9 @@ def test_refused_claim_warning_keeps_the_earlier_listing_prune_time(monkeypatch)
     assert twitch.reward_group_prune_at == listing_end + grace
 
     twitch.claim_drop(
-        SimpleNamespace(id="drop-a", drop_instance_id="instance-a"),
+        SimpleNamespace(
+            has_code_reward=lambda: False, id="drop-a", drop_instance_id="instance-a"
+        ),
         campaign_link={
             "campaign_id": "campaign-claim-only",
             "connected": False,
@@ -6924,6 +7000,99 @@ def test_sitewide_reward_group_claim_needs_no_game_account_link(
     assert not getattr(twitch, "reward_group_link_warned", None)
 
 
+def game_tied_claim(from_sync):
+    # Sent by a game-tied quest's (#563) sync, or by __claim_watch_reward_drop.
+    if from_sync:
+        return {"campaign": reward_campaign_entity()}
+    return {
+        "campaign_id_override": "quest-1",
+        "category_name_override": "Example Game",
+        "reward_group": True,
+        "defer_report": True,
+    }
+
+
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_game_tied_reward_group_claim_for_an_unlinked_account_is_held(
+    monkeypatch, caplog, from_sync
+):
+    from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+    from TwitchChannelPointsMiner.classes.Twitch import UNLINKED_CLAIM_RETRY_SECONDS
+
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=False)
+    )
+    clock = [utc_now()]
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: clock[0])
+    twitch.quest_participation = QuestParticipation()
+    twitch.quest_participation.note_game_tied("quest-1", {"id": "777"})
+    claim = game_tied_claim(from_sync)
+
+    with caplog.at_level(logging.INFO):
+        assert (
+            twitch.claim_drop(
+                drop, campaign_name_override="Launch Celebration", **claim
+            )
+            is False
+        )
+
+    # Not an accepted claim, and not kept with a Drop's unlinked claims (the
+    # inventory's cleanup would forget it): warned about once.
+    assert requests == [("reward_group", "instance-1")]
+    assert (getattr(twitch, "unlinked_drop_claims", None) or {}) == {}
+    assert not getattr(twitch, "reward_group_link_warned", None)
+    warnings = link_required_events(caplog)
+    assert len(warnings) == 1
+    assert "link your game account" in warnings[0].getMessage()
+    assert '"Launch Celebration" (Example Game)' in warnings[0].getMessage()
+    assert twitch.accepted_drop_claims == {}
+    assert drop_claim_events(caplog) == []
+    assert saved == []
+
+    # Not sent again before its moment, by a pass or a sync.
+    clock[0] += timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS - 1)
+    with caplog.at_level(logging.INFO):
+        for other in (game_tied_claim(False), game_tied_claim(True)):
+            assert twitch.claim_drop(drop, **other) is False
+    assert requests == [("reward_group", "instance-1")]
+
+    # Then sent: refused again, it is held again with no second warning;
+    # accepted with the account linked, it counts as a claim.
+    clock[0] += timedelta(seconds=1)
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, **claim) is False
+        clock[0] += timedelta(seconds=UNLINKED_CLAIM_RETRY_SECONDS)
+        twitch.gql.claim_reward_group_rewards = lambda instance_id: (
+            requests.append(("reward_group", instance_id))
+            or claim_answer("ELIGIBLE_FOR_ALL", connected=True)
+        )
+        assert twitch.claim_drop(drop, **claim) is True
+
+    assert len(requests) == 3
+    assert len(link_required_events(caplog)) == 1
+    assert_claim_accepted(twitch, saved, caplog)
+
+
+@pytest.mark.parametrize("connected", [None, True])
+@pytest.mark.parametrize("from_sync", [False, True])
+def test_game_tied_reward_group_claim_without_an_unlinked_flag_is_accepted(
+    monkeypatch, caplog, connected, from_sync
+):
+    twitch, drop, requests, saved, _now = reward_group_claim_twitch(
+        monkeypatch, claim_answer("ELIGIBLE_FOR_ALL", connected=connected)
+    )
+    twitch.quest_participation = QuestParticipation()
+    twitch.quest_participation.note_game_tied("quest-1", {"id": "777"})
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, **game_tied_claim(from_sync)) is True
+
+    assert requests == [("reward_group", "instance-1")]
+    assert_claim_accepted(twitch, saved, caplog)
+    assert twitch.unlinked_drop_claims == {}
+    assert link_required_events(caplog) == []
+
+
 @pytest.mark.parametrize(
     "answer",
     [
@@ -7031,6 +7200,44 @@ def test_drop_claim_notification_says_where_a_code_reward_is(monkeypatch, caplog
         f"Claim {drop} - the code is ready to redeem in your Twitch Drops "
         "inventory: https://www.twitch.tv/drops/inventory"
     )
+
+
+@pytest.mark.parametrize(
+    "distribution_type, noted",
+    [("CODE", True), ("DIRECT_ENTITLEMENT", False), (None, False)],
+)
+def test_a_real_drop_claim_notes_a_code_reward(
+    monkeypatch, caplog, distribution_type, noted
+):
+    # A real Drop, built by Campaign from a benefit edge, through claim_drop
+    # (the tests above use a stand-in).
+    twitch, _drop, requests, _saved, _now = claim_recording_twitch(monkeypatch)
+    data = campaign_data()
+    benefit = {"name": "Game Key"}
+    if distribution_type is not None:
+        benefit["distributionType"] = distribution_type
+    data["timeBasedDrops"][0]["benefitEdges"] = [{"benefit": benefit}]
+    campaign = Campaign(data)
+    (drop,) = campaign.drops
+    drop.update(
+        {
+            "hasPreconditionsMet": True,
+            "currentMinutesWatched": 10,
+            "dropInstanceID": "instance-1",
+            "isClaimed": False,
+        }
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert twitch.claim_drop(drop, campaign=campaign) is True
+
+    assert requests == ["instance-1"]
+    (record,) = drop_claim_events(caplog)
+    note = (
+        " - the code is ready to redeem in your Twitch Drops inventory: "
+        "https://www.twitch.tv/drops/inventory"
+    )
+    assert record.getMessage() == f"Claim {drop}" + (note if noted else "")
 
 
 def test_drop_claim_notification_of_another_reward_has_no_code_note(

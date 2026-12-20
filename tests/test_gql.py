@@ -1455,6 +1455,7 @@ def test_partial_channel_points_without_balance_preserves_state():
 
 def test_claim_drop_uses_typed_claim_status(monkeypatch):
     drop = SimpleNamespace(
+        has_code_reward=lambda: False,
         drop_instance_id="instance-1",
         id="drop-1",
         dt_match=True,
@@ -1482,7 +1483,7 @@ def test_claim_drop_uses_typed_claim_status(monkeypatch):
 
 
 def test_claim_drop_returns_false_for_typed_errors():
-    drop = SimpleNamespace(drop_instance_id="instance-1")
+    drop = SimpleNamespace(has_code_reward=lambda: False, drop_instance_id="instance-1")
     twitch = twitch_with_gql(
         SimpleNamespace(
             claim_drop_rewards=lambda drop_instance_id: SimpleNamespace(
@@ -2549,7 +2550,7 @@ def test_forced_streamer_without_the_drops_tag_is_kept_for_a_reward_campaign(
     monkeypatch.setattr(
         Twitch,
         "_Twitch__get_campaigns_from_channel_id",
-        lambda self, channel_id: (
+        lambda self, channel_id, login=None, absent_game_id=None: (
             [twitch.watch_reward_campaigns[key] for key in channel_campaign_ids],
             True,
             True,
@@ -2809,7 +2810,9 @@ def _unvetted_pick_twitch(
     twitch.last_drop_pick_streamer = "pick"
     channel_queries = []
 
-    def get_campaigns_from_channel_id(self, channel_id):
+    def get_campaigns_from_channel_id(
+        self, channel_id, login=None, absent_game_id=None
+    ):
         channel_queries.append(channel_id)
         return channel_campaigns
 
