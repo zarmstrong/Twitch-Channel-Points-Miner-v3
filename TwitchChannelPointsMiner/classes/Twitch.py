@@ -17849,6 +17849,23 @@ class Twitch(object):
         lock.release()
         return True
 
+    def wait_for_drop_claim(self, timeout) -> bool:
+        """Wait, up to ``timeout`` seconds, for a Drop claim still being sent
+        on any thread: a game Drop the campaign sync claims inline
+        (``Campaign.sync_drops``, or its fallback for a drop the campaign
+        doesn't track) as much as a quest claim. claim_drop() holds the
+        claim lock across the request and its report, and checks the stop
+        signal under it: call this after stop_drop_claim_workers(), and a
+        claim that gets the lock then sends nothing. False when one was
+        still being sent at the timeout.
+        """
+
+        lock = self.__claim_lock()
+        if not lock.acquire(timeout=max(0.0, timeout)):
+            return False
+        lock.release()
+        return True
+
     def join_drop_claim_workers(self, timeout):
         """Stop the claim threads and wait for them, up to ``timeout`` seconds
         in all; a claim Twitch is answering is finished first.  Returns the
