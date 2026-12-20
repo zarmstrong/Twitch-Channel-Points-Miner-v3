@@ -1141,6 +1141,74 @@ def test_requested_restart_waits_for_drop_claims_before_the_journal_ends(
     ]
 
 
+def test_requested_restart_waits_for_the_reward_claim_thread(monkeypatch, tmp_path):
+    # The quest reward-claim thread isn't one of the drop claim threads: a
+    # restart tells the claim workers to stop, which it checks, and waits for
+    # it before the claims it may have started and before the journal ends.
+    import TwitchChannelPointsMiner as package
+    import TwitchChannelPointsMiner.history as history
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    monkeypatch.setattr(
+        Settings, "config_path", getattr(Settings, "config_path", None), raising=False
+    )
+    calls = []
+    stop_event = threading.Event()
+
+    def hold_reward_claim():
+        # A claim in flight: it ends once the workers are told to stop.
+        stop_event.wait(5)
+        calls.append("reward claim done")
+
+    reward_thread = threading.Thread(target=hold_reward_claim, daemon=True)
+    reward_thread.start()
+
+    class FakeMiner:
+        def __init__(self, **_kwargs):
+            self.queue_listener = SimpleNamespace(stop=lambda: calls.append("listener"))
+            self.twitch = SimpleNamespace(
+                restart_requested=threading.Event(),
+                stop_drop_claim_workers=lambda: (
+                    calls.append("stop claims"),
+                    stop_event.set(),
+                ),
+                watch_reward_claim_thread=reward_thread,
+                join_drop_claim_workers=lambda timeout: calls.append(
+                    ("claims", timeout)
+                )
+                or [],
+            )
+
+        def mine(self, *_args, **_kwargs):
+            self.twitch.restart_requested.set()
+
+    monkeypatch.setattr(package, "TwitchChannelPointsMiner", FakeMiner)
+    monkeypatch.setattr(runner, "_watch_config", lambda *_args: None)
+    monkeypatch.setattr(runner, "restart_process", lambda: calls.append("restart"))
+    monkeypatch.setattr(history, "stop_journal", lambda: calls.append("journal"))
+    monkeypatch.setattr(
+        history,
+        "stop_history",
+        lambda timeout=10: calls.append(("stop", timeout)) or True,
+    )
+    config = SimpleNamespace(
+        MINER_CONFIG={}, MINE_CONFIG={}, STREAMERS=[], ANALYTICS_CONFIG=None
+    )
+
+    runner.run_config(config, tmp_path / "config.py")
+
+    assert not reward_thread.is_alive()
+    assert calls == [
+        "stop claims",
+        "reward claim done",
+        ("claims", 60),
+        ("stop", 120),
+        "journal",
+        "listener",
+        "restart",
+    ]
+
+
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(
     monkeypatch, tmp_path
 ):
