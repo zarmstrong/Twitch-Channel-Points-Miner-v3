@@ -42,6 +42,7 @@ def test_failed_stream_info_does_not_mark_streamer_online(monkeypatch):
 
 def test_online_streamer_without_spade_url_retries_extraction(monkeypatch):
     twitch = object.__new__(Twitch)
+    twitch.watch_event_transport = "spade"
     streamer = _offline_streamer()
     streamer.is_online = True
     calls = []
