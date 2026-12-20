@@ -56,14 +56,13 @@ Watch-time points and watch streaks are earned by sending Twitch a
 minute-watched event for each watched stream about every 20 seconds.
 `MINE_CONFIG["watch_event_transport"]` chooses how they are sent:
 
-- `"spade"` (default): posted to the channel's spade URL, as in earlier
-  releases. A stream is skipped until its spade URL has loaded.
-- `"gql"`: sent through Twitch's `sendSpadeEvents` GQL mutation, the way
-  Twitch's web client sends them. It doesn't need the spade URL, so the
-  channel page isn't fetched for one. A failed
-  request isn't retried; the next one goes out with the next event. Like every
-  GQL request, an HTTP 401 answer is taken as an expired login and starts a
-  new sign-in.
+- `"gql"` (default): sent through Twitch's `sendSpadeEvents` GQL mutation,
+  the way Twitch's web client sends them. It doesn't need the spade URL, so
+  the channel page isn't fetched for one. A failed request isn't retried;
+  the next one goes out with the next event. Like every GQL request, an HTTP
+  401 answer is taken as an expired login and starts a new sign-in.
+- `"spade"`: posted to the channel's spade URL, as in earlier releases.
+  A stream is skipped until its spade URL has loaded.
 
 Twitch accepts both with status 204 even when it credits nothing, so the miner
 also watches what it is paid: see
@@ -92,9 +91,12 @@ from the preceding spade session. Neither run included a control without
 watch events, and the Android run did not exercise token-expiration or
 reauthentication failures.
 
-`"spade"` remains the default, with `"gql"` available as an alternative if the
-warning appears. Other values are logged as an error and `"spade"` is used.
-A change applies after a restart.
+Omitting the option selects `"gql"`. Configuration migration inserts `"gql"`
+only when the option is missing; existing explicit `"spade"` and `"gql"`
+choices are preserved, including `"spade"` written by an earlier migration.
+To opt back into spade, set `MINE_CONFIG["watch_event_transport"]` to `"spade"`.
+Other values are logged as an error and `"gql"` is used. A change applies after
+a restart.
 
 ## Android login
 

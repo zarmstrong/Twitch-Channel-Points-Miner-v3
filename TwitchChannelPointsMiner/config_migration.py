@@ -25,7 +25,7 @@ _LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _ENCODING_DECLARATION = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
 _BLANK_OR_COMMENT_LINE = re.compile(r"[ \t\f]*(?:#|$)")
 
-CONFIG_VERSION = 16
+CONFIG_VERSION = 17
 # The dashboard's settings file from before they were saved in config.py.
 WEB_CONFIG_FILENAME = "web-config.json"
 STREAMER_SETTINGS_DEFAULTS = (
@@ -152,7 +152,7 @@ MINE_CONFIG_DEFAULTS = (
     ("wildcard_category_streamer_limit", "1"),
     ("wildcard_category_pin_active", "True"),
     ("wildcard_quests", "False"),
-    ("watch_event_transport", '"spade"'),
+    ("watch_event_transport", '"gql"'),
 )
 ANALYTICS_CONFIG_DEFAULTS = (
     ("host", '"127.0.0.1"'),
