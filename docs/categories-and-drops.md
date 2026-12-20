@@ -265,7 +265,17 @@ counts as live.
   because your own categories had channels) is followed by another 10
   minutes later. The refresh it asks for is made even with
   `category_refresh_interval_hours` set to `0`, as a one-time refresh: the
-  channels taking part are watched only once a refresh adds them;
+  channels taking part are watched only once a refresh adds them. The search
+  runs after any category refresh due in the same pass of the main loop, so
+  it sees the channels that refresh added and doesn't ask for another;
+- a quest that a listing names as tied to a game in a category the miner
+  covers (the campaign sync reads the listings, for example, when a quest
+  opens while the miner runs) is looked after only once a category refresh
+  has stored it. Until one has, the search asks for that one-time refresh
+  too, at most once every 10 minutes per quest, also with
+  `category_refresh_interval_hours` set to `0`. That ask counts as the
+  quest's ask, so a channel taking part that the search finds right after
+  the quest is stored waits for the rest of those 10 minutes;
 - the category refresh reads no tray for these quests. It publishes the
   channels taking part as the quest's only allowed channels, including the
   Drops-slot channel kept as above. For publishing, a channel counts when its
@@ -386,7 +396,7 @@ pass checks it and doesn't find it in a quest category, or doesn't run.
 | `category_campaign_order` | `CategoryCampaignOrder.ORDER` | Preserves configured category order or prioritizes the nearest viable campaign deadline. |
 | `category_chat` | `None` | Chat policy for category-discovered streamers. `None` inherits the default streamer setting. |
 | `category_log_level` | `logging.INFO` | Severity used for category discovery and refresh messages. |
-| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh, except the one-time refresh the [game-tied quest search](#quests-tied-to-one-game) asks for when it finds a channel taking part. |
+| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh, except the one-time refresh the [game-tied quest search](#quests-tied-to-one-game) asks for when it finds a channel taking part, or a listed quest no refresh has stored yet. |
 | `drop_progress_stall_minutes` | `10` | Rotate to another eligible category channel when authenticated Drop progress remains unchanged for this many minutes. The minimum is `5`; `0` disables stall detection. |
 | `drop_pick_stickiness_minutes` | `15` | Keep watching the currently picked drop channel unless another eligible campaign's deadline is at least this many minutes closer, the channel goes offline, its campaign finishes/ends, or the in-progress drop can no longer complete before its campaign deadline. While the in-progress drop can still finish in time, the pick is held even past the margin. `0` disables stickiness (always switch to the soonest-expiring campaign). |
 | `watch_status_interval_minutes` | `15` | The *Watching for points* status line is logged only when the watched streams, their watch reasons, or their Drop campaigns change. An unchanged line is repeated after this many minutes as a sign of life; `0` logs it only on change. Repeats in between are logged at `DEBUG`, so a file log at `file_level=logging.DEBUG` keeps the full timeline. |

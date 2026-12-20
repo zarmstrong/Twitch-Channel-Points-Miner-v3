@@ -1979,7 +1979,6 @@ class TwitchChannelPointsMiner:
                     self.__send_daily_report_if_due()
                     self.__check_for_update()
                     self.__check_websockets()
-                    self.__search_game_tied_quests(category_drops_enabled, blacklist)
 
                     if ((time.time() - refresh_context) // 60) >= 30:
                         refresh_context = time.time()
@@ -2002,6 +2001,11 @@ class TwitchChannelPointsMiner:
                         "Error in the main loop, retrying on the next pass",
                         exc_info=True,
                     )
+                # After the category refresh due this pass, so the search
+                # sees the channels it added and asks for no second one; and
+                # outside its try, so a step that raised there doesn't skip
+                # the search. It catches its own errors.
+                self.__search_game_tied_quests(category_drops_enabled, blacklist)
             # A requested restart leaves through here without stopping the
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
@@ -2093,8 +2097,13 @@ class TwitchChannelPointsMiner:
         Each quest is served at most once a minute, and a run with no quest
         due makes no request. Nothing runs with category Drops off, which
         evaluates no campaign, nor once the miner stops. A run that fails is
-        logged and tried at the next pass: it must not keep the rest of the
-        pass (the scheduled category refresh) from running."""
+        logged and tried at the next pass.
+
+        It is the pass's last step, after the category refresh due in the
+        pass (if any) and outside the try block that refresh shares with
+        the pass's other checks: the search then sees the channels that
+        refresh added and asks for no second refresh at the next pass, and
+        a step of that block that raised doesn't skip it."""
         if drops_enabled is False or not self.running:
             return
         try:

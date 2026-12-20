@@ -1934,6 +1934,19 @@ class QuestParticipation:
         with self._lock:
             return frozenset(self._games)
 
+    def listed_game_tied(self) -> dict:
+        """{quest ID: (its game (a copy; {} when not named), when it ends
+        as a Unix time or None when no listing or record said)} for every
+        quest whose newest listing word ties it to a game. Only a listing
+        gives a word (see note_game_tied): a stored record's mark alone
+        doesn't count here."""
+        with self._lock:
+            return {
+                key: (dict(self._games.get(key) or {}), self._ends.get(key))
+                for key, word in self._words.items()
+                if word[1] and key in self._games
+            }
+
     def record_tray(
         self, channel_id, login, listed_ids, order, absent_game_id=None
     ) -> list:
@@ -2232,7 +2245,8 @@ class QuestSearch:
       left out (login: live in the game or not): whole or not, it lists
       only channels with the Drops tag, which a quest does not need;
     - when each quest last asked for a category refresh, so it asks at most
-      once every QUEST_REFRESH_ASK_SECONDS (see take_refresh).
+      once every QUEST_REFRESH_ASK_SECONDS (see take_refresh), also while
+      no category evaluation has stored it.
 
     Each Twitch owns one. Every field is read and changed under its lock, a
     leaf lock: only the clock is called under it, so pass it only
@@ -2357,9 +2371,11 @@ class QuestSearch:
 
     def take_refresh(self, campaign_id, now) -> bool:
         """Whether a run at now, which found a live channel taking part in
-        the quest that the miner does not track, is to ask for a category
-        refresh: the quest did not ask within QUEST_REFRESH_ASK_SECONDS
-        before now. Taken, now is its last ask."""
+        the quest that the miner does not track, or found the quest named
+        game-tied by a listing with no stored record, is to ask for a
+        category refresh: the quest did not ask within
+        QUEST_REFRESH_ASK_SECONDS before now, for either reason. Taken, now
+        is its last ask."""
         campaign_id = str(campaign_id)
         with self._lock:
             asked_at = self._asked.get(campaign_id)
@@ -2370,7 +2386,9 @@ class QuestSearch:
 
     def forget_others(self, campaign_ids) -> None:
         """Forget the quests that are not in campaign_ids (those the search
-        still serves): ended, finished or no longer covered."""
+        still serves, and those a listing names game-tied that no category
+        evaluation stored yet, whose last ask is kept): ended, finished or
+        no longer covered."""
         keep = {str(campaign_id) for campaign_id in campaign_ids}
         with self._lock:
             for store in (self._next, self._asked):

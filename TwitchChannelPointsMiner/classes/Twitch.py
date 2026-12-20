@@ -4280,9 +4280,13 @@ class Twitch(object):
 
     def take_quest_search_refresh(self) -> bool:
         """Whether the game-tied quest search (#563) asked for a category
-        refresh since this was last asked (see run_game_tied_quest_search).
-        Such a refresh is made even with category refreshes off: it is the
-        only way the channels found are watched."""
+        refresh since this was last asked (see run_game_tied_quest_search):
+        for a live participant the miner does not track, or for a quest a
+        listing names game-tied that no category evaluation stored yet (at
+        most once every QUEST_REFRESH_ASK_SECONDS per quest). Such a refresh
+        is made even with category refreshes off: it is the only way the
+        channels found are watched, and the only way such a quest is stored
+        for the search to serve."""
         with _watch_reward_lock(self):
             asked = getattr(self, "quest_search_refresh_asked", False) is True
             self.quest_search_refresh_asked = False
@@ -4465,8 +4469,39 @@ class Twitch(object):
             return False
         return participation.fresh_listing_seconds(campaign_id) is None
 
-    def __game_tied_search_quests(self, any_category) -> dict:
-        """{quest ID: (its stored record (a copy), whether it has something
+    def __unstored_game_tied_quests(self, any_category, stored_ids) -> dict:
+        """{quest ID: its game as a category} for every quest a listing
+        names tied to one game (#563, see QuestParticipation.listed_game_tied:
+        only a listing that says it asks for watch time gives that word, see
+        __note_listings) that has no stored record (stored_ids, the IDs in
+        watch_reward_campaigns when the run began): not named closed, not
+        ended (as the listings said, when they did), and whose game is in a
+        category the miner covers, as for __game_tied_search_quests. Such a
+        quest has nothing for the search to read until a category
+        evaluation stores it: campaign sync's listings name it, but only an
+        evaluation stores a record (see run_game_tied_quest_search)."""
+        configured = set(getattr(self, "configured_category_slugs", None) or ())
+        now = utc_now().replace(tzinfo=timezone.utc).timestamp()
+        quests = {}
+        for campaign_id, (game, ends_at) in (
+            self.__quest_participation().listed_game_tied().items()
+        ):
+            if (
+                campaign_id in stored_ids
+                or (ends_at is not None and ends_at <= now)
+                or self.__quest_named_closed(campaign_id)
+            ):
+                continue
+            name = game.get("displayName") or game.get("name") or ""
+            if not name or (
+                not any_category and self.__slugify(name) not in configured
+            ):
+                continue
+            quests[campaign_id] = game
+        return quests
+
+    def __game_tied_search_quests(self, any_category) -> Tuple[dict, dict]:
+        """({quest ID: (its stored record (a copy), whether it has something
         left to watch for)} for every game-tied quest (#563, see
         __game_tied_campaign) the search serves: open, not named closed, in
         a category the miner covers (a configured one,
@@ -4475,14 +4510,19 @@ class Twitch(object):
         something left to watch for there (see __quest_watchable_in) or due
         a progress read (see __game_tied_progress_due: a lane switched on
         it, say, leaves its record nothing to watch for until a tray is
-        read again). The records are copied under watch_reward_lock, held
-        only for that."""
+        read again); the quests a listing names game-tied that no category
+        evaluation stored yet, as {quest ID: its game}, see
+        __unstored_game_tied_quests). The records, and which quests have
+        one, are read under watch_reward_lock, held only for that."""
         with _watch_reward_lock(self):
+            stored = self.__watch_reward_campaigns()
+            stored_ids = {str(campaign_id) for campaign_id in stored}
             records = {
                 str(campaign_id): copy.deepcopy(record)
-                for campaign_id, record in self.__watch_reward_campaigns().items()
+                for campaign_id, record in stored.items()
                 if self.__game_tied_campaign(record)
             }
+        unstored = self.__unstored_game_tied_quests(any_category, stored_ids)
         configured = set(getattr(self, "configured_category_slugs", None) or ())
         quests = {}
         for campaign_id, record in records.items():
@@ -4502,7 +4542,7 @@ class Twitch(object):
             watchable = any(self.__quest_watchable_in(record, slug) for slug in slugs)
             if watchable or self.__game_tied_progress_due(record):
                 quests[campaign_id] = (record, watchable)
-        return quests
+        return quests, unstored
 
     def __quest_directory(self, game, now) -> Tuple[Optional[list], bool]:
         """The game's Drops-enabled directory for the search (#563), as
@@ -4671,7 +4711,13 @@ class Twitch(object):
         miner does not track asks for a category refresh, at most once every
         QUEST_REFRESH_ASK_SECONDS (see __ask_quest_refreshes): a tray read
         for one quest records what it says of every quest, so a run serving
-        one can find the channels of another that waits."""
+        one can find the channels of another that waits. So does a quest a
+        listing (campaign sync's, say) names game-tied before any category
+        evaluation stored it (see __unstored_game_tied_quests): only an
+        evaluation stores the record the search serves, and with category
+        refreshes off none would come. Such a quest gets no directory load,
+        tray read or schedule from the search, only that ask, under the same
+        limit per quest; it keeps its last ask once stored."""
         if getattr(self, "running", True) is not True:
             return
         search = self.__quest_search()
@@ -4684,8 +4730,10 @@ class Twitch(object):
             str(login).strip().lower() for login in tracked_logins or ()
         )
         participation = self.__quest_participation()
-        quests = self.__game_tied_search_quests(any_category)
-        search.forget_others(quests)
+        quests, unstored = self.__game_tied_search_quests(any_category)
+        # A quest not stored yet keeps its last ask: else it would ask at
+        # every run until an evaluation stores it.
+        search.forget_others(set(quests) | set(unstored))
 
         def needs_read(campaign_id):
             game, watchable = due.get(campaign_id) or games[campaign_id]
@@ -4705,7 +4753,7 @@ class Twitch(object):
             if not search.waiting(campaign_id, now) and needs_read(campaign_id):
                 due[campaign_id] = games[campaign_id]
         if not due:
-            self.__ask_quest_refreshes(games, tracked, now)
+            self.__ask_quest_refreshes(games, tracked, now, unstored)
             return
         directories: dict = {}
         failed = set()
@@ -4846,20 +4894,24 @@ class Twitch(object):
             f"read, {lookups} live lookup request(s)",
             level=logging.DEBUG,
         )
-        self.__ask_quest_refreshes(games, tracked, now)
+        self.__ask_quest_refreshes(games, tracked, now, unstored)
 
-    def __ask_quest_refreshes(self, games, tracked, now) -> None:
+    def __ask_quest_refreshes(self, games, tracked, now, unstored=()) -> None:
         """The last step of a search run (#563): ask for one category refresh
         when a game-tied quest the run serves ({quest ID: (its game, whether
         it has something left to watch for)}) has a live participant whose
-        login is not in tracked (the logins the miner tracks now), at most
-        once every QUEST_REFRESH_ASK_SECONDS per quest (see
-        QuestSearch.take_refresh). Whether the channel is tracked is read
-        anew at each run, so a refresh that did not add it (a lookup failed,
-        or discovery left it out for now) is asked again once that time is
-        up. The next pass of the main loop makes it, also with category
-        refreshes off (see take_quest_search_refresh), so the evaluation
-        names the channels found (see take_opened_watch_reward_start)."""
+        login is not in tracked (the logins the miner tracks now), or when
+        a quest in unstored (those a listing names game-tied that no
+        category evaluation stored yet, see __unstored_game_tied_quests) is
+        there, at most once every QUEST_REFRESH_ASK_SECONDS per quest,
+        whichever the reason (see QuestSearch.take_refresh). Whether the
+        channel is tracked, and whether the quest is stored, is read anew at
+        each run, so a refresh that did not add it (a lookup failed, or
+        discovery left it out for now) or did not store it is asked again
+        once that time is up. The next pass of the main loop makes it, also
+        with category refreshes off (see take_quest_search_refresh), so the
+        evaluation stores the quest and names the channels found (see
+        take_opened_watch_reward_start)."""
         search = self.__quest_search()
         refresh = False
         for campaign_id, (game, _) in games.items():
@@ -4870,6 +4922,15 @@ class Twitch(object):
             ]
             if untracked and search.take_refresh(campaign_id, now):
                 refresh = True
+        for campaign_id in unstored:
+            if search.take_refresh(campaign_id, now):
+                refresh = True
+                self.__log_drop_check(
+                    f"game-tied quest search: quest {campaign_id} is listed but "
+                    "no category evaluation stored it yet; asking for a "
+                    "category refresh",
+                    level=logging.DEBUG,
+                )
         if refresh:
             with _watch_reward_lock(self):
                 self.__note_watch_reward_starts({utc_now()})
@@ -8686,7 +8747,9 @@ class Twitch(object):
                     channel_id = str(forced_stream.get("user_id") or "")
                     channel_campaigns, _, answered = (
                         self.__get_campaigns_from_channel_id(
-                            channel_id, absent_game_id=game_id
+                            channel_id,
+                            login=forced_streamer_username,
+                            absent_game_id=game_id,
                         )
                         if channel_id
                         else ([], False, False)
@@ -9418,7 +9481,9 @@ class Twitch(object):
             channel_id = str(pick_stream.get("user_id") or "")
             channel_campaigns, _, answered = (
                 self.__get_campaigns_from_channel_id(
-                    channel_id, absent_game_id=pick_stream.get("game_id")
+                    channel_id,
+                    login=unvetted_pick,
+                    absent_game_id=pick_stream.get("game_id"),
                 )
                 if channel_id
                 else ([], False, False)
@@ -14805,6 +14870,10 @@ class Twitch(object):
             )
             streams = game.get("streams") if isinstance(game, dict) else None
             channel_ids = []
+            # {channel ID: login, or None}: a tray read records a game-tied
+            # quest it lists under the login, which the search and the
+            # allow-list name (see __live_participants).
+            channel_logins: dict = {}
             for edge in (
                 streams.get("edges") if isinstance(streams, dict) else []
             ) or []:
@@ -14817,6 +14886,9 @@ class Twitch(object):
                 )
                 if channel_id:
                     channel_ids.append(str(channel_id))
+                    channel_logins[str(channel_id)] = (
+                        str(broadcaster.get("login") or "").lower().strip() or None
+                    )
             # The directory keeps its order from one read to the next, so
             # the channels that answered nothing before are passed over for
             # the ones after them, and asked again once every channel on the
@@ -14842,7 +14914,9 @@ class Twitch(object):
                 # the same one still being stored means this channel's
                 # listing failed or left the campaign out.
                 self.__get_campaigns_from_channel_id(
-                    channel_id, absent_game_id=category.get("id")
+                    channel_id,
+                    login=channel_logins.get(channel_id),
+                    absent_game_id=category.get("id"),
                 )
                 refreshed = known.get(campaign_id)
                 if (

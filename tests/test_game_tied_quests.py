@@ -14,9 +14,12 @@ names and the dates are placeholders: only the shapes and the IDs below were
 taken from the capture.
 """
 
+import ast
 import copy
+import inspect
 import logging
 import re
+import textwrap
 import threading
 import time
 from datetime import timedelta
@@ -2888,10 +2891,49 @@ def test_a_read_for_one_quest_asks_a_refresh_for_another_that_waits(monkeypatch)
     assert search.refresh_asked() is False
 
 
+MAIN_LOOP_STEPS = (
+    "__refresh_for_opened_reward_window",
+    "__search_game_tied_quests",
+    "__refresh_categories_when_due",
+)
+
+
+def main_loop_steps():
+    """MAIN_LOOP_STEPS as run()'s main loop calls them, in its order:
+    [(step, the try block it is called in (its position in the loop's body),
+    or None outside one)]. The loop runs inside run(), which no test can
+    drive (see test_watch_reward_campaigns), so its order and its try blocks
+    are read from the source: one failed step skips the rest of its block
+    only."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(TwitchChannelPointsMiner.run)))
+    loop = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.While)
+        and any(
+            isinstance(call, ast.Attribute) and call.attr == "__wait_for_next_pass"
+            for call in ast.walk(node)
+        )
+    )
+    steps = []
+    for position, statement in enumerate(loop.body):
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in MAIN_LOOP_STEPS
+            ):
+                block = position if isinstance(statement, ast.Try) else None
+                steps.append((node.lineno, node.func.attr, block))
+    assert sorted(name for _, name, _ in steps) == sorted(MAIN_LOOP_STEPS)
+    return [(name, block) for _, name, block in sorted(steps)]
+
+
 class QuestDiscovery:
     """The main loop's steps (see TwitchChannelPointsMiner.run) over twitch,
-    for Fallout 76 alone: the opened window's refresh, the game-tied quest
-    search and the due category refresh, run for real down to the channel
+    for Fallout 76 alone: the opened window's refresh, the due category
+    refresh and the game-tied quest search, in run()'s order (see
+    main_loop_steps), run for real down to the channel
     add and GetIDFromLogin. The evaluation is the real one over World Pets'
     listing (see reward_tests.evaluate); the category's live channels are
     those it publishes for game-tied quests. GetIDFromLogin answers from
@@ -3049,27 +3091,42 @@ class QuestDiscovery:
         return self.miner.twitch.filter_categories_with_active_drops(["fallout-76"])
 
     def main_loop_pass(self, next_category_refresh_at, interval_seconds):
-        """One pass of the main loop, in its order; returns when the next
-        category refresh is due."""
+        """One pass of the main loop, in its order and with its try blocks
+        (see main_loop_steps); returns when the next category refresh is
+        due."""
         miner = self.miner
-        next_category_refresh_at = (
-            miner._TwitchChannelPointsMiner__refresh_for_opened_reward_window(
-                next_category_refresh_at
-            )
-        )
-        miner._TwitchChannelPointsMiner__search_game_tied_quests(True, [])
-        return miner._TwitchChannelPointsMiner__refresh_categories_when_due(
-            next_category_refresh_at,
-            interval_seconds,
-            list(self.configured),
-            blacklist=[],
-            drops_enabled=True,
-            limit=30,
-            sort_by="VIEWERS_DESC",
-            campaign_order="ORDER",
-            category_chat=ChatPresence.NEVER,
-            category_log_level=logging.INFO,
-        )
+        failed_block = None
+        for step, block in main_loop_steps():
+            if block is not None and block == failed_block:
+                continue
+            try:
+                if step == "__search_game_tied_quests":
+                    miner._TwitchChannelPointsMiner__search_game_tied_quests(True, [])
+                elif step == "__refresh_for_opened_reward_window":
+                    next_category_refresh_at = miner._TwitchChannelPointsMiner__refresh_for_opened_reward_window(
+                        next_category_refresh_at
+                    )
+                else:
+                    next_category_refresh_at = (
+                        miner._TwitchChannelPointsMiner__refresh_categories_when_due(
+                            next_category_refresh_at,
+                            interval_seconds,
+                            list(self.configured),
+                            blacklist=[],
+                            drops_enabled=True,
+                            limit=30,
+                            sort_by="VIEWERS_DESC",
+                            campaign_order="ORDER",
+                            category_chat=ChatPresence.NEVER,
+                            category_log_level=logging.INFO,
+                        )
+                    )
+            except Exception:
+                # As run() logs it: the rest of the block is skipped.
+                if block is None:
+                    raise
+                failed_block = block
+        return next_category_refresh_at
 
     def tracked(self):
         return [streamer.username for streamer in self.miner.streamers]
@@ -3152,8 +3209,8 @@ def test_a_participant_the_search_found_is_added_by_a_slow_refresh(
     # refresh's inventory work before its evaluation takes slow_for seconds,
     # past the five minutes a listing makes a channel a new pick for: the
     # evaluation still publishes tooniversal, and the refresh adds it, while
-    # its listing is within QUEST_PUBLISH_LISTING_SECONDS. No tray is read
-    # meanwhile.
+    # its listing is within QUEST_PUBLISH_LISTING_SECONDS. The refresh reads
+    # no tray (the search, after it in that pass, reads the stale one again).
     assert 7 * 60 > QUEST_TRAY_LISTED_FRESH_SECONDS
     assert 7 * 60 < QUEST_PUBLISH_LISTING_SECONDS < 31 * 60
     search, discovery = world_pets_discovery(monkeypatch)
@@ -3171,14 +3228,23 @@ def test_a_participant_the_search_found_is_added_by_a_slow_refresh(
         search.advance(slow_for)
         return {"x": 1}
 
+    # What the refresh left: the trays read and the listing, as the search
+    # that follows it in the pass starts.
+    after_refresh = []
+    real_search = Twitch.run_game_tied_quest_search
+
+    def search_after_refresh(self, **kwargs):
+        after_refresh.append((list(search.calls), listed(self, TOONIVERSAL_ID)))
+        return real_search(self, **kwargs)
+
     monkeypatch.setattr(Twitch, "get_drops_inventory", slow_inventory)
+    monkeypatch.setattr(Twitch, "run_game_tied_quest_search", search_after_refresh)
     search.advance(30)
     discovery.main_loop_pass(next_refresh_at, 0)
 
     assert discovery.refreshes == 1 and len(reads) == 1
-    assert search.calls == []
+    assert after_refresh == [([], False)]
     assert search.clock.now - found_at == 30 + slow_for
-    assert not listed(discovery.miner.twitch, TOONIVERSAL_ID)
     if added:
         assert discovery.tracked() == [TOONIVERSAL]
         assert discovery.miner.streamers[0].channel_id == TOONIVERSAL_ID
@@ -3974,3 +4040,403 @@ def test_an_untagged_participant_is_found_tracked_and_watched(monkeypatch):
     )
     assert list(selection.streamers_watching) == [0] and selection.is_drop_stream(0)
     assert twitch.drops_slot_streamers == {TOONIVERSAL}
+
+
+# --- A quest only campaign sync's listing named (review 6431911153) ---
+
+
+def campaign_sync_lists(twitch, *listings):
+    """Campaign sync's account-wide listing (the dashboard's, or the quest
+    listing), requested now (see __note_listings)."""
+    order = next(twitch_module._WATCH_REWARD_REQUEST_ORDER)
+    twitch._Twitch__note_listings([(order, list(listings))])
+
+
+def test_a_quest_only_campaign_sync_listed_asks_one_refresh_with_refreshes_off(
+    monkeypatch,
+):
+    # category_refresh_interval_hours=0, and World Pets opens while the
+    # miner runs: campaign sync's listing ties it to Fallout 76, and no
+    # category evaluation has stored it. The pass's search reads nothing for
+    # it (no record to serve) and asks for the one-time refresh, which the
+    # next pass makes: its evaluation stores World Pets, and the search after
+    # it in that pass serves the quest, loading the directory and finding
+    # tooniversal. That ask was the quest's ask: tooniversal is asked for
+    # only QUEST_REFRESH_ASK_SECONDS after it, and then added.
+    search, discovery = world_pets_discovery(monkeypatch)
+    twitch = discovery.miner.twitch
+    campaign_sync_lists(twitch, world_pets_listing())
+    assert twitch.quest_participation.game_tied(WORLD_PETS_ID) == FALLOUT_76_CATEGORY
+    assert WORLD_PETS_ID not in twitch.watch_reward_campaigns
+
+    assert discovery.main_loop_pass(None, 0) is None
+    assert search.calls == [] and search.loads == []
+    assert discovery.refreshes == 0
+    due = discovery.miner._TwitchChannelPointsMiner__refresh_for_opened_reward_window(
+        None
+    )
+    assert due is not None and due <= time.time()
+    assert twitch.take_quest_search_refresh() is False
+
+    search.advance(30)
+    assert discovery.main_loop_pass(due, 0) is None
+    assert discovery.refreshes == 1
+    assert is_game_tied_campaign(twitch.watch_reward_campaigns[WORLD_PETS_ID])
+    assert search.loads == ["506246"] and search.calls == [TOONIVERSAL_ID]
+    assert discovery.tracked() == []
+
+    # 30 seconds after the ask now; the last of these passes is 30 seconds
+    # short of QUEST_REFRESH_ASK_SECONDS after it.
+    passes = QUEST_REFRESH_ASK_SECONDS // 30 - 2
+    next_refresh_at = discovery.passes(search, passes, None, 0)
+    assert discovery.refreshes == 1 and discovery.tracked() == []
+    discovery.passes(search, 2, next_refresh_at, 0)
+    assert discovery.refreshes == 2 and discovery.tracked() == [TOONIVERSAL]
+
+
+def unstored_world_pets(monkeypatch, configured=("fallout-76",), listing=None):
+    """World Pets, named game-tied only by campaign sync's listing (listing,
+    or World Pets'), under a search covering configured; tooniversal, the
+    one channel of Fallout 76's directory, lists it."""
+    calls = []
+    twitch, clock = game_tied_twitch(
+        {TOONIVERSAL_ID: [world_pets_tray("IN_PROGRESS", 20)]}, calls=calls
+    )
+    forget_every_quest(twitch)
+    search = Search(
+        monkeypatch,
+        twitch,
+        clock,
+        calls,
+        {"506246": [(TOONIVERSAL_ID, TOONIVERSAL)]},
+        configured,
+    )
+    campaign_sync_lists(twitch, listing or world_pets_listing())
+    return twitch, search
+
+
+def test_a_quest_not_stored_yet_asks_at_most_every_ten_minutes(monkeypatch, caplog):
+    # Each run reads anew whether World Pets is stored: until an evaluation
+    # stores it, the search asks for a refresh once every
+    # QUEST_REFRESH_ASK_SECONDS (an evaluation that still leaves it out
+    # doesn't make it ask sooner), and reads no directory or tray for it.
+    twitch, search = unstored_world_pets(monkeypatch)
+    twitch.log_drop_checks = True
+
+    with caplog.at_level(logging.DEBUG):
+        assert search.run() == []
+    assert search.refresh_asked() is True
+    assert twitch.take_quest_search_refresh() is True
+    assert f"quest {WORLD_PETS_ID} is listed but no category" in caplog.text
+
+    for _ in range(QUEST_REFRESH_ASK_SECONDS // 60 - 1):
+        search.advance(60)
+        assert search.run() == [] and search.loads == []
+        assert search.refresh_asked() is False
+        assert twitch.take_quest_search_refresh() is False
+
+    search.advance(60)
+    assert search.run() == [] and search.loads == []
+    assert search.refresh_asked() is True
+    assert twitch.take_quest_search_refresh() is True
+
+
+def test_a_quest_stored_after_its_ask_keeps_that_ask(monkeypatch):
+    # World Pets asks while not stored. Stored a minute later, it is served:
+    # its directory is loaded and tooniversal's tray read, which lists it,
+    # live and untracked. That asks for no refresh until
+    # QUEST_REFRESH_ASK_SECONDS after the first ask.
+    twitch, search = unstored_world_pets(monkeypatch)
+    assert search.run() == []
+    assert search.refresh_asked() is True
+
+    search.advance(60)
+    store_world_pets(twitch)
+    assert search.run() == [TOONIVERSAL_ID] and search.loads == ["506246"]
+    assert listed(twitch, TOONIVERSAL_ID)
+    assert search.refresh_asked() is False
+
+    search.advance(QUEST_REFRESH_ASK_SECONDS - 61)
+    search.run()
+    assert search.refresh_asked() is False
+    search.advance(1)
+    search.run()
+    assert search.refresh_asked() is True
+
+
+@pytest.mark.parametrize(
+    ("configured", "wildcard", "asked"),
+    [
+        # Not a configured category, and no wildcard pass.
+        ((), False, False),
+        (("other-game",), False, False),
+        # The wildcard pass covers every category.
+        ((), True, True),
+    ],
+)
+def test_a_quest_not_stored_yet_asks_only_in_a_category_covered(
+    monkeypatch, configured, wildcard, asked
+):
+    twitch, search = unstored_world_pets(monkeypatch, configured)
+
+    assert search.run(any_category=wildcard) == [] and search.loads == []
+    assert search.refresh_asked() is asked
+    assert twitch.take_quest_search_refresh() is asked
+
+
+def test_a_subscription_only_listing_asks_for_no_refresh(monkeypatch):
+    # The Dog Badge asks for subscriptions alone (minuteWatchedGoal 0), so
+    # its listing ties nothing to the game.
+    twitch, search = unstored_world_pets(monkeypatch, listing=sub_only_listing())
+
+    assert twitch.quest_participation.game_tied(SUB_ONLY_ID) is None
+    assert search.run() == [] and search.loads == []
+    assert search.refresh_asked() is False
+    assert twitch.take_quest_search_refresh() is False
+
+
+def test_an_ended_or_closed_quest_not_stored_yet_asks_for_no_refresh(monkeypatch):
+    # The listing gave World Pets an end a minute off; two minutes on, it
+    # asks nothing. Listed open again with a later end, it asks; a newer
+    # listing then names it closed, and it asks nothing more.
+    ends = twitch_module.utc_now() + timedelta(minutes=1)
+    twitch, search = unstored_world_pets(
+        monkeypatch,
+        listing=world_pets_listing(endsAt=ends.strftime("%Y-%m-%dT%H:%M:%SZ")),
+    )
+    later = ends + timedelta(minutes=1)
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: later)
+    assert search.run() == []
+    assert search.refresh_asked() is False
+
+    campaign_sync_lists(twitch, world_pets_listing())
+    search.run()
+    assert search.refresh_asked() is True
+
+    search.advance(QUEST_REFRESH_ASK_SECONDS)
+    campaign_sync_lists(twitch, world_pets_listing(endsAt=START_AT))
+    assert twitch._Twitch__quest_named_closed(WORLD_PETS_ID)
+    search.run()
+    assert search.refresh_asked() is False
+
+
+# --- Tray reads that know the channel's login (review 6431911153) ---
+
+
+def fallout_lookup(monkeypatch, trays, live, directory, complete=True, campaigns=()):
+    """game_tied_twitch over trays, whose category lookups see Fallout 76:
+    Helix finds it by name, and live maps each live login to its channel ID,
+    every one streaming Fallout 76 (found by login, or in the category's
+    stream list). Every DirectoryPage_Game page (Drops-tagged or not) lists
+    directory ([(channel ID, login as Twitch spells it)]), whole when
+    complete. campaigns are Fallout 76's open campaigns."""
+    twitch, clock = game_tied_twitch(trays)
+    twitch.active_drop_campaigns = {"fallout-76": [dict(c) for c in campaigns]}
+    twitch.twitchdrops_app_campaigns = {}
+    twitch.twitchdrops_app_game_names = {}
+    twitch.category_campaign_eligibility = {}
+    twitch.game_directory_slugs = {FALLOUT_76_ID: "fallout-76"}
+
+    def stream(login):
+        return {
+            "user_login": login,
+            "user_id": live[login],
+            "game_id": FALLOUT_76_ID,
+            "viewer_count": 10,
+        }
+
+    def helix_get(self, endpoint, params):
+        if endpoint == "search/categories":
+            return {"data": [{"id": FALLOUT_76_ID, "name": "Fallout 76"}]}
+        if "user_login" in params:
+            logins = params["user_login"]
+            logins = [logins] if isinstance(logins, str) else logins
+            return {"data": [stream(login) for login in logins if login in live]}
+        if "after" in params:
+            return {"data": []}
+        return {"data": [stream(login) for login in live]}
+
+    def directory_page(operation, request):
+        assert operation == "DirectoryPage_Game"
+        edges = [
+            {"node": {"broadcaster": {"id": channel_id, "login": login}}}
+            for channel_id, login in directory
+        ]
+        streams = {"edges": edges, "pageInfo": {"hasNextPage": not complete}}
+        return {"data": {"game": {"id": FALLOUT_76_ID, "streams": streams}}}
+
+    twitch.gql.post_gql_request_raw = directory_page
+    monkeypatch.setattr(Twitch, "_Twitch__helix_get", helix_get)
+    monkeypatch.setattr(Twitch, "_Twitch__log_category", lambda *args, **kw: None)
+    return twitch, clock
+
+
+def untagged_participant(twitch, clock, channel_id, login):
+    """Whether the search counts the channel as a live participant in World
+    Pets, with the login its tray read recorded: Fallout 76's Drops-enabled
+    directory, as the search loaded it, leaves the untagged channel out, and
+    no live lookup said it is offline."""
+    twitch.quest_search = QuestSearch(clock=clock)
+    twitch.quest_search.note_directory(FALLOUT_76_ID, clock.now, [], True)
+    assert twitch.quest_participation.listing_channels(WORLD_PETS_ID) == [
+        (channel_id, login, True)
+    ]
+    return twitch._Twitch__live_participants(WORLD_PETS_ID, FALLOUT_76_CATEGORY) == [
+        (channel_id, login)
+    ]
+
+
+def test_a_progress_read_records_a_participant_under_its_directory_login(
+    monkeypatch,
+):
+    # A sitewide quest's progress read goes down its category's directory,
+    # any channel with the Drops tag or without, and reads their trays.
+    # Quest-Channel's tray lists World Pets: it is recorded under the login
+    # the directory names (as logins are kept, lowercased), so the search
+    # counts that untagged channel as taking part.
+    twitch, clock = fallout_lookup(
+        monkeypatch,
+        {"4242": [world_pets_tray("IN_PROGRESS", 20)]},
+        live={},
+        directory=[("4242", " Quest-Channel ")],
+    )
+    sitewide = twitch._Twitch__remember_watch_reward_campaign(
+        campaign_from_reward_groups(
+            {**world_pets_tray("IN_PROGRESS", 20), "id": "sitewide", "name": "S"}
+        )
+    )
+    sitewide["_watch_reward"]["progress_known"] = False
+    assert not is_game_tied_campaign(sitewide)
+
+    twitch._Twitch__refresh_watch_reward_progress(sitewide)
+
+    assert untagged_participant(twitch, clock, "4242", "quest-channel")
+
+
+def test_a_forced_category_streamer_is_recorded_under_its_login(monkeypatch):
+    # "Fallout 76|quest-channel": the partial Drops-enabled directory leaves
+    # quest-channel out, so its own campaigns are read. Its tray lists World
+    # Pets: recorded under the forced streamer's login.
+    twitch, clock = fallout_lookup(
+        monkeypatch,
+        {"4242": [world_pets_tray("IN_PROGRESS", 20)]},
+        live={"quest-channel": "4242"},
+        directory=[("1", "tagged")],
+        complete=False,
+        campaigns=[{"id": "drop-1", "name": "Drop", "channels": []}],
+    )
+
+    twitch.get_live_streamers_for_category(
+        "Fallout 76|quest-channel", drops_enabled=True
+    )
+
+    assert untagged_participant(twitch, clock, "4242", "quest-channel")
+
+
+def test_an_unvetted_drops_pick_is_recorded_under_its_login(monkeypatch):
+    # The Drops pick is allow-listed for madfinger but the whole
+    # Drops-enabled directory leaves it out, so its own campaigns are read.
+    # Its tray lists World Pets: recorded under the pick's login.
+    twitch, clock = fallout_lookup(
+        monkeypatch,
+        {"4242": [world_pets_tray("IN_PROGRESS", 20)]},
+        live={"a1": "5001", "a2": "5002", "pick": "4242", "big": "5003"},
+        directory=[("5001", "a1"), ("5002", "a2"), ("5003", "big")],
+        campaigns=[
+            {"id": "stage-1", "channels": []},
+            {"id": "madfinger", "channels": ["a1", "a2", "pick"]},
+        ],
+    )
+    twitch.last_drop_pick_streamer = "pick"
+
+    twitch.get_live_streamers_for_category("Fallout 76", drops_enabled=True, limit=2)
+
+    assert untagged_participant(twitch, clock, "4242", "pick")
+
+
+# --- The search after the pass's category refresh (review 6431911153) ---
+
+
+def known_participant_discovery(monkeypatch):
+    """World Pets stored by startup's evaluation, a search run that loaded
+    Fallout 76's directory while tooniversal's tray listed nothing, and then
+    a tray read outside the search (a channel check, say) in which
+    tooniversal lists World Pets: a live participant the miner doesn't
+    track, which no search has asked for yet."""
+    calls = []
+    trays = {TOONIVERSAL_ID: []}
+    twitch, clock = game_tied_twitch(trays, calls=calls)
+    forget_every_quest(twitch)
+    twitch.gql.post_gql_request_raw = world_pets_details_lookup
+    search = Search(
+        monkeypatch,
+        twitch,
+        clock,
+        calls,
+        {"506246": [(TOONIVERSAL_ID, TOONIVERSAL)] + channels(3)},
+    )
+    discovery = QuestDiscovery(monkeypatch, twitch, {TOONIVERSAL: TOONIVERSAL_ID})
+    assert discovery.startup() == []
+    search.run()
+    assert search.loads == ["506246"] and search.refresh_asked() is False
+    search.advance(QUEST_TRAY_RETRY_SECONDS // 2)
+    trays[TOONIVERSAL_ID] = [world_pets_tray("IN_PROGRESS", 20)]
+    twitch._Twitch__get_campaigns_from_channel_id(
+        TOONIVERSAL_ID, login=TOONIVERSAL, absent_game_id=FALLOUT_76_ID
+    )
+    assert listed(twitch, TOONIVERSAL_ID)
+    return search, discovery
+
+
+def test_a_due_refresh_runs_before_the_search_so_it_asks_for_no_second(
+    monkeypatch,
+):
+    # The pass's scheduled refresh is due. It runs first and adds
+    # tooniversal; the search after it sees it tracked and asks for none, so
+    # the next pass makes no second refresh.
+    search, discovery = known_participant_discovery(monkeypatch)
+    interval = 6 * 60 * 60
+
+    next_refresh_at = discovery.main_loop_pass(time.time() - 1, interval)
+    assert discovery.refreshes == 1 and discovery.tracked() == [TOONIVERSAL]
+    next_refresh_at = discovery.passes(search, 1, next_refresh_at, interval)
+    assert next_refresh_at > time.time() + 60
+    assert discovery.refreshes == 1
+
+
+def test_a_pass_whose_category_refresh_raises_still_runs_the_search(monkeypatch):
+    # The due refresh adds tooniversal, then raises (after its evaluation):
+    # the rest of its try block is skipped, but the search runs in that
+    # pass, after it, seeing tooniversal tracked.
+    search, discovery = known_participant_discovery(monkeypatch)
+    runs = []
+    real_search = Twitch.run_game_tied_quest_search
+
+    def recorded_search(self, **kwargs):
+        runs.append(sorted(kwargs["tracked_logins"]))
+        return real_search(self, **kwargs)
+
+    def fails(self):
+        raise RuntimeError("after the evaluation")
+
+    monkeypatch.setattr(Twitch, "run_game_tied_quest_search", recorded_search)
+    monkeypatch.setattr(Twitch, "retry_unevaluated_watch_reward_opening", fails)
+
+    discovery.main_loop_pass(time.time() - 1, 6 * 60 * 60)
+
+    assert discovery.refreshes == 1
+    assert runs == [[TOONIVERSAL]]
+    assert search.refresh_asked() is False
+
+
+def test_the_search_is_the_main_loop_pass_last_step_outside_its_try_blocks():
+    # What the two tests above drive, read from run() itself (see
+    # main_loop_steps): the search follows the due category refresh, and no
+    # try block holds it with the steps before it.
+    steps = main_loop_steps()
+    names = [name for name, _ in steps]
+    assert names.index("__refresh_categories_when_due") < names.index(
+        "__search_game_tied_quests"
+    )
+    assert dict(steps)["__search_game_tied_quests"] is None
+    assert names[-1] == "__search_game_tied_quests"
