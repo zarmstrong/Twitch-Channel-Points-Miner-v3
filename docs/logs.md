@@ -28,11 +28,15 @@ messages while retaining the important event details.
 ## Bonus claims without PubSub
 
 Twitch announces a channel's bonus on PubSub (`community-points-user-v1`).
-If that topic has no open connection, or Twitch refuses it, for 3 minutes (a
-routine reconnect takes about one), the miner logs a warning and reads each
-watched, online channel's points once a minute instead, which claims a bonus
-waiting there. It logs again and stops as soon as PubSub can deliver claims.
-Raids, predictions, moments and stream-down still need PubSub.
+The miner checks after each minute-watcher cycle whether that topic has an
+open connection that Twitch hasn't refused. Once it hasn't for at least 3
+minutes (a routine reconnect takes about one), the miner logs a warning and,
+at most once a minute, reads each watched, online channel's points, which
+claims a bonus waiting there. Each read is one request: a failed one is
+logged at DEBUG and read again on the next pass. When PubSub can deliver
+claims again the miner logs it and stops after the pass in progress.
+Raids, predictions and moments still need PubSub; a channel going offline
+is still noticed by the regular stream refresh, only later.
 
 ## Graceful-shutdown report
 

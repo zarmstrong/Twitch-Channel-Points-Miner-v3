@@ -116,7 +116,10 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
     RetryError,
     is_persisted_query_not_found,
 )
-from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
+from TwitchChannelPointsMiner.classes.gql.Integration import (
+    BONUS_POLL_ATTEMPT_STRATEGY,
+    GQLFactory,
+)
 from TwitchChannelPointsMiner.classes.MinuteWatchedSelector import (
     MinuteWatchedSelection,
     MinuteWatchedSelectionHooks,
@@ -9387,12 +9390,48 @@ class Twitch(object):
             if streamer.is_watching is not True or streamer.is_online is not True:
                 continue
             try:
-                self.load_channel_points_context(streamer)
+                self.__claim_bonus_without_push(streamer)
             except Exception:
                 logger.debug(
                     f"Unable to check {streamer.username} for a bonus",
                     exc_info=True,
                 )
+
+    def __claim_bonus_without_push(self, streamer):
+        """Read a channel's points context once and claim a bonus waiting
+        there. Unlike load_channel_points_context it sends one attempt that
+        a stop cuts short, logs a failure at DEBUG (the next pass reads it
+        again) and leaves the community goals alone."""
+        stopping = lambda: not self.running  # noqa: E731
+        try:
+            semaphore = getattr(self, "channel_points_semaphore", None)
+            read = functools.partial(
+                self.gql.get_channel_points_context,
+                streamer.username,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=stopping,
+            )
+            if semaphore is None:
+                response = read()
+            else:
+                with semaphore:
+                    response = read()
+        except RetryError as error:
+            logger.debug(f"Unable to check {streamer.username} for a bonus: {error}")
+            return
+        channel = response.community.channel if response.community else None
+        community_points = (
+            channel.edge.community_points
+            if channel is not None and channel.edge is not None
+            else None
+        )
+        if community_points is None:
+            return
+        if community_points.balance is not None:
+            streamer.channel_points = community_points.balance
+        available_claim = community_points.available_claim
+        if available_claim is not None and not stopping():
+            self.claim_bonus(streamer, available_claim.id)
 
     def _send_minute_watched_cycle(
         self,

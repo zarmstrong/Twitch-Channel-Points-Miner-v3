@@ -123,8 +123,8 @@ def _fallback(monkeypatch):
     loaded = []
     monkeypatch.setattr(
         Twitch,
-        "load_channel_points_context",
-        lambda self, streamer, claim=True: loaded.append(streamer.username),
+        "_Twitch__claim_bonus_without_push",
+        lambda self, streamer: loaded.append(streamer.username),
     )
     state = Twitch._MinuteWatchedLoopState()
     streamers = [
@@ -213,12 +213,12 @@ def test_a_failed_check_does_not_stop_the_others(monkeypatch):
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["now"])
     loaded = []
 
-    def load(self, streamer, claim=True):
+    def load(self, streamer):
         if streamer.username == "first":
             raise RuntimeError("Twitch is down")
         loaded.append(streamer.username)
 
-    monkeypatch.setattr(Twitch, "load_channel_points_context", load)
+    monkeypatch.setattr(Twitch, "_Twitch__claim_bonus_without_push", load)
     state = Twitch._MinuteWatchedLoopState()
     streamers = [
         SimpleNamespace(username=name, is_watching=True, is_online=True)
@@ -259,3 +259,166 @@ def test_the_minute_watcher_runs_the_fallback_each_cycle(monkeypatch):
     )
 
     assert checks == [True]
+
+
+# --- The fallback's read, through the real GQL class -----------------------
+
+
+def _context_payload(available_claim):
+    return {
+        "data": {
+            "community": {
+                "channel": {
+                    "self": {
+                        "communityPoints": {
+                            "balance": 1234,
+                            "activeMultipliers": [],
+                            "availableClaim": available_claim,
+                        }
+                    },
+                    "communityPointsSettings": {"goals": []},
+                }
+            }
+        },
+        "extensions": {"operationName": "ChannelPointsContext"},
+    }
+
+
+def _real_gql_fallback(monkeypatch, post):
+    from TwitchChannelPointsMiner.classes.gql.Integration import GQL
+    from tests.test_gql import client_session
+
+    twitch = bare_twitch(monkeypatch)
+    twitch.running = True
+    twitch.gql = GQL(client_session(), post_request=post)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["now"])
+    claims = []
+    contributions = []
+    monkeypatch.setattr(
+        Twitch,
+        "claim_bonus",
+        lambda self, streamer, claim_id: claims.append((streamer.username, claim_id)),
+    )
+    monkeypatch.setattr(
+        Twitch,
+        "contribute_to_community_goals",
+        lambda self, streamer: contributions.append(streamer.username),
+    )
+    streamers = [
+        SimpleNamespace(
+            username=name,
+            is_watching=True,
+            is_online=True,
+            channel_points=0,
+            settings=SimpleNamespace(community_goals=True),
+        )
+        for name in ("first", "second")
+    ]
+    state = Twitch._MinuteWatchedLoopState()
+
+    def poll():
+        twitch._poll_bonus_claims_without_push(streamers, state, lambda: False)
+        clock["now"] += twitch_module.BONUS_POLL_AFTER_SECONDS
+        twitch._poll_bonus_claims_without_push(streamers, state, lambda: False)
+
+    return twitch, streamers, claims, contributions, poll
+
+
+def test_a_stalled_read_is_not_retried_after_the_miner_stops(monkeypatch, caplog):
+    import requests
+
+    requests_sent = []
+    holder = {}
+
+    def post(url, json, headers):
+        requests_sent.append(json["variables"]["channelLogin"])
+        holder["twitch"].running = False
+        raise requests.Timeout("read timed out")
+
+    twitch, _streamers, claims, contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    holder["twitch"] = twitch
+
+    with caplog.at_level(logging.DEBUG):
+        poll()
+
+    # One request in all: no retry, no claim, no goal, no next channel.
+    assert requests_sent == ["first"]
+    assert claims == []
+    assert contributions == []
+    # A failed read is not an error: the next pass reads it again.
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_a_failed_read_is_logged_at_debug_and_the_next_channel_is_read(
+    monkeypatch, caplog
+):
+    import requests
+
+    from tests.test_gql import FakeResponse
+
+    requests_sent = []
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        requests_sent.append(login)
+        if login == "first":
+            raise requests.Timeout("read timed out")
+        return FakeResponse(_context_payload({"id": "claim-2"}))
+
+    _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        poll()
+
+    assert requests_sent == ["first", "second"]
+    assert claims == [("second", "claim-2")]
+    assert streamers[1].channel_points == 1234
+    assert "Unable to check first for a bonus" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_the_fallback_claims_the_bonus_and_leaves_the_goals_alone(monkeypatch):
+    from tests.test_gql import FakeResponse
+
+    def post(url, json, headers):
+        return FakeResponse(_context_payload({"id": "claim-1"}))
+
+    _twitch, _streamers, claims, contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+
+    poll()
+
+    assert claims == [("first", "claim-1"), ("second", "claim-1")]
+    assert contributions == []
+
+
+def test_the_fallback_runs_and_the_loop_sleeps_when_the_cycle_raises(monkeypatch):
+    twitch = bare_twitch(monkeypatch)
+    twitch.running = True
+    order = []
+
+    def cycle(self, *a, **k):
+        order.append("cycle")
+        raise RuntimeError("cycle failed")
+
+    def fallback(self, streamers, state, check):
+        order.append("fallback")
+        raise RuntimeError("fallback failed")
+
+    def sleep(self, seconds, chunk_size=3):
+        order.append("sleep")
+        self.running = False
+
+    monkeypatch.setattr(Twitch, "_send_minute_watched_cycle", cycle)
+    monkeypatch.setattr(Twitch, "_poll_bonus_claims_without_push", fallback)
+    monkeypatch.setattr(Twitch, "_Twitch__chuncked_sleep", sleep)
+
+    twitch.send_minute_watched_events([], [], claims_push_available=lambda: True)
+
+    assert order == ["cycle", "fallback", "sleep"]

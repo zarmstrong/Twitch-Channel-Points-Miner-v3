@@ -192,6 +192,11 @@ WATCH_STREAK_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # three request timeouts, and History would count the failed attempts' time as
 # watched when a retry got through.
 MINUTE_WATCHED_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
+
+# The bonus check that stands in for PubSub (Twitch's bonus-claim fallback)
+# runs on the minute watcher and is read again about a minute later: one
+# attempt, so a slow GQL neither holds up the watch events nor a shutdown.
+BONUS_POLL_ATTEMPT_STRATEGY = AttemptStrategy(attempts=1)
 # Twitch rejects a whole batch of more than 35 operations
 # (BATCH_LIMIT_EXCEEDED); stay below that.
 CHANNEL_BAN_BATCH_SIZE = 30
@@ -704,10 +709,17 @@ class GQL:
             self.parser.parse_playback_access_token_response,
         )
 
-    def get_channel_points_context(self, username: str) -> ChannelPointsContextResponse:
+    def get_channel_points_context(
+        self,
+        username: str,
+        attempt_strategy: AttemptStrategy | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> ChannelPointsContextResponse:
         """
         Gets the channel points context for the streamer with the given username.
         :param username: The username of the streamer.
+        :param attempt_strategy: Overrides the shared strategy for this call only.
+        :param should_stop: Checked before each retry; True makes no further attempt.
         :return: The channel points context.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -717,6 +729,8 @@ class GQL:
             GQLOperations.ChannelPointsContext["operationName"],
             json_data,
             self.parser.parse_channel_points_context_response,
+            attempt_strategy=attempt_strategy,
+            should_stop=should_stop,
         )
 
     def make_prediction(
