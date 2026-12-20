@@ -1,3 +1,4 @@
+import copy
 import errno
 import os
 import subprocess
@@ -211,7 +212,10 @@ def test_config_watcher_retries_a_category_refresh_that_failed(
         refresh_categories=refresh_categories,
     )
     config = lambda mine: SimpleNamespace(  # noqa: E731
-        STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG=dict(mine)
+        STREAMERS=[],
+        MINER_CONFIG={},
+        ANALYTICS_CONFIG=None,
+        MINE_CONFIG=copy.deepcopy(mine),
     )
     initial = config(before)
     live = initial.MINE_CONFIG["categories"]
@@ -224,6 +228,76 @@ def test_config_watcher_retries_a_category_refresh_that_failed(
     assert initial.MINE_CONFIG["categories"] is live
     assert live == after["categories"]
     assert "Unable to reload configuration: Twitch is down" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["old"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["old"], "wildcard_categories": False},
+            {"categories": ["old"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_restores_a_reverted_change_whose_refresh_failed(
+    monkeypatch, before, after
+):
+    # The refresh of a change fails; the next save reverts the file. The
+    # live copies took the failed values, so they are refreshed back.
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append(
+            (list(config["categories"]), config.get("wildcard_categories", False))
+        )
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG=copy.deepcopy(mine),
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    live = initial.MINE_CONFIG["categories"]
+    files = [(b"d1", config(after)), (b"d2", config(before))]
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner,
+        "_config_digest",
+        lambda _path: b"d0" if tick[0] == 0 else files[min(tick[0], 2) - 1][0],
+    )
+    monkeypatch.setattr(
+        runner, "_load_config", lambda _path: files[min(tick[0], 2) - 1][1]
+    )
+
+    runner._watch_config("config.py", miner, initial, 1)
+
+    original = (before["categories"], before.get("wildcard_categories", False))
+    assert attempts[-1] == original
+    assert live == before["categories"]
+    assert initial.MINE_CONFIG["categories"] is live
+    assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):

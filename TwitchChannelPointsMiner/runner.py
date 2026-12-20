@@ -449,9 +449,14 @@ def _watch_config(path, miner, initial_config, interval):
                 updated.MINE_CONFIG, hot_reload_mine_defaults
             )
             categories_refreshed = False
+            # Also when the live copies differ from the file: a save that
+            # reverts a change whose refresh failed must restore them.
             if (
                 updated_categories != applied_categories
+                or updated_categories != live_categories
                 or updated_hot_reload_settings != live_hot_reload_settings
+                or updated_hot_reload_settings
+                != _settings(initial_config.MINE_CONFIG, hot_reload_mine_defaults)
             ):
                 categories_refreshed = True
                 live_categories[:] = updated_categories
