@@ -17509,8 +17509,7 @@ class Twitch(object):
                     )
                 else:
                     message = f"Claim {drop}"
-                    has_code_reward = getattr(drop, "has_code_reward", None)
-                    if callable(has_code_reward) and has_code_reward():
+                    if drop.has_code_reward():
                         # The code isn't in the claim's answer: the user has
                         # to fetch it from the inventory and redeem it.
                         message += (
