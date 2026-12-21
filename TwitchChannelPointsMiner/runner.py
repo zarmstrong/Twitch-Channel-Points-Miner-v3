@@ -330,6 +330,10 @@ def _watch_config(path, miner, initial_config, interval):
         for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
+    # The categories the miner last refreshed with: live_categories, which
+    # the scheduled refresh reads, changes before the refresh, and a failed
+    # refresh must still be retried (#593).
+    applied_categories = list(live_categories)
     hot_reload_mine_defaults: dict[str, object] = {
         "categories_enabled": True,
         "wildcard_categories": False,
@@ -445,9 +449,14 @@ def _watch_config(path, miner, initial_config, interval):
                 updated.MINE_CONFIG, hot_reload_mine_defaults
             )
             categories_refreshed = False
+            # Also when the live copies differ from the file: a save that
+            # reverts a change whose refresh failed must restore them.
             if (
-                updated_categories != live_categories
+                updated_categories != applied_categories
+                or updated_categories != live_categories
                 or updated_hot_reload_settings != live_hot_reload_settings
+                or updated_hot_reload_settings
+                != _settings(initial_config.MINE_CONFIG, hot_reload_mine_defaults)
             ):
                 categories_refreshed = True
                 live_categories[:] = updated_categories
@@ -455,8 +464,11 @@ def _watch_config(path, miner, initial_config, interval):
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
-                live_hot_reload_settings = updated_hot_reload_settings
                 miner.refresh_categories(initial_config.MINE_CONFIG)
+                # Once applied: a refresh that raised is tried again by the
+                # next pass, which loads the same file.
+                applied_categories = updated_categories
+                live_hot_reload_settings = updated_hot_reload_settings
             elif (removals or followers_turned_off or badges_turned_off) and (
                 (
                     initial_config.MINE_CONFIG.get("categories_enabled", True) is True
@@ -610,6 +622,15 @@ def _stop_drop_claims_before_restart(miner):
                 logger.warning(
                     "Reward campaign claim thread did not stop before the restart"
                 )
+        # The campaign sync and the category evaluation send these claims on
+        # their own threads too, which the restart doesn't stop: a claim one
+        # of them is still sending is finished, and its report rows queued
+        # for the claim threads joined below, before History stops.
+        wait_for_claim_pass = getattr(twitch, "wait_for_reward_claim_pass", None)
+        if wait_for_claim_pass is not None and not wait_for_claim_pass(timeout=60):
+            logger.warning(
+                "A reward campaign claim was still being sent at the restart"
+            )
     except Exception:
         logger.warning(
             "Unable to stop the reward campaign claim thread before restarting",

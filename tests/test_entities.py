@@ -63,6 +63,33 @@ def test_drop_accepts_missing_or_incomplete_benefits(benefit_edges):
     assert drop.item_art_url is None
 
 
+@pytest.mark.parametrize(
+    "benefit_edges, expected",
+    [
+        ([{"benefit": {"name": "Key", "distributionType": "CODE"}}], True),
+        (
+            [
+                {"benefit": {"name": "Badge", "distributionType": "BADGE"}},
+                {"benefit": {"name": "Key", "distributionType": "CODE"}},
+            ],
+            True,
+        ),
+        (
+            [{"benefit": {"name": "Hat", "distributionType": "DIRECT_ENTITLEMENT"}}],
+            False,
+        ),
+        ([{"benefit": {"name": "Badge"}}], False),
+        ([{"benefit": None}, {}, "edge"], False),
+        (None, False),
+    ],
+)
+def test_drop_has_code_reward(benefit_edges, expected):
+    data = drop_data()
+    data["benefitEdges"] = benefit_edges
+
+    assert Drop(data).has_code_reward() is expected
+
+
 def test_drop_accepts_missing_benefit_edges():
     data = drop_data()
     del data["benefitEdges"]

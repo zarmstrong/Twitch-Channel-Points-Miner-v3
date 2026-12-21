@@ -18,7 +18,7 @@ check, online refresh, ban refresh) stay in
 
 import functools
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     discovery_source,
@@ -67,8 +67,9 @@ class MinuteWatchedSelectionHooks:
     (``category_campaign_deadlines``, ``last_drop_pick_streamer``,
     ``category_drops_override_streamers``, ``configured_category_slugs``,
     ``drop_cover_revoked``, ``drop_inventory_progress``) and writes
-    (``last_drop_pick_streamer``, ``drop_slot_covering_streamer``). In
-    production it is the ``Twitch`` instance itself.
+    (``last_drop_pick_streamer``, ``drop_slot_covering_streamer``,
+    ``drops_slot_streamers``). In production it is the ``Twitch`` instance
+    itself.
 
     The callables, and the ``Twitch`` method each one is in production:
 
@@ -89,7 +90,14 @@ class MinuteWatchedSelectionHooks:
       ``last_wildcard_category_drop_selection``;
     - ``report_drop_conflict``: ``Twitch.__report_drop_conflict``. Side
       effects: it updates ``last_drop_conflict_key`` and logs the Drops
-      conflict when the key changed.
+      conflict when the key changed;
+    - ``quest_participates``: ``Twitch.__quest_participates`` (campaign ID,
+      streamer): whether the channel takes part in the campaign, False only
+      for a quest tied to one game (#563) that the channel's trays do not
+      count it in for, Drops-slot keep rule included. Every comparison of
+      what channels earn leaves such a campaign out of the channel's
+      campaigns, which its cached Stream objects can still hold. Optional:
+      without it every campaign counts.
     """
 
     __slots__ = (
@@ -105,6 +113,7 @@ class MinuteWatchedSelectionHooks:
         "in_progress_drop_needs",
         "log_category_drop_pick",
         "report_drop_conflict",
+        "quest_participates",
     )
 
     def __init__(
@@ -122,6 +131,7 @@ class MinuteWatchedSelectionHooks:
         in_progress_drop_needs: Callable[..., Any],
         log_category_drop_pick: Callable[..., Any],
         report_drop_conflict: Callable[..., Any],
+        quest_participates: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.drop_state = drop_state
         self.slugify = slugify
@@ -135,6 +145,7 @@ class MinuteWatchedSelectionHooks:
         self.in_progress_drop_needs = in_progress_drop_needs
         self.log_category_drop_pick = log_category_drop_pick
         self.report_drop_conflict = report_drop_conflict
+        self.quest_participates = quest_participates
 
 
 class MinuteWatchedSelector:
@@ -176,8 +187,9 @@ class MinuteWatchedSelector:
         - ``drops_condition`` may prune badge campaigns and ask for a
           stream refresh;
         - the Drops pick state on ``drop_state``:
-          ``last_drop_pick_streamer`` (set, then possibly cleared) and
-          ``drop_slot_covering_streamer``;
+          ``last_drop_pick_streamer`` (set, then possibly cleared),
+          ``drop_slot_covering_streamer`` and, once every slot is settled,
+          ``drops_slot_streamers``;
         - ``report_drop_conflict`` (``last_drop_conflict_key`` and the
           Drops conflict log), before the freed-slot backfill;
         - the category and wildcard category pick logs
@@ -747,15 +759,25 @@ class MinuteWatchedSelector:
                 rank += len(source_rank)
             return rank
 
+        quest_participates = hooks.quest_participates
+
         def _watchable_campaigns(index):
-            return [
+            # Every comparison of what streams earn reads this. Not a
+            # game-tied quest (#563) the channel does not take part in: its
+            # cached Stream objects can still hold one a tray read has
+            # left out since, which it does not earn.
+            streamer = streamers_snapshot[index]
+            return tuple(
                 campaign
-                for campaign in getattr(
-                    streamers_snapshot[index].stream, "campaigns", None
-                )
-                or []
+                for campaign in getattr(streamer.stream, "campaigns", None) or []
                 if campaign.has_watchable_drops()
-            ]
+                and (
+                    quest_participates is None
+                    or quest_participates(
+                        str(getattr(campaign, "id", None) or ""), streamer
+                    )
+                )
+            )
 
         def _earned_parts(campaign):
             # What watching a stream earns of a campaign, to compare
@@ -969,6 +991,17 @@ class MinuteWatchedSelector:
                     continue
             filtered_streamers_watching.append(index)
         streamers_watching = filtered_streamers_watching
+        # Every channel watched for Drops this cycle, whatever its source
+        # (a configured or followed streamer as much as a discovered pick):
+        # the channels already earning a game-tied quest (#563) keep it
+        # while a re-read of their tray fails (see
+        # Twitch.__watched_for_drops). Each index was asked about above, so
+        # the memoized check has no new side effects.
+        drop_state.drops_slot_streamers = frozenset(
+            streamers_snapshot[index].username
+            for index in streamers_watching
+            if _is_drop_stream(index)
+        )
 
         # Log the category/wildcard picks only now that every slot
         # decision is final - a badge or higher-ranked Drops stream can

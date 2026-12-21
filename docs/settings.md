@@ -56,22 +56,47 @@ Watch-time points and watch streaks are earned by sending Twitch a
 minute-watched event for each watched stream about every 20 seconds.
 `MINE_CONFIG["watch_event_transport"]` chooses how they are sent:
 
-- `"spade"` (default): posted to the channel's spade URL, as in earlier
-  releases. A stream is skipped until its spade URL has loaded.
-- `"gql"`: sent through Twitch's `sendSpadeEvents` GQL mutation, the way
-  Twitch's web client sends them. It doesn't need the spade URL, so the
-  channel page isn't fetched for one. A failed
-  request isn't retried; the next one goes out with the next event. Like every
-  GQL request, an HTTP 401 answer is taken as an expired login and starts a
-  new sign-in.
+- `"gql"` (default): sent through Twitch's `sendSpadeEvents` GQL mutation,
+  the way Twitch's web client sends them. It doesn't need the spade URL, so
+  the channel page isn't fetched for one. A failed request isn't retried;
+  the next one goes out with the next event. Like every GQL request, an HTTP
+  401 answer is taken as an expired login and starts a new sign-in.
+- `"spade"`: posted to the channel's spade URL, as in earlier releases.
+  A stream is skipped until its spade URL has loaded.
 
 Twitch accepts both with status 204 even when it credits nothing, so the miner
 also watches what it is paid: see
 [When Twitch stops crediting watch time](watch-streak.md#when-twitch-stops-crediting-watch-time).
-`"gql"` has not yet been verified with this miner's TV or Android login, so
-`"spade"` stays the default until a live comparison of the two. Other values
-are logged as an error and `"spade"` is used. A change applies after a
-restart.
+In a [live comparison on December 14, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/pull/568#issuecomment-7717885526)
+using this miner's TV login, the same account watched the same two channels for
+one hour with `"gql"`, then one hour with `"spade"`. Each transport had 356 watch
+events accepted and earned 12 `WATCH` payouts per channel during its hour.
+There were no spade posts during the `"gql"` hour.
+
+A separate [Android-login run on December 17, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/564#issuecomment-7819726742)
+used `"gql"` for **12 hours 21 minutes**, ending early at the owner's request
+rather than completing the planned 24 hours. It recorded 4,002 accepted GQL
+watch-event replies, 172 `WATCH` payouts across six channels, and five
+`WATCH_STREAK` payouts. No GQL send failures, HTTP 401s or uncredited-watch
+warnings were observed; seven PubSub connection resets were logged.
+Twitch-reported Drop progress reached four watch-time thresholds with the
+normal HLS segment watcher still active. This verifies Drop progress with
+`"gql"` selected, not that GQL events alone are sufficient for Drops or that
+items were delivered in-game.
+
+These observations demonstrate WATCH crediting with both login types in
+those runs, not a guarantee of long-term reliability. The Android run changed
+channels and was not a matched-channel A/B; its first payout may include time
+from the preceding spade session. Neither run included a control without
+watch events, and the Android run did not exercise token-expiration or
+reauthentication failures.
+
+Omitting the option selects `"gql"`. Configuration migration inserts `"gql"`
+only when the option is missing; existing explicit `"spade"` and `"gql"`
+choices are preserved, including `"spade"` written by an earlier migration.
+To opt back into spade, set `MINE_CONFIG["watch_event_transport"]` to `"spade"`.
+Other values are logged as an error and `"gql"` is used. A change applies after
+a restart.
 
 ## Android login
 
@@ -202,7 +227,7 @@ of these values in each provider's `events` list.
 | `BONUS_CLAIM` | The periodic channel-points bonus is claimed. |
 | `MOMENT_CLAIM` | A Twitch Moment is claimed. |
 | `JOIN_RAID` | The miner follows a raid to another channel. |
-| `DROP_CLAIM` | A completed Drop reward is claimed. |
+| `DROP_CLAIM` | A completed Drop reward is claimed. A freshly claimed reward that is a code adds that the code is ready to redeem in the Twitch Drops inventory, with its link; the quest "Reward earned" lines for rewards Twitch grants by itself don't. |
 | `DROP_STATUS` | Drop discovery, eligibility, or progress status is reported. This can be verbose. |
 | `DROP_LINK_REQUIRED` | A finished Drop can't be claimed because the campaign's game account isn't linked to Twitch. Sent once per campaign per run (so again after a restart) with the link URL, and once more when its Drops have been claimed. |
 | `CHAT_MENTION` | The configured username is mentioned in joined chat. Chat presence must be enabled. |

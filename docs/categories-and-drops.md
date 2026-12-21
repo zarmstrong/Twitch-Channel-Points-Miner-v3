@@ -111,8 +111,10 @@ settings.
 
 ### Reward campaigns earned by watching
 
-Twitch also runs sitewide reward campaigns (quests), such as a game's launch
-celebration, which it lists apart from Drop campaigns. A category counts as
+Twitch also runs reward campaigns (quests), such as a game's launch
+celebration, which it lists apart from Drop campaigns. Most are sitewide;
+some are tied to one game (see [Quests tied to one
+game](#quests-tied-to-one-game)). A category counts as
 active for one of these when part of the campaign is earned by watch time in
 that category. For example, a campaign may award a badge for watching the
 category for an hour on each of six days. The miner then:
@@ -156,13 +158,195 @@ category for an hour on each of six days. The miner then:
   watched`, and `Reward earned: ...` when Twitch counts a reward without a
   claim. The progress bar printed for Drops is not shown for these.
 
-Any live channel in the category counts, with the Drops tag or without. When
-the category also has a Drop campaign, Drops-enabled channels are picked
-first, because they earn both; the others are used when none is live.
+For a sitewide quest, any live channel in the category counts, with the
+Drops tag or without. When the category also has a Drop campaign,
+Drops-enabled channels are picked first, because they earn both; the others
+are used when none is live.
 
 For a quest in a category you list, nothing has to be configured beyond
 listing the category. A reward campaign that only asks for subscriptions is
 still skipped.
+
+#### Quests tied to one game
+
+Some quests are tied to one game instead of being sitewide. Fallout 76's
+World Pets is one: Twitch lists it with `isSitewide: false` and the game.
+Such a quest counts only on the channels that take part in it, and not every
+channel of the game does. A channel's own Drops tray lists the quest only
+where it counts, so the miner goes by the trays it reads:
+
+- a channel takes part when its tray listed the quest in the last 5 minutes.
+  The miner reads the tray of each channel it checks for Drops anyway, and
+  every tray read counts. A tray that answered without the quest isn't read
+  again for that quest for an hour. What the trays said is forgotten after
+  an hour;
+- a tray that leaves a quest out counts as "not taking part" only when it
+  can say so:
+  - the miner already knew of the quest when it asked for the tray. A tray
+    asked for before the miner learned that a quest had just opened says
+    nothing about that quest, even if its answer arrives later;
+  - the channel was streaming the quest's game. A tray read while the
+    channel streamed another game says nothing about this game's quests, so
+    a channel that switches to the quest's game can still be found taking
+    part. When the miner doesn't know which game the channel streams, a
+    missing quest counts for nothing. For the search below, a channel streams
+    a game when the game's Drops-enabled directory lists it or the search's
+    live lookup found it in that game: a channel that listed a quest and then
+    left for another game is still read, but its tray leaving the quest out
+    doesn't keep it from being read again once it is back;
+- a tray that answers with no campaign list at all (Twitch sometimes
+  withholds it) says nothing: what the miner knew about that channel stays
+  as it was, so the channel watched for the quest keeps it;
+- the channel holding the Drops watch slot (whatever brought it in: a
+  streamer you list, one you follow, Categories, Drop badges or the wildcard
+  fallback) keeps the quest while a re-read of its tray fails or is still
+  due, for up to an hour after its tray last listed it. A tray read that no
+  longer lists the quest ends that at once;
+- a channel checked for several campaigns is kept only while one of them can
+  still be earned there: a quest its tray no longer lists counts for nothing
+  there, like a quest whose rewards all wait for a lane you haven't picked.
+  Nor does it count when the minute watcher compares what channels earn for
+  the one Drops slot, so a streamer you list or follow that earns another
+  campaign of the game never takes the slot of the channel taking part as
+  "earning the same Drops".
+
+**The search.** The main loop runs a small search about once a minute. It
+looks after each unfinished quest of this kind in a category the miner
+covers: one you list, or any category while the wildcard fallback runs
+(`wildcard_categories` or `wildcard_quests`, see
+[Quests outside your categories](#quests-outside-your-categories)). A quest
+needs the search when no channel taking part is live, or when its progress
+must be read again, for example after you pick a lane on one of its tracks.
+Otherwise the search sends no request at all. A channel taking part is live
+when its tray listed the quest in the last 5 minutes and it is live in the
+game. The game's Drops-enabled directory, as the search last loaded it,
+settles that for the channels it lists. A channel it leaves out isn't taken
+as offline, even when the miner got the whole directory: the directory lists
+only channels with the Drops tag, and a quest needs no tag. It can also come
+back incomplete: a later page fails, the miner stops after 5 pages, or
+Twitch reorders it between pages and skips channels. So the search looks the
+channels taking part that the directory left out up live on Twitch's API,
+all of them in one request per run (not counted in the 4 tray reads below),
+and counts each one live only when it is streaming that game. When that
+lookup fails, a channel whose tray listed the quest in the last 5 minutes
+counts as live.
+
+- each run reads at most 4 trays, shared in turn between the quests that
+  need them, with the first turn moving on every run, so no quest can take
+  them all;
+- it reads the channels known to have listed the quest first, then the
+  first 30 channels of the game's Drops-enabled directory in Twitch's order.
+  It skips your blacklisted channels (they never count as taking part), and
+  channels whose tray answered without the quest in the last hour. A channel
+  read while it wasn't known to stream the quest's game, whose tray left the
+  quest out, is skipped for that quest until the directory lists it or the
+  live lookup finds it in the game, for up to an hour. The directory is
+  loaded at most once a minute;
+- while no live channel takes part and some of those channels are still
+  unread, the quest is searched again the next minute, so the search works
+  down the list 4 channels a minute;
+- the search waits 10 minutes before it looks at the quest again when a tray
+  read for it fails, when the game's directory fails to load (a directory
+  page that isn't the game's counts as failing), or when no channel is left
+  to read. A game nobody streams costs one directory load every 10 minutes.
+  A channel whose read failed is passed over the next time, so the search
+  moves on to the channels after it. A tray with no campaign list is passed
+  over the same way for 10 minutes, but the quest doesn't wait for it: the
+  search goes on with the other channels the next minute. A directory that fails to load never
+  makes a channel count as offline. Neither does a failed live lookup, which
+  also has the search wait 10 minutes;
+- after its reads, each run looks at every quest it looks after, including
+  one waiting after a failure: a tray read for one quest records what the
+  tray says of all of them. When a quest has a live channel taking part that
+  the miner isn't tracking, the search asks for a category refresh, so the
+  miner can watch it. It asks at most once every 10 minutes per quest, and
+  keeps asking while that channel is live and still not tracked: a refresh
+  that didn't add it (a lookup failed, or the wildcard fallback stood down
+  because your own categories had channels) is followed by another 10
+  minutes later. The refresh it asks for is made even with
+  `category_refresh_interval_hours` set to `0`, as a one-time refresh: the
+  channels taking part are watched only once a refresh adds them. The search
+  runs after any category refresh due in the same pass of the main loop, so
+  it sees the channels that refresh added and doesn't ask for another;
+- a quest that a listing names as tied to a game in a category the miner
+  covers (the campaign sync reads the listings, for example, when a quest
+  opens while the miner runs) is looked after only once a category refresh
+  has stored it. Until one has, the search asks for that one-time refresh
+  too, unless a newer listing's explicit requirements say it no longer asks
+  for watch time (a subscription-only update, for example). The newest
+  request wins; missing requirements do not change that answer. It asks
+  at most once every 10 minutes per quest, also with
+  `category_refresh_interval_hours` set to `0`. That ask counts as the
+  quest's ask, so a channel taking part that the search finds right after
+  the quest is stored waits for the rest of those 10 minutes;
+- the category refresh reads no tray for these quests. It publishes the
+  channels taking part as the quest's only allowed channels, including the
+  Drops-slot channel kept as above. For publishing, a channel counts when its
+  tray listed the quest in the last 30 minutes (not 5), with no newer tray
+  read leaving it out, and it is still live in the game as above: the
+  refresh does its inventory, listing and detail work first, which can take
+  longer than 5 minutes, and a channel the search found would otherwise
+  never be added. Once a channel is tracked, the miner reads its tray every
+  couple of minutes as it checks it for Drops, and picking it to watch still
+  needs a listing from the last 5 minutes. The refresh looks the published
+  channels up live even when the
+  game also runs a Drop campaign and they are missing from its Drops-enabled
+  directory: a quest needs no Drops tag. With none, the quest is skipped
+  with the reason `no_participating_channel`, and the miner logs once that
+  it isn't watching for it, with the reason: no tray read lists it, the
+  channels whose tray lists it are offline or not streaming the game, or
+  they are blacklisted (`Reward campaign "World Pets" is tied to Fallout 76
+  and no live channel found takes part in it (no Drops tray read lists it);
+  ...`);
+- the quest's progress comes only from those trays, never from other
+  channels of its category.
+
+**What the listings decide.** The miner learns which quests are tied to a
+game from every account-wide listing it reads: the Drops dashboard and the
+quest listing (read by a category refresh, by
+`print_open_drop_campaigns_on_load`, and by the campaign sync, which reads
+the quest listing too when the dashboard's answer carries no quest list:
+its fallback query asks for none, or Twitch withholds the list).
+So a channel you list or follow has its tray read the quest as a quest even
+with Categories off.
+
+- the newest listing decides, by when it was sent (a retried request counts
+  from the retry). When Twitch turns a game-tied quest sitewide, any channel
+  of its category counts again, and a tray that still names the game reads
+  it as a sitewide quest, its progress kept. Turned the other way, the quest
+  is tied to the game at once;
+- a listing that leaves a quest out says nothing about it: what the miner
+  learned is kept until a newer listing says otherwise, or until a day after
+  the quest ends;
+- a reward of the quest that names no category counts in the quest's game.
+  When part of such a reward fails to load, Twitch's answer counts as
+  incomplete, not as a reward open to every channel;
+- a reward waiting to be claimed is claimed like any other quest reward. A
+  game code reward of such a quest (World Pets' is one) was seen claimed on
+  Twitch while the tray still said no game account was linked, so the tray
+  alone never makes the miner ask you to link one. When Twitch answers the
+  claim itself saying the game account isn't linked, the miner warns you
+  once to link the account, doesn't count the reward as claimed, and sends
+  the claim again by itself six hours later (channel listings in between
+  don't send it sooner). When the reward can be claimed for less time than
+  that (the quest ends, or its next repeat opens, sooner), the claim is sent
+  again 5 minutes before then instead, but no sooner than 10 minutes after
+  Twitch's answer, so you have time to link. If even 10 minutes would be too
+  late, it is sent again a minute before the end (and no sooner than a
+  minute after the answer). Once the account is linked, that next try claims
+  it.
+
+**Known limitations.**
+
+- New channels are found only in the game's Drops-enabled directory (the
+  channels with the Drops tag). A channel that takes part without the tag is
+  used once the miner already knows it takes part, for example because it is
+  a channel the miner watches or checks anyway, but the search doesn't find
+  it on its own. Twitch's own reward listing works from that directory too.
+- If a channel switches games in the few seconds between the search
+  confirming its game and reading its tray, the tray can come back without
+  the quest, and that channel can then be skipped for that quest for up to
+  an hour.
 
 #### Quests outside your categories
 
@@ -215,13 +399,13 @@ pass checks it and doesn't find it in a quest category, or doesn't run.
 | `category_campaign_order` | `CategoryCampaignOrder.ORDER` | Preserves configured category order or prioritizes the nearest viable campaign deadline. |
 | `category_chat` | `None` | Chat policy for category-discovered streamers. `None` inherits the default streamer setting. |
 | `category_log_level` | `logging.INFO` | Severity used for category discovery and refresh messages. |
-| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh. |
+| `category_refresh_interval_hours` | `6` | Hours between campaign/channel refreshes. Positive values have a 30-minute minimum; `0` disables refresh, except the one-time refresh the [game-tied quest search](#quests-tied-to-one-game) asks for when it finds a channel taking part, or a listed quest no refresh has stored yet. |
 | `drop_progress_stall_minutes` | `10` | Rotate to another eligible category channel when authenticated Drop progress remains unchanged for this many minutes. The minimum is `5`; `0` disables stall detection. |
 | `drop_pick_stickiness_minutes` | `15` | Keep watching the currently picked drop channel unless another eligible campaign's deadline is at least this many minutes closer, the channel goes offline, its campaign finishes/ends, or the in-progress drop can no longer complete before its campaign deadline. While the in-progress drop can still finish in time, the pick is held even past the margin. `0` disables stickiness (always switch to the soonest-expiring campaign). |
 | `watch_status_interval_minutes` | `15` | The *Watching for points* status line is logged only when the watched streams, their watch reasons, or their Drop campaigns change. An unchanged line is repeated after this many minutes as a sign of life; `0` logs it only on change. Repeats in between are logged at `DEBUG`, so a file log at `file_level=logging.DEBUG` keeps the full timeline. |
 | `watch_streak_max_minutes` | `20` | Stop prioritizing a pending watch streak that Twitch hasn't confirmed after this many minutes in a watch slot per broadcast, so it no longer bypasses `points_limit` or holds a slot. Kept between `11` and `60`. See [Watch streaks](watch-streak.md#unconfirmed-streaks). |
 | `watch_pause_schedule` | `None` | A daily window in which the minute watcher stops: no minute-watched posts, no new stream segment polls and no channel selection, and every channel leaves its watch slot (History and the dashboard show nothing watched; the pause counts neither as watch time nor toward a Drops stall): `{"start": "01:00", "end": "07:00", "time_zone": "Europe/Berlin"}`. `start` and `end` are `HH:MM` (`end` excluded); a window whose end is before its start crosses midnight. Without `time_zone` it follows the machine's local time; an IANA name needs the time zone database (on Windows, the `tzdata` package). The bonus claim, prediction and Drop claim handlers keep running, though Twitch decides what an account that sends no watch events is still offered. A value that can't be read is logged and gives no pause. Applies after a restart. |
-| `watch_event_transport` | `"spade"` | How minute-watched events are sent: `"spade"` posts them to the channel's spade URL, `"gql"` uses Twitch's `sendSpadeEvents` GQL mutation. See [Watch event transport](settings.md#watch-event-transport). |
+| `watch_event_transport` | `"gql"` | How minute-watched events are sent: `"spade"` posts them to the channel's spade URL, `"gql"` uses Twitch's `sendSpadeEvents` GQL mutation. See [Watch event transport](settings.md#watch-event-transport). |
 | `category_drops_override_streamers` | `False` | Twitch counts Drops progress on only one channel at a time, so the miner watches a single Drops stream (category, wildcard, badge, or a configured/followed streamer with an active Drop), chosen by `streamer_source_priority`, and fills the other slot with a points-only stream. When `True`, a configured or followed streamer's Drops for a game that is not in `categories` rank below every discovered Drops stream, even if `STREAMERS`/`FOLLOWERS` rank higher. |
 | `drop_badge_catalog` | `True` | On startup, classify rewards from the shared Drops gist against the shared Twitch badge catalog and persist the result in the config directory. |
 | `drop_badge_refresh_interval_hours` | `1` | Hours between checks for new campaigns. Positive values have a one-hour minimum; `0` keeps the startup check but disables periodic checks. |

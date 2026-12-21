@@ -262,6 +262,8 @@ def test_hooks_and_drop_state_writes_happen_in_the_original_order():
         ("report_drop_conflict", None, []),
         # The freed-slot backfill asks about the points stream.
         ("drops_condition", "points"),
+        # Every slot settled: the channels watched for Drops (#563).
+        ("set", "drops_slot_streamers", frozenset({"sooner"})),
         # The category, then the wildcard category pick logs.
         ("log_category_drop_pick", "category", "sooner", ["sooner", "later"]),
         ("log_category_drop_pick", "wildcard category", None, []),
@@ -298,6 +300,9 @@ def test_conflicting_drops_stream_is_reported_and_its_slot_backfilled():
             ],
         ),
         ("drops_condition", "points"),
+        # A configured stream holds the Drops slot: it is recorded as
+        # watched for Drops, though it is no discovered pick (#563).
+        ("set", "drops_slot_streamers", frozenset({"first"})),
         ("log_category_drop_pick", "category", None, []),
         ("log_category_drop_pick", "wildcard category", None, []),
     ]
@@ -448,6 +453,7 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
         "in_progress_drop_needs": Twitch._Twitch__in_progress_drop_needs,
         "log_category_drop_pick": Twitch._Twitch__log_category_drop_pick,
         "report_drop_conflict": Twitch._Twitch__report_drop_conflict,
+        "quest_participates": Twitch._Twitch__quest_participates,
     }
     assert set(bound) | {"drop_state"} == set(MinuteWatchedSelectionHooks.__slots__)
     # These three are staticmethods, so the instance hands out the function.
