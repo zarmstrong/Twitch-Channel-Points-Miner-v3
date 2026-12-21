@@ -15,9 +15,12 @@ import errno
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import IO, Any, Union
+
+logger = logging.getLogger(__name__)
 
 # What reading an analytics file that a crash emptied, cut short or filled
 # with junk raises: an empty file or invalid JSON, or bytes that aren't UTF-8.
@@ -40,16 +43,42 @@ _FSYNC_UNSUPPORTED_ERRNOS = frozenset(
 
 def flush_to_disk(handle: IO[Any]) -> None:
     """Flush ``handle``'s buffer and fsync its file, so its data is on disk
-    before the file is renamed over its target. An ``OSError`` propagates,
-    like a failed write, unless it only says the file system can't fsync
-    (``_FSYNC_UNSUPPORTED_ERRNOS``)."""
+    before the file is renamed over its target.
+
+    A failed flush is a failed write and propagates. A failed fsync does
+    not: the write itself succeeded, and failing it would turn a durability
+    problem into lost work for the caller (a points payout's accounting, a
+    Drop's claim). The file is then only as durable as it was before this
+    helper existed. The first such failure is logged as a WARNING, later
+    ones at DEBUG; an error that only says the file system can't fsync
+    (``_FSYNC_UNSUPPORTED_ERRNOS``) isn't logged."""
 
     handle.flush()
     try:
         os.fsync(handle.fileno())
     except OSError as error:
         if error.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
-            raise
+            _log_fsync_failure(getattr(handle, "name", "?"), error)
+
+
+_fsync_failure_logged = False
+_fsync_failure_lock = threading.Lock()
+
+
+def _log_fsync_failure(name: object, error: OSError) -> None:
+    global _fsync_failure_logged
+    with _fsync_failure_lock:
+        first = not _fsync_failure_logged
+        _fsync_failure_logged = True
+    if first:
+        logger.warning(
+            f"Unable to flush analytics file {name} to disk ({error}); it was "
+            "saved, but an unclean shutdown may lose it. Further failures are "
+            "logged at DEBUG",
+            extra={"emoji": ":warning:"},
+        )
+    else:
+        logger.debug(f"Unable to flush analytics file {name} to disk: {error}")
 
 
 def _directories_can_be_opened() -> bool:

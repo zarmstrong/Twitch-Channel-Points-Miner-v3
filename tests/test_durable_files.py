@@ -271,27 +271,60 @@ def test_a_refused_directory_fsync_does_not_fail_the_write(monkeypatch, analytic
     assert [entry["y"] for entry in payload["series"]] == [100]
 
 
-def test_a_failed_file_fsync_fails_the_streamer_write_and_keeps_the_file(
-    monkeypatch, analytics
+def test_a_failed_file_fsync_still_saves_the_streamer_write_and_warns_once(
+    monkeypatch, analytics, caplog
 ):
+    # A failed fsync after a successful write doesn't fail the write: the
+    # caller (a points payout on the PubSub thread) would otherwise skip its
+    # accounting (review loop round 3). Warned once, then at DEBUG.
+    import logging
+
+    from TwitchChannelPointsMiner import durable_files
+
+    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
     streamer = Streamer("channel")
     streamer.channel_points = 100
     streamer.persistent_series()
-    before = (analytics / "channel.json").read_bytes()
     real_fsync = os.fsync
 
     def fsync(descriptor):
         if stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError("disk gone")
+            raise OSError(5, "disk gone")
         return real_fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", fsync)
-    streamer.channel_points = 200
 
-    with pytest.raises(OSError, match="disk gone"):
+    with caplog.at_level(logging.DEBUG, logger=durable_files.__name__):
+        streamer.channel_points = 200
+        streamer.persistent_series()
+        streamer.channel_points = 300
         streamer.persistent_series()
 
-    assert (analytics / "channel.json").read_bytes() == before
+    payload = json.loads((analytics / "channel.json").read_text(encoding="utf-8"))
+    assert [entry["y"] for entry in payload["series"]] == [100, 200, 300]
+    assert not (analytics / "channel.json.temp").exists()
+    failures = [
+        record.levelname
+        for record in caplog.records
+        if record.name == durable_files.__name__ and "disk gone" in record.getMessage()
+    ]
+    assert failures == ["WARNING", "DEBUG"]
+
+
+def test_a_failed_flush_still_fails_the_write(tmp_path):
+    from TwitchChannelPointsMiner import durable_files
+
+    class Handle:
+        name = "x"
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def fileno(self):
+            raise AssertionError("fsynced after a failed flush")
+
+    with pytest.raises(OSError, match="No space left"):
+        durable_files.flush_to_disk(Handle())
 
 
 def test_a_failed_dashboard_prefs_write_returns_500_and_keeps_the_file(
@@ -436,12 +469,17 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
 
 @pytest.mark.parametrize("code", ["EINVAL", "EOPNOTSUPP"])
 def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
-    monkeypatch, analytics, tmp_path, code
+    monkeypatch, analytics, tmp_path, caplog, code
 ):
     # A mount that writes and renames files but refuses fsync (review loop
-    # round 2): the writes still succeed, at startup and at runtime.
+    # round 2): the writes still succeed, at startup and at runtime, and
+    # nothing is logged for it.
     import errno
+    import logging
 
+    from TwitchChannelPointsMiner import durable_files
+
+    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
     real_fsync = os.fsync
 
     def fsync(descriptor):
@@ -453,11 +491,13 @@ def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
     streamer = Streamer("channel")
     streamer.channel_points = 100
 
-    streamer.persistent_series()
+    with caplog.at_level(logging.DEBUG, logger=durable_files.__name__):
+        streamer.persistent_series()
 
     payload = json.loads((analytics / "channel.json").read_text(encoding="utf-8"))
     assert [entry["y"] for entry in payload["series"]] == [100]
     assert not (analytics / "channel.json.temp").exists()
+    assert not [r for r in caplog.records if r.name == durable_files.__name__]
 
     legacy = tmp_path / "legacy"
     legacy.mkdir()
@@ -465,19 +505,29 @@ def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
     assert migrate_analytics_directory(legacy) == 1
 
 
-def test_a_failing_disk_still_fails_the_fsync(monkeypatch, tmp_path):
-    import errno
-
+def test_a_failed_fsync_does_not_stop_a_drop_report_row_write(
+    monkeypatch, analytics, twitch
+):
+    # The minute watcher saves a finished drop's row before it claims the
+    # drop, so a failed fsync must not raise out of the row write (review
+    # loop round 3).
     from TwitchChannelPointsMiner import durable_files
 
+    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
+    real_fsync = os.fsync
+
     def fsync(descriptor):
-        raise OSError(errno.EIO, "Input/output error")
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(5, "Input/output error")
+        return real_fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", fsync)
-    with open(tmp_path / "file", "w", encoding="utf-8") as handle:
-        handle.write("data")
-        with pytest.raises(OSError, match="Input/output error"):
-            durable_files.flush_to_disk(handle)
+
+    save_progress(twitch, "d")
+
+    data = json.loads((analytics / "drops_by_category.json").read_text())
+    assert [row["drop_id"] for row in data["drops"]] == ["d"]
+    assert not (analytics / "drops_by_category.json.temp").exists()
 
 
 def test_dashboard_prefs_bind_mounted_on_their_own_are_written_in_place(
