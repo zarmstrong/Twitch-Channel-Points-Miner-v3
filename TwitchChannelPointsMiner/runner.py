@@ -340,6 +340,11 @@ def _watch_config(path, miner, initial_config, interval):
 
     # What the initial load ran: an edit saved since then is still new.
     digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
+    # Set by a pass that raised, which may have changed live values before
+    # it did: until a pass goes through, the file is loaded even when its
+    # bytes are those last applied, so restoring them repairs those values
+    # (#598).
+    reload_incomplete = False
     initial_streamers = _mined_streamers(initial_config)
     # The list mine() reads (run_config puts it in place): changed in place,
     # so the miner's scheduled discovery reads the reloaded one.
@@ -424,7 +429,7 @@ def _watch_config(path, miner, initial_config, interval):
         time.sleep(interval)
         try:
             current_digest = _config_digest(path)
-            if current_digest == digest:
+            if current_digest == digest and not reload_incomplete:
                 continue
             updated = _load_config(path)
             updated_blacklist = _blacklist(updated.MINE_CONFIG)
@@ -619,10 +624,12 @@ def _watch_config(path, miner, initial_config, interval):
             # Every refresh a retired channel asked for has run.
             source_recheck_pending = False
             digest = getattr(updated, "__loaded_digest__", None) or current_digest
+            reload_incomplete = False
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
             )
         except Exception as error:
+            reload_incomplete = True
             logger.error(
                 f"Unable to reload configuration: {error}",
                 extra={"event": Events.CONFIGURATION},

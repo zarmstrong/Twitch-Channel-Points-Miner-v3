@@ -1,5 +1,6 @@
 import copy
 import errno
+import logging
 import os
 import subprocess
 import sys
@@ -603,6 +604,136 @@ def test_config_watcher_retries_a_source_recheck_that_failed(
 
     assert calls.count("categories") == 2
     assert calls[-2:] == ["categories", ("badges", True)]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["rust"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["rust"], "wildcard_categories": False},
+            {"categories": ["rust"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
+    monkeypatch, caplog, before, after
+):
+    # #598/#600: d0, then d1 whose refresh fails after the live values took
+    # it, then the exact bytes of d0 again (the same digest).
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append(
+            (list(config["categories"]), config.get("wildcard_categories", False))
+        )
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG=copy.deepcopy(mine),
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    live = initial.MINE_CONFIG["categories"]
+    # By pass: the file saved then. Two more passes over the restored file.
+    files = [(b"d1", config(after))] + [(b"d0", config(before))] * 3
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last file.
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    loads = []
+
+    def load_config(_path):
+        loads.append(files[tick[0] - 1][0])
+        return files[tick[0] - 1][1]
+
+    monkeypatch.setattr(runner, "_load_config", load_config)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    # The failed save, the repair, and no load of the restored file after
+    # the repair went through.
+    assert loads == [b"d1", b"d0"]
+    # Only the injected failure: the repair and the polls after it went through.
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ] == ["Unable to reload configuration: Twitch is down"]
+    original = (before["categories"], before.get("wildcard_categories", False))
+    # The failed refresh, then one repair, and nothing once it went through.
+    assert attempts == [
+        (after["categories"], after.get("wildcard_categories", False)),
+        original,
+    ]
+    assert live == before["categories"]
+    assert initial.MINE_CONFIG["categories"] is live
+    assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
+
+
+def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
+    monkeypatch, caplog
+):
+    # The fast path stays: with nothing failed, the same bytes aren't loaded,
+    # neither the initial file nor a changed save that went through.
+    loads = []
+    miner = SimpleNamespace(running=True, ws_pool=object())
+
+    def config():
+        return SimpleNamespace(
+            STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+        )
+
+    initial = config()
+    initial.__loaded_digest__ = b"d0"
+    # By pass: two unchanged polls, a changed save, two unchanged polls.
+    digests = [b"d0", b"d0", b"d1", b"d1", b"d1"]
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last digest.
+        if tick[0] >= len(digests):
+            miner.running = False
+
+    def load_config(_path):
+        loads.append(digests[tick[0] - 1])
+        return config()
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
+    monkeypatch.setattr(runner, "_load_config", load_config)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    assert loads == [b"d1"]
+    assert not [
+        record
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
