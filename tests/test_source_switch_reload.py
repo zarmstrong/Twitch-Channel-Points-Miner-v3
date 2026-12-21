@@ -1746,6 +1746,43 @@ def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
     assert loads == [1, 2]
 
 
+def test_a_followed_channel_taken_out_after_a_failed_subscription_retires_its_chat(
+    monkeypatch,
+):
+    # alpha's subscription fails once it has a chat (one a topic already
+    # subscribed could have joined from an online check on another thread).
+    # Taken out again, its chat is retired and stopped, so an online check
+    # still in flight can't join it.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    miner = _miner(twitch, [], followers=False)
+    miner.ws_pool.submit = _raise_once(miner.ws_pool.submit)
+    built = []
+    build = TwitchChannelPointsMiner._TwitchChannelPointsMiner__build_followed_streamer
+
+    def build_with_chat(self, username):
+        streamer = build(self, username)
+        streamer.irc_chat = FakeIrcChat()
+        built.append(streamer)
+        return streamer
+
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "_TwitchChannelPointsMiner__build_followed_streamer",
+        build_with_chat,
+    )
+
+    with pytest.raises(RuntimeError, match="Twitch is down"):
+        miner.refresh_followers({"followers": True})
+
+    alpha = next(streamer for streamer in built if streamer.username == "alpha")
+    assert _names(miner) == ["beta"]
+    assert getattr(alpha.irc_chat, "retired", False) is True
+    assert alpha.irc_chat.stopped is True
+    beta = miner.streamers[0]
+    assert getattr(beta.irc_chat, "retired", False) is False
+    assert beta.irc_chat.stopped is False
+
+
 class _FailingTopicPool(_TopicPool):
     """A _TopicPool whose submit also raises once, for the first topic of
     each name in `fail_submit_for`, before keeping it."""

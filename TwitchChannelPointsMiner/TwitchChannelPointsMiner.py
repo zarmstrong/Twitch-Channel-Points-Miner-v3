@@ -4728,6 +4728,9 @@ class TwitchChannelPointsMiner:
         for step, retire in (
             ("History", history_journal.JOURNAL.retire),
             ("PubSub topics", _ws_pool(self).remove_streamer_topics),
+            # A topic subscribed before the failure can already have started
+            # an online check on another thread, which may join the chat.
+            ("chat", lambda target: _retire_chat_after_unlock(self, target)),
             ("daily report", lambda _: self._record_daily_report_retirements(retained)),
         ):
             try:
