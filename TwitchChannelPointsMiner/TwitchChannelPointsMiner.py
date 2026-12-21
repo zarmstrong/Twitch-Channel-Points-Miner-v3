@@ -4431,9 +4431,9 @@ class TwitchChannelPointsMiner:
                     getattr(self, "followers_generation", 0) + 1
                 )
                 to_build = self.__adopt_followed_streamers(followed)
-            if enabled and (switched or reload):
-                # For channels an earlier reload tracked, if the worker
-                # didn't start then.
+            if getattr(self, "followers_enabled", False) is True:
+                # Also for channels an earlier reload tracked, if the worker
+                # didn't start then, whatever this one's follow list did.
                 self.__start_followed_drops_worker(load_errors)
             self.__apply_followed_watch_streaks()
 

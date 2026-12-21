@@ -1968,12 +1968,14 @@ def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
     assert loads == [1, 2, 3]
 
 
+@pytest.mark.parametrize("second_list", [["alpha"], None])
 def test_a_campaign_sync_worker_that_failed_to_start_is_started_by_the_next_reload(
-    monkeypatch,
+    monkeypatch, second_list
 ):
     # The followed channels claim Drops, and the campaign sync worker's
     # thread fails to start: the reload reports the failure, and the next
-    # one, which finds every channel tracked already, starts the worker.
+    # one, which finds every channel tracked already, starts the worker,
+    # also when its own follow list doesn't load.
     started = []
 
     class _Thread:
@@ -1987,6 +1989,8 @@ def test_a_campaign_sync_worker_that_failed_to_start_is_started_by_the_next_relo
             started.append(True)
 
     twitch = _followers_twitch(followed=("alpha",))
+    answers = [["alpha"], second_list]
+    twitch.get_followers = lambda **kwargs: answers.pop(0)
     miner = _miner(twitch, [], followers=False)
     Settings.streamer_settings.claim_drops = True
     miner.sync_campaigns_thread = None
@@ -1996,7 +2000,10 @@ def test_a_campaign_sync_worker_that_failed_to_start_is_started_by_the_next_relo
     assert _names(miner) == ["alpha"]
     assert miner.sync_campaigns_thread is None
 
-    assert miner.refresh_followers({"followers": True}, reload=True) is True
+    assert miner.refresh_followers({"followers": True}, reload=True) is (
+        second_list is not None
+    )
+    assert _names(miner) == ["alpha"]
     assert started == [False, True]
     assert miner.sync_campaigns_thread is not None
     assert miner.sync_campaigns_thread.name == "Sync campaigns/inventory"
