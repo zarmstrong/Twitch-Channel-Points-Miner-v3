@@ -209,6 +209,54 @@ def test_now_watching_is_not_written_with_analytics_off(monkeypatch, analytics):
     assert fake.calls == []
 
 
+@pytest.mark.parametrize("failing", ["fsync", "write"])
+def test_a_now_watching_save_that_fails_does_not_raise(
+    monkeypatch, analytics, caplog, failing
+):
+    # Only the dashboard reads now_watching.json, and the minute watcher saves
+    # it before it starts the stream polls and minute-watched events, so a
+    # disk or mount that refuses the save must not abort that cycle (#608
+    # review loop round 1).
+    import os
+    import stat
+
+    report, state, fake = make_report(
+        watch_reason=lambda streamer, index, source, streak: "points"
+    )
+    streamers = [
+        SimpleNamespace(
+            username="first", channel_points=10, stream=SimpleNamespace(game=None)
+        )
+    ]
+    report.save_now_watching_analytics(streamers, [0], object())
+    before = (analytics / "now_watching.json").read_bytes()
+    if failing == "fsync":
+        real_fsync = os.fsync
+
+        def fsync(descriptor):
+            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError(5, "Input/output error")
+            return real_fsync(descriptor)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+    else:
+        monkeypatch.setattr(
+            drop_report_module.json,
+            "dump",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                OSError(28, "No space left on device")
+            ),
+        )
+    streamers[0].channel_points = 20
+
+    with caplog.at_level("WARNING"):
+        report.save_now_watching_analytics(streamers, [0], object())
+
+    assert (analytics / "now_watching.json").read_bytes() == before
+    assert not (analytics / "now_watching.json.temp").exists()
+    assert "Unable to save the dashboard's Now Watching file" in caplog.text
+
+
 # ---- save_drop_claim_analytics ----------------------------------------------
 
 

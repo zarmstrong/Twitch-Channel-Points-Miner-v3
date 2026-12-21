@@ -33,15 +33,19 @@ def flush_to_disk(handle: IO[Any]) -> None:
 
 
 def _directories_can_be_opened() -> bool:
-    # Windows can't open a directory with os.open, and NTFS makes a rename
-    # durable without it.
+    # Windows can't open a directory with os.open, so the rename there is
+    # left to the file system. A crash that loses it leaves the previous
+    # complete file, never a truncated one: the new data was fsynced first.
     return os.name != "nt"
 
 
 def fsync_directory(path: Union[str, "os.PathLike[str]"]) -> None:
     """Best effort: fsync the directory ``path``, so a rename into it reaches
-    the disk. Skipped on Windows; a file system that refuses (some network or
-    FUSE mounts) is ignored, as the rename itself has already succeeded."""
+    the disk. Skipped on Windows; an error (a network or FUSE mount that
+    refuses, or a failing disk) is ignored, as the rename itself has already
+    succeeded. Without it a crash can at worst undo the rename, which leaves
+    the previous complete file, since callers fsync the new data before the
+    rename."""
 
     if not _directories_can_be_opened():
         return

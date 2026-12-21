@@ -208,10 +208,26 @@ class DropReport:
         temp_file = analytics_file + ".temp"
 
         with _now_watching_file_lock(self._state):
-            with open(temp_file, "w", encoding="utf-8") as temp_handle:
-                json.dump(entries, temp_handle, indent=4)
-                flush_to_disk(temp_handle)
-            os.replace(temp_file, analytics_file)
+            # Only the dashboard reads this file, so failing to save it (a full
+            # or failing disk, an fsync the mount refuses) must not abort the
+            # minute-watcher cycle that calls this before it starts the
+            # stream polls and minute-watched events.
+            try:
+                with open(temp_file, "w", encoding="utf-8") as temp_handle:
+                    json.dump(entries, temp_handle, indent=4)
+                    flush_to_disk(temp_handle)
+                os.replace(temp_file, analytics_file)
+            except OSError as error:
+                try:
+                    os.remove(temp_file)
+                except OSError:
+                    pass
+                logger.warning(
+                    f"Unable to save the dashboard's Now Watching file "
+                    f"{analytics_file}: {error}",
+                    extra={"emoji": ":warning:"},
+                )
+                return
             fsync_directory(os.path.dirname(analytics_file))
 
     @staticmethod

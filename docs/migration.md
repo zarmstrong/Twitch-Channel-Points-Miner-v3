@@ -73,11 +73,15 @@ User-owned formats are checked when their corresponding feature starts:
 Migrations are idempotent and refuse to overwrite an existing backup or consume
 a format version newer than the running release.
 
-An analytics JSON file that is empty, cut short or not valid UTF-8 (what an
-unclean shutdown can leave behind) does not stop the miner. It is moved to
-`<filename>.invalid-<UTC time>.bak` in the same folder, a warning names both
-files, and the file is recreated by its next write. Nothing is deleted, so the
-set-aside copy is there to inspect or restore by hand.
+A per-streamer analytics file or `drops_by_category.json` that is empty, cut
+short or not valid UTF-8 (what an unclean shutdown can leave behind) does not
+stop the miner. It is moved to `<filename>.invalid-<UTC time>.bak` in the same
+folder, a warning names both files, and the file is recreated by its next
+write. Nothing is deleted, so the set-aside copy is there to inspect or restore
+by hand. `now_watching.json` and `dashboard_prefs.json` hold no history (the
+first is rewritten every watch cycle, the second on every dashboard preference
+change): an unreadable one is read as empty and replaced by its next write,
+without a copy.
 
 The runner no longer runs a legacy `run.py` unchanged. Earlier releases fell
 back to it; now the container stops with a `CONFIGURATION UPDATE REQUIRED`
