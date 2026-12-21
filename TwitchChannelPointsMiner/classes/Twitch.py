@@ -10468,6 +10468,13 @@ class Twitch(object):
         each watched, online channel's points context is read every
         BONUS_POLL_SECONDS, which claims a bonus waiting there. It stops as
         soon as PubSub can deliver claims again.
+
+        Retirement (a reload, a dropped category or badge campaign, the
+        blacklist) shrinks the shared ``streamers`` list in place and leaves
+        the retired object's ``is_watching`` as it was, so each channel is
+        checked against the live list (identity) before its read, once it
+        holds a read slot, and again before its claim (#612). Best effort:
+        see ``__claim_bonus_without_push``.
         """
         if claims_push_available is None:
             return
@@ -10506,29 +10513,48 @@ class Twitch(object):
                 return
             if streamer.is_watching is not True or streamer.is_online is not True:
                 continue
+            # Iterating a snapshot: skip a channel retired since it was taken.
+            if streamer not in streamers:
+                continue
             try:
-                self.__claim_bonus_without_push(streamer)
+                self.__claim_bonus_without_push(streamer, streamers)
             except Exception:
                 logger.debug(
                     f"Unable to check {streamer.username} for a bonus",
                     exc_info=True,
                 )
 
-    def __claim_bonus_without_push(self, streamer):
+    def __claim_bonus_without_push(self, streamer, streamers):
         """Read a channel's points context once and claim a bonus waiting
         there. Unlike load_channel_points_context the read and the claim
         each send one attempt that a stop cuts short, a failed read is
         logged at DEBUG (the next pass reads it again) and the community
-        goals are left alone."""
+        goals are left alone.
+
+        ``streamers`` is the live list, which retirement shrinks in place
+        (#612). A channel that left it while waiting for a read slot is not
+        read, and one that left it during the read gets no balance update
+        and no claim. Best effort: retirement takes no lock this thread
+        shares (the miner's config_reload_lock, which shouldn't be held
+        across a request), so a retirement that completes after the last
+        check, right before the claim request goes out, still lets that
+        one claim through."""
         stopping = lambda: not self.running  # noqa: E731
-        try:
-            semaphore = getattr(self, "channel_points_semaphore", None)
-            read = functools.partial(
-                self.gql.get_channel_points_context,
+        tracked = lambda: streamer in streamers  # noqa: E731
+
+        def read():
+            # Checked once the read slot is held: the wait for one can be
+            # as long as other channels' reads.
+            if not tracked():
+                return None
+            return self.gql.get_channel_points_context(
                 streamer.username,
                 attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
                 should_stop=stopping,
             )
+
+        try:
+            semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
                 response = read()
             else:
@@ -10536,6 +10562,12 @@ class Twitch(object):
                     response = read()
         except RetryError as error:
             logger.debug(f"Unable to check {streamer.username} for a bonus: {error}")
+            return
+        if response is None:
+            logger.debug(
+                f"{streamer.username} was removed before its bonus check; "
+                "not reading it"
+            )
             return
         channel = response.community.channel if response.community else None
         community_points = (
@@ -10545,12 +10577,18 @@ class Twitch(object):
         )
         if community_points is None:
             return
+        if not tracked():
+            logger.debug(
+                f"{streamer.username} was removed during its bonus check; "
+                "not claiming"
+            )
+            return
         if community_points.balance is not None:
             streamer.channel_points = community_points.balance
         available_claim = community_points.available_claim
-        # Checked again right before the claim is sent: a stop during the
-        # read sends nothing more.
-        if available_claim is not None and not stopping():
+        # Both checked again as late as possible, right before the claim is
+        # sent: a stop or a retirement during the read sends nothing more.
+        if available_claim is not None and not stopping() and tracked():
             self.claim_bonus(
                 streamer,
                 available_claim.id,

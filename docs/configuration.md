@@ -263,6 +263,10 @@ mark, still stops, because that change is saved first.
   that source. Its watch streak follows that source, as at startup; its
   other `STREAMERS` settings stay until a restart. A loaded channel that
   is listed in `STREAMERS` again gets the watch streak its entry gives it.
+  A removal goes through even if part of it fails (a channel's PubSub
+  topics or chat, for example): the error is logged, the other removals
+  still run, and a removed channel listed in `STREAMERS` again is loaded
+  anew.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled`, `wildcard_categories` and

@@ -368,6 +368,11 @@ def _watch_config(path, miner, initial_config, interval):
         for streamer in initial_streamers
         if _streamer_username(streamer) not in blocked
     }
+    # The removals of a remove_streamers call that raised: asked for again
+    # until a call goes through, so a channel another source keeps, whose
+    # hand-over to that source failed, gets it. Those it retired are gone
+    # and asking again does nothing for them (#605).
+    pending_removals: set[str] = set()
     # A channel that left STREAMERS, Followers, the badge campaigns or the
     # blacklist is looked for in the mined categories (and badge campaigns)
     # again. Those triggers fire once, so this stays set until a pass gets
@@ -546,14 +551,42 @@ def _watch_config(path, miner, initial_config, interval):
                     is not False
                 ):
                     pending_follow_reload = False
-            removals = set(known_streamers) - set(updated_streamers)
+            # A pending one listed again is left to the additions above.
+            removals = (known_streamers | pending_removals) - set(updated_streamers)
             if removals:
-                miner.remove_streamers(removals)
+                try:
+                    miner.remove_streamers(removals)
+                except Exception:
+                    # It handled every channel before it raised: those
+                    # retired are out of the lists, half-retired or not
+                    # (#605). They are no STREAMERS entries any more, so a
+                    # save that lists them again adds them anew (one still
+                    # tracked for another source is adopted), and the source
+                    # recheck their removal asks for runs on the next pass.
+                    # Until a call goes through they are asked for again.
+                    known_streamers -= removals
+                    pending_removals = removals
+                    source_recheck_pending = True
+                    raise
+            pending_removals = set()
             known_streamers = set(updated_streamers)
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
-            badges_switched = updated_badges != live_badges
+            # What the miner was last given: a refresh that raised leaves the
+            # failed save's value here while live_badges keeps the last
+            # applied one. A save that goes back to that one must still
+            # refresh, or the shared value and the miner's switch keep the
+            # failed one (#606).
+            published_badges = _settings(initial_config.MINE_CONFIG, badge_defaults)
+            badges_switched = (
+                updated_badges != live_badges or updated_badges != published_badges
+            )
             badges_on = _switch_on(updated_badges)
-            badges_turned_off = _switch_on(live_badges) and not badges_on
+            # Published on but not applied: refresh_badge_drops raised, after
+            # it may have switched them on, or the pass raised before calling
+            # it, in a category refresh that this pass then runs again anyway.
+            badges_turned_off = (
+                _switch_on(live_badges) or _switch_on(published_badges)
+            ) and not badges_on
             if removals or followers_turned_off or badges_turned_off or unblocked:
                 source_recheck_pending = True
             if badges_switched:
