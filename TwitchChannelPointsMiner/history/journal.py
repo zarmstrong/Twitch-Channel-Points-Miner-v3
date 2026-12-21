@@ -21,16 +21,17 @@ Writing never raises into the caller: mining must not stop because History
 cannot write.  A failure is logged at most once a minute and the record is
 lost (History reports the gap in ``seq``).
 
-Each record is fsynced as it is appended, so an unclean host stop doesn't
-lose records the miner already wrote (#609), as far as the file system
-allows: on one that can't fsync, or when an fsync fails (logged, and the
-record still counts as written), the record is left to the kernel's
-writeback.  The miner writes a few records a minute, so a sync per record
-costs little; a batched one would leave the newest records to that
-writeback, which is exactly what a crash loses.  A line a crash still cuts
-short never joins a later record: the next run writes a new segment, and once
-the cut segment is no longer the newest the importer counts its incomplete
-tail as damaged and moves on.
+Each record is fsynced right after it is appended, so an unclean host stop
+loses at most the records whose sync was still under way (#609), as far as
+the file system allows: on one that can't fsync, or when an fsync fails
+(logged, and the record still counts as written), the record is left to the
+kernel's writeback.  The syncs run on a thread of their own (``_Syncer``),
+never on the thread that appends nor under the journal's lock: the minute
+watcher and PubSub append records, and a slow or stalled disk must not hold
+them up.  The miner writes a few records a minute, so a sync per record
+costs little.  A line a crash still cuts short never joins a later record:
+the next run writes a new segment, and once the cut segment is no longer the
+newest the importer counts its incomplete tail as damaged and moves on.
 """
 
 import hashlib
@@ -45,10 +46,10 @@ from contextlib import contextmanager
 from typing import Any, cast
 
 from TwitchChannelPointsMiner.durable_files import (
-    NotFlushed,
     flush_to_disk,
     fsync_directory,
     remove_temporary,
+    sync_descriptor,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,119 @@ UNWRITTEN_CLAIMS_KEPT = 1000
 
 _WARNING_INTERVAL = 60.0
 
+
+class _Syncer(object):
+    """fsyncs the journal's segments and folders on a thread of its own, so
+    a slow or stalled disk never holds up a thread that appends a record,
+    nor the journal's lock (#609).
+
+    ``file()`` asks for a sync of a segment after a write: it keeps a
+    duplicate of the segment's descriptor, so the sync still reaches a
+    segment closed in the meantime (a rotation, stop()).  A segment that is
+    already waiting isn't queued twice; its sync, which starts only after
+    the request is taken off the queue, covers every write made before that.
+    The thread ends after ``IDLE_SECONDS`` with nothing to do and starts
+    again with the next request."""
+
+    IDLE_SECONDS = 5.0
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        # path -> duplicated descriptor still to fsync; folders to fsync.
+        self._files = {}
+        self._folders = set()
+        self._passes = 0
+        self._thread = None
+        self._last_warning = None
+
+    def file(self, path, descriptor):
+        """Sync ``path``, open as ``descriptor``, soon.  Raises
+        ``OSError`` when the descriptor can't be duplicated."""
+
+        with self._cond:
+            if path not in self._files:
+                self._files[path] = os.dup(descriptor)
+                self._wake_locked()
+
+    def folder(self, path):
+        """Sync the folder ``path`` (a new name in it) soon."""
+
+        with self._cond:
+            self._folders.add(path)
+            self._wake_locked()
+
+    def wait(self, timeout):
+        """Wait up to ``timeout`` seconds for every sync asked for so far;
+        True when they are all done."""
+
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._files or self._folders or self._passes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return True
+
+    def _wake_locked(self):
+        if self._thread is None:
+            thread = threading.Thread(
+                target=self._run, name="History journal sync", daemon=True
+            )
+            thread.start()
+            self._thread = thread
+        self._cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                if not self._files and not self._folders:
+                    self._cond.wait(self.IDLE_SECONDS)
+                if not self._files and not self._folders:
+                    self._thread = None
+                    return
+                files, self._files = self._files, {}
+                folders, self._folders = self._folders, set()
+                self._passes += 1
+            try:
+                for path, descriptor in files.items():
+                    try:
+                        sync_descriptor(descriptor, path)
+                    except OSError as error:
+                        self._warn(error)
+                    finally:
+                        try:
+                            os.close(descriptor)
+                        except OSError:
+                            pass
+                for path in sorted(folders):
+                    fsync_directory(path)
+            except Exception:
+                logger.debug("History journal sync failed", exc_info=True)
+            finally:
+                with self._cond:
+                    self._passes -= 1
+                    self._cond.notify_all()
+
+    def _warn(self, error):
+        now = time.monotonic()
+        if self._last_warning is None or now - self._last_warning >= _WARNING_INTERVAL:
+            self._last_warning = now
+            logger.warning("Unable to flush the History journal to disk: %s", error)
+        else:
+            logger.debug("Unable to flush the History journal to disk: %s", error)
+
+
+_SYNCER = _Syncer()
+
+
+def wait_for_sync(timeout):
+    """Wait up to ``timeout`` seconds for the journal syncs asked for so
+    far; True when they are all done."""
+
+    return _SYNCER.wait(timeout)
+
+
 _SEGMENT_PATTERN = re.compile(r"^r(\d{8})-(\d{6})\.jsonl$")
 
 
@@ -118,6 +232,20 @@ def list_segments(folder, strict=False):
             raise
         return []
     return sorted(name for name in names if parse_segment_name(name) is not None)
+
+
+def _missing_folders(folder):
+    """The folders ``os.makedirs(folder)`` would create, innermost first."""
+
+    missing = []
+    path = os.path.abspath(folder)
+    while not os.path.isdir(path):
+        missing.append(path)
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return missing
 
 
 def read_ack(folder):
@@ -580,7 +708,12 @@ class Journal(object):
             self._run = None
             self._stopping = False
             try:
+                created = _missing_folders(folder)
                 os.makedirs(folder, exist_ok=True)
+                for path in created:
+                    # The new folder's name must reach the disk too, or a
+                    # crash can lose the whole journal with it.
+                    self._sync_folder_locked(os.path.dirname(path))
                 run = self._next_run_number(folder)
                 if os.path.exists(os.path.join(folder, segment_name(run, 1))):
                     # The folder listing missed it: the run number is not
@@ -641,6 +774,10 @@ class Journal(object):
             self._stopping = False
         finally:
             self._lock.release()
+        # Outside the lock, and bounded: a stalled disk delays the stop at
+        # most this long.
+        if not wait_for_sync(STOP_LOCK_SECONDS):
+            logger.debug("History journal still syncing to disk at stop")
         if self._watch_lock.acquire(timeout=STOP_LOCK_SECONDS):
             try:
                 self._watch = {}
@@ -777,19 +914,17 @@ class Journal(object):
             assert self._handle is not None
             try:
                 self._handle.write(line)
-                flush_to_disk(self._handle)
-            except NotFlushed as error:
-                # The line is in the file; only the sync to disk failed. It
-                # still counts as written: a caller that retried it (a drop
-                # claim) would write it twice.
-                self._warn_locked(
-                    "Unable to flush the History journal to disk: %s", error
-                )
+                self._handle.flush()
             except (OSError, ValueError) as error:
                 self._warn_locked("Unable to write the History journal: %s", error)
                 self._close_locked()
                 return False
             self._size += len(line)
+            # The line is in the file from here on: a sync that can't be
+            # asked for, or fails later, is logged and the record still
+            # counts as written (a caller that retried it, a drop claim,
+            # would write it twice).
+            self._sync_segment_locked()
             if self._size >= JOURNAL_SEGMENT_BYTES:
                 self._close_locked()
                 self._segment += 1
@@ -831,12 +966,29 @@ class Journal(object):
             return False
         if size == 0:
             # A new segment: its name in the folder must reach the disk too,
-            # or a crash can lose the whole file with the records fsynced
+            # or a crash can lose the whole file with the records synced
             # into it.  Best effort, like every directory fsync.
-            fsync_directory(os.path.dirname(self._path_locked()))
+            self._sync_folder_locked(os.path.dirname(self._path_locked()))
         self._handle = handle
         self._size = size
         return True
+
+    def _sync_segment_locked(self):
+        """Ask the syncer to fsync the current segment; never raises."""
+
+        try:
+            handle = cast(Any, self._handle)
+            _SYNCER.file(self._path_locked(), handle.fileno())
+        except Exception as error:
+            self._warn_locked("Unable to flush the History journal to disk: %s", error)
+
+    def _sync_folder_locked(self, path):
+        """Ask the syncer to fsync the folder ``path``; never raises."""
+
+        try:
+            _SYNCER.folder(path)
+        except Exception as error:
+            self._warn_locked("Unable to flush the History journal to disk: %s", error)
 
     def _close_locked(self):
         handle, self._handle = self._handle, None
