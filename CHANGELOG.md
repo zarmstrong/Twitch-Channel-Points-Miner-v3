@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.30.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.0...3.30.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **analytics:** fsync journal records and the migration backup, read dashboard files under the writers' locks ([#615](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/615)) ([b90388c](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/b90388cdf01af196f045609701058d0fa29d8811))
+
 ## [3.30.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.2...3.30.0) (2026-12-21)
 
 
