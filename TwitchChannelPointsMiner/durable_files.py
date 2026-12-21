@@ -59,14 +59,22 @@ def flush_to_disk(handle: IO[Any]) -> None:
     file system allows, and the write goes on."""
 
     handle.flush()
+    sync_descriptor(handle.fileno(), getattr(handle, "name", "?"))
+
+
+def sync_descriptor(descriptor: int, name: Any = "?") -> None:
+    """fsync the file open as ``descriptor`` (``name`` is for the message),
+    with ``flush_to_disk``'s rules: ``NotFlushed`` when the fsync fails,
+    nothing when the file system can't fsync at all."""
+
     try:
-        os.fsync(handle.fileno())
+        os.fsync(descriptor)
     except OSError as error:
         if error.errno in _FSYNC_UNSUPPORTED_ERRNOS:
             return
         raise NotFlushed(
             error.errno,
-            f"Unable to flush {getattr(handle, 'name', '?')} to disk: {error}",
+            f"Unable to flush {name} to disk: {error}",
         ) from error
 
 
