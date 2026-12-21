@@ -736,6 +736,54 @@ def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
     ]
 
 
+def test_config_watcher_retries_an_invalid_file_on_each_poll_without_a_new_save(
+    monkeypatch, caplog
+):
+    # #611 (docs/configuration.md): a file that fails to load is loaded
+    # again on the next poll, with no new save, and the error is logged each
+    # time until a reload goes through; then the fast path skips it again.
+    loads = []
+    miner = SimpleNamespace(running=True, ws_pool=object())
+
+    def config():
+        return SimpleNamespace(
+            STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+        )
+
+    initial = config()
+    initial.__loaded_digest__ = b"d0"
+    # By pass: an invalid save polled three times, its fix polled twice.
+    digests = [b"bad", b"bad", b"bad", b"fixed", b"fixed"]
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last digest.
+        if tick[0] >= len(digests):
+            miner.running = False
+
+    def load_config(_path):
+        digest = digests[tick[0] - 1]
+        loads.append(digest)
+        if digest == b"bad":
+            raise RuntimeError("invalid syntax")
+        return config()
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
+    monkeypatch.setattr(runner, "_load_config", load_config)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    assert loads == [b"bad", b"bad", b"bad", b"fixed"]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ] == ["Unable to reload configuration: invalid syntax"] * 3
+
+
 @pytest.mark.parametrize(
     "before, after",
     [
