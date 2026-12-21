@@ -333,7 +333,9 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
         def read(self, *args):
             if threading.current_thread() is reader:
                 reader_holds_file.set()
-                release_reader.wait(5)
+                # Only the test releases it (in a finally): a timeout here
+                # would let the reader close the file before the save starts.
+                release_reader.wait()
             return self._handle.read(*args)
 
         def __enter__(self):
