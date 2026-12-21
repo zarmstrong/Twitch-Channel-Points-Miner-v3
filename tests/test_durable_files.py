@@ -6,6 +6,7 @@ never deleted or overwritten.
 writer tests fail on their behaviour, not on the import, where it is missing.
 """
 
+import errno
 import json
 import os
 import stat
@@ -323,6 +324,40 @@ def test_a_failed_streamer_write_keeps_the_previous_file_and_warns_once(
         if record.name == durable_files.__name__ and "disk gone" in record.getMessage()
     ]
     assert failures == ["WARNING", "DEBUG"]
+
+
+def test_a_streamer_file_that_cannot_be_set_aside_is_kept_and_skipped(
+    monkeypatch, analytics, caplog
+):
+    # An unreadable streamer file that can't be moved aside (EBUSY for a
+    # file bind-mounted on its own, EACCES under a read-only folder) keeps
+    # its bytes and only this entry is skipped: the payout's accounting goes
+    # on (klept0's review of #610).
+    import logging
+
+    from TwitchChannelPointsMiner import durable_files
+
+    monkeypatch.setattr(durable_files, "_failed_write_logged", False, raising=False)
+    streamer = Streamer("alpha")
+    streamer.channel_points = 10
+    (analytics / "alpha.json").write_bytes(b"")
+
+    def busy(*_args, **_kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr(durable_files.os, "replace", busy)
+
+    with caplog.at_level(logging.DEBUG, logger=durable_files.__name__):
+        streamer.persistent_series(event_type="WATCH")
+
+    assert (analytics / "alpha.json").read_bytes() == b""
+    assert sorted(os.listdir(analytics)) == ["alpha.json"]
+    assert [
+        record.levelname
+        for record in caplog.records
+        if record.name == durable_files.__name__
+        and "Device or resource busy" in record.getMessage()
+    ] == ["WARNING"]
 
 
 def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(

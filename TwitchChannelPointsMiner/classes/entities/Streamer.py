@@ -796,7 +796,14 @@ class Streamer(object):
                 except UNREADABLE_ERRORS as error:
                     # Emptied or cut short by an unclean shutdown (#608):
                     # kept aside, and the file starts again with this entry.
-                    aside = set_aside_unreadable(fname)
+                    try:
+                        aside = set_aside_unreadable(fname)
+                    except OSError as move_error:
+                        # Can't be moved aside (a file bind-mounted on its
+                        # own, a read-only folder): keep its bytes, skip
+                        # this entry and let the payout's accounting go on.
+                        abandon_failed_write(temp_fname, fname, move_error)
+                        return
                     log_set_aside(logger, fname, aside, error)
                     json_data = {}
             json_data["version"] = ANALYTICS_DATA_VERSION
