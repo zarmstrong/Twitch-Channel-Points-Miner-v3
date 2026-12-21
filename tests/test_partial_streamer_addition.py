@@ -563,3 +563,67 @@ def test_a_followed_channel_leaving_streamers_stays_while_an_addition_fails(
     assert old.from_followers is True
     assert old.explicitly_configured is False
     assert calls == [("add", ["bad"]), ("remove", ["old"]), ("add", ["bad"])]
+
+
+def test_a_websocket_whose_thread_fails_to_start_leaves_the_pool(monkeypatch):
+    # The real pool: the thread of the websocket a topic needs fails to
+    # start. The socket isn't kept, so the retry opens and starts a new one
+    # instead of queueing the topic on a socket that never connects (#635).
+    from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+
+    pool = WebSocketsPool(
+        SimpleNamespace(twitch_login=SimpleNamespace(get_auth_token=lambda: "t")),
+        [],
+        {},
+    )
+    started = []
+
+    def start(self, index):
+        started.append(self.ws[index])
+        if len(started) == 1:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(WebSocketsPool, "_WebSocketsPool__start", start)
+    bad = Streamer("bad")
+    bad.channel_id = "id-bad"
+    topic = PubsubTopic("video-playback-by-id", streamer=bad)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        pool.submit(topic)
+
+    assert list(pool.ws) == []
+
+    pool.submit(PubsubTopic("video-playback-by-id", streamer=bad))
+
+    assert len(started) == 2
+    assert list(pool.ws) == [started[1]]
+    assert [str(queued) for queued in started[1].topics] == [
+        "video-playback-by-id.id-bad"
+    ]
+
+
+def test_a_retry_subscribes_a_channel_on_a_started_websocket(monkeypatch):
+    # The real pool under the real addition: the first websocket's thread
+    # fails to start while "bad" is subscribed. The retry of the same
+    # addition queues its topics on a socket whose thread did start.
+    from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+
+    miner = _real_miner(monkeypatch)
+    pool = miner.ws_pool = WebSocketsPool(miner.twitch, miner.streamers, {})
+    started = []
+
+    def start(self, index):
+        if not started:
+            started.append(None)
+            raise RuntimeError("can't start new thread")
+        started.append(self.ws[index])
+
+    monkeypatch.setattr(WebSocketsPool, "_WebSocketsPool__start", start)
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        miner.add_streamers([Streamer("bad")])
+    miner.add_streamers([Streamer("bad")])
+
+    assert _names(miner) == ["bad"]
+    assert list(pool.ws) == started[1:]
+    assert "video-playback-by-id.id-bad" in [str(topic) for topic in started[1].topics]

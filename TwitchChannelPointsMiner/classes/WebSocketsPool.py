@@ -349,7 +349,14 @@ class WebSocketsPool:
                 index = available_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
-                self.__start(-1)
+                try:
+                    self.__start(-1)
+                except Exception:
+                    # Never started: kept in the pool, it would take the
+                    # next topics and never connect (#635). The next submit
+                    # opens a new one.
+                    self.ws.pop()
+                    raise
                 index = len(self.ws) - 1
             websocket, should_listen = self.__register(index, topic)
 
