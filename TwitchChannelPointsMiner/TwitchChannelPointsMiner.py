@@ -2189,11 +2189,14 @@ class TwitchChannelPointsMiner:
             return time.time() if quest_search_asked else None
         return min(next_category_refresh_at, time.time())
 
-    def __subscribe_user_drop_events(self):
+    def __subscribe_user_drop_events(self, adding=()):
         # Claim drops as soon as Twitch reports them claimable. Only needed when
         # some streamer claims drops; submit() is idempotent per topic.
+        # `adding`: channels being loaded that aren't in the list yet.
         if (
-            at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
+            at_least_one_value_in_settings_is(
+                [*self.streamers, *adding], "claim_drops", True
+            )
             is not True
         ):
             return
@@ -4187,8 +4190,9 @@ class TwitchChannelPointsMiner:
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
         for configured in streamers:
-            # The object being loaded once History tracks it again, so an
-            # error after that undoes what this channel got (#607).
+            # The object being loaded, from when History records it again
+            # until it is tracked: an error in between undoes what this
+            # channel got (#607).
             loading = None
             username = (
                 configured.username
@@ -4241,10 +4245,12 @@ class TwitchChannelPointsMiner:
                 # An object added back can still be online from before it was
                 # removed, with no transition for the check to record.
                 history_journal.JOURNAL.record_live(streamer)
-                self.streamers.append(streamer)
-                self.original_streamers.append(streamer.channel_points)
-                self._record_daily_report_streamers([streamer])
-                existing.add(username)
+                # Everything that can fail comes before the channel is
+                # tracked: one whose loading raises was never in the lists,
+                # so nothing else picked it up and unloading it keeps no
+                # record of it (#607). A PubSub message for it that arrives
+                # before the append below is dropped as for an untracked
+                # channel.
                 _ws_pool(self).submit(
                     PubsubTopic("video-playback-by-id", streamer=streamer)
                 )
@@ -4262,7 +4268,13 @@ class TwitchChannelPointsMiner:
                     _ws_pool(self).submit(
                         PubsubTopic("community-points-channel-v1", streamer=streamer)
                     )
-                self.__subscribe_user_drop_events()
+                self.__subscribe_user_drop_events(adding=(streamer,))
+                self.streamers.append(streamer)
+                self.original_streamers.append(streamer.channel_points)
+                # Tracked: an error from here on leaves it loaded.
+                loading = None
+                self._record_daily_report_streamers([streamer])
+                existing.add(username)
                 logger.info(
                     f"Added {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_plus_sign:"},
@@ -4278,21 +4290,18 @@ class TwitchChannelPointsMiner:
                 raise
 
     def __unload_streamer(self, streamer):
-        """Undo what _add_streamers gave a channel whose loading raised, as
-        remove_streamers retires one: tracked without the subscriptions
-        and baseline the rest of the loading gives it, the retry of the same
-        save would skip it as already tracked (#607). Each step runs even
-        when another raises; the caller raises the loading error.
-
-        One that raised before it was tracked only has its chat stopped:
-        nothing else reached it, and History keeps no retired record of an
-        object nobody tracked (a retry builds a new one each time)."""
-        streamer.explicitly_configured = False
-        tracked = any(other is streamer for other in self.streamers)
-        steps = []
-        if tracked:
-            steps.append(lambda: history_journal.JOURNAL.retire(streamer))
-            steps.append(lambda: _ws_pool(self).remove_streamer_topics(streamer))
+        """Undo what _add_streamers gave a channel whose loading raised
+        before it was tracked (#607): its PubSub topics, the `live` History
+        recorded when the online check found it live, and its chat. Nothing
+        else reached it, so the retry of the same save loads it from the
+        start, and History keeps no retired record of it (each retry builds
+        a new object). Each step runs even when another raises; the caller
+        raises the loading error."""
+        steps = [lambda: _ws_pool(self).remove_streamer_topics(streamer)]
+        if getattr(streamer, "is_online", False) is True:
+            # Before explicitly_configured goes: History only writes it for
+            # a channel it records.
+            steps.append(lambda: history_journal.JOURNAL.record_untracked(streamer))
         steps.append(lambda: _retire_chat_after_unlock(self, streamer))
         for step in steps:
             try:
@@ -4303,29 +4312,7 @@ class TwitchChannelPointsMiner:
                     streamer.username,
                     type(error).__name__,
                 )
-        if not tracked:
-            return
-        retained = []
-        retained_baselines = []
-        for index, tracked in enumerate(self.streamers):
-            if tracked is streamer:
-                continue
-            retained.append(tracked)
-            retained_baselines.append(
-                self.original_streamers[index]
-                if index < len(self.original_streamers)
-                else tracked.channel_points
-            )
-        try:
-            self._record_daily_report_retirements(retained)
-        except Exception as error:
-            logger.debug(
-                "Undoing the loading of %s: %s",
-                streamer.username,
-                type(error).__name__,
-            )
-        self.streamers[:] = retained
-        self.original_streamers[:] = retained_baselines
+        streamer.explicitly_configured = False
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""

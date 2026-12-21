@@ -490,6 +490,19 @@ def _watch_config(path, miner, initial_config, interval):
                     attempted_streamers |= {
                         _streamer_username(streamer) for streamer in additions
                     }
+                    # The entries this save takes out still go, also while
+                    # an addition keeps failing on every poll (#607). The
+                    # rest of the pass runs once the additions go through.
+                    removals = (known_streamers | attempted_streamers) - set(
+                        updated_streamers
+                    )
+                    if removals:
+                        miner.remove_streamers(removals)
+                        known_streamers -= removals
+                        attempted_streamers -= removals
+                        # Looked for in the mined categories once a pass
+                        # gets that far, as after any removal.
+                        source_recheck_pending = True
                     raise
                 known_streamers |= {
                     _streamer_username(streamer) for streamer in additions

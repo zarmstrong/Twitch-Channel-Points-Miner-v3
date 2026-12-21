@@ -226,9 +226,9 @@ class _StuckChat:
 def test_the_chat_of_an_unloaded_channel_stays_pending_for_shutdown(
     monkeypatch, stop_raises
 ):
-    # "bad" gets a chat, is tracked, then its subscription raises. Its chat
-    # is stopped once the lock is free; one that doesn't stop stays in
-    # chats_to_retire, where shutdown stops it again.
+    # "bad" gets a chat, then its subscription raises. Its chat is stopped
+    # once the lock is free; one that doesn't stop stays in chats_to_retire,
+    # where shutdown stops it again.
     from TwitchChannelPointsMiner.classes.Chat import ChatPresence
     from TwitchChannelPointsMiner.classes.Settings import Settings
     from tests.test_source_switch_reload import miner_module
@@ -253,25 +253,68 @@ def test_the_chat_of_an_unloaded_channel_stays_pending_for_shutdown(
     assert miner.chats_to_retire == chats
 
 
-def test_a_channel_whose_loading_fails_once_tracked_is_unloaded(monkeypatch):
-    # "bad" is tracked, then its subscription raises: it leaves the lists,
-    # History and PubSub again, so the same call can load it later.
-    miner = _real_miner(monkeypatch, fail_for={"bad"})
+@pytest.mark.parametrize("fail_topic", ["video-playback-by-id", "raid"])
+def test_a_channel_whose_subscription_fails_is_not_left_half_loaded(
+    monkeypatch, fail_topic
+):
+    # "bad"'s raid (or playback) subscription raises. It isn't tracked yet
+    # when that happens, it ends with no subscription and no retired History
+    # record, and the same call then loads it once.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch, fail_for={"bad"}, fail_topic=fail_topic)
+    monkeypatch.setattr(Settings.streamer_settings, "follow_raid", True)
     bad = Streamer("bad")
 
     with pytest.raises(RuntimeError):
         miner.add_streamers([Streamer("good"), bad])
 
-    # It was tracked when the injected failure hit.
-    assert miner.ws_pool.tracked_at_failure == {"bad": True}
+    assert miner.ws_pool.tracked_at_failure == {"bad": False}
     assert _names(miner) == ["good"]
-    assert not journal.JOURNAL.eligible(bad)
+    assert all(topic.streamer is not bad for topic in miner.ws_pool.topics)
+    assert bad.explicitly_configured is False
+    assert journal.JOURNAL._retired == {}
     _assert_consistent(miner)
 
     miner.add_streamers([Streamer("good"), Streamer("bad")])
 
     assert _names(miner) == ["good", "bad"]
     _assert_consistent(miner)
+    raids = sorted(
+        topic.streamer.username
+        for topic in miner.ws_pool.topics
+        if topic.topic == "raid"
+    )
+    assert raids == ["bad", "good"]
+
+
+def test_history_stops_tracking_a_live_channel_whose_loading_fails(
+    monkeypatch, tmp_path
+):
+    # The online check finds "bad" live, which History records; its
+    # subscription then raises. History records it as untracked again and
+    # keeps no retired record of the object.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+    running = journal.JOURNAL
+    assert running.start(str(tmp_path)) is True
+
+    def check_streamer_online(streamer):
+        streamer.stream.broadcast_id = "b-" + streamer.username
+        streamer.set_online()
+
+    miner.twitch.check_streamer_online = check_streamer_online
+    try:
+        with pytest.raises(RuntimeError):
+            miner.add_streamers([Streamer("good"), Streamer("bad")])
+        lifecycle = dict(running._lifecycle)
+        retired = dict(running._retired)
+    finally:
+        running.stop()
+
+    assert _names(miner) == ["good"]
+    assert lifecycle["good"][0] == "live"
+    assert lifecycle["bad"] == ("untracked",)
+    assert retired == {}
 
 
 def test_unloading_goes_on_when_a_step_raises(monkeypatch, caplog):
@@ -291,7 +334,7 @@ def test_unloading_goes_on_when_a_step_raises(monkeypatch, caplog):
 
     assert _names(miner) == []
     assert list(miner.original_streamers) == []
-    assert not journal.JOURNAL.eligible(bad)
+    assert bad.explicitly_configured is False
     assert "Undoing the loading of bad: ValueError" in caplog.text
 
 
@@ -399,3 +442,50 @@ def test_a_failed_addition_blacklisted_by_the_next_save_is_not_removed_twice(
     assert [call for call in calls if call[0] == "remove"] == [("remove", ["bad"])]
     assert _names(miner) == []
     _assert_consistent(miner)
+
+
+def test_a_save_removes_entries_while_another_addition_keeps_failing(monkeypatch):
+    # d1 adds "good" and "bad"; "bad" fails on every poll. d2 lists only
+    # "bad": "good" is removed although the addition of "bad" still fails,
+    # and the failure is retried on each poll.
+    miner = _real_miner(monkeypatch)
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+
+    loads, calls = _watch(
+        monkeypatch,
+        miner,
+        [],
+        [(b"d1", ["good", "bad"]), (b"d2", ["bad"]), (b"d2", ["bad"])],
+    )
+
+    assert loads == [b"d1", b"d2", b"d2"]
+    assert calls == [
+        ("add", ["good", "bad"]),
+        ("add", ["bad"]),
+        ("remove", ["good"]),
+        ("add", ["bad"]),
+    ]
+    assert _names(miner) == []
+    _assert_consistent(miner)
+
+
+def test_the_first_drops_channel_added_subscribes_to_user_drop_events(monkeypatch):
+    # The channel is tracked only once its subscriptions went through, so
+    # the user-drop-events check counts the channel being loaded too.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch)
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+
+    miner.add_streamers([Streamer("drops")])
+
+    assert _names(miner) == ["drops"]
+    assert [str(topic) for topic in miner.ws_pool.topics if topic.streamer is None] == [
+        "user-drop-events.viewer-1"
+    ]

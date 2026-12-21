@@ -38,7 +38,7 @@ def _miner(**extra):
         ws_pool=MagicMock(),
         username="viewer",
         _record_daily_report_streamers=lambda streamers: None,
-        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda: None,
+        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda **_: None,
         **extra,
     )
 

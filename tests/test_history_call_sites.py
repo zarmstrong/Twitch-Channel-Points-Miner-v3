@@ -899,7 +899,7 @@ def test_a_removed_streamer_object_added_back_is_recorded_again(journal, monkeyp
         ws_pool=MagicMock(),
         username="viewer",
         _record_daily_report_streamers=lambda streamers: None,
-        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda: None,
+        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda **_: None,
     )
     alice.settings.chat = ChatPresence.NEVER
     # Still online from before; the (cached) online check changes nothing.
