@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.test_auto_mine_badge_drops import FakeCatalog
+from tests.test_auto_mine_badge_drops import FakeTwitch as BadgeTwitch
+from tests.test_wildcard_categories import FakeIrcChat, FakeTwitch, _bare_miner
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
@@ -25,9 +28,7 @@ from TwitchChannelPointsMiner.classes.Settings import (
     Settings,
     StreamerSource,
 )
-from tests.test_auto_mine_badge_drops import FakeCatalog
-from tests.test_auto_mine_badge_drops import FakeTwitch as BadgeTwitch
-from tests.test_wildcard_categories import FakeIrcChat, FakeTwitch, _bare_miner
+from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
 # The package exports the class under the module's name.
@@ -1522,7 +1523,49 @@ def _drive_saves(monkeypatch, miner, initial, saves):
     runner._watch_config("config.py", miner, initial, 1)
 
 
-def _operational_miner(monkeypatch, names, fail_topics_for=()):
+class _RealRemovalPool(WebSocketsPool):
+    """The production WebSocketsPool.remove_streamer_topics over fake,
+    unopened sockets (one per topic, so removals pop and close trailing
+    ones). A socket whose streamer is in `fail_for` raises on close, after
+    the pool already dropped its topics. submit only files the topic."""
+
+    def __init__(self, fail_for=()):
+        super().__init__(
+            SimpleNamespace(
+                twitch_login=SimpleNamespace(
+                    get_auth_token=lambda: pytest.fail("unexpected token request")
+                )
+            ),
+            [],
+            {},
+        )
+        self.fail_for = set(fail_for)
+
+    def submit(self, topic):
+        name = getattr(topic.streamer, "username", None)
+
+        def close():
+            if name in self.fail_for:
+                self.fail_for.discard(name)
+                raise RuntimeError("offline injected websocket close failure")
+
+        self.ws.append(
+            SimpleNamespace(
+                index=len(self.ws),
+                topics=[topic],
+                pending_topics=[],
+                is_opened=False,
+                forced_close=False,
+                close=close,
+            )
+        )
+
+    @property
+    def topics(self):
+        return [topic for websocket in self.ws for topic in websocket.topics]
+
+
+def _operational_miner(monkeypatch, names, fail_topics_for=(), real_pool=False):
     """A miner tracking explicit `names`, each with a subscription and a
     running chat, on the production CopyOnWriteList and a real Journal."""
     from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
@@ -1535,7 +1578,9 @@ def _operational_miner(monkeypatch, names, fail_topics_for=()):
     miner.original_streamers = CopyOnWriteList(list(miner.original_streamers))
     miner.badge_drop_blacklist = set()
     monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
-    pool = miner.ws_pool = _TopicPool(fail_for=fail_topics_for)
+    pool = miner.ws_pool = (_RealRemovalPool if real_pool else _TopicPool)(
+        fail_for=fail_topics_for
+    )
     for streamer in old:
         streamer.channel_id = "id-" + streamer.username
         streamer.irc_chat = FakeIrcChat()
@@ -1586,11 +1631,12 @@ def _assert_operational(miner, old, pool, names, streamers, baselines):
     assert len(miner.original_streamers) == len(miner.streamers)
 
 
+@pytest.mark.parametrize("real_pool", [False, True], ids=["topic-pool", "real-pool"])
 @pytest.mark.parametrize(
     "revert_digest", [b"reverted", b"initial"], ids=["new-bytes", "exact-bytes"]
 )
 def test_a_streamers_revert_after_a_partial_removal_rebuilds_the_channels(
-    monkeypatch, revert_digest
+    monkeypatch, revert_digest, real_pool
 ):
     # #605: removing the second of two STREAMERS entries raises partway
     # (its topics are gone, the close fails). The next save lists both
@@ -1599,7 +1645,7 @@ def test_a_streamers_revert_after_a_partial_removal_rebuilds_the_channels(
     from tests.test_runner import _blacklist_config
 
     miner, old, pool = _operational_miner(
-        monkeypatch, ("one", "two"), fail_topics_for={"two"}
+        monkeypatch, ("one", "two"), fail_topics_for={"two"}, real_pool=real_pool
     )
     streamers, baselines = miner.streamers, miner.original_streamers
     initial = _blacklist_config([], ("one", "two"))
@@ -1619,16 +1665,29 @@ def test_a_streamers_revert_after_a_partial_removal_rebuilds_the_channels(
     _assert_operational(miner, old, pool, ["one", "two"], streamers, baselines)
 
 
-def test_a_failed_removal_is_not_repeated_and_its_recheck_still_runs(monkeypatch):
-    # #605: a retry of the same saved file after the removal raised doesn't
-    # remove the channels again (they left the lists), but still runs the
-    # category recheck their removal asks for, which the raise skipped.
+def test_a_failed_removal_retires_nothing_twice_and_its_recheck_still_runs(
+    monkeypatch,
+):
+    # #605: a retry of the same saved file after the removal raised asks for
+    # the removal again (for a kept channel's hand-over), which retires
+    # nothing twice: the channels already left the lists. The category
+    # recheck their removal asks for, which the raise skipped, still runs.
     from tests.test_runner import _blacklist_config, _watch_same_file_twice
 
     miner, old, pool = _operational_miner(
         monkeypatch, ("one", "two"), fail_topics_for={"one"}
     )
     streamers, baselines = miner.streamers, miner.original_streamers
+    from TwitchChannelPointsMiner.history import journal
+
+    retired = []
+    real_retire = journal.JOURNAL.retire
+
+    def retire(streamer):
+        retired.append(streamer.username)
+        real_retire(streamer)
+
+    monkeypatch.setattr(journal.JOURNAL, "retire", retire)
     calls = []
     remove = TwitchChannelPointsMiner.remove_streamers
 
@@ -1655,7 +1714,12 @@ def test_a_failed_removal_is_not_repeated_and_its_recheck_still_runs(monkeypatch
         _blacklist_config([], (), categories=["rust"]),
     )
 
-    assert calls == [("remove", ["one", "two"]), "categories"]
+    assert calls == [
+        ("remove", ["one", "two"]),
+        ("remove", ["one", "two"]),
+        "categories",
+    ]
+    assert retired == ["one", "two"]
     _assert_operational(miner, old, pool, [], streamers, baselines)
 
 
@@ -1780,6 +1844,83 @@ def test_a_kept_channel_that_fails_its_hand_over_stays_and_the_rest_retire(
     assert kept.explicitly_configured is False
     assert old[0].irc_chat.stopped
     assert not any(topic.streamer is old[0] for topic in pool.topics)
+
+
+def _kept_handover_miner(monkeypatch):
+    """A STREAMERS channel ("kept", streak on) a category also loads, plus
+    a plain one ("gone"); the kept channel's first hand-over raises."""
+    miner_module = importlib.import_module(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+    )
+    miner, old, pool = _operational_miner(monkeypatch, ("gone",))
+    kept = _category("kept")
+    kept.explicitly_configured = True
+    kept.settings = StreamerSettings(watch_streak=True, chat=ChatPresence.NEVER)
+    miner.streamers[:] = [kept, old[0]]
+    miner.original_streamers[:] = [10, 20]
+    handovers = []
+    real_set = miner_module._set_watch_streak
+
+    def set_watch_streak(streamer, watch_streak):
+        if streamer is kept and watch_streak is False:
+            handovers.append(watch_streak)
+            if len(handovers) == 1:
+                raise RuntimeError("hand-over failed")
+        real_set(streamer, watch_streak)
+
+    monkeypatch.setattr(miner_module, "_set_watch_streak", set_watch_streak)
+    return miner, kept, old[0], handovers
+
+
+def test_a_failed_hand_over_is_retried_on_the_next_pass(monkeypatch):
+    # #605 review round 1: the hand-over of a channel a category keeps
+    # raises; the next poll of the same file asks for its removal again,
+    # and it ends with the category's watch streak, as startup builds it.
+    from tests.test_runner import _blacklist_config
+
+    miner, kept, gone, handovers = _kept_handover_miner(monkeypatch)
+    removed = _blacklist_config([], ())
+
+    _drive_saves(
+        monkeypatch,
+        miner,
+        _blacklist_config([], ("kept", "gone")),
+        [(b"removed", removed), (b"removed", removed), (b"removed", removed)],
+    )
+
+    assert list(miner.streamers) == [kept]
+    assert kept.explicitly_configured is False
+    assert kept.settings.watch_streak is False
+    assert len(handovers) == 2
+    assert gone.irc_chat.stopped
+
+
+def test_a_failed_hand_over_listed_again_is_configured_again(monkeypatch):
+    # #605 review round 1: after a failed hand-over, the next save lists the
+    # channel again: it is configured again with its entry's streak, and its
+    # removal is no longer asked for.
+    from tests.test_runner import _blacklist_config
+
+    miner, kept, gone, handovers = _kept_handover_miner(monkeypatch)
+    monkeypatch.setattr(Settings.streamer_settings, "watch_streak", True)
+    listed = _blacklist_config([], ("kept",))
+
+    _drive_saves(
+        monkeypatch,
+        miner,
+        _blacklist_config([], ("kept", "gone")),
+        [
+            (b"removed", _blacklist_config([], ())),
+            (b"listed", listed),
+            (b"listed", listed),
+        ],
+    )
+
+    assert list(miner.streamers) == [kept]
+    assert kept.explicitly_configured is True
+    assert kept.settings.watch_streak is True
+    assert len(handovers) == 1
+    assert gone.irc_chat.stopped
 
 
 def test_a_reverted_watch_streak_edit_survives_a_failed_follow_reload(monkeypatch):
