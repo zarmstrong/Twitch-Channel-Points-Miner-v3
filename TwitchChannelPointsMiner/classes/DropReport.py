@@ -19,7 +19,11 @@ from threading import Lock, RLock
 from typing import Any, Callable
 
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import is_repeat_drop_id
-from TwitchChannelPointsMiner.classes.Settings import DROPS_FILE_MUTEX, Settings
+from TwitchChannelPointsMiner.classes.Settings import (
+    DROPS_FILE_MUTEX,
+    NOW_WATCHING_FILE_MUTEX,
+    Settings,
+)
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 from TwitchChannelPointsMiner.durable_files import (
     UNREADABLE_ERRORS,
@@ -218,7 +222,10 @@ class DropReport:
             try:
                 with open(temp_file, "w", encoding="utf-8") as temp_handle:
                     json.dump(entries, temp_handle, indent=4)
-                os.replace(temp_file, analytics_file)
+                # The dashboard reads the file under this lock: on Windows
+                # the replace fails while another handle has it open.
+                with NOW_WATCHING_FILE_MUTEX:
+                    os.replace(temp_file, analytics_file)
             except OSError as error:
                 try:
                     os.remove(temp_file)

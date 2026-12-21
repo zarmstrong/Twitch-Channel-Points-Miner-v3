@@ -76,11 +76,22 @@ def _migrate_json_file(path, current_version):
         raise DataMigrationError(f"Refusing to overwrite existing {backup}")
 
     payload["version"] = current_version
-    shutil.copy2(path, backup)
     mode = stat.S_IMODE(path.stat().st_mode)
     descriptor = None
     temporary = None
+    backup_created = False
     try:
+        # Once the file is replaced the backup holds the only copy of the old
+        # data, so it reaches the disk first: a crash right after the
+        # migration must not leave it empty (#609). Written from the bytes
+        # just parsed rather than copied, so the handle that fsyncs it can
+        # write (Windows only fsyncs those) even when the file is read-only;
+        # its mode and times are copied after, as shutil.copy2 did.
+        with open(backup, "xb") as backup_handle:
+            backup_created = True
+            backup_handle.write(raw)
+            flush_to_disk(backup_handle)
+        shutil.copystat(path, backup)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".migrating", dir=path.parent
         )
@@ -97,7 +108,9 @@ def _migrate_json_file(path, current_version):
             os.close(descriptor)
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        backup.unlink(missing_ok=True)
+        if backup_created:
+            # Never one that appeared since the check above.
+            backup.unlink(missing_ok=True)
         raise
     return True
 

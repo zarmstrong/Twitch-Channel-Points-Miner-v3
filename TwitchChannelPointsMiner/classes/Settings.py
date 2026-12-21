@@ -14,6 +14,11 @@ ANALYTICS_FILE_MUTEX = Lock()
 # on Windows, replacing a file another handle has open fails.  Innermost:
 # nothing else is taken while it is held.
 DROPS_FILE_MUTEX = Lock()
+# Held while now_watching.json is replaced, and while the dashboard reads it,
+# for the same Windows reason. Innermost too. The miner's writers of the file
+# take the Twitch instance's now_watching_file_lock first; the dashboard has
+# no Twitch instance, so this lock is module-level.
+NOW_WATCHING_FILE_MUTEX = Lock()
 
 
 class Priority(Enum):

@@ -19,6 +19,7 @@ from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import (
     ANALYTICS_FILE_MUTEX,
     DROPS_FILE_MUTEX,
+    NOW_WATCHING_FILE_MUTEX,
     Settings,
 )
 from TwitchChannelPointsMiner.config_editor import (
@@ -361,6 +362,18 @@ def get_assets_folder():
     return str(Path().absolute() / "assets")
 
 
+def _read_bytes_under(lock, path):
+    """The bytes of ``path``, read with ``lock`` held: the lock the miner
+    holds while it replaces the file. On Windows, replacing a file another
+    handle has open fails, so a dashboard read that overlapped the replace
+    would make the miner's write fail. Only the read holds the lock, never
+    the parse."""
+
+    with lock:
+        with open(path, "rb") as file:
+            return file.read()
+
+
 def streamers_available():
     path = Settings.analytics_path
     excluded_files = {
@@ -487,9 +500,9 @@ def read_json(streamer, return_response=True):
             return {"error": error_message}
 
     try:
-        with open(os.path.join(path, streamer), "r") as file:
-            data = json.load(file)
-    except json.JSONDecodeError as e:
+        raw = _read_bytes_under(ANALYTICS_FILE_MUTEX, os.path.join(path, streamer))
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         # The parser's position details stay in the log; the client only
         # learns that the file could not be read.
         logger.error(f"Error decoding JSON in file '{streamer}': {e}")
@@ -518,9 +531,9 @@ def get_streamer_summary(streamer):
     filename = streamer if streamer.endswith(".json") else f"{streamer}.json"
     file_path = os.path.join(Settings.analytics_path, filename)
     try:
-        with open(file_path, "r", encoding="utf-8") as file:
-            series = json.load(file).get("series", []) or []
-    except (json.JSONDecodeError, OSError, AttributeError) as error:
+        raw = _read_bytes_under(ANALYTICS_FILE_MUTEX, file_path)
+        series = json.loads(raw.decode("utf-8")).get("series", []) or []
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError, AttributeError) as error:
         logger.error("Unable to read analytics summary '%s': %s", file_path, error)
         return {"points": 0, "last_activity": 0}
 
@@ -630,8 +643,8 @@ def now_watching():
     entries = []
     if mtime is not None:
         try:
-            with open(now_watching_file, "r", encoding="utf-8") as file:
-                data = json.load(file)
+            raw = _read_bytes_under(NOW_WATCHING_FILE_MUTEX, now_watching_file)
+            data = json.loads(raw.decode("utf-8"))
             if isinstance(data, list):
                 entries = data
         except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:

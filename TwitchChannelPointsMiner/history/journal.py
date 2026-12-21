@@ -20,6 +20,14 @@ counter), which together give each record a unique, ordered position.
 Writing never raises into the caller: mining must not stop because History
 cannot write.  A failure is logged at most once a minute and the record is
 lost (History reports the gap in ``seq``).
+
+Each record is fsynced as it is appended, so an unclean host stop loses no
+record the miner already wrote (#609).  The miner writes a few records a
+minute, so a sync per record costs little; a batched one would leave the
+newest records to the kernel's writeback, which is exactly what a crash
+loses.  A line a crash still cuts short is skipped by the importer (counted
+as damaged), and the next run writes a new segment, so it never joins a later
+record.
 """
 
 import hashlib
@@ -33,7 +41,11 @@ import time
 from contextlib import contextmanager
 from typing import Any, cast
 
-from TwitchChannelPointsMiner.durable_files import flush_to_disk, fsync_directory
+from TwitchChannelPointsMiner.durable_files import (
+    NotFlushed,
+    flush_to_disk,
+    fsync_directory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -757,7 +769,14 @@ class Journal(object):
             assert self._handle is not None
             try:
                 self._handle.write(line)
-                self._handle.flush()
+                flush_to_disk(self._handle)
+            except NotFlushed as error:
+                # The line is in the file; only the sync to disk failed. It
+                # still counts as written: a caller that retried it (a drop
+                # claim) would write it twice.
+                self._warn_locked(
+                    "Unable to flush the History journal to disk: %s", error
+                )
             except (OSError, ValueError) as error:
                 self._warn_locked("Unable to write the History journal: %s", error)
                 self._close_locked()
@@ -802,6 +821,11 @@ class Journal(object):
         except (OSError, ValueError) as error:
             self._warn_locked("Unable to open the History journal: %s", error)
             return False
+        if size == 0:
+            # A new segment: its name in the folder must reach the disk too,
+            # or a crash can lose the whole file with the records fsynced
+            # into it.  Best effort, like every directory fsync.
+            fsync_directory(os.path.dirname(self._path_locked()))
         self._handle = handle
         self._size = size
         return True
