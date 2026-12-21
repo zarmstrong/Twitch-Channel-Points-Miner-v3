@@ -108,14 +108,62 @@ def _migrate_json_file(path, current_version):
         fsync_directory(path.parent)
     except Exception:
         if descriptor is not None:
-            os.close(descriptor)
+            # Best effort too: its error must not skip the removals below
+            # nor replace the migration's own.
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            _remove_made_file(temporary)
         if backup_created:
             # Never one that appeared since the check above.
-            backup.unlink(missing_ok=True)
+            _remove_made_file(backup, blocks_next_start=True)
         raise
     return True
+
+
+def _remove_made_file(path: Path, blocks_next_start: bool = False) -> None:
+    """Best effort: remove a file a failed migration made (the temporary
+    file, the backup) without ever raising, so the caller re-raises the
+    migration's own error rather than the cleanup's (#614).
+
+    Both files take the source's mode, and Windows refuses to delete a
+    read-only file, so a refused removal is retried once with the owner's
+    write bit set. If the file still can't be removed it is named in a
+    WARNING; for the backup, that it must be removed by hand, since every
+    later start refuses to overwrite it."""
+
+    try:
+        os.unlink(path)
+        return
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        pass
+    except OSError as error:
+        _log_left_behind(path, error, blocks_next_start)
+        return
+    try:
+        os.chmod(path, stat.S_IMODE(os.stat(path).st_mode) | stat.S_IWRITE)
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        _log_left_behind(path, error, blocks_next_start)
+
+
+def _log_left_behind(path: Path, error: OSError, blocks_next_start: bool) -> None:
+    advice = (
+        "; remove it by hand, or every later start refuses to overwrite it"
+        if blocks_next_start
+        else ""
+    )
+    logger.warning(
+        f"Unable to remove {path} after a failed analytics migration "
+        f"({error}){advice}",
+        extra={"emoji": ":warning:"},
+    )
 
 
 def migrate_analytics_directory(directory):
