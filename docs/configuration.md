@@ -269,8 +269,11 @@ mark, still stops, because that change is saved first.
   loading the entries still missing once each. A save that takes the new
   entries out again, even one that restores the file's earlier bytes, removes
   the ones already loaded, and a channel another source loaded stays under
-  that source. Entries a save takes out are removed even while another
-  entry in it keeps failing to load.
+  that source. The rest of the save is applied meanwhile, so entries it
+  takes out are removed even while another entry keeps failing to load. If
+  another source (Followers, for example) loads a failing entry before it
+  loads, the channel keeps that source's settings, apart from the watch
+  streak `STREAMERS` gives it, until a restart.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled`, `wildcard_categories` and

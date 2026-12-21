@@ -483,30 +483,21 @@ def _watch_config(path, miner, initial_config, interval):
                 for username, streamer in updated_streamers.items()
                 if username not in known_streamers
             ]
+            # Raised at the end of the pass: the rest of it still runs in
+            # its order, so the entries this save takes out go (after the
+            # follow list, which may keep them) also while an addition keeps
+            # failing on every poll (#607).
+            addition_error = None
             if additions:
+                added = {_streamer_username(streamer) for streamer in additions}
                 try:
                     miner.add_streamers(additions)
-                except Exception:
-                    attempted_streamers |= {
-                        _streamer_username(streamer) for streamer in additions
-                    }
-                    # The entries this save takes out still go, also while
-                    # an addition keeps failing on every poll (#607). The
-                    # rest of the pass runs once the additions go through.
-                    removals = (known_streamers | attempted_streamers) - set(
-                        updated_streamers
-                    )
-                    if removals:
-                        miner.remove_streamers(removals)
-                        known_streamers -= removals
-                        attempted_streamers -= removals
-                        # Looked for in the mined categories once a pass
-                        # gets that far, as after any removal.
-                        source_recheck_pending = True
-                    raise
-                known_streamers |= {
-                    _streamer_username(streamer) for streamer in additions
-                }
+                except Exception as error:
+                    addition_error = error
+                    attempted_streamers |= added
+                else:
+                    known_streamers |= added
+                    attempted_streamers -= added
             # After the additions, so a channel added to STREAMERS isn't
             # loaded with a followed channel's settings, and before the
             # removals, so one that leaves STREAMERS and is followed stays.
@@ -554,9 +545,9 @@ def _watch_config(path, miner, initial_config, interval):
             removals = (known_streamers | attempted_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
-            known_streamers = set(updated_streamers)
-            # Every one still listed was added above, the others removed.
-            attempted_streamers = set()
+            # The ones still listed whose addition failed are passed again.
+            attempted_streamers &= set(updated_streamers)
+            known_streamers = set(updated_streamers) - attempted_streamers
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
             badges_switched = updated_badges != live_badges
             badges_on = _switch_on(updated_badges)
@@ -663,6 +654,9 @@ def _watch_config(path, miner, initial_config, interval):
             pending_unblock = False
             # Every refresh a retired channel asked for has run.
             source_recheck_pending = False
+            if addition_error is not None:
+                # The next poll loads the same file again and retries it.
+                raise addition_error
             digest = getattr(updated, "__loaded_digest__", None) or current_digest
             reload_incomplete = False
             logger.info(

@@ -103,21 +103,22 @@ def _assert_consistent(miner):
     )
 
 
-def _config(streamers):
+def _config(streamers, **mine):
     return SimpleNamespace(
         STREAMERS=[Streamer(name) for name in streamers],
         MINER_CONFIG={},
         ANALYTICS_CONFIG=None,
-        MINE_CONFIG={"categories": [], "blacklist": []},
+        MINE_CONFIG={"categories": [], "blacklist": [], **mine},
     )
 
 
-def _watch(monkeypatch, miner, initial, files):
+def _watch(monkeypatch, miner, initial, files, mine=None):
     """Run the config watcher for one poll per (digest, STREAMERS) entry of
-    `files`: the file saved at that poll. Each load builds new objects, as
-    loading the file does. Returns the digests loaded and the add and
+    `files`: the file saved at that poll; an entry may add a MINE_CONFIG
+    dict, and `mine` is the initial file's. Each load builds new objects,
+    as loading the file does. Returns the digests loaded and the add and
     remove calls."""
-    initial = _config(initial)
+    initial = _config(initial, **(mine or {}))
     initial.__loaded_digest__ = b"d0"
     tick = [0]
     loads = []
@@ -130,9 +131,9 @@ def _watch(monkeypatch, miner, initial, files):
             miner.running = False
 
     def load_config(_path):
-        digest, streamers = files[tick[0] - 1]
+        digest, streamers, *saved_mine = files[tick[0] - 1]
         loads.append(digest)
-        return _config(streamers)
+        return _config(streamers, **(saved_mine[0] if saved_mine else {}))
 
     _record_calls(monkeypatch, calls)
     monkeypatch.setattr(runner.time, "sleep", sleep)
@@ -523,3 +524,42 @@ def test_the_first_drops_channel_added_subscribes_to_user_drop_events(monkeypatc
     assert [str(topic) for topic in miner.ws_pool.topics if topic.streamer is None] == [
         "user-drop-events.viewer-1"
     ]
+
+
+def test_a_followed_channel_leaving_streamers_stays_while_an_addition_fails(
+    monkeypatch,
+):
+    # The save takes "old" out of STREAMERS, turns Followers on (which
+    # follows "old") and adds "bad", whose loading fails. The follow list
+    # still loads before the removals, so "old" stays, as the same object,
+    # now as a followed channel.
+    from tests.test_source_switch_reload import _explicit
+
+    old = _explicit("old")
+    twitch = _followers_twitch(followed=("old",))
+    miner = _miner(twitch, [old])
+    miner.streamers = CopyOnWriteList(list(miner.streamers))
+    miner.original_streamers = CopyOnWriteList(list(miner.original_streamers))
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    miner.ws_pool = _Pool(miner)
+    old.channel_id = "id-old"
+    miner.ws_pool.submit(PubsubTopic("video-playback-by-id", streamer=old))
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    twitch.get_channel_id = get_channel_id
+    saved = (b"d1", ["bad"], {"followers": True})
+
+    _, calls = _watch(
+        monkeypatch, miner, ["old"], [saved, saved], mine={"followers": False}
+    )
+
+    assert _names(miner) == ["old"]
+    assert miner.streamers[0] is old
+    assert old.from_followers is True
+    assert old.explicitly_configured is False
+    assert calls == [("add", ["bad"]), ("remove", ["old"]), ("add", ["bad"])]

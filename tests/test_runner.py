@@ -316,7 +316,9 @@ def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
     monkeypatch,
 ):
     # The save that unblocks "two" also adds "new" to STREAMERS, which fails
-    # once: the retry still has the sources load "two" again.
+    # once: the sources still load "two" again. Since #607 the rest of the
+    # failed pass runs (the sources' reloads included) and only the
+    # additions are retried by the next poll.
     initial = _blacklist_config(["two"], **_ALL_SOURCES)
     calls = []
     miner = _fake_blacklist_miner(calls)
@@ -336,10 +338,10 @@ def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
 
     assert calls == [
         ("blacklist", []),
-        ("add", ["two", "new"]),
         ("followers", True),
         "categories",
         ("badges", True),
+        ("add", ["two", "new"]),
     ]
 
 
