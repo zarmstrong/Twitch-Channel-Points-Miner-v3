@@ -182,6 +182,21 @@ def _note_prediction_credit(streamer, reason_code, points, sent_at):
     return None
 
 
+def _save_points_series(streamer, event_type):
+    """Add a payout's balance to the streamer's analytics chart. The chart
+    is only for the dashboard, so whatever its write raises is logged and
+    the payout's accounting (log line, History, prediction credits) still
+    runs after it (#613)."""
+
+    try:
+        streamer.persistent_series(event_type=event_type)
+    except Exception:
+        logger.error(
+            f"Unable to save the analytics chart of {streamer} ({event_type})",
+            exc_info=True,
+        )
+
+
 def _note_watch_payout(streamer, data):
     """A WATCH or WATCH_STREAK payout clears the stream's unpaid watch time
     (see Stream.record_accepted_watch), whether or not the channel's points
@@ -927,12 +942,13 @@ class WebSocketsPool:
                             streamer.channel_points = balance
                             # Analytics switch
                             if Settings.enable_analytics is True:
-                                streamer.persistent_series(
-                                    event_type=(
+                                _save_points_series(
+                                    streamer,
+                                    (
                                         message.data["point_gain"]["reason_code"]
                                         if message.type == "points-earned"
                                         else "Spent"
-                                    )
+                                    ),
                                 )
 
                         if message.type == "points-earned":
