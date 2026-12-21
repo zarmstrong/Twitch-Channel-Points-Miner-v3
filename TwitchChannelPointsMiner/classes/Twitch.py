@@ -166,6 +166,7 @@ from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
     log_set_aside,
+    remove_temporary,
     set_aside_unreadable,
 )
 from TwitchChannelPointsMiner.FinishedDropsState import (
@@ -13948,11 +13949,15 @@ class Twitch(object):
         if not [row for row in drops if finish(row)]:
             return
         temp_file = analytics_file + ".temp"
-        with open(temp_file, "w", encoding="utf-8") as temp_handle:
-            json.dump(data, temp_handle, indent=4)
-            flush_to_disk(temp_handle)
-        with DROPS_FILE_MUTEX:
-            os.replace(temp_file, analytics_file)
+        try:
+            with open(temp_file, "w", encoding="utf-8") as temp_handle:
+                json.dump(data, temp_handle, indent=4)
+                flush_to_disk(temp_handle)
+            with DROPS_FILE_MUTEX:
+                os.replace(temp_file, analytics_file)
+        except OSError:
+            remove_temporary(temp_file)
+            raise
         fsync_directory(os.path.dirname(analytics_file))
 
     @staticmethod

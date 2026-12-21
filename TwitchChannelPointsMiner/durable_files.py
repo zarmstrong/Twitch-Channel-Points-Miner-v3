@@ -70,6 +70,18 @@ def flush_to_disk(handle: IO[Any]) -> None:
         ) from error
 
 
+def remove_temporary(path: Union[str, "os.PathLike[str]"]) -> None:
+    """Best effort: remove the temporary file of a write that failed (a
+    failed write, flush or fsync, ``NotFlushed`` included, or a failed
+    replace), so it isn't left beside its target. Its absence, or a removal
+    that fails, is ignored: the caller re-raises the write's own error."""
+
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def abandon_failed_write(
     temporary: Union[str, "os.PathLike[str]"],
     target: Union[str, "os.PathLike[str]"],
@@ -82,10 +94,7 @@ def abandon_failed_write(
     ones at DEBUG."""
 
     global _failed_write_logged
-    try:
-        os.remove(temporary)
-    except OSError:
-        pass
+    remove_temporary(temporary)
     with _failed_write_lock:
         first = not _failed_write_logged
         _failed_write_logged = True

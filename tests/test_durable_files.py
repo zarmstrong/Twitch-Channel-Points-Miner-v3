@@ -11,7 +11,6 @@ import json
 import os
 import stat
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -385,6 +384,67 @@ def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(
     assert (analytics / "drops_by_category.json").read_bytes() == before
 
 
+def _reconcile_awarded(twitch):
+    twitch._Twitch__reconcile_awarded_game_event_drops(
+        {
+            "gameEventDrops": [
+                {"name": "Reward first", "lastAwardedAt": "2026-12-01T00:00:00Z"}
+            ]
+        }
+    )
+
+
+def _finish_rows(twitch):
+    def finish(row):
+        row["status"] = "captured"
+        return True
+
+    Twitch._Twitch__finish_report_file_rows(finish)
+
+
+@pytest.mark.parametrize(
+    "write, target",
+    [
+        (lambda twitch, _: save_progress(twitch, "second"), "drops_by_category.json"),
+        (lambda twitch, _: _reconcile_awarded(twitch), "drops_by_category.json"),
+        (lambda twitch, _: _finish_rows(twitch), "drops_by_category.json"),
+        (
+            lambda _, folder: journal_module.write_atomic(
+                str(folder / "imported"), "segment\n"
+            ),
+            "imported",
+        ),
+    ],
+    ids=["report-row", "awarded-reconcile", "finished-rows", "journal"],
+)
+def test_a_failed_fsync_leaves_no_temporary_file(
+    monkeypatch, analytics, twitch, write, target
+):
+    # The writers that raise on a failed write remove their temporary file
+    # too, as the streamer and now-watching writers do (JMeta0's review of
+    # #610), and the target keeps its previous version.
+    from TwitchChannelPointsMiner.durable_files import NotFlushed
+
+    save_progress(twitch, "first")
+    (analytics / "imported").write_text("earlier\n", encoding="utf-8")
+    before = sorted(os.listdir(analytics))
+    previous = (analytics / target).read_bytes()
+    real_fsync = os.fsync
+
+    def fsync(descriptor):
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(5, "Input/output error")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    with pytest.raises(NotFlushed, match="Input/output error"):
+        write(twitch, analytics)
+
+    assert sorted(os.listdir(analytics)) == before
+    assert (analytics / target).read_bytes() == previous
+
+
 def test_a_failed_flush_still_fails_the_write(tmp_path):
     from TwitchChannelPointsMiner import durable_files
 
@@ -466,6 +526,9 @@ def test_a_page_render_reading_the_prefs_waits_for_a_save(monkeypatch, analytics
     monkeypatch.setattr(analytics_module, "open", fake_open, raising=False)
     client = AnalyticsServer(password=None).app.test_client()
     saver_blocked = threading.Event()
+    # Set when the saver blocks on the lock, or ends without having to: the
+    # test waits on it instead of polling with a real sleep.
+    saver_settled = threading.Event()
 
     class ObservedLock:
         """The prefs lock, noting when the saver has to wait for it."""
@@ -478,6 +541,7 @@ def test_a_page_render_reading_the_prefs_waits_for_a_save(monkeypatch, analytics
                 return True
             if threading.current_thread() is saver:
                 saver_blocked.set()
+                saver_settled.set()
             return self._lock.acquire(blocking, timeout)
 
         def release(self):
@@ -498,9 +562,12 @@ def test_a_page_render_reading_the_prefs_waits_for_a_save(monkeypatch, analytics
         results["read"] = analytics_module.read_dashboard_prefs()
 
     def save():
-        results["save"] = client.post(
-            "/dashboard_prefs", json={"key": "dark-mode", "value": "false"}
-        )
+        try:
+            results["save"] = client.post(
+                "/dashboard_prefs", json={"key": "dark-mode", "value": "false"}
+            )
+        finally:
+            saver_settled.set()
 
     reader = threading.Thread(target=read, daemon=True)
     saver = threading.Thread(target=save, daemon=True)
@@ -510,10 +577,7 @@ def test_a_page_render_reading_the_prefs_waits_for_a_save(monkeypatch, analytics
         saver.start()
         # The save must wait for the prefs lock while the reader still has
         # the file open, rather than rewrite it under the reader.
-        deadline = time.monotonic() + 5
-        while not saver_blocked.is_set() and saver.is_alive():
-            assert time.monotonic() < deadline, "the save neither waited nor ended"
-            time.sleep(0.01)
+        assert saver_settled.wait(5), "the save neither waited nor ended"
         waited = saver_blocked.is_set()
     finally:
         release_reader.set()
