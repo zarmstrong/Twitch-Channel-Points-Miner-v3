@@ -789,8 +789,16 @@ class Streamer(object):
             # read that fails leaves no temporary file behind.
             json_data = {}
             if os.path.isfile(fname):
-                with open(fname, "rb") as analytics_file:
-                    raw = analytics_file.read()
+                try:
+                    with open(fname, "rb") as analytics_file:
+                        raw = analytics_file.read()
+                except OSError as error:
+                    # The disk refuses the read (EACCES after a permission
+                    # change, EIO): like a refused write, keep the file as it
+                    # is, skip this entry and let the payout's accounting go
+                    # on (#613).
+                    abandon_failed_write(temp_fname, fname, error)
+                    return
                 try:
                     json_data = json.loads(raw.decode("utf-8"))
                 except UNREADABLE_ERRORS as error:
