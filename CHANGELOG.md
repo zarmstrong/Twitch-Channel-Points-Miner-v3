@@ -1,5 +1,43 @@
 # Changelog
 
+## [3.30.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.2...3.30.0) (2026-12-21)
+
+
+### Features
+
+* **config:** apply a reloaded blacklist without a restart ([#585](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/585)) ([fe013c6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/fe013c64b24be82b12be288c20da4d08d810d06d))
+* **drops:** mine quests tied to one game (isSitewide: false) ([#570](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/570)) ([19d85af](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/19d85afde75891086136a24c3eab8c4f4b27ca87))
+* **notifications:** add a DROPS_EXHAUSTED event for when nothing is left to earn ([#592](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/592)) ([57bd700](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/57bd700be82279300b2a2ff81db9a02a12f90a60))
+* **notifications:** add discord embeds and webhook protection ([#578](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/578)) ([261b750](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/261b750a3e3b9dfc71651a5e1cad7352d3b27d8d))
+* **notifications:** say where a claimed code reward is ([#583](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/583)) ([121237e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/121237ee7ad9cc23f240931ce2da00e423added7)), refs [#566](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/566)
+* **pubsub:** claim watched channels' bonuses when PubSub can't deliver them ([#594](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/594)) ([9675ec8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9675ec8f413a7b0d5efdd796765cf6fa3b172cc4))
+* **watch-streak:** report streaks that could not be earned ([#561](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/561)) ([1a117cb](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/1a117cbeb481ba163c715be64c8e9ff732ec6dbf))
+* **watch:** add a daily watch pause schedule ([#588](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/588)) ([0c93736](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0c93736d03e143ae95c31f952f7afc190a20966a))
+* **watch:** default watch events to gql ([#581](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/581)) ([6e62df9](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6e62df95fe41923748a64c9416c290f7705fa0b6))
+* **watch:** detect uncredited watch time and add a GQL sendSpadeEvents transport ([#568](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/568)) ([07d56b8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/07d56b82a80c95b29898161cbdafb9f2f364b1d0))
+
+
+### Bug Fixes
+
+* **analytics:** write analytics files durably and set aside unreadable ones at startup ([#610](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/610)) ([6aac980](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6aac980bd3560689251b74b45dfcbd989c977537))
+* **config:** repair live values when a failed reload's file is restored ([#601](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/601)) ([cd536a9](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/cd536a9cccba345bd5737403694ff54ff2f78be5))
+* **config:** retry a category refresh that failed during a config reload ([#595](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/595)) ([b152acb](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/b152acbf8b9252f853215ceb4fe9748833c782a3))
+* **config:** retry the badge check a category reload asked for ([#602](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/602)) ([92eade8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/92eade881ed304797b9e179a3fe2230bd20a856e))
+* **config:** retry the category recheck a retired channel asked for ([#597](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/597)) ([cc24fa4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/cc24fa45afd653d598769d1323dd46cb7ef555a6))
+* **drops:** judge a quest drop's badge under every category it counts in ([#559](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/559)) ([5c7f33d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5c7f33dd508fc98b2551df909c0176814c7ecc9d))
+* **drops:** stop the quest reward-claim thread on stop_drop_claim_workers ([#577](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/577)) ([8da52e7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/8da52e7bdfa6a05dfca69aa3caf82b23f1530111))
+* **pubsub:** handle distinct payouts that share a timestamp ([#572](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/572)) ([0e1fe29](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0e1fe29f2da9c222a5fcba29494c02efe50440c9))
+* **restart:** wait for a game Drop claim the campaign sync is sending inline ([#591](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/591)) ([60e8645](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/60e864597394854775cfc7eafec455ab452e3794))
+* **restart:** wait for a quest claim the campaign sync is still sending ([#586](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/586)) ([99f8bb2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/99f8bb2de4d9477c8359fab66fe03316f30f3f59)), refs [#584](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/584)
+* **restart:** wait for the quest reward-claim thread before History stops ([#582](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/582)) ([3c297a8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/3c297a8717d6f41474be5ce47c9f580a64f36972)), refs [#576](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/576)
+
+
+### Documentation
+
+* **agents:** list the Stream watch locks and the _WATCH_CREDIT_LOCK leaf rule ([#571](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/571)) ([4d4f39e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/4d4f39ec2c3bf12d14b1171ef6b545bcf6760459))
+* **quests:** say which inventory query lists reward campaigns in progress ([#573](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/573)) ([539acc0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/539acc00c0053add160771b97715866b67d99c30))
+* **watch:** record TV and Android transport verification ([#579](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/579)) ([3e1ff24](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/3e1ff24124cd8266fb957b8eaf984f436283cf09))
+
 ## [3.29.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.29.1...3.29.2) (2026-12-14)
 
 
