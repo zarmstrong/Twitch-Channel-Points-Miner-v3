@@ -8,6 +8,7 @@ semantic revert) or by the exact bytes last applied (the same digest).
 Followers get the same repair in #624 (#604).
 """
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -40,11 +41,20 @@ def _drive(monkeypatch, miner, initial, failed, restored, digests):
     initial.__loaded_digest__ = b"d0"
     tick = [0]
     loads = []
+    # time.sleep is patched for every thread: only the watcher's polls count.
+    watcher = threading.current_thread()
 
     def sleep(_interval):
+        if threading.current_thread() is not watcher:
+            return
         tick[0] += 1
         # The poll after this sleep still runs: stop on the last digest.
         if tick[0] >= len(digests):
+            # A badge check a pass started finishes first: it adds nothing
+            # once the miner stops running.
+            for thread in list(getattr(miner, "badge_check_threads", None) or ()):
+                thread.join(timeout=5)
+                assert not thread.is_alive()
             miner.running = False
 
     def load_config(_path):
