@@ -21,6 +21,7 @@ from tests.test_source_switch_reload import (
     _badge_miner,
     _names,
     _raise_once,
+    _TopicPool,
 )
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
@@ -199,3 +200,76 @@ def test_a_reverted_badge_turn_on_that_raised_rechecks_the_categories(monkeypatc
 
     assert initial.MINE_CONFIG["auto_mine_badge_drops"] is False
     assert calls == [("badges", True, True), ("badges", False, False), "categories"]
+
+
+def _subscribed(miner, pool):
+    """Every channel topic is bound to a tracked object."""
+    current = list(miner.streamers)
+    return all(
+        any(topic.streamer is streamer for streamer in current)
+        for topic in pool.topics
+        if getattr(topic, "streamer", None) is not None
+    )
+
+
+def test_a_badge_turn_off_whose_topic_removal_raises_still_retires_every_channel():
+    # Removing the first channel's topics raises after they are gone: both
+    # badge channels still leave the lists, the second is torn down too, and
+    # the error is raised for the watcher to retry.
+    from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+
+    miner = _badge_miner(True)
+    first, second = _badge("first"), _badge("second")
+    kept = _badge("kept", from_followers=True)
+    miner.streamers[:] = [first, kept, second]
+    miner.original_streamers[:] = [1, 2, 3]
+    pool = miner.ws_pool = _TopicPool(fail_for={"first"})
+    for streamer in (first, kept, second):
+        streamer.channel_id = "id-" + streamer.username
+        pool.submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+
+    with pytest.raises(RuntimeError, match="websocket close failure"):
+        miner.refresh_badge_drops({"auto_mine_badge_drops": False})
+
+    assert miner.auto_mine_badge_drops is False
+    assert _names(miner) == ["kept"]
+    assert miner.original_streamers == [2]
+    assert [topic.streamer.username for topic in pool.topics] == ["kept"]
+
+
+@pytest.mark.parametrize("digests", REVERTS.values(), ids=REVERTS.keys())
+def test_badges_turned_back_on_after_a_partial_teardown_rebuild_the_channel(
+    monkeypatch, digests
+):
+    # The turn-off removes a badge channel's topics, then the removal
+    # raises. Turned back on, the badge check adds that channel again as a
+    # new, subscribed object: none is left tracked without its topics.
+    from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+
+    miner = _badge_miner(True)
+    old = _badge("allchannel")
+    old.channel_id = "id-allchannel"
+    miner.streamers[:] = [old]
+    miner.original_streamers[:] = [1]
+    pool = miner.ws_pool = _TopicPool(fail_for={"allchannel"})
+    pool.submit(PubsubTopic("video-playback-by-id", streamer=old))
+    initial = _blacklist_config([], (), auto_mine_badge_drops=True)
+
+    _drive(
+        monkeypatch,
+        miner,
+        initial,
+        lambda: _blacklist_config([], (), auto_mine_badge_drops=False),
+        lambda: _blacklist_config([], (), auto_mine_badge_drops=True),
+        digests,
+    )
+
+    assert miner.auto_mine_badge_drops is True
+    assert sorted(_names(miner)) == ["allchannel", "allowedchannel", "blacklisted"]
+    assert old not in list(miner.streamers)
+    assert _subscribed(miner, pool)
+    assert sorted(
+        topic.streamer.username
+        for topic in pool.topics
+        if topic.topic == "video-playback-by-id"
+    ) == ["allchannel", "allowedchannel", "blacklisted"]
