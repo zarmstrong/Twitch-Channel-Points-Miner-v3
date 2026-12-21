@@ -1591,11 +1591,11 @@ def _followers_config(followers, watch_streak, blacklist=(), **mine):
 
 
 @pytest.mark.parametrize("revert_digest", [b"reverted", b"initial"])
-def test_a_followers_revert_after_an_apply_that_raised_restores_it(
+def test_a_followers_revert_after_a_partly_failed_turn_on_restores_it(
     monkeypatch, revert_digest
 ):
-    # Turning Followers on (and its streak off) raises once a followed
-    # channel is tracked. The next save goes back to the values the miner
+    # Turning Followers on (and its streak off) fails for one followed
+    # channel while another is tracked. The next save goes back to the values the miner
     # started with, under a new digest or as the very same bytes: they hold
     # in the shared config and the miner, the followed channel goes, and the
     # mined categories are looked at again for it, as turning Followers off
@@ -1708,12 +1708,13 @@ def test_a_streak_revert_after_a_follow_reload_that_raised_reaches_every_channel
     assert loads == [1, 2]
 
 
-def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
+def test_a_followed_channel_that_failed_to_load_is_loaded_by_the_next_reload(
     monkeypatch,
 ):
-    # Turning Followers on raises once the first followed channel is
-    # tracked. The next poll of the same file reads the follow list again,
-    # as the switch is already on, and loads the channels it didn't get to.
+    # Turning Followers on, alpha's subscription fails: alpha is taken out
+    # again, beta is loaded, and the error is logged rather than retried on
+    # every poll. The next save reads the follow list again, as the switch
+    # is already on, and builds alpha anew.
     twitch = _followers_twitch(followed=("alpha", "beta"))
     miner = _miner(twitch, [], followers=False)
     miner.ws_pool.submit = _raise_once(miner.ws_pool.submit)
@@ -1727,7 +1728,8 @@ def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
         [
             (b"changed", turned_on),
             (b"changed", turned_on),
-            (b"changed", turned_on),
+            (b"saved", _followers_config(True, None)),
+            (b"saved", turned_on),
         ],
     )
 
@@ -1743,7 +1745,7 @@ def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
         for topic in miner.ws_pool.topics
         if str(topic).startswith("video-playback-by-id.")
     ) == ["video-playback-by-id.id-alpha", "video-playback-by-id.id-beta"]
-    assert loads == [1, 2]
+    assert loads == [1, 3]
 
 
 def test_a_followed_channel_taken_out_after_a_failed_subscription_retires_its_chat(
@@ -1771,8 +1773,7 @@ def test_a_followed_channel_taken_out_after_a_failed_subscription_retires_its_ch
         build_with_chat,
     )
 
-    with pytest.raises(RuntimeError, match="Twitch is down"):
-        miner.refresh_followers({"followers": True})
+    assert miner.refresh_followers({"followers": True}) is False
 
     alpha = next(streamer for streamer in built if streamer.username == "alpha")
     assert _names(miner) == ["beta"]
@@ -1958,9 +1959,44 @@ def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
         ],
     )
 
-    assert calls == [(True, None), (False, None)]
+    # The retry applies the switch again, which has nothing left to do.
+    assert calls == [(True, None), (False, None), (False, None)]
     assert miner.followers_enabled is False
     assert _names(miner) == []
     assert len(miner.original_streamers) == 0
     assert category_refreshes == [False]
     assert loads == [1, 2, 3]
+
+
+def test_a_campaign_sync_worker_that_failed_to_start_is_started_by_the_next_reload(
+    monkeypatch,
+):
+    # The followed channels claim Drops, and the campaign sync worker's
+    # thread fails to start: the reload reports the failure, and the next
+    # one, which finds every channel tracked already, starts the worker.
+    started = []
+
+    class _Thread:
+        def __init__(self, target=None, args=(), name=None):
+            self.name = name
+
+        def start(self):
+            if not started:
+                started.append(False)
+                raise RuntimeError("can't start new thread")
+            started.append(True)
+
+    twitch = _followers_twitch(followed=("alpha",))
+    miner = _miner(twitch, [], followers=False)
+    Settings.streamer_settings.claim_drops = True
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(miner_module.threading, "Thread", _Thread)
+
+    assert miner.refresh_followers({"followers": True}) is False
+    assert _names(miner) == ["alpha"]
+    assert miner.sync_campaigns_thread is None
+
+    assert miner.refresh_followers({"followers": True}, reload=True) is True
+    assert started == [False, True]
+    assert miner.sync_campaigns_thread is not None
+    assert miner.sync_campaigns_thread.name == "Sync campaigns/inventory"
