@@ -736,6 +736,64 @@ def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
     ]
 
 
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["rust"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["rust"], "wildcard_categories": False},
+            {"categories": ["rust"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_retries_a_badge_check_a_category_reload_asked_for(
+    monkeypatch, before, after
+):
+    # #599: the category refresh goes through, the badge check after it
+    # raises once. The next pass over the same file runs the check, without
+    # refreshing the categories again, and nothing repeats after that.
+    calls = []
+
+    def refresh_badge_drops(_config, check=False):
+        calls.append(("badges", check))
+        if calls.count(("badges", True)) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=lambda _config: calls.append("categories"),
+        refresh_badge_drops=refresh_badge_drops,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG={**copy.deepcopy(mine), "auto_mine_badge_drops": True},
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > 4:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: b"d1")
+    monkeypatch.setattr(runner, "_load_config", lambda _path: config(after))
+
+    runner._watch_config("config.py", miner, initial, 1)
+
+    assert calls == ["categories", ("badges", True), ("badges", True)]
+
+
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
