@@ -554,6 +554,38 @@ def test_a_backup_that_cannot_be_removed_is_named_and_the_real_error_raised(
     assert "remove it by hand" in warnings[0]
 
 
+def test_a_failed_close_of_the_temporary_descriptor_still_cleans_up(
+    monkeypatch, tmp_path
+):
+    # Opening the temporary file's descriptor fails and closing it fails
+    # too: the temporary file and the backup are still removed, and the
+    # open's error is the one raised.
+    source = tmp_path / "channel.json"
+    original = json.dumps({"series": []}).encode("utf-8")
+    source.write_bytes(original)
+    real_close = os.close
+    refused = []
+
+    def fdopen(descriptor, *args, **kwargs):
+        refused.append(descriptor)
+        raise OSError(errno.EMFILE, "fdopen refused")
+
+    def close(descriptor):
+        real_close(descriptor)
+        if descriptor in refused:
+            raise OSError(errno.EBADF, "close refused")
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    monkeypatch.setattr(os, "close", close)
+
+    with pytest.raises(OSError, match="fdopen refused"):
+        migrate_analytics_directory(tmp_path)
+
+    assert refused
+    assert sorted(os.listdir(tmp_path)) == ["channel.json"]
+    assert source.read_bytes() == original
+
+
 # --- dashboard readers --------------------------------------------------------
 
 

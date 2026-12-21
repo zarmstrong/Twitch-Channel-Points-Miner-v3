@@ -108,7 +108,12 @@ def _migrate_json_file(path, current_version):
         fsync_directory(path.parent)
     except Exception:
         if descriptor is not None:
-            os.close(descriptor)
+            # Best effort too: its error must not skip the removals below
+            # nor replace the migration's own.
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if temporary is not None:
             _remove_made_file(temporary)
         if backup_created:
