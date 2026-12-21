@@ -1534,3 +1534,208 @@ def test_a_reverted_watch_streak_edit_survives_a_failed_follow_reload(monkeypatc
     assert miner.followers_watch_streak is True
     assert sorted(_names(miner)) == ["alpha", "beta"]
     assert all(streamer.settings.watch_streak is True for streamer in miner.streamers)
+
+
+# --- Followers settings after an apply that didn't finish (#604) ----------
+
+
+def _drive_saves(monkeypatch, miner, initial, saves):
+    """Run the config watcher for one poll per (digest, config) entry of
+    `saves`; it stops after the last. An entry repeating the previous
+    digest is a poll of an unchanged file, and b"initial" is the digest of
+    the file the miner started with. Returns, per call of refresh_followers,
+    the (followers, followers_watch_streak) it was given, and the polls
+    that loaded the file."""
+    from TwitchChannelPointsMiner import runner
+
+    tick = [0]
+    loads = []
+    calls = []
+    initial.__loaded_digest__ = b"initial"
+    refresh_followers = TwitchChannelPointsMiner.refresh_followers
+
+    def counted(self, mine_config, reload=False):
+        calls.append(
+            (mine_config.get("followers"), mine_config.get("followers_watch_streak"))
+        )
+        return refresh_followers(self, mine_config, reload=reload)
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] >= len(saves):
+            miner.running = False
+
+    def load(_path):
+        loads.append(tick[0])
+        return saves[tick[0] - 1][1]
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_followers", counted)
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: saves[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", load)
+    runner._watch_config("config.py", miner, initial, 1)
+    assert tick[0] == len(saves)
+    return calls, loads
+
+
+def _followers_config(followers, watch_streak, blacklist=(), **mine):
+    from tests.test_runner import _blacklist_config
+
+    return _blacklist_config(
+        list(blacklist),
+        (),
+        followers=followers,
+        followers_watch_streak=watch_streak,
+        **mine,
+    )
+
+
+@pytest.mark.parametrize("revert_digest", [b"reverted", b"initial"])
+def test_a_followers_revert_after_an_apply_that_raised_restores_it(
+    monkeypatch, revert_digest
+):
+    # Turning Followers on (and its streak off) raises once a followed
+    # channel is tracked. The next save goes back to the values the miner
+    # started with, under a new digest or as the very same bytes: they hold
+    # in the shared config and the miner, the followed channel goes, and the
+    # mined categories are looked at again for it, as turning Followers off
+    # does.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    found = _category("found")
+    miner = _miner(twitch, [found], followers=False, watch_streak=True)
+    miner.ws_pool.submit = _raise_once(miner.ws_pool.submit)
+    category_refreshes = []
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "refresh_categories",
+        lambda self, mine_config: category_refreshes.append(
+            mine_config.get("followers")
+        ),
+    )
+    initial = _followers_config(False, True, categories=["rust"])
+    revert = _followers_config(False, True, categories=["rust"])
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            (b"changed", _followers_config(True, False, categories=["rust"])),
+            (revert_digest, revert),
+            (revert_digest, revert),
+            (revert_digest, revert),
+        ],
+    )
+
+    # The apply that raised did turn Followers on and track a channel.
+    assert calls == [(True, False), (False, True)]
+    assert (
+        initial.MINE_CONFIG["followers"],
+        initial.MINE_CONFIG["followers_watch_streak"],
+    ) == (False, True)
+    assert miner.followers_enabled is False
+    assert miner.followers_watch_streak is True
+    assert _names(miner) == ["found"]
+    assert "alpha" in miner.ws_pool.removed
+    assert found.from_followers is False
+    assert category_refreshes == [False]
+    # Then nothing more: the unchanged polls don't load the file.
+    assert loads == [1, 2]
+
+
+@pytest.mark.parametrize("revert_digest", [b"reverted", b"initial"])
+def test_a_followers_revert_after_the_follow_list_failed_restores_the_streak(
+    monkeypatch, revert_digest
+):
+    # Turning Followers on gets no follow list: Followers stays off, but the
+    # streak setting applies. Going back to the starting values restores it.
+    twitch = _followers_twitch(followed=("alpha",))
+    twitch.get_followers = lambda **kwargs: None
+    miner = _miner(twitch, [], followers=False, watch_streak=True)
+    initial = _followers_config(False, True)
+    revert = _followers_config(False, True)
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            (b"changed", _followers_config(True, False)),
+            (revert_digest, revert),
+            (revert_digest, revert),
+        ],
+    )
+
+    assert calls == [(True, False), (False, True)]
+    assert initial.MINE_CONFIG["followers"] is False
+    assert initial.MINE_CONFIG["followers_watch_streak"] is True
+    assert miner.followers_enabled is False
+    assert miner.followers_watch_streak is True
+    assert _names(miner) == []
+    assert loads == [1, 2]
+
+
+def test_a_streak_revert_after_a_follow_reload_that_raised_reaches_every_channel(
+    monkeypatch,
+):
+    # Followers stays on. The save that unblocks "beta" turns the streak
+    # off, and tracking beta raises. The next save turns the streak back
+    # on: the setting and every followed channel's streak follow it.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    alpha = _followed("alpha")
+    miner = _miner(twitch, [alpha], followers=True, watch_streak=True)
+    miner.badge_drop_blacklist = {"beta"}
+    miner.ws_pool.submit = _raise_once(miner.ws_pool.submit)
+    initial = _followers_config(True, True, blacklist=["beta"])
+    revert = _followers_config(True, True)
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            (b"changed", _followers_config(True, False)),
+            (b"reverted", revert),
+            (b"reverted", revert),
+        ],
+    )
+
+    assert calls == [(True, False), (True, True)]
+    assert initial.MINE_CONFIG["followers_watch_streak"] is True
+    assert miner.followers_watch_streak is True
+    assert sorted(_names(miner)) == ["alpha", "beta"]
+    assert all(streamer.settings.watch_streak is True for streamer in miner.streamers)
+    assert loads == [1, 2]
+
+
+def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
+    monkeypatch,
+):
+    # Turning Followers on raises once the first followed channel is
+    # tracked. The next poll of the same file reads the follow list again,
+    # as the switch is already on, and loads the channels it didn't get to.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    miner = _miner(twitch, [], followers=False)
+    miner.ws_pool.submit = _raise_once(miner.ws_pool.submit)
+    initial = _followers_config(False, None)
+    turned_on = _followers_config(True, None)
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            (b"changed", turned_on),
+            (b"changed", turned_on),
+            (b"changed", turned_on),
+        ],
+    )
+
+    assert calls == [(True, None), (True, None)]
+    assert twitch.follower_requests == [FollowersOrder.ASC, FollowersOrder.ASC]
+    assert miner.followers_enabled is True
+    assert _names(miner) == ["alpha", "beta"]
+    assert "video-playback-by-id.id-beta" in {
+        str(topic) for topic in miner.ws_pool.topics
+    }
+    assert loads == [1, 2]

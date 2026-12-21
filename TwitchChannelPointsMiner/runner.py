@@ -483,21 +483,41 @@ def _watch_config(path, miner, initial_config, interval):
             # removals, so one that leaves STREAMERS and is followed stays.
             followers_turned_off = False
             updated_followers = _settings(updated.MINE_CONFIG, followers_defaults)
-            if updated_followers != live_followers:
+            # What the miner was last given. It runs ahead of live_followers
+            # when an apply raised partway or left Followers off for want of
+            # the follow list, having applied the settings it got to: a save
+            # that goes back to live_followers must still apply (#604).
+            published_followers = _settings(
+                initial_config.MINE_CONFIG, followers_defaults
+            )
+            if (
+                updated_followers != live_followers
+                or updated_followers != published_followers
+            ):
                 for key, default in followers_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
                 # The follow list is read again for a channel that left the
                 # blacklist in the same save.
-                applied = (
-                    miner.refresh_followers(initial_config.MINE_CONFIG, reload=True)
-                    if pending_follow_reload
-                    else miner.refresh_followers(initial_config.MINE_CONFIG)
-                )
-                followers_turned_off = _switch_on(live_followers) and not _switch_on(
-                    updated_followers
-                )
+                try:
+                    applied = (
+                        miner.refresh_followers(initial_config.MINE_CONFIG, reload=True)
+                        if pending_follow_reload
+                        else miner.refresh_followers(initial_config.MINE_CONFIG)
+                    )
+                except Exception:
+                    # It may have turned Followers on and tracked part of the
+                    # list before it raised. The retry, which sees the switch
+                    # already on, reads the list again for the rest (#604).
+                    if _switch_on(updated_followers):
+                        pending_follow_reload = True
+                    raise
+                # Also when only the miner had it on: an apply that raised
+                # may have loaded followed channels before it did.
+                followers_turned_off = (
+                    _switch_on(live_followers) or _switch_on(published_followers)
+                ) and not _switch_on(updated_followers)
                 turned_on = not _switch_on(live_followers) and _switch_on(
                     updated_followers
                 )

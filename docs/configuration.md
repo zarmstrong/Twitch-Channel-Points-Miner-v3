@@ -285,6 +285,12 @@ mark, still stops, because that change is saved first.
   that source, and the miner looks for the removed ones in the mined
   categories straight away. `followers_watch_streak` changes the watch
   streak of the loaded followed channels that aren't in `STREAMERS`.
+  If applying `followers` or `followers_watch_streak` stops partway (an
+  error is logged, or the follow list doesn't load), a save that sets them
+  back to their earlier values is still applied, undoing what the failed
+  attempt changed. After an error while turning `followers` on, the
+  watcher's next poll of the same file reads the follow list again and
+  loads the followed channels it didn't get to.
   Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
   and turning it off removes the channels that only a badge campaign loaded.
   While it is on, a reload that makes another source drop channels also
