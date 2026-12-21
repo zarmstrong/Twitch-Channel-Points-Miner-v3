@@ -3972,6 +3972,23 @@ class TwitchChannelPointsMiner:
                 # retire a channel added after it.
                 return
             tracked_before = {id(streamer) for streamer in self.streamers}
+            requested = {
+                (
+                    streamer.username
+                    if isinstance(streamer, Streamer)
+                    else str(streamer).lower().strip()
+                )
+                for streamer in streamers
+            }
+            # Configured channels given again: an earlier call's loading of
+            # them raised once they were tracked, maybe before the worker
+            # started, and _add_streamers finishes them (#607).
+            resumed = {
+                id(streamer)
+                for streamer in self.streamers
+                if streamer.explicitly_configured is True
+                and streamer.username in requested
+            }
             try:
                 self._add_streamers(streamers)
             finally:
@@ -3980,9 +3997,10 @@ class TwitchChannelPointsMiner:
                 # turning Explicit streamers on is the first chance. Only
                 # channels this call appended count (one already tracked
                 # was loaded by a source that started the worker if it
-                # needed one), including those appended before an error.
+                # needed one), including those appended before an error,
+                # and those it finished loading.
                 if any(
-                    id(streamer) not in tracked_before
+                    (id(streamer) not in tracked_before or id(streamer) in resumed)
                     and streamer.settings.claim_drops is True
                     for streamer in self.streamers
                 ):
@@ -4001,7 +4019,13 @@ class TwitchChannelPointsMiner:
             args=(self.streamers,),
             name="Sync campaigns/inventory",
         )
-        self.sync_campaigns_thread.start()
+        try:
+            self.sync_campaigns_thread.start()
+        except Exception:
+            # Never started: kept, it would stop every later call from
+            # starting one (#607).
+            self.sync_campaigns_thread = None
+            raise
 
     def remove_streamers(self, usernames):
         """Remove explicit streamers from a running miner safely."""

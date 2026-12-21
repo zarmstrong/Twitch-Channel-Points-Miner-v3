@@ -627,3 +627,66 @@ def test_a_retry_subscribes_a_channel_on_a_started_websocket(monkeypatch):
     assert _names(miner) == ["bad"]
     assert list(pool.ws) == started[1:]
     assert "video-playback-by-id.id-bad" in [str(topic) for topic in started[1].topics]
+
+
+def test_a_retry_starts_the_drops_worker_an_earlier_addition_could_not(
+    monkeypatch, caplog
+):
+    # The first Drops channel is added while no campaign sync worker runs;
+    # the worker's thread fails to start once. The retry of the same file
+    # starts it, and the reload then goes through.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+    from tests.test_source_switch_reload import miner_module
+
+    miner = _real_miner(monkeypatch)
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, **_kwargs):
+            self.name = name
+
+        def start(self):
+            started.append(self)
+            if len(started) == 1:
+                raise RuntimeError("can't start new thread")
+
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(miner_module.threading, "Thread", FakeThread)
+
+    with caplog.at_level(logging.INFO, logger=runner.logger.name):
+        loads, calls = _watch(monkeypatch, miner, [], [(b"d1", ["drops"])] * 4)
+
+    assert _reload_errors(caplog) == [
+        "Unable to reload configuration: can't start new thread"
+    ]
+    assert loads == [b"d1", b"d1"]
+    assert _names(miner) == ["drops"]
+    assert len(started) == 2
+    assert miner.sync_campaigns_thread is started[1]
+
+
+def test_saves_after_an_addition_report_no_settings_change(monkeypatch, caplog):
+    # Loading "good" fills in its settings' defaults. Neither the retry of a
+    # failed addition nor a later save that leaves "good" as it is reports a
+    # change that needs a restart.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        _watch(
+            monkeypatch,
+            miner,
+            [],
+            [(b"d1", ["good", "bad"]), (b"d1", ["good", "bad"])]
+            + [(b"d2", ["good", "bad", "other"])] * 2,
+        )
+
+    assert _names(miner) == ["good", "bad", "other"]
+    assert not [
+        record
+        for record in caplog.records
+        if "require a restart" in record.getMessage()
+    ]

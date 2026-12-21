@@ -450,6 +450,14 @@ def _watch_config(path, miner, initial_config, interval):
                 for streamer in _mined_streamers(updated)
                 if _streamer_username(streamer) not in updated_blocked
             }
+            # As the file gives them: add_streamers fills in the defaults of
+            # the objects it loads, which the next load of the same file
+            # doesn't have, so a snapshot taken after it reports a settings
+            # change on every later save (#607).
+            updated_streamer_snapshot = {
+                username: _streamer_settings_snapshot(streamer)
+                for username, streamer in updated_streamers.items()
+            }
             # First, so no source loads a channel just blacklisted. One that
             # left the list is loaded again by its sources below: STREAMERS
             # through the additions, the others through their refreshes.
@@ -563,10 +571,6 @@ def _watch_config(path, miner, initial_config, interval):
                     # Before the categories, which may load what it retires.
                     miner.refresh_badge_drops(initial_config.MINE_CONFIG)
                     live_badges = updated_badges
-            updated_streamer_snapshot = {
-                username: _streamer_settings_snapshot(streamer)
-                for username, streamer in updated_streamers.items()
-            }
             changed_streamer_settings = any(
                 username in streamer_snapshot
                 and updated_streamer_snapshot[username] != streamer_snapshot[username]
