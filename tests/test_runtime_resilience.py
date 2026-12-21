@@ -132,6 +132,10 @@ def _campaign_payload(campaign_id):
     return campaign
 
 
+# A campaign-details answer that carries a GraphQL error and no campaign.
+GRAPHQL_ERROR = object()
+
+
 def _sync_campaigns_harness(
     monkeypatch, dashboards, details, passes, on_sync=None, inventory_loaded=True
 ):
@@ -140,7 +144,9 @@ def _sync_campaigns_harness(
     The real dashboard and campaign-details helpers run against a fake GQL
     client. Each due refresh pops the next item of `dashboards` (a RetryError
     to raise, or the campaign IDs the dashboard lists) and, if the dashboard
-    loaded, the next item of `details` (a RetryError, or the IDs to answer).
+    loaded, the next item of `details` (a RetryError, GRAPHQL_ERROR for an
+    answer that carries a GraphQL error and no campaign, or the IDs to
+    answer).
     """
     twitch = bare_twitch(monkeypatch)
     twitch.running = True
@@ -171,6 +177,19 @@ def _sync_campaigns_harness(
         result = details.pop(0)
         if isinstance(result, BaseException):
             raise result
+        if result is GRAPHQL_ERROR:
+            return [
+                {
+                    "data": {"user": {"dropCampaign": None}},
+                    "errors": [
+                        {
+                            "message": "service unavailable",
+                            "path": ["user", "dropCampaign"],
+                        }
+                    ],
+                }
+                for _item in json_data
+            ]
         return [
             {
                 "data": {
@@ -422,6 +441,23 @@ def test_drops_exhausted_is_not_sent_when_a_campaign_got_no_details(
             dashboards=[["campaign-1"]],
             details=[[]],
             passes=1,
+        )
+
+    assert _exhausted_records(caplog) == []
+
+
+def test_drops_exhausted_is_not_sent_when_the_details_carry_a_graphql_error(
+    monkeypatch, caplog
+):
+    # Not a RetryError: Twitch answers, but with an error in place of the
+    # campaign. That is no complete refresh either.
+    with caplog.at_level(logging.INFO):
+        _sync_campaigns_harness(
+            monkeypatch,
+            dashboards=[["campaign-1"]],
+            details=[GRAPHQL_ERROR],
+            passes=1,
+            on_sync=lambda _count, campaigns: _claim_every_drop(campaigns),
         )
 
     assert _exhausted_records(caplog) == []

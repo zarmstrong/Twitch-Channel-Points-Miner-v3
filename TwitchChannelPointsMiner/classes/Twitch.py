@@ -20233,7 +20233,12 @@ class Twitch(object):
     def __open_stored_quest_entities(self, held_ids):
         """Campaign entities for the open stored quest records
         (__open_stored_quests) not in `held_ids`, built and synced from the
-        record as __with_opened_watch_reward_drops does."""
+        record as __with_opened_watch_reward_drops does. Like the campaign
+        sync, they leave out the drops the cached Drop badge catalog takes
+        out (__drop_badge_skip_reason: a badge the account owns, or one not
+        earned by watching), which the miner doesn't watch for. Only the
+        built entities change, never the stored records, and nothing is
+        read from Twitch."""
         entities = []
         for stored in self.__open_stored_quests():
             if str(stored.get("id")) in held_ids:
@@ -20244,6 +20249,11 @@ class Twitch(object):
                 continue
             entity.sync_drops(details["timeBasedDrops"], _reward_claim_already_sent)
             entity.clear_drops()
+            entity.drops = [
+                drop
+                for drop in entity.drops
+                if self.__drop_badge_skip_reason(entity, drop) is None
+            ]
             entities.append(entity)
         return entities
 

@@ -13763,3 +13763,89 @@ def test_drops_exhausted_leaves_out_a_completed_campaign_still_listed(
 
     assert "campaign-1" in twitch.completed_drop_campaigns
     assert len(drops_exhausted(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "owned, watch_eligible, exhausted",
+    [
+        # A badge the account owns: the sync takes it out.
+        (True, True, True),
+        # A badge not earned by watching: taken out as well.
+        (False, False, True),
+        # An unowned badge earned by watching is still watched for.
+        (False, True, False),
+    ],
+)
+def test_drops_exhausted_follows_the_badge_catalog_for_a_stored_quest(
+    monkeypatch, caplog, owned, watch_eligible, exhausted
+):
+    # The dashboard leaves the quest out; its stored record's only
+    # unfinished reward is a badge. The miner watches for it only when the
+    # catalog keeps it, and "nothing left" says the same.
+    twitch = bare_twitch(channel_listing()[0])
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=5), times=1))]
+    )
+    twitch.drop_badge_rewards = [
+        {
+            "game_slug": "example-game",
+            "game": "Example Game",
+            "campaign": "",
+            "reward_name": "Chest",
+            "badge_names": ["Chest"],
+            "watch_eligible": watch_eligible,
+        }
+    ]
+    twitch.available_badge_names = {"Chest"} if owned else set()
+    stored = twitch.watch_reward_campaigns["quest-1"]
+    assert twitch._Twitch__quest_watchable_in(stored, "example-game") is not exhausted
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    with caplog.at_level(logging.INFO):
+        loop.run(16)  # two complete refreshes
+
+    assert twitch.drop_full_inventory_loaded is True
+    assert twitch.drops_exhausted is exhausted
+    assert len(drops_exhausted(caplog)) == (1 if exhausted else 0)
+    # Only the built entities were filtered: the stored record keeps its drop.
+    assert len(twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]) == 1
+
+
+@pytest.mark.parametrize("earlier_read_loaded", [False, True])
+def test_drops_exhausted_is_not_sent_when_the_real_inventory_read_fails(
+    monkeypatch, caplog, earlier_read_loaded
+):
+    # The completed campaign of the test above, but the refresh's own
+    # inventory read gets nothing: what is left is unknown. With
+    # earlier_read_loaded, a first refresh reads it while the drop is still
+    # earnable, and only the next refresh's read fails.
+    twitch = bare_twitch(channel_listing()[0])
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    twitch.log_drop_checks = False
+    reads = []
+
+    def get_inventory():
+        reads.append(loop.passes)
+        if earlier_read_loaded and len(reads) == 1:
+            return {"dropCampaignsInProgress": copy.deepcopy(loop.inventory)}
+        return None
+
+    loop.get_inventory = get_inventory
+
+    def complete():
+        twitch._Twitch__merge_completed_drop_campaigns(
+            {"completedRewardCampaigns": [{"id": "campaign-1"}]}
+        )
+
+    if earlier_read_loaded:
+        loop.before_pass[1] = complete
+    else:
+        complete()
+
+    with caplog.at_level(logging.INFO):
+        loop.run(16)  # two complete refreshes
+
+    assert len(reads) >= 2
+    assert twitch.drop_full_inventory_loaded is False
+    assert getattr(twitch, "drops_exhausted", False) is False
+    assert drops_exhausted(caplog) == []
