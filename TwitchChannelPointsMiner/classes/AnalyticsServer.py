@@ -29,7 +29,7 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from TwitchChannelPointsMiner.constants import GITHUB_REPOSITORY_URL
-from TwitchChannelPointsMiner.durable_files import flush_to_disk, fsync_directory
+from TwitchChannelPointsMiner.durable_files import flush_to_disk
 
 cli.show_server_banner = lambda *_: None
 logger = logging.getLogger(__name__)
@@ -99,8 +99,8 @@ ALLOWED_DASHBOARD_PREF_KEYS = {
 }
 MAX_DASHBOARD_PREF_VALUE_LENGTH = 256
 # Held while dashboard_prefs.json is open, by its readers and by the save
-# that replaces it: on Windows a replace fails while another handle has the
-# file open. Its own lock rather than ANALYTICS_FILE_MUTEX, so a page render
+# that rewrites it in place, so a page render never reads a half-written
+# file. Its own lock rather than ANALYTICS_FILE_MUTEX, so a page render
 # never waits for a streamer's analytics write.
 DASHBOARD_PREFS_LOCK = Lock()
 
@@ -763,32 +763,15 @@ def dashboard_prefs():
             prefs.pop(key, None)
         else:
             prefs[key] = value
-        # Through a temporary file, so an unclean shutdown mid-write leaves
-        # the old preferences rather than an empty file (#608).
-        temp_path = path + ".temp"
+        # Written in place, not through a temporary file and a replace, which
+        # would fail for a file bind-mounted on its own or under a read-only
+        # folder. A crash mid-write leaves a file that reads as no
+        # preferences, and the next change saves them again.
         try:
-            with open(temp_path, "w", encoding="utf-8") as file:
+            with open(path, "w", encoding="utf-8") as file:
                 json.dump(prefs, file)
                 flush_to_disk(file)
-            try:
-                os.replace(temp_path, path)
-            except OSError as error:
-                # A file bind-mounted on its own can't be replaced (EBUSY):
-                # write it in place instead, as config.py's editor does.
-                if error.errno != errno.EBUSY:
-                    raise
-                with open(path, "r+", encoding="utf-8") as file:
-                    json.dump(prefs, file)
-                    file.truncate()
-                    flush_to_disk(file)
-                os.remove(temp_path)
-            else:
-                fsync_directory(os.path.dirname(path))
         except OSError as error:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
             logger.error("Unable to persist dashboard preferences: %s", error)
             return Response(
                 json.dumps({"error": "Unable to save preference."}),

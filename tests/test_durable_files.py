@@ -226,15 +226,28 @@ def test_analytics_migration_write_is_durable(monkeypatch, tmp_path):
     order.assert_durable(tmp_path / "channel.json")
 
 
-def test_dashboard_prefs_write_is_durable(monkeypatch, analytics):
+def test_dashboard_prefs_write_is_flushed_in_place(monkeypatch, analytics):
+    # Written in place (a temporary file and a replace would fail for a file
+    # bind-mounted on its own or under a read-only folder, review loop round
+    # 4), and fsynced with all its data.
+    prefs = analytics / "dashboard_prefs.json"
+    prefs.write_text(json.dumps({"annotations": "x" * 50}), encoding="utf-8")
     order = DiskOrder(monkeypatch, analytics)
     client = AnalyticsServer(password=None).app.test_client()
 
-    response = client.post("/dashboard_prefs", json={"key": "dark-mode", "value": "1"})
+    response = client.post(
+        "/dashboard_prefs", json={"key": "annotations", "value": None}
+    )
 
     assert response.status_code == 200
-    order.assert_durable(analytics / "dashboard_prefs.json")
-    assert not (analytics / "dashboard_prefs.json.temp").exists()
+    assert json.loads(prefs.read_text(encoding="utf-8")) == {}
+    assert not [event for event in order.events if event["kind"] == "replace"]
+    assert any(
+        event["kind"] == "fsync"
+        and event["files"].get(os.path.abspath(prefs)) == event["size"] == 2
+        for event in order.events
+    )
+    assert sorted(os.listdir(analytics)) == ["dashboard_prefs.json"]
 
 
 def test_history_journal_atomic_write_is_durable(monkeypatch, tmp_path):
@@ -271,20 +284,22 @@ def test_a_refused_directory_fsync_does_not_fail_the_write(monkeypatch, analytic
     assert [entry["y"] for entry in payload["series"]] == [100]
 
 
-def test_a_failed_file_fsync_still_saves_the_streamer_write_and_warns_once(
+def test_a_failed_streamer_write_keeps_the_previous_file_and_warns_once(
     monkeypatch, analytics, caplog
 ):
-    # A failed fsync after a successful write doesn't fail the write: the
-    # caller (a points payout on the PubSub thread) would otherwise skip its
-    # accounting (review loop round 3). Warned once, then at DEBUG.
+    # A failed fsync (or write) of a streamer's file doesn't raise: its
+    # caller, a points payout on the PubSub thread, would skip its accounting
+    # (review loop round 3). The file isn't replaced either, as its data may
+    # never reach the disk (round 4). Warned once, then at DEBUG.
     import logging
 
     from TwitchChannelPointsMiner import durable_files
 
-    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
+    monkeypatch.setattr(durable_files, "_failed_write_logged", False, raising=False)
     streamer = Streamer("channel")
     streamer.channel_points = 100
     streamer.persistent_series()
+    before = (analytics / "channel.json").read_bytes()
     real_fsync = os.fsync
 
     def fsync(descriptor):
@@ -300,8 +315,7 @@ def test_a_failed_file_fsync_still_saves_the_streamer_write_and_warns_once(
         streamer.channel_points = 300
         streamer.persistent_series()
 
-    payload = json.loads((analytics / "channel.json").read_text(encoding="utf-8"))
-    assert [entry["y"] for entry in payload["series"]] == [100, 200, 300]
+    assert (analytics / "channel.json").read_bytes() == before
     assert not (analytics / "channel.json.temp").exists()
     failures = [
         record.levelname
@@ -309,6 +323,31 @@ def test_a_failed_file_fsync_still_saves_the_streamer_write_and_warns_once(
         if record.name == durable_files.__name__ and "disk gone" in record.getMessage()
     ]
     assert failures == ["WARNING", "DEBUG"]
+
+
+def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(
+    monkeypatch, analytics, twitch
+):
+    # The Drops report's writers keep their callers' retry on a failed write
+    # (an earned reward's row is written again with the next listing), so a
+    # failed fsync reaches them as one, and the file isn't replaced.
+    from TwitchChannelPointsMiner.durable_files import NotFlushed
+
+    save_progress(twitch, "first")
+    before = (analytics / "drops_by_category.json").read_bytes()
+    real_fsync = os.fsync
+
+    def fsync(descriptor):
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(5, "Input/output error")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    with pytest.raises(NotFlushed, match="Input/output error"):
+        save_progress(twitch, "second")
+
+    assert (analytics / "drops_by_category.json").read_bytes() == before
 
 
 def test_a_failed_flush_still_fails_the_write(tmp_path):
@@ -327,19 +366,19 @@ def test_a_failed_flush_still_fails_the_write(tmp_path):
         durable_files.flush_to_disk(Handle())
 
 
-def test_a_failed_dashboard_prefs_write_returns_500_and_keeps_the_file(
-    monkeypatch, analytics
-):
+def test_a_failed_dashboard_prefs_write_returns_500(monkeypatch, analytics):
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as analytics_module
+
     prefs = analytics / "dashboard_prefs.json"
     prefs.write_text(json.dumps({"dark-mode": "true"}), encoding="utf-8")
-    real_replace = os.replace
+    real_open = open
 
-    def replace(source, target, *args, **kwargs):
-        if str(target).endswith("dashboard_prefs.json"):
-            raise OSError("read-only")
-        return real_replace(source, target, *args, **kwargs)
+    def read_only_open(path, mode="r", *args, **kwargs):
+        if "w" in mode:
+            raise PermissionError(13, "read-only", str(path))
+        return real_open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(analytics_module, "open", read_only_open, raising=False)
     client = AnalyticsServer(password=None).app.test_client()
 
     response = client.post(
@@ -349,22 +388,18 @@ def test_a_failed_dashboard_prefs_write_returns_500_and_keeps_the_file(
     assert response.status_code == 500
     assert response.get_json() == {"error": "Unable to save preference."}
     assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "true"}
-    assert not (analytics / "dashboard_prefs.json.temp").exists()
 
 
-def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analytics):
-    # Windows can't replace a file another handle has open. A page render
-    # (index) reading dashboard_prefs.json while a save replaces it must not
-    # fail the save: the read is serialised with the replace (review round 1).
+def test_a_page_render_reading_the_prefs_waits_for_a_save(monkeypatch, analytics):
+    # The save rewrites dashboard_prefs.json in place, so a page render
+    # (index) reading it meanwhile could read it half-written; the read and
+    # the save are serialised by DASHBOARD_PREFS_LOCK (review rounds 1-2).
     from TwitchChannelPointsMiner.classes import AnalyticsServer as analytics_module
 
     prefs = analytics / "dashboard_prefs.json"
     prefs.write_text(json.dumps({"dark-mode": "true"}), encoding="utf-8")
     target = os.path.abspath(prefs)
     real_open = open
-    real_replace = os.replace
-    open_counts = {target: 0}
-    counts_lock = threading.Lock()
     reader_holds_file = threading.Event()
     release_reader = threading.Event()
     results = {}
@@ -385,26 +420,15 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
             return self
 
         def __exit__(self, *exc):
-            with counts_lock:
-                open_counts[target] -= 1
             return self._handle.__exit__(*exc)
 
     def fake_open(path, mode="r", *args, **kwargs):
         handle = real_open(path, mode, *args, **kwargs)
         if "r" in mode and os.path.abspath(path) == target:
-            with counts_lock:
-                open_counts[target] += 1
             return Handle(handle)
         return handle
 
-    def windows_replace(source, destination, *args, **kwargs):
-        with counts_lock:
-            if open_counts.get(os.path.abspath(destination)):
-                raise PermissionError(13, "The file is in use", str(destination))
-        return real_replace(source, destination, *args, **kwargs)
-
     monkeypatch.setattr(analytics_module, "open", fake_open, raising=False)
-    monkeypatch.setattr(os, "replace", windows_replace)
     client = AnalyticsServer(password=None).app.test_client()
     saver_blocked = threading.Event()
 
@@ -449,18 +473,19 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
         reader.start()
         assert reader_holds_file.wait(5)
         saver.start()
-        # The save has reached the contested step while the reader still has
-        # the file open: it either waits for the prefs lock, or (unlocked
-        # reader) has already tried its replace and returned.
+        # The save must wait for the prefs lock while the reader still has
+        # the file open, rather than rewrite it under the reader.
         deadline = time.monotonic() + 5
         while not saver_blocked.is_set() and saver.is_alive():
             assert time.monotonic() < deadline, "the save neither waited nor ended"
             time.sleep(0.01)
+        waited = saver_blocked.is_set()
     finally:
         release_reader.set()
     reader.join(5)
     saver.join(5)
 
+    assert waited, "the save rewrote the file while a page render read it"
     assert not reader.is_alive() and not saver.is_alive()
     assert results["read"] == {"dark-mode": "true"}
     assert results["save"].status_code == 200
@@ -479,7 +504,7 @@ def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
 
     from TwitchChannelPointsMiner import durable_files
 
-    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
+    monkeypatch.setattr(durable_files, "_failed_write_logged", False, raising=False)
     real_fsync = os.fsync
 
     def fsync(descriptor):
@@ -503,62 +528,6 @@ def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
     legacy.mkdir()
     (legacy / "old.json").write_text(json.dumps({"series": []}), encoding="utf-8")
     assert migrate_analytics_directory(legacy) == 1
-
-
-def test_a_failed_fsync_does_not_stop_a_drop_report_row_write(
-    monkeypatch, analytics, twitch
-):
-    # The minute watcher saves a finished drop's row before it claims the
-    # drop, so a failed fsync must not raise out of the row write (review
-    # loop round 3).
-    from TwitchChannelPointsMiner import durable_files
-
-    monkeypatch.setattr(durable_files, "_fsync_failure_logged", False, raising=False)
-    real_fsync = os.fsync
-
-    def fsync(descriptor):
-        if stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OSError(5, "Input/output error")
-        return real_fsync(descriptor)
-
-    monkeypatch.setattr(os, "fsync", fsync)
-
-    save_progress(twitch, "d")
-
-    data = json.loads((analytics / "drops_by_category.json").read_text())
-    assert [row["drop_id"] for row in data["drops"]] == ["d"]
-    assert not (analytics / "drops_by_category.json.temp").exists()
-
-
-def test_dashboard_prefs_bind_mounted_on_their_own_are_written_in_place(
-    monkeypatch, analytics
-):
-    # A file bind-mounted on its own can't be replaced (EBUSY), which the
-    # save didn't need before it went through a temporary file (review loop
-    # round 2): it falls back to writing the file in place.
-    import errno
-
-    prefs = analytics / "dashboard_prefs.json"
-    prefs.write_text(
-        json.dumps({"dark-mode": "true", "annotations": "false"}), encoding="utf-8"
-    )
-    real_replace = os.replace
-
-    def replace(source, target, *args, **kwargs):
-        if str(target).endswith("dashboard_prefs.json"):
-            raise OSError(errno.EBUSY, "Device or resource busy")
-        return real_replace(source, target, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", replace)
-    client = AnalyticsServer(password=None).app.test_client()
-
-    response = client.post(
-        "/dashboard_prefs", json={"key": "annotations", "value": None}
-    )
-
-    assert response.status_code == 200
-    assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "true"}
-    assert not (analytics / "dashboard_prefs.json.temp").exists()
 
 
 def test_a_page_render_does_not_wait_for_a_streamer_analytics_write(analytics):

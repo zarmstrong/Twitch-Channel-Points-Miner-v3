@@ -22,6 +22,7 @@ from TwitchChannelPointsMiner.constants import URL, WATCH_STREAK_CLOCK_SKEW_SECO
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 from TwitchChannelPointsMiner.durable_files import (
     UNREADABLE_ERRORS,
+    abandon_failed_write,
     flush_to_disk,
     fsync_directory,
     log_set_aside,
@@ -803,13 +804,19 @@ class Streamer(object):
                 json_data[key] = []
             json_data[key].append(data)
 
-            # Create and write to the temporary file
-            with open(temp_fname, "w", encoding="utf-8") as temp_file:
-                json.dump(json_data, temp_file, indent=4)
-                flush_to_disk(temp_file)
-
-            # Replace the original file with the temporary file
-            os.replace(temp_fname, fname)
+            # Write the temporary file and replace the original with it. Only
+            # the dashboard and History read this file, so a disk that
+            # refuses the write (or can't flush it, NotFlushed) keeps the
+            # previous file and lets the caller, a points payout's
+            # accounting, go on.
+            try:
+                with open(temp_fname, "w", encoding="utf-8") as temp_file:
+                    json.dump(json_data, temp_file, indent=4)
+                    flush_to_disk(temp_file)
+                os.replace(temp_fname, fname)
+            except OSError as error:
+                abandon_failed_write(temp_fname, fname, error)
+                return
             fsync_directory(os.path.dirname(fname))
 
     def leave_chat(self):

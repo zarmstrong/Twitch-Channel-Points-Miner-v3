@@ -1558,7 +1558,19 @@ class Twitch(object):
                 self.drop_progress_last_saved[progress_key] = (
                     drop.current_minutes_watched
                 )
-            save()
+            try:
+                save()
+            except OSError as error:
+                # The report row is the dashboard's and History's copy: a
+                # disk that refuses it (or can't flush it) must not keep the
+                # minute watcher from claiming a drop these minutes finished.
+                # The next minutes saved, or the claim's own row, catch the
+                # file up.
+                logger.warning(
+                    f"Unable to save the progress of {drop} to the Drops "
+                    f"report: {error}",
+                    extra={"emoji": ":warning:"},
+                )
             return last_saved_minutes
 
     def __slugify(self, value: str) -> str:

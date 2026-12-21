@@ -41,44 +41,66 @@ _FSYNC_UNSUPPORTED_ERRNOS = frozenset(
 )
 
 
+class NotFlushed(OSError):
+    """fsync failed for a reason other than the file system not supporting
+    it (a failing disk, or delayed-allocation ``ENOSPC``): the data written
+    may never reach the disk, so the file must not replace its target. An
+    ``OSError``, so writers whose callers already handle a failed write
+    let it propagate like one."""
+
+
 def flush_to_disk(handle: IO[Any]) -> None:
     """Flush ``handle``'s buffer and fsync its file, so its data is on disk
     before the file is renamed over its target.
 
-    A failed flush is a failed write and propagates. A failed fsync does
-    not: the write itself succeeded, and failing it would turn a durability
-    problem into lost work for the caller (a points payout's accounting, a
-    Drop's claim). The file is then only as durable as it was before this
-    helper existed. The first such failure is logged as a WARNING, later
-    ones at DEBUG; an error that only says the file system can't fsync
-    (``_FSYNC_UNSUPPORTED_ERRNOS``) isn't logged."""
+    A failed flush is a failed write and propagates. A failed fsync raises
+    ``NotFlushed``, except one that only says the file system can't fsync
+    (``_FSYNC_UNSUPPORTED_ERRNOS``): there the data is as durable as that
+    file system allows, and the write goes on."""
 
     handle.flush()
     try:
         os.fsync(handle.fileno())
     except OSError as error:
-        if error.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
-            _log_fsync_failure(getattr(handle, "name", "?"), error)
+        if error.errno in _FSYNC_UNSUPPORTED_ERRNOS:
+            return
+        raise NotFlushed(
+            error.errno,
+            f"Unable to flush {getattr(handle, 'name', '?')} to disk: {error}",
+        ) from error
 
 
-_fsync_failure_logged = False
-_fsync_failure_lock = threading.Lock()
+def abandon_failed_write(
+    temporary: Union[str, "os.PathLike[str]"],
+    target: Union[str, "os.PathLike[str]"],
+    error: OSError,
+) -> None:
+    """For a writer whose caller must carry on whatever the disk does (a
+    points payout's accounting): drop the temporary file of a write that
+    failed (``NotFlushed`` included), so ``target`` keeps its previous,
+    complete version. The first such failure is logged as a WARNING, later
+    ones at DEBUG."""
 
-
-def _log_fsync_failure(name: object, error: OSError) -> None:
-    global _fsync_failure_logged
-    with _fsync_failure_lock:
-        first = not _fsync_failure_logged
-        _fsync_failure_logged = True
+    global _failed_write_logged
+    try:
+        os.remove(temporary)
+    except OSError:
+        pass
+    with _failed_write_lock:
+        first = not _failed_write_logged
+        _failed_write_logged = True
     if first:
         logger.warning(
-            f"Unable to flush analytics file {name} to disk ({error}); it was "
-            "saved, but an unclean shutdown may lose it. Further failures are "
-            "logged at DEBUG",
+            f"Unable to save analytics file {target} ({error}); its previous "
+            "version is kept. Further failures are logged at DEBUG",
             extra={"emoji": ":warning:"},
         )
     else:
-        logger.debug(f"Unable to flush analytics file {name} to disk: {error}")
+        logger.debug(f"Unable to save analytics file {target}: {error}")
+
+
+_failed_write_logged = False
+_failed_write_lock = threading.Lock()
 
 
 def _directories_can_be_opened() -> bool:

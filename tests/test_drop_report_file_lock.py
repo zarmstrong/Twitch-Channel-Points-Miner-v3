@@ -390,6 +390,30 @@ def test_watcher_row_stored_after_the_claim_does_not_replace_it_when_written_fir
     assert read_rows(tmp_path)["d"] == row
 
 
+def test_a_watcher_progress_save_that_fails_still_lets_the_drop_be_claimed(
+    twitch, caplog
+):
+    # The minute watcher claims a drop its new minutes finished once the
+    # progress is saved. A disk that refuses the Drops report (a failed write,
+    # or a failed fsync: NotFlushed) is logged and the claim goes on, rather
+    # than the error skipping it while the minutes are recorded as saved
+    # (#608 review loop rounds 3-4).
+    twitch.drop_report_order_lock = threading.RLock()
+    twitch.watch_reward_lock = threading.RLock()
+    twitch.drop_progress_last_saved = {}
+    finished = drop("d", minutes=60)
+
+    def save():
+        raise OSError(5, "Input/output error")
+
+    with caplog.at_level("WARNING"):
+        saved_before = twitch._Twitch__save_watched_drop_progress_if_new(finished, save)
+
+    assert saved_before == -1
+    assert twitch.drop_progress_last_saved == {"d": 60}
+    assert "Input/output error" in caplog.text
+
+
 def restarted_from(snapshot):
     restarted = object.__new__(Twitch)
     restarted.analytics_mutex = threading.RLock()
