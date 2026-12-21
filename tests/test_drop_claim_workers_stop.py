@@ -578,3 +578,91 @@ def test_waiting_for_the_quest_claim_pass_returns_at_once_when_none_runs(monkeyp
     twitch = _quest_claim_twitch(monkeypatch, Event(), [])
 
     assert twitch.wait_for_reward_claim_pass(timeout=0) is True
+
+
+def _held_game_drop_claim(monkeypatch):
+    """A Twitch whose game Drop claim request (the network boundary) sets
+    `sending` and waits for `answer`."""
+    from tests.test_twitch_drop_claim import claim_response
+
+    twitch, drop, requests, saved, _now = claim_recording_twitch(monkeypatch)
+    drop.has_code_reward = lambda: False
+    sending = Event()
+    answer = Event()
+
+    def claim_drop_rewards(drop_instance_id):
+        requests.append(drop_instance_id)
+        sending.set()
+        assert answer.wait(5)
+        return claim_response("ELIGIBLE_FOR_ALL")
+
+    twitch.gql.claim_drop_rewards = claim_drop_rewards
+    return twitch, drop, requests, saved, sending, answer
+
+
+def test_a_restart_waits_for_a_game_drop_claim_the_campaign_sync_is_sending(
+    monkeypatch,
+):
+    # #589: the campaign sync claims game Drops on its own thread (through
+    # Campaign.sync_drops or its fallback), not on a registered claim thread.
+    # A claim it is still sending is answered, and recorded, before the
+    # restart goes on to stop History.
+    from threading import Thread
+
+    from TwitchChannelPointsMiner import runner
+
+    twitch, drop, requests, saved, sending, answer = _held_game_drop_claim(monkeypatch)
+    results = []
+    sync = Thread(target=lambda: results.append(twitch.claim_drop(drop)), daemon=True)
+    sync.start()
+    assert sending.wait(5)
+
+    restart = Thread(
+        target=runner._stop_drop_claims_before_restart,
+        args=(SimpleNamespace(twitch=twitch),),
+        daemon=True,
+    )
+    restart.start()
+    restart.join(0.2)
+    # Held while Twitch is still answering.
+    assert restart.is_alive()
+
+    answer.set()
+    restart.join(5)
+    sync.join(5)
+    assert not restart.is_alive()
+    assert results == [True]
+    assert requests == ["instance-1"]
+    # Recorded before the restart went on.
+    assert len(saved) == 1
+
+
+def test_a_game_drop_claim_after_the_restart_began_sends_nothing(monkeypatch):
+    twitch, drop, requests, _saved, _sending, answer = _held_game_drop_claim(
+        monkeypatch
+    )
+    answer.set()
+
+    twitch.stop_drop_claim_workers()
+    assert twitch.wait_for_drop_claim(timeout=5) is True
+
+    assert twitch.claim_drop(drop) is False
+    assert requests == []
+
+
+def test_waiting_for_a_game_drop_claim_gives_up_at_the_timeout(monkeypatch):
+    from threading import Thread
+
+    twitch, drop, _requests, _saved, sending, answer = _held_game_drop_claim(
+        monkeypatch
+    )
+    sender = Thread(target=lambda: twitch.claim_drop(drop), daemon=True)
+    sender.start()
+    try:
+        assert sending.wait(5)
+        assert twitch.wait_for_drop_claim(timeout=0.05) is False
+    finally:
+        answer.set()
+    sender.join(5)
+    assert not sender.is_alive()
+    assert twitch.wait_for_drop_claim(timeout=5) is True
