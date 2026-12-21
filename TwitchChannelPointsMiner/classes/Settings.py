@@ -125,6 +125,8 @@ class Events(Enum):
     DROP_CLAIM = auto()
     DROP_STATUS = auto()
     DROP_LINK_REQUIRED = auto()
+    # No Drops campaign has anything left to earn by watching (Twitch.py).
+    DROPS_EXHAUSTED = auto()
     CHAT_MENTION = auto()
     GIFTED_SUB = auto()
     CONFIGURATION = auto()

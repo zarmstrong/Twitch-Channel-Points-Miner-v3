@@ -293,6 +293,16 @@ mark, still stops, because that change is saved first.
   A channel loaded by one source and picked up by another this way takes
   that source's watch streak rule but keeps its other settings until a
   restart.
+- `blacklist` is applied without a restart. A channel added to it is removed
+  at once, whatever loaded it (`STREAMERS`, Followers, a category or a badge
+  campaign), including one being watched, and discovery skips it from then
+  on. It is removed even if part of that fails (its PubSub topics or chat,
+  for example): the error is logged and the watcher applies the same file
+  again on its next poll. A channel taken off it is loaded again by the sources that would load
+  it at startup: its `STREAMERS` entry, the follow list (read again from
+  Twitch while `followers` is on; if Twitch doesn't return it, the next
+  config change tries again), the mined categories and the badge Drop
+  check. Names are compared in lowercase.
 - `followers_order` and the order in `streamer_source_priority` apply after
   a restart.
 - Changes to existing streamer settings, `MINER_CONFIG`, `ANALYTICS_CONFIG`, and

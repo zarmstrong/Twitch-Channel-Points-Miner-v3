@@ -30,6 +30,7 @@ from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
     log_set_aside,
+    remove_temporary,
     set_aside_unreadable,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
@@ -473,12 +474,18 @@ class DropReport:
             else:
                 data["drops"][identity_index] = row
 
-            with open(temp_file, "w", encoding="utf-8") as temp_handle:
-                json.dump(data, temp_handle, indent=4)
-                flush_to_disk(temp_handle)
+            try:
+                with open(temp_file, "w", encoding="utf-8") as temp_handle:
+                    json.dump(data, temp_handle, indent=4)
+                    flush_to_disk(temp_handle)
 
-            with DROPS_FILE_MUTEX:
-                os.replace(temp_file, analytics_file)
+                with DROPS_FILE_MUTEX:
+                    os.replace(temp_file, analytics_file)
+            except OSError:
+                # The caller's retry rewrites the file; no temporary file
+                # is left behind meanwhile.
+                remove_temporary(temp_file)
+                raise
             fsync_directory(os.path.dirname(analytics_file))
 
     def drop_report_snapshot(self):
@@ -687,12 +694,18 @@ class DropReport:
             data["drops"] = drops
             data["version"] = ANALYTICS_DATA_VERSION
 
-            with open(temp_file, "w", encoding="utf-8") as temp_handle:
-                json.dump(data, temp_handle, indent=4)
-                flush_to_disk(temp_handle)
+            try:
+                with open(temp_file, "w", encoding="utf-8") as temp_handle:
+                    json.dump(data, temp_handle, indent=4)
+                    flush_to_disk(temp_handle)
 
-            with DROPS_FILE_MUTEX:
-                os.replace(temp_file, analytics_file)
+                with DROPS_FILE_MUTEX:
+                    os.replace(temp_file, analytics_file)
+            except OSError:
+                # The caller's retry rewrites the file; no temporary file
+                # is left behind meanwhile.
+                remove_temporary(temp_file)
+                raise
             fsync_directory(os.path.dirname(analytics_file))
 
         # Outside the file lock, and only once the file was saved.

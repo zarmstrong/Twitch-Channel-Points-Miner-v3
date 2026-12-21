@@ -1,5 +1,6 @@
 import copy
 import errno
+import logging
 import os
 import subprocess
 import sys
@@ -161,6 +162,258 @@ def test_config_watcher_preserves_wildcard_defaults_when_keys_missing(
     assert refreshed_with[0]["wildcard_category_limit"] == 10
     assert refreshed_with[0]["wildcard_category_streamer_limit"] == 1
     assert refreshed_with[0]["wildcard_category_pin_active"] is True
+
+
+def _fake_blacklist_miner(calls, follow_answers=None):
+    """A miner that records the config watcher's calls. `follow_answers`
+    are refresh_followers' results, in order (True once they run out)."""
+    follow_answers = list(follow_answers or [])
+    miner = SimpleNamespace(running=True, ws_pool=object())
+
+    def apply_blacklist(names, live=None):
+        calls.append(("blacklist", list(names)))
+        if live is not None:
+            live[:] = names
+
+    def refresh_followers(_config, reload=False):
+        calls.append(("followers", reload))
+        return follow_answers.pop(0) if follow_answers else True
+
+    miner.apply_blacklist = apply_blacklist
+    miner.add_streamers = lambda items: calls.append(
+        ("add", [_streamer_name(streamer) for streamer in items])
+    )
+    miner.remove_streamers = lambda names: calls.append(("remove", set(names)))
+    miner.refresh_categories = lambda _config: calls.append("categories")
+    miner.refresh_followers = refresh_followers
+    miner.refresh_badge_drops = lambda _config, check=False: calls.append(
+        ("badges", check)
+    )
+    return miner
+
+
+def _streamer_name(streamer):
+    return getattr(streamer, "username", streamer)
+
+
+def _drive_watcher(monkeypatch, miner, initial, updates):
+    """Run the config watcher for one reload per entry of `updates`, each
+    a newly saved file; it stops after the last, whatever happens."""
+    tick = [0]
+    initial.__loaded_digest__ = b"initial"
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > len(updates):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner, "_config_digest", lambda _path: bytes([min(tick[0], len(updates))])
+    )
+    monkeypatch.setattr(runner, "_load_config", lambda _path: updates[tick[0] - 1])
+    runner._watch_config("config.py", miner, initial, 1)
+
+
+def _blacklist_watcher(monkeypatch, initial, updated):
+    calls = []
+    _drive_watcher(monkeypatch, _fake_blacklist_miner(calls), initial, [updated])
+    return calls
+
+
+def _blacklist_config(blacklist, streamers=("one", "two"), **mine):
+    return SimpleNamespace(
+        STREAMERS=[Streamer(name) for name in streamers],
+        MINER_CONFIG={},
+        ANALYTICS_CONFIG=None,
+        MINE_CONFIG={"categories": [], "blacklist": blacklist, **mine},
+    )
+
+
+_ALL_SOURCES = {
+    "categories": ["rust"],
+    "followers": True,
+    "auto_mine_badge_drops": True,
+}
+
+
+def test_config_watcher_applies_a_reloaded_blacklist_without_a_restart(
+    monkeypatch, caplog
+):
+    initial = _blacklist_config([])
+    live = initial.MINE_CONFIG["blacklist"]
+
+    with caplog.at_level("WARNING", logger=runner.logger.name):
+        calls = _blacklist_watcher(
+            monkeypatch, initial, _blacklist_config([" Two ", "two"])
+        )
+
+    # Retired from every source, its STREAMERS entry included: nothing is
+    # left for the removals to do.
+    assert calls == [("blacklist", ["two"])]
+    # The list mine() reads, changed in place (by the miner, under its lock).
+    assert initial.MINE_CONFIG["blacklist"] is live
+    assert live == ["two"]
+    assert "require a restart" not in caplog.text
+
+
+def test_config_watcher_loads_a_channel_that_left_the_blacklist_again(monkeypatch):
+    initial = _blacklist_config(["two"], **_ALL_SOURCES)
+
+    calls = _blacklist_watcher(
+        monkeypatch, initial, _blacklist_config([], **_ALL_SOURCES)
+    )
+
+    # Each source that may load it looks again, as startup would load it.
+    assert calls == [
+        ("blacklist", []),
+        ("add", ["two"]),
+        ("followers", True),
+        "categories",
+        ("badges", True),
+    ]
+
+
+def test_config_watcher_leaves_the_sources_alone_when_the_blacklist_grows(
+    monkeypatch,
+):
+    initial = _blacklist_config(["two"], **_ALL_SOURCES)
+
+    calls = _blacklist_watcher(
+        monkeypatch, initial, _blacklist_config(["two", "three"], **_ALL_SOURCES)
+    )
+
+    assert calls == [("blacklist", ["two", "three"])]
+
+
+def test_config_watcher_retries_a_blacklist_the_miner_could_not_apply(
+    monkeypatch, caplog
+):
+    initial = _blacklist_config([])
+    calls = []
+    miner = _fake_blacklist_miner(calls)
+    attempts = []
+    apply = miner.apply_blacklist
+
+    def apply_blacklist(names, live=None):
+        attempts.append(list(names))
+        if len(attempts) == 1:
+            raise RuntimeError("not ready")
+        apply(names, live)
+
+    miner.apply_blacklist = apply_blacklist
+    updated = _blacklist_config(["two"])
+
+    # The second save is the same file saved again.
+    _drive_watcher(monkeypatch, miner, initial, [updated, updated])
+
+    assert attempts == [["two"], ["two"]]
+    assert initial.MINE_CONFIG["blacklist"] == ["two"]
+    assert "Unable to reload configuration: not ready" in caplog.text
+
+
+def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
+    monkeypatch,
+):
+    # The save that unblocks "two" also adds "new" to STREAMERS, which fails
+    # once: the retry still has the sources load "two" again.
+    initial = _blacklist_config(["two"], **_ALL_SOURCES)
+    calls = []
+    miner = _fake_blacklist_miner(calls)
+    added = []
+    add = miner.add_streamers
+
+    def add_streamers(items):
+        added.append(True)
+        if len(added) == 1:
+            raise RuntimeError("Twitch is down")
+        add(items)
+
+    miner.add_streamers = add_streamers
+    updated = _blacklist_config([], ("one", "two", "new"), **_ALL_SOURCES)
+
+    _drive_watcher(monkeypatch, miner, initial, [updated, updated])
+
+    assert calls == [
+        ("blacklist", []),
+        ("add", ["two", "new"]),
+        ("followers", True),
+        "categories",
+        ("badges", True),
+    ]
+
+
+def test_config_watcher_reloads_the_follow_list_with_a_followers_change(
+    monkeypatch,
+):
+    # Unblocked in the same save that changes followers_watch_streak.
+    mine = {"followers": True, "followers_watch_streak": True}
+    initial = _blacklist_config(["beta"], ("one",), **mine)
+
+    calls = _blacklist_watcher(
+        monkeypatch,
+        initial,
+        _blacklist_config([], ("one",), followers=True, followers_watch_streak=False),
+    )
+
+    assert calls == [("blacklist", []), ("followers", True)]
+
+
+def test_config_watcher_retries_a_follow_list_that_did_not_load(monkeypatch):
+    initial = _blacklist_config(["beta"], ("one",), followers=True)
+    calls = []
+    miner = _fake_blacklist_miner(calls, follow_answers=[False, True, True])
+    unblocked = _blacklist_config([], ("one",), followers=True)
+    # An unrelated edit next: the follow list is asked for again then, and
+    # not after it has loaded.
+    other = _blacklist_config([], ("one",), followers=True)
+    other.MINER_CONFIG = {"edited": True}
+
+    _drive_watcher(monkeypatch, miner, initial, [unblocked, other, other])
+
+    assert [call for call in calls if call[0] == "followers"] == [
+        ("followers", True),
+        ("followers", True),
+    ]
+
+
+def test_config_watcher_drops_a_pending_follow_reload_once_followers_is_off(
+    monkeypatch,
+):
+    initial = _blacklist_config(["beta"], ("one",), followers=True)
+    calls = []
+    miner = _fake_blacklist_miner(calls, follow_answers=[False])
+
+    _drive_watcher(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            _blacklist_config([], ("one",), followers=True),
+            _blacklist_config([], ("one",), followers=False),
+            _blacklist_config([], ("one",), followers=False),
+        ],
+    )
+
+    # Turned off with the reload still pending: nothing left to load.
+    assert [call for call in calls if call[0] == "followers"] == [
+        ("followers", True),
+        ("followers", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (["B", " a ", "", "b"], ["b", "a"]),
+        ("Solo", ["solo"]),
+        (None, []),
+        (42, []),
+        ({"x"}, ["x"]),
+    ],
+)
+def test_blacklist_is_read_as_lowercase_usernames(value, expected):
+    assert runner._blacklist({"blacklist": value}) == expected
 
 
 def _watch_same_file_twice(monkeypatch, miner, initial, updated):
@@ -351,6 +604,136 @@ def test_config_watcher_retries_a_source_recheck_that_failed(
 
     assert calls.count("categories") == 2
     assert calls[-2:] == ["categories", ("badges", True)]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["rust"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["rust"], "wildcard_categories": False},
+            {"categories": ["rust"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
+    monkeypatch, caplog, before, after
+):
+    # #598/#600: d0, then d1 whose refresh fails after the live values took
+    # it, then the exact bytes of d0 again (the same digest).
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append(
+            (list(config["categories"]), config.get("wildcard_categories", False))
+        )
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG=copy.deepcopy(mine),
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    live = initial.MINE_CONFIG["categories"]
+    # By pass: the file saved then. Two more passes over the restored file.
+    files = [(b"d1", config(after))] + [(b"d0", config(before))] * 3
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last file.
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    loads = []
+
+    def load_config(_path):
+        loads.append(files[tick[0] - 1][0])
+        return files[tick[0] - 1][1]
+
+    monkeypatch.setattr(runner, "_load_config", load_config)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    # The failed save, the repair, and no load of the restored file after
+    # the repair went through.
+    assert loads == [b"d1", b"d0"]
+    # Only the injected failure: the repair and the polls after it went through.
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ] == ["Unable to reload configuration: Twitch is down"]
+    original = (before["categories"], before.get("wildcard_categories", False))
+    # The failed refresh, then one repair, and nothing once it went through.
+    assert attempts == [
+        (after["categories"], after.get("wildcard_categories", False)),
+        original,
+    ]
+    assert live == before["categories"]
+    assert initial.MINE_CONFIG["categories"] is live
+    assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
+
+
+def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
+    monkeypatch, caplog
+):
+    # The fast path stays: with nothing failed, the same bytes aren't loaded,
+    # neither the initial file nor a changed save that went through.
+    loads = []
+    miner = SimpleNamespace(running=True, ws_pool=object())
+
+    def config():
+        return SimpleNamespace(
+            STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+        )
+
+    initial = config()
+    initial.__loaded_digest__ = b"d0"
+    # By pass: two unchanged polls, a changed save, two unchanged polls.
+    digests = [b"d0", b"d0", b"d1", b"d1", b"d1"]
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last digest.
+        if tick[0] >= len(digests):
+            miner.running = False
+
+    def load_config(_path):
+        loads.append(digests[tick[0] - 1])
+        return config()
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
+    monkeypatch.setattr(runner, "_load_config", load_config)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    assert loads == [b"d1"]
+    assert not [
+        record
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):

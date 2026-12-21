@@ -1863,6 +1863,9 @@ class TwitchChannelPointsMiner:
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
                     "watch_event_transport": watch_event_transport,
+                    # Read each cycle: the pool starts after this thread.
+                    "claims_push_available": lambda: self.ws_pool is None
+                    or self.ws_pool.claims_push_available(),
                     "pause_schedule": pause_schedule,
                 },
             )
@@ -4063,6 +4066,94 @@ class TwitchChannelPointsMiner:
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
 
+    def apply_blacklist(self, blacklist, live=None):
+        """Apply a reloaded MINE_CONFIG["blacklist"] to a running miner.
+
+        Every tracked channel the list names is retired, whatever source
+        loaded it (STREAMERS, Followers, a category or a badge campaign),
+        and a watch in progress on it ends: startup would not load it.
+        ``live``, the list mine() passes to the scheduled discovery, is
+        given the new names under the same lock, so a refresh waiting for
+        the lock reads the new list and can't add a retired channel back.
+        A channel that left the list is loaded again by its sources: the
+        caller reloads them.
+
+        A blacklisted channel leaves the lists even when a step of its
+        retirement raises (History, its PubSub topics, its chat): the other
+        steps and channels still run, and the first error is raised once
+        the lists are replaced. A half-retired object is never kept, so a
+        channel taken off the list again is built anew by its source, with
+        its History, subscriptions and chat, rather than adopted as it is.
+        """
+        if not self.running or self.ws_pool is None:
+            raise RuntimeError("The miner is not ready for live configuration changes")
+        names = [
+            username
+            for username in dict.fromkeys(
+                str(username).lower().strip() for username in blacklist or []
+            )
+            if username
+        ]
+        blocked = set(names)
+        with _config_reload_locked(self):
+            if self._stopping():
+                return
+            if live is not None:
+                live[:] = names
+            self.badge_drop_blacklist = set(blocked)
+            followed = getattr(self, "followed_usernames", None)
+            if followed:
+                self.followed_usernames = frozenset(followed - blocked)
+            retained = []
+            retained_baselines = []
+            removed = []
+            errors: list[Exception] = []
+            for index, streamer in enumerate(self.streamers):
+                baseline = (
+                    self.original_streamers[index]
+                    if index < len(self.original_streamers)
+                    else streamer.channel_points
+                )
+                if streamer.username not in blocked:
+                    retained.append(streamer)
+                    retained_baselines.append(baseline)
+                    continue
+                # Leave its source flags alone while it is still in the list,
+                # as the other retirements do: a flagless channel would count
+                # as a configured one. Removed: this object records nothing
+                # more, and a watch in progress credits nothing more.
+                for step, retire in (
+                    ("History", history_journal.JOURNAL.retire),
+                    ("PubSub topics", self.ws_pool.remove_streamer_topics),
+                    ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+                ):
+                    try:
+                        retire(streamer)
+                    except Exception as error:
+                        errors.append(error)
+                        logger.warning(
+                            f"Unable to retire the {step} of blacklisted "
+                            f"{streamer.username}: {error}",
+                            extra={"emoji": ":warning:"},
+                        )
+                removed.append(streamer.username)
+            try:
+                # Reads the lists before they are replaced.
+                self._record_daily_report_retirements(retained)
+            except Exception as error:
+                errors.append(error)
+            self.streamers[:] = retained
+            self.original_streamers[:] = retained_baselines
+        if removed:
+            logger.info(
+                "Blacklisted in the reloaded configuration; removed: "
+                + ", ".join(removed),
+                extra={"emoji": ":heavy_minus_sign:"},
+            )
+        if errors:
+            # The watcher retries this saved configuration on its next poll.
+            raise errors[0]
+
     def _enabled_categories(self, categories):
         """The categories to mine: none while the Categories source is off."""
         if getattr(self, "categories_enabled", True) is not True:
@@ -4234,9 +4325,15 @@ class TwitchChannelPointsMiner:
                 wildcard_quests=self.wildcard_quests,
             )
 
-    def refresh_followers(self, mine_config):
+    def refresh_followers(self, mine_config, reload=False):
         """Apply MINE_CONFIG["followers"] and ["followers_watch_streak"] to a
         running miner, the way a restart with them loads followed channels.
+
+        ``reload`` loads the follow list again while Followers stays on, as
+        when channels left the blacklist: the ones followed are loaded, and
+        the ones another source loaded are marked followed. It only adds:
+        a tracked channel Twitch no longer lists as followed keeps
+        from_followers until Followers is turned off (or a restart).
 
         Turned on, it loads the followed channels that aren't tracked yet and
         marks the ones another source already loaded as followed. Turned off,
@@ -4244,9 +4341,9 @@ class TwitchChannelPointsMiner:
         still loads stays under that source. Followed channels that aren't
         in STREAMERS get their watch streak from the current setting.
 
-        Returns False when Followers was turned on but the follow list
-        couldn't be loaded: Followers stays off, with nothing loaded, so the
-        next reload tries again. True otherwise.
+        Returns False when the follow list couldn't be loaded, so the next
+        reload tries again: turned on, Followers stays off with nothing
+        loaded; reloaded, it stays on with what it had. True otherwise.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
@@ -4257,7 +4354,8 @@ class TwitchChannelPointsMiner:
         switched = enabled != (getattr(self, "followers_enabled", False) is True)
         applied = True
         followed = []
-        if switched and enabled:
+        reload = reload is True and enabled and not switched
+        if (switched and enabled) or reload:
             blacklist = {
                 str(username).lower().strip()
                 for username in mine_config.get("blacklist", []) or []
@@ -4267,7 +4365,16 @@ class TwitchChannelPointsMiner:
                 order=mine_config.get("followers_order", FollowersOrder.ASC),
                 none_on_error=True,
             )
-            if followers_array is None:
+            if followers_array is None and reload:
+                # Followers stays on with what it loaded; False tells the
+                # watcher to try again at the next config reload.
+                logger.warning(
+                    "Unable to load the followed channels again after the "
+                    "blacklist changed; the next config reload tries again",
+                    extra={"emoji": ":warning:"},
+                )
+                reload = applied = False
+            elif followers_array is None:
                 # Unlike startup, which goes on with none: turned on with
                 # nothing loaded, the switch would show no change to the
                 # next reload, which then wouldn't load them either.
@@ -4304,6 +4411,12 @@ class TwitchChannelPointsMiner:
                     to_build = self.__adopt_followed_streamers(followed)
                 else:
                     self.__retire_followed_streamers()
+            elif reload and not self._stopping():
+                self.followed_usernames = frozenset(followed)
+                generation = self.followers_generation = (
+                    getattr(self, "followers_generation", 0) + 1
+                )
+                to_build = self.__adopt_followed_streamers(followed)
             self.__apply_followed_watch_streaks()
 
         if not to_build:
