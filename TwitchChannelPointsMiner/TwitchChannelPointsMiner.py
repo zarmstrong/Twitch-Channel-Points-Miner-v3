@@ -3012,7 +3012,8 @@ class TwitchChannelPointsMiner:
 
         Channels of `unevaluated_game_slugs` (badge games whose lookup failed
         this check) are kept: their absence says nothing about whether they
-        are stale.
+        are stale. A retired channel leaves the lists even when one of its
+        retirement steps raises; the first such error is raised after that.
         """
         discovered = {
             str(username).lower().strip()
@@ -3028,6 +3029,7 @@ class TwitchChannelPointsMiner:
         retained = []
         retained_baselines = []
         removed = []
+        errors: list[Exception] = []
         for index, streamer in enumerate(self.streamers):
             baseline = (
                 self.original_streamers[index]
@@ -3064,13 +3066,34 @@ class TwitchChannelPointsMiner:
             # Leave a retiring streamer's badge flags alone: it stays in
             # self.streamers until this loop finishes, and the watch thread
             # would classify a flagless badge-only streamer as a configured
-            # one and could watch it.
-            _ws_pool(self).remove_streamer_topics(streamer)
-            # Stopping its chat can take seconds: done once the lock is free.
-            _retire_chat_after_unlock(self, streamer)
+            # one and could watch it. Each step is tried on its own and the
+            # streamer leaves the lists whatever fails, as for a blacklisted
+            # one: a half torn-down streamer left tracked (topics gone) would
+            # be skipped by badge discovery as already tracked, and a later
+            # check or a reload that turns badges back on wouldn't rebuild
+            # it (#606).
+            for step, retire in (
+                ("PubSub topics", _ws_pool(self).remove_streamer_topics),
+                # Stopping its chat can take seconds: done once the lock is
+                # free.
+                ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+            ):
+                try:
+                    retire(streamer)
+                except Exception as error:
+                    errors.append(error)
+                    logger.warning(
+                        f"Unable to retire the {step} of badge Drop streamer "
+                        f"{streamer.username}: {error}",
+                        extra={"emoji": ":warning:", "category_log": True},
+                    )
             removed.append(streamer.username)
 
-        self._record_daily_report_retirements(retained)
+        try:
+            # Reads the lists before they are replaced.
+            self._record_daily_report_retirements(retained)
+        except Exception as error:
+            errors.append(error)
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
@@ -3084,6 +3107,8 @@ class TwitchChannelPointsMiner:
                 f"{reason}; retired badge Drop streamers: " + ", ".join(removed),
                 extra={"emoji": ":next_track_button:", "category_log": True},
             )
+        if errors:
+            raise errors[0]
 
     def __streamer_in_categories(self, streamer, category_slugs):
         """Whether a tracked streamer belongs to one of `category_slugs`.
