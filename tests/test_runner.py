@@ -1,5 +1,6 @@
 import copy
 import errno
+import logging
 import os
 import subprocess
 import sys
@@ -364,7 +365,7 @@ def test_config_watcher_retries_a_source_recheck_that_failed(
     ],
 )
 def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
-    monkeypatch, before, after
+    monkeypatch, caplog, before, after
 ):
     # #598/#600: d0, then d1 whose refresh fails after the live values took
     # it, then the exact bytes of d0 again (the same digest).
@@ -402,7 +403,8 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 
     def sleep(_interval):
         tick[0] += 1
-        if tick[0] > len(files):
+        # The poll after this sleep still runs: stop on the last file.
+        if tick[0] >= len(files):
             miner.running = False
 
     monkeypatch.setattr(runner.time, "sleep", sleep)
@@ -415,11 +417,18 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 
     monkeypatch.setattr(runner, "_load_config", load_config)
 
-    runner._watch_config("config.py", miner, initial, 1)
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
 
     # The failed save, the repair, and no load of the restored file after
     # the repair went through.
     assert loads == [b"d1", b"d0"]
+    # Only the injected failure: the repair and the polls after it went through.
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ] == ["Unable to reload configuration: Twitch is down"]
     original = (before["categories"], before.get("wildcard_categories", False))
     # The failed refresh, then one repair, and nothing once it went through.
     assert attempts == [
@@ -432,7 +441,7 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 
 
 def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
-    monkeypatch,
+    monkeypatch, caplog
 ):
     # The fast path stays: with nothing failed, the same bytes aren't loaded,
     # neither the initial file nor a changed save that went through.
@@ -452,7 +461,8 @@ def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
 
     def sleep(_interval):
         tick[0] += 1
-        if tick[0] > len(digests):
+        # The poll after this sleep still runs: stop on the last digest.
+        if tick[0] >= len(digests):
             miner.running = False
 
     def load_config(_path):
@@ -463,9 +473,15 @@ def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
     monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
     monkeypatch.setattr(runner, "_load_config", load_config)
 
-    runner._watch_config("config.py", miner, initial, 1)
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
 
     assert loads == [b"d1"]
+    assert not [
+        record
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
