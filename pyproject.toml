@@ -25,6 +25,7 @@ files = [
     "TwitchChannelPointsMiner/classes/Ntfy.py",
     "TwitchChannelPointsMiner/classes/Pushover.py",
     "TwitchChannelPointsMiner/classes/Telegram.py",
+    "TwitchChannelPointsMiner/classes/WatchPauseSchedule.py",
     "TwitchChannelPointsMiner/classes/Webhook.py",
     "TwitchChannelPointsMiner/constants.py",
     "TwitchChannelPointsMiner/config_requests.py",

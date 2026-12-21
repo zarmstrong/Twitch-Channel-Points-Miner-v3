@@ -10350,17 +10350,33 @@ class Twitch(object):
         watch_status_interval_minutes=15,
         watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
         watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
+        pause_schedule=None,
     ):
         """Run the minute watcher until the miner stops.
 
         This loop owns the timing: the stop check, the exception guard and
         the per-cycle 20 s floor sleep in ``finally``.
-        ``_send_minute_watched_cycle`` does one iteration.
+        ``_send_minute_watched_cycle`` does one iteration. Inside the daily
+        window of ``pause_schedule`` (a ``WatchPauseSchedule``) no cycle
+        runs, so no watch event is sent; the other threads (bonus claims,
+        predictions, Drop claims) keep running.
         """
         state = self._MinuteWatchedLoopState(source_priority, watch_event_transport)
+        was_paused = False
         while self.running:
             iteration_started_at = time.time()
             try:
+                paused = self.__watch_paused(pause_schedule, was_paused)
+                entered, left = paused and not was_paused, was_paused and not paused
+                # Recorded first: a transition step that raises must not
+                # make the next pass see the same transition again.
+                was_paused = paused
+                if entered:
+                    self.__release_watch_slots(streamers)
+                elif left:
+                    self.__restart_drop_stall_clocks()
+                if paused:
+                    continue
                 self._send_minute_watched_cycle(
                     streamers,
                     priority,
@@ -10382,6 +10398,65 @@ class Twitch(object):
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
                 )
+
+    @staticmethod
+    def __watch_paused(pause_schedule, was_paused) -> bool:
+        """Whether the minute watcher is inside its daily pause now, logging
+        when it enters and leaves it."""
+        if pause_schedule is None:
+            return False
+        paused = pause_schedule.paused()
+        if paused and not was_paused:
+            logger.info(
+                "Watch pause schedule "
+                f"{pause_schedule.describe()}: no watch events until it ends; "
+                "bonus claims, predictions and Drop claims keep running",
+                extra={"emoji": ":pause_button:"},
+            )
+        elif was_paused and not paused:
+            logger.info(
+                f"Watch pause schedule {pause_schedule.describe()} ended: "
+                "watching again",
+                extra={"emoji": ":arrow_forward:"},
+            )
+        return paused
+
+    def __release_watch_slots(self, streamers):
+        """Take every stream out of its watch slot as the pause starts, as a
+        cycle does for a stream that leaves the watched set: the pause is
+        neither watch time nor watch-streak slot time, and History and the
+        now-watching view show nothing watched until it ends."""
+        streamers_snapshot = list(streamers)
+        for streamer in streamers_snapshot:
+            streamer.is_watching = False
+            pause = getattr(
+                getattr(streamer, "stream", None), "pause_minute_watched", None
+            )
+            if callable(pause):
+                pause()
+        # Published last, and never raising out of the pause: the slots
+        # are released whatever happens to the files.
+        try:
+            history_journal.JOURNAL.watch_selection({})
+            self.__save_now_watching_analytics(
+                streamers_snapshot,
+                [],
+                lambda _index: None,
+                streak_selected_indexes=set(),
+            )
+        except Exception as error:
+            logger.warning(
+                f"Unable to show nothing watched during the watch pause: {error}"
+            )
+
+    def __restart_drop_stall_clocks(self):
+        """Count Drop progress stalls from the end of the pause: no progress
+        while nothing was watched isn't a stall. Cooldowns already running
+        are kept."""
+        now = time.time()
+        for state in list((getattr(self, "drop_watch_health", None) or {}).values()):
+            if isinstance(state, dict) and "last_progress_at" in state:
+                state["last_progress_at"] = now
 
     def _send_minute_watched_cycle(
         self,
