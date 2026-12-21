@@ -149,7 +149,11 @@ def test_streamer_analytics_write_is_durable(monkeypatch, analytics):
     assert not (analytics / "channel.json.temp").exists()
 
 
-def test_now_watching_write_is_durable(monkeypatch, analytics, twitch):
+def test_now_watching_write_is_not_fsynced(monkeypatch, analytics, twitch):
+    # Only the dashboard reads now_watching.json and the next watch cycle
+    # rewrites it, so the minute watcher doesn't wait for a disk flush before
+    # its stream polls (review loop round 2). Still written through a
+    # temporary file.
     monkeypatch.setattr(Twitch, "_watch_reason", lambda *args, **kwargs: "points")
     streamer = SimpleNamespace(
         username="streamer",
@@ -160,7 +164,13 @@ def test_now_watching_write_is_durable(monkeypatch, analytics, twitch):
 
     twitch._Twitch__save_now_watching_analytics([streamer], [0], lambda i: None)
 
-    order.assert_durable(analytics / "now_watching.json")
+    assert [event["kind"] for event in order.events] == ["replace"]
+    assert order.events[0]["source"] == os.path.abspath(
+        analytics / "now_watching.json.temp"
+    )
+    assert json.loads((analytics / "now_watching.json").read_text())[0]["username"] == (
+        "streamer"
+    )
 
 
 def test_drops_report_row_write_is_durable(monkeypatch, analytics, twitch):
@@ -422,6 +432,83 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
     assert results["read"] == {"dark-mode": "true"}
     assert results["save"].status_code == 200
     assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "false"}
+
+
+@pytest.mark.parametrize("code", ["EINVAL", "EOPNOTSUPP"])
+def test_a_file_system_that_cannot_fsync_still_takes_the_writes(
+    monkeypatch, analytics, tmp_path, code
+):
+    # A mount that writes and renames files but refuses fsync (review loop
+    # round 2): the writes still succeed, at startup and at runtime.
+    import errno
+
+    real_fsync = os.fsync
+
+    def fsync(descriptor):
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(getattr(errno, code), "not supported")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    streamer = Streamer("channel")
+    streamer.channel_points = 100
+
+    streamer.persistent_series()
+
+    payload = json.loads((analytics / "channel.json").read_text(encoding="utf-8"))
+    assert [entry["y"] for entry in payload["series"]] == [100]
+    assert not (analytics / "channel.json.temp").exists()
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "old.json").write_text(json.dumps({"series": []}), encoding="utf-8")
+    assert migrate_analytics_directory(legacy) == 1
+
+
+def test_a_failing_disk_still_fails_the_fsync(monkeypatch, tmp_path):
+    import errno
+
+    from TwitchChannelPointsMiner import durable_files
+
+    def fsync(descriptor):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with open(tmp_path / "file", "w", encoding="utf-8") as handle:
+        handle.write("data")
+        with pytest.raises(OSError, match="Input/output error"):
+            durable_files.flush_to_disk(handle)
+
+
+def test_dashboard_prefs_bind_mounted_on_their_own_are_written_in_place(
+    monkeypatch, analytics
+):
+    # A file bind-mounted on its own can't be replaced (EBUSY), which the
+    # save didn't need before it went through a temporary file (review loop
+    # round 2): it falls back to writing the file in place.
+    import errno
+
+    prefs = analytics / "dashboard_prefs.json"
+    prefs.write_text(
+        json.dumps({"dark-mode": "true", "annotations": "false"}), encoding="utf-8"
+    )
+    real_replace = os.replace
+
+    def replace(source, target, *args, **kwargs):
+        if str(target).endswith("dashboard_prefs.json"):
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    client = AnalyticsServer(password=None).app.test_client()
+
+    response = client.post(
+        "/dashboard_prefs", json={"key": "annotations", "value": None}
+    )
+
+    assert response.status_code == 200
+    assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "true"}
+    assert not (analytics / "dashboard_prefs.json.temp").exists()
 
 
 def test_a_page_render_does_not_wait_for_a_streamer_analytics_write(analytics):

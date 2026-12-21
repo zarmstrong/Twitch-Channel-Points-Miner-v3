@@ -770,8 +770,20 @@ def dashboard_prefs():
             with open(temp_path, "w", encoding="utf-8") as file:
                 json.dump(prefs, file)
                 flush_to_disk(file)
-            os.replace(temp_path, path)
-            fsync_directory(os.path.dirname(path))
+            try:
+                os.replace(temp_path, path)
+            except OSError as error:
+                # A file bind-mounted on its own can't be replaced (EBUSY):
+                # write it in place instead, as config.py's editor does.
+                if error.errno != errno.EBUSY:
+                    raise
+                with open(path, "r+", encoding="utf-8") as file:
+                    json.dump(prefs, file)
+                    file.truncate()
+                    flush_to_disk(file)
+                os.remove(temp_path)
+            else:
+                fsync_directory(os.path.dirname(path))
         except OSError as error:
             try:
                 os.remove(temp_path)

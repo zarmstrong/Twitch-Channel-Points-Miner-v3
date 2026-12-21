@@ -209,7 +209,7 @@ def test_now_watching_is_not_written_with_analytics_off(monkeypatch, analytics):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("failing", ["fsync", "write"])
+@pytest.mark.parametrize("failing", ["replace", "write"])
 def test_a_now_watching_save_that_fails_does_not_raise(
     monkeypatch, analytics, caplog, failing
 ):
@@ -218,7 +218,6 @@ def test_a_now_watching_save_that_fails_does_not_raise(
     # disk or mount that refuses the save must not abort that cycle (#608
     # review loop round 1).
     import os
-    import stat
 
     report, state, fake = make_report(
         watch_reason=lambda streamer, index, source, streak: "points"
@@ -230,15 +229,15 @@ def test_a_now_watching_save_that_fails_does_not_raise(
     ]
     report.save_now_watching_analytics(streamers, [0], object())
     before = (analytics / "now_watching.json").read_bytes()
-    if failing == "fsync":
-        real_fsync = os.fsync
+    if failing == "replace":
+        real_replace = os.replace
 
-        def fsync(descriptor):
-            if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        def replace(source, target, *args, **kwargs):
+            if str(target).endswith("now_watching.json"):
                 raise OSError(5, "Input/output error")
-            return real_fsync(descriptor)
+            return real_replace(source, target, *args, **kwargs)
 
-        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(os, "replace", replace)
     else:
         monkeypatch.setattr(
             drop_report_module.json,

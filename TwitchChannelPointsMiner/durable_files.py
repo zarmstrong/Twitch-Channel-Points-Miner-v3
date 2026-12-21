@@ -11,6 +11,7 @@ A file that a crash has already emptied or cut short is never deleted: it is
 moved aside (``set_aside_unreadable``) and recreated by its next write.
 """
 
+import errno
 import json
 import logging
 import os
@@ -22,14 +23,33 @@ from typing import IO, Any, Union
 # with junk raises: an empty file or invalid JSON, or bytes that aren't UTF-8.
 UNREADABLE_ERRORS = (json.JSONDecodeError, UnicodeDecodeError)
 
+# What fsync raises on a file system that can write and rename files but
+# can't sync them (some network, FUSE and VM shared-folder mounts). Not a
+# failed write: the data is as durable there as that file system allows.
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if code is not None
+)
+
 
 def flush_to_disk(handle: IO[Any]) -> None:
     """Flush ``handle``'s buffer and fsync its file, so its data is on disk
     before the file is renamed over its target. An ``OSError`` propagates,
-    like a failed write."""
+    like a failed write, unless it only says the file system can't fsync
+    (``_FSYNC_UNSUPPORTED_ERRNOS``)."""
 
     handle.flush()
-    os.fsync(handle.fileno())
+    try:
+        os.fsync(handle.fileno())
+    except OSError as error:
+        if error.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+            raise
 
 
 def _directories_can_be_opened() -> bool:

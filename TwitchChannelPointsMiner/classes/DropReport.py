@@ -208,14 +208,16 @@ class DropReport:
         temp_file = analytics_file + ".temp"
 
         with _now_watching_file_lock(self._state):
-            # Only the dashboard reads this file, so failing to save it (a full
-            # or failing disk, an fsync the mount refuses) must not abort the
-            # minute-watcher cycle that calls this before it starts the
-            # stream polls and minute-watched events.
+            # Only the dashboard reads this file, and the next watch cycle
+            # rewrites it, so it isn't fsynced: the minute watcher saves it
+            # before it starts the stream polls and minute-watched events,
+            # and a slow disk flush must not hold those up. An unreadable
+            # copy left by a crash reads as empty and is never migrated.
+            # For the same reason a failed save (a full or failing disk) is
+            # logged rather than aborting the cycle.
             try:
                 with open(temp_file, "w", encoding="utf-8") as temp_handle:
                     json.dump(entries, temp_handle, indent=4)
-                    flush_to_disk(temp_handle)
                 os.replace(temp_file, analytics_file)
             except OSError as error:
                 try:
@@ -227,8 +229,6 @@ class DropReport:
                     f"{analytics_file}: {error}",
                     extra={"emoji": ":warning:"},
                 )
-                return
-            fsync_directory(os.path.dirname(analytics_file))
 
     @staticmethod
     def __drop_report_category(
