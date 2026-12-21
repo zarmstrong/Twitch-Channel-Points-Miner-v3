@@ -30,6 +30,11 @@ class TwitchWebSocket(WebSocketApp):
         # Custom attribute
         self.topics = []
         self.pending_topics = []
+        # The topic each LISTEN still waiting for its RESPONSE asked for, by
+        # nonce, and the topics Twitch refused (see
+        # WebSocketsPool.claims_push_available).
+        self.listen_nonces = {}
+        self.refused_topics = set()
 
         self.twitch = parent_pool.twitch
         self.streamers = parent_pool.streamers
@@ -50,6 +55,10 @@ class TwitchWebSocket(WebSocketApp):
         if topic.is_user_topic() and auth_token is not None:
             data["auth_token"] = auth_token
         nonce = create_nonce()
+        # Defensive getattr: tests build sockets with __new__.
+        nonces = getattr(self, "listen_nonces", None)
+        if nonces is not None:
+            nonces[nonce] = str(topic)
         self.send({"type": "LISTEN", "nonce": nonce, "data": data})
 
     def unlisten(self, topic, auth_token=None):
