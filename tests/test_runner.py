@@ -407,10 +407,19 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 
     monkeypatch.setattr(runner.time, "sleep", sleep)
     monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
-    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+    loads = []
+
+    def load_config(_path):
+        loads.append(files[tick[0] - 1][0])
+        return files[tick[0] - 1][1]
+
+    monkeypatch.setattr(runner, "_load_config", load_config)
 
     runner._watch_config("config.py", miner, initial, 1)
 
+    # The failed save, the repair, and no load of the restored file after
+    # the repair went through.
+    assert loads == [b"d1", b"d0"]
     original = (before["categories"], before.get("wildcard_categories", False))
     # The failed refresh, then one repair, and nothing once it went through.
     assert attempts == [
@@ -425,27 +434,38 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
     monkeypatch,
 ):
-    # The fast path stays: with nothing failed, the same bytes aren't loaded.
+    # The fast path stays: with nothing failed, the same bytes aren't loaded,
+    # neither the initial file nor a changed save that went through.
     loads = []
     miner = SimpleNamespace(running=True, ws_pool=object())
-    initial = SimpleNamespace(
-        STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
-    )
+
+    def config():
+        return SimpleNamespace(
+            STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+        )
+
+    initial = config()
     initial.__loaded_digest__ = b"d0"
+    # By pass: two unchanged polls, a changed save, two unchanged polls.
+    digests = [b"d0", b"d0", b"d1", b"d1", b"d1"]
     tick = [0]
 
     def sleep(_interval):
         tick[0] += 1
-        if tick[0] > 3:
+        if tick[0] > len(digests):
             miner.running = False
 
+    def load_config(_path):
+        loads.append(digests[tick[0] - 1])
+        return config()
+
     monkeypatch.setattr(runner.time, "sleep", sleep)
-    monkeypatch.setattr(runner, "_config_digest", lambda _path: b"d0")
-    monkeypatch.setattr(runner, "_load_config", lambda _path: loads.append(1))
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
+    monkeypatch.setattr(runner, "_load_config", load_config)
 
     runner._watch_config("config.py", miner, initial, 1)
 
-    assert loads == []
+    assert loads == [b"d1"]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
