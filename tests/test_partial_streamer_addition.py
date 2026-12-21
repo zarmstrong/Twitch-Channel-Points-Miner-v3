@@ -690,3 +690,117 @@ def test_saves_after_an_addition_report_no_settings_change(monkeypatch, caplog):
         for record in caplog.records
         if "require a restart" in record.getMessage()
     ]
+
+
+def test_add_streamers_loads_from_a_one_shot_iterator(monkeypatch):
+    miner = _real_miner(monkeypatch)
+
+    miner.add_streamers(iter([Streamer("one"), Streamer("two")]))
+
+    assert _names(miner) == ["one", "two"]
+    _assert_consistent(miner)
+
+
+def test_an_entry_a_failed_addition_never_reached_loads_without_a_warning(
+    monkeypatch, caplog
+):
+    # d1 lists "bad" then "later"; "bad" fails first, so "later" isn't
+    # loaded. d2 drops "bad" and changes "later"'s settings: "later" loads
+    # with them, and no restart is asked for.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
+
+    miner = _real_miner(monkeypatch)
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+
+    def config(streamers, raid):
+        loaded = _config([])
+        loaded.STREAMERS = [
+            Streamer(name, settings=StreamerSettings(follow_raid=raid))
+            for name in streamers
+        ]
+        return loaded
+
+    files = [
+        (b"d1", config(["bad", "later"], False)),
+        (b"d2", config(["later"], True)),
+        (b"d2", config(["later"], True)),
+        (b"d2", config(["later"], True)),
+    ]
+    initial = _config([])
+    initial.__loaded_digest__ = b"d0"
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    assert _names(miner) == ["later"]
+    assert miner.streamers[0].settings.follow_raid is True
+    assert not [
+        record
+        for record in caplog.records
+        if "require a restart" in record.getMessage()
+    ]
+
+
+def test_a_followed_channel_whose_addition_failed_is_finished_once_it_leaves(
+    monkeypatch,
+):
+    # The save lists "drops" and turns Followers on (which follows it). It is
+    # tracked, but the campaign sync worker fails to start; Followers then
+    # adopts it. The next save takes it out of STREAMERS: Followers keeps it,
+    # and the worker its addition couldn't start is started then.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+    from tests.test_source_switch_reload import miner_module
+
+    twitch = _followers_twitch(followed=("drops",))
+    miner = _miner(twitch, [])
+    miner.streamers = CopyOnWriteList([])
+    miner.original_streamers = CopyOnWriteList([])
+    miner.badge_drop_blacklist = set()
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    miner.ws_pool = _Pool(miner)
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, **_kwargs):
+            self.name = name
+
+        def start(self):
+            started.append(self)
+            if len(started) == 1:
+                raise RuntimeError("can't start new thread")
+
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(miner_module.threading, "Thread", FakeThread)
+    listed = (b"d1", ["drops"], {"followers": True})
+    left = (b"d2", [], {"followers": True})
+
+    _, calls = _watch(
+        monkeypatch, miner, [], [listed, left, left], mine={"followers": False}
+    )
+
+    drops = miner.streamers[0]
+    assert _names(miner) == ["drops"]
+    assert drops.from_followers is True
+    assert drops.explicitly_configured is False
+    assert calls == [("add", ["drops"]), ("remove", ["drops"])]
+    assert len(started) == 2
+    assert miner.sync_campaigns_thread is started[1]

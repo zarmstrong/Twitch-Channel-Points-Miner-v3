@@ -388,6 +388,29 @@ def _ws_pool(miner: "TwitchChannelPointsMiner") -> WebSocketsPool:
     return cast(WebSocketsPool, miner.ws_pool)
 
 
+def _finish_loading_streamer(miner, streamer):
+    """The loading steps of a STREAMERS channel once it is tracked: its
+    daily-report baseline and PubSub subscriptions. Each is a no-op where
+    already done (submit() is idempotent per topic, the baseline is kept
+    once set), so a retry runs them again (#607). Module-level, so the
+    tests that call _add_streamers on a SimpleNamespace miner reach it."""
+    miner._record_daily_report_streamers([streamer])
+    _ws_pool(miner).submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    if streamer.settings.follow_raid is True:
+        _ws_pool(miner).submit(PubsubTopic("raid", streamer=streamer))
+    if streamer.settings.make_predictions is True:
+        _ws_pool(miner).submit(PubsubTopic("predictions-channel-v1", streamer=streamer))
+    if streamer.settings.claim_moments is True:
+        _ws_pool(miner).submit(
+            PubsubTopic("community-moments-channel-v1", streamer=streamer)
+        )
+    if streamer.settings.community_goals is True:
+        _ws_pool(miner).submit(
+            PubsubTopic("community-points-channel-v1", streamer=streamer)
+        )
+    miner._TwitchChannelPointsMiner__subscribe_user_drop_events()
+
+
 def _retire_chat_after_unlock(miner, streamer):
     """Retire a streamer's chat, after config_reload_lock is released when
     this thread holds it through _config_reload_locked (now otherwise).
@@ -3963,6 +3986,8 @@ class TwitchChannelPointsMiner:
         """Add explicitly configured streamers to a running miner."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
+        # Read twice below (the usernames, then the loading).
+        streamers = list(streamers)
         # Through _config_reload_locked, so the chat of a channel whose
         # loading raised is stopped once the lock is free and stays pending
         # for shutdown until it has (#607).
@@ -4005,6 +4030,29 @@ class TwitchChannelPointsMiner:
                     for streamer in self.streamers
                 ):
                     self.__start_campaign_sync_worker()
+
+    def finish_loading(self, usernames):
+        """Finish loading tracked channels whose STREAMERS addition raised
+        once they were tracked and that left STREAMERS since, kept by
+        another source (#607): the PubSub subscriptions their settings ask
+        for and the campaign sync worker that addition didn't start. Each
+        step is a no-op where already done, so the watcher calls it again
+        until it goes through. A name no longer tracked is skipped."""
+        if not self.running or self.ws_pool is None:
+            raise RuntimeError("The miner is not ready for live configuration changes")
+        requested = {str(username).lower().strip() for username in usernames}
+        with _config_reload_locked(self):
+            if self._stopping():
+                return
+            finishing = [
+                streamer
+                for streamer in self.streamers
+                if streamer.username in requested
+            ]
+            for streamer in finishing:
+                _finish_loading_streamer(self, streamer)
+            if any(streamer.settings.claim_drops is True for streamer in finishing):
+                self.__start_campaign_sync_worker()
 
     def __start_campaign_sync_worker(self):
         """Start the Sync campaigns/inventory worker unless one exists.
@@ -4209,31 +4257,6 @@ class TwitchChannelPointsMiner:
         return _followers_get_watch_streaks(self)
 
     def _add_streamers(self, streamers):
-        def finish_loading(streamer):
-            # The loading steps of an added channel once it is tracked: its
-            # daily-report baseline and PubSub subscriptions. Each is a
-            # no-op where already done (submit() is idempotent per topic,
-            # the baseline is kept once set), so a retry runs them again.
-            self._record_daily_report_streamers([streamer])
-            _ws_pool(self).submit(
-                PubsubTopic("video-playback-by-id", streamer=streamer)
-            )
-            if streamer.settings.follow_raid is True:
-                _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
-            if streamer.settings.make_predictions is True:
-                _ws_pool(self).submit(
-                    PubsubTopic("predictions-channel-v1", streamer=streamer)
-                )
-            if streamer.settings.claim_moments is True:
-                _ws_pool(self).submit(
-                    PubsubTopic("community-moments-channel-v1", streamer=streamer)
-                )
-            if streamer.settings.community_goals is True:
-                _ws_pool(self).submit(
-                    PubsubTopic("community-points-channel-v1", streamer=streamer)
-                )
-            self.__subscribe_user_drop_events()
-
         existing = {streamer.username for streamer in self.streamers}
         for configured in streamers:
             # The object being loaded, from when History records it again
@@ -4265,7 +4288,7 @@ class TwitchChannelPointsMiner:
                         if resume:
                             # The steps after the append run again; each
                             # leaves what is already done as it is.
-                            finish_loading(tracked)
+                            _finish_loading_streamer(self, tracked)
                 continue
             try:
                 streamer = (
@@ -4306,7 +4329,7 @@ class TwitchChannelPointsMiner:
                 # save finishes it (the `resume` above).
                 loading = None
                 existing.add(username)
-                finish_loading(streamer)
+                _finish_loading_streamer(self, streamer)
                 logger.info(
                     f"Added {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_plus_sign:"},

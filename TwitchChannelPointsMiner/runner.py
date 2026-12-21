@@ -553,6 +553,12 @@ def _watch_config(path, miner, initial_config, interval):
             removals = (known_streamers | attempted_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
+            # One whose addition failed once it was tracked and that another
+            # source keeps (Followers adopted it meanwhile) didn't get all
+            # of its loading: finished until that goes through.
+            left_streamers = attempted_streamers - set(updated_streamers)
+            if left_streamers:
+                miner.finish_loading(left_streamers)
             # The ones still listed whose addition failed are passed again.
             attempted_streamers &= set(updated_streamers)
             known_streamers = set(updated_streamers) - attempted_streamers
@@ -652,7 +658,13 @@ def _watch_config(path, miner, initial_config, interval):
                     "a restart.",
                     extra={"event": Events.CONFIGURATION},
                 )
-            streamer_snapshot = updated_streamer_snapshot
+            # Without the entries whose addition failed: one never loaded
+            # loads with the settings of the save that does load it.
+            streamer_snapshot = {
+                username: snapshot
+                for username, snapshot in updated_streamer_snapshot.items()
+                if username not in attempted_streamers
+            }
             restart_snapshot = updated_restart_snapshot
             # Every refresh an unblock asked for has run.
             pending_unblock = False
