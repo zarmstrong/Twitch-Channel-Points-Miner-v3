@@ -290,13 +290,12 @@ mark, still stops, because that change is saved first.
   back to their earlier values is still applied, undoing what the failed
   attempt changed. After an error while turning `followers` on, the
   watcher's next poll of the same file reads the follow list again and
-  loads the followed channels the error left out. A followed channel that
-  can't be loaded from Twitch (its channel id or balance doesn't load, for
-  example) is skipped with a warning, as at startup, and loaded only when
-  the follow list is next read: Followers turned on again, a channel taken off the
-  `blacklist`, or a restart. Turning it off removes the followed channels
-  even if part of that fails (their PubSub topics or chat, for example), as
-  the `blacklist` does.
+  loads the followed channels the error left out. A followed channel whose
+  channel id doesn't load from Twitch is logged and skipped, as at startup,
+  and loaded only when the follow list is next read: Followers turned on
+  again, a channel taken off the `blacklist`, or a restart. Turning it off
+  removes the followed channels even if part of that fails (their PubSub
+  topics or chat, for example), as the `blacklist` does.
   Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
   and turning it off removes the channels that only a badge campaign loaded.
   While it is on, a reload that makes another source drop channels also
