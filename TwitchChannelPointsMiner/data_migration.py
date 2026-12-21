@@ -92,6 +92,9 @@ def _migrate_json_file(path, current_version):
             backup_handle.write(raw)
             flush_to_disk(backup_handle)
         shutil.copystat(path, backup)
+        # And its name, before the replace: a crash after the replace must
+        # not keep the migrated file and lose the backup's directory entry.
+        fsync_directory(path.parent)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=f".{path.name}.", suffix=".migrating", dir=path.parent
         )

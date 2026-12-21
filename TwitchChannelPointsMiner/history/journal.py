@@ -21,13 +21,16 @@ Writing never raises into the caller: mining must not stop because History
 cannot write.  A failure is logged at most once a minute and the record is
 lost (History reports the gap in ``seq``).
 
-Each record is fsynced as it is appended, so an unclean host stop loses no
-record the miner already wrote (#609).  The miner writes a few records a
-minute, so a sync per record costs little; a batched one would leave the
-newest records to the kernel's writeback, which is exactly what a crash
-loses.  A line a crash still cuts short is skipped by the importer (counted
-as damaged), and the next run writes a new segment, so it never joins a later
-record.
+Each record is fsynced as it is appended, so an unclean host stop doesn't
+lose records the miner already wrote (#609), as far as the file system
+allows: on one that can't fsync, or when an fsync fails (logged, and the
+record still counts as written), the record is left to the kernel's
+writeback.  The miner writes a few records a minute, so a sync per record
+costs little; a batched one would leave the newest records to that
+writeback, which is exactly what a crash loses.  A line a crash still cuts
+short never joins a later record: the next run writes a new segment, and once
+the cut segment is no longer the newest the importer counts its incomplete
+tail as damaged and moves on.
 """
 
 import hashlib

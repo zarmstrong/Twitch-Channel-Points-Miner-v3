@@ -196,11 +196,21 @@ def test_the_migration_backup_is_on_disk_before_the_replace(monkeypatch, tmp_pat
         and event["target"] == os.path.abspath(tmp_path / "channel.json")
     ]
     assert replaced
-    assert any(
-        event["kind"] == "fsync"
+    synced = [
+        index
+        for index, event in enumerate(order.events[: replaced[0]])
+        if event["kind"] == "fsync"
         and event["files"].get(backup) == event["size"] == len(original)
-        for event in order.events[: replaced[0]]
-    ), "the backup was not fsynced with all its bytes before the replace"
+    ]
+    assert synced, "the backup was not fsynced with all its bytes before the replace"
+    if os.name != "nt":
+        # Its name too: the folder is synced after the backup and before
+        # the replace.
+        folder = os.stat(tmp_path)
+        assert any(
+            event["kind"] == "dir-fsync" and os.path.samestat(event["stat"], folder)
+            for event in order.events[synced[0] + 1 : replaced[0]]
+        ), "the backup's directory entry was not synced before the replace"
     assert (tmp_path / "channel.json.v0.bak").read_bytes() == original
 
 
