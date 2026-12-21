@@ -4011,8 +4011,6 @@ class TwitchChannelPointsMiner:
         """Add explicitly configured streamers to a running miner."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
-        # Read twice below (the usernames, then the loading).
-        streamers = list(streamers)
         # Through _config_reload_locked, so the chat of a channel whose
         # loading raised is stopped once the lock is free and stays pending
         # for shutdown until it has (#607).
@@ -4022,23 +4020,6 @@ class TwitchChannelPointsMiner:
                 # retire a channel added after it.
                 return
             tracked_before = {id(streamer) for streamer in self.streamers}
-            requested = {
-                (
-                    streamer.username
-                    if isinstance(streamer, Streamer)
-                    else str(streamer).lower().strip()
-                )
-                for streamer in streamers
-            }
-            # Configured channels given again: an earlier call's loading of
-            # them raised once they were tracked, maybe before the worker
-            # started, and _add_streamers finishes them (#607).
-            resumed = {
-                id(streamer)
-                for streamer in self.streamers
-                if streamer.explicitly_configured is True
-                and streamer.username in requested
-            }
             try:
                 self._add_streamers(streamers)
             finally:
@@ -4047,22 +4028,24 @@ class TwitchChannelPointsMiner:
                 # turning Explicit streamers on is the first chance. Only
                 # channels this call appended count (one already tracked
                 # was loaded by a source that started the worker if it
-                # needed one), including those appended before an error,
-                # and those it finished loading.
+                # needed one), including those appended before an error.
+                # The watcher's finish_loading starts it for a channel an
+                # earlier call appended but couldn't start it for (#607).
                 if any(
-                    (id(streamer) not in tracked_before or id(streamer) in resumed)
+                    id(streamer) not in tracked_before
                     and streamer.settings.claim_drops is True
                     for streamer in self.streamers
                 ):
                     self.__start_campaign_sync_worker()
 
     def finish_loading(self, usernames):
-        """Finish loading tracked channels whose STREAMERS addition raised
-        once they were tracked and that left STREAMERS since, kept by
-        another source (#607): the PubSub subscriptions their settings ask
-        for and the campaign sync worker that addition didn't start. Each
-        step is a no-op where already done, so the watcher calls it again
-        until it goes through. A name no longer tracked is skipped."""
+        """Finish loading the tracked channels named, whose STREAMERS
+        addition raised in an earlier reload (#607): the daily-report
+        baseline and PubSub subscriptions their settings ask for, and the
+        campaign sync worker that addition may not have started. Whichever
+        source holds them now (STREAMERS again, or Followers that took one
+        over). Each step is a no-op where already done, so the watcher calls
+        it until it goes through. A name no longer tracked is skipped."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         requested = {str(username).lower().strip() for username in usernames}
@@ -4299,9 +4282,6 @@ class TwitchChannelPointsMiner:
                 # source does not retire a channel the user now lists.
                 for tracked in self.streamers:
                     if tracked.username == username:
-                        # Already configured: a reload whose loading of it
-                        # raised once it was tracked passes it again (#607).
-                        resume = tracked.explicitly_configured is True
                         # A Drops channel now listed joins History.
                         with history_journal.JOURNAL.eligibility_change(tracked):
                             tracked.explicitly_configured = True
@@ -4310,10 +4290,6 @@ class TwitchChannelPointsMiner:
                         # startup would build it: the source it came from
                         # may have turned it off.
                         _set_watch_streak(tracked, _configured_watch_streak(configured))
-                        if resume:
-                            # The steps after the append run again; each
-                            # leaves what is already done as it is.
-                            _finish_loading_streamer(self, tracked)
                 continue
             try:
                 streamer = (
@@ -4350,8 +4326,8 @@ class TwitchChannelPointsMiner:
                 self.original_streamers.append(streamer.channel_points)
                 # Tracked, before its subscriptions, so no PubSub message for
                 # it is dropped as one for an untracked channel. An error
-                # from here on leaves it tracked, and the retry of the same
-                # save finishes it (the `resume` above).
+                # from here on leaves it tracked, and the watcher has
+                # finish_loading finish it.
                 loading = None
                 existing.add(username)
                 _finish_loading_streamer(self, streamer)

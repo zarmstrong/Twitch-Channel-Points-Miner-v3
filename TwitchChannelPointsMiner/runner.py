@@ -498,8 +498,15 @@ def _watch_config(path, miner, initial_config, interval):
             addition_error = None
             if additions:
                 added = {_streamer_username(streamer) for streamer in additions}
+                # Entries an earlier addition failed on: it may have left
+                # them tracked without their subscriptions or the Drops
+                # worker, which finish_loading gives them once this one
+                # goes through.
+                retrying = attempted_streamers & added
                 try:
                     miner.add_streamers(additions)
+                    if retrying:
+                        miner.finish_loading(retrying)
                 except Exception as error:
                     addition_error = error
                     attempted_streamers |= added
@@ -671,12 +678,17 @@ def _watch_config(path, miner, initial_config, interval):
                     "a restart.",
                     extra={"event": Events.CONFIGURATION},
                 )
-            # Without the entries whose addition failed: one never loaded
-            # loads with the settings of the save that does load it.
+            # An entry whose addition failed counts once the miner tracks
+            # it: one never loaded loads with the settings of the save that
+            # does load it, so a change before then needs no restart.
+            tracked = {
+                getattr(streamer, "username", None)
+                for streamer in list(getattr(miner, "streamers", None) or ())
+            }
             streamer_snapshot = {
                 username: snapshot
                 for username, snapshot in updated_streamer_snapshot.items()
-                if username not in attempted_streamers
+                if username not in attempted_streamers or username in tracked
             }
             restart_snapshot = updated_restart_snapshot
             # Every refresh an unblock asked for has run.

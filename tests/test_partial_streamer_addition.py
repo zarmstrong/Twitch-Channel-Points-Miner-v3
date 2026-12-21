@@ -278,8 +278,9 @@ def test_the_chat_of_an_unloaded_channel_stays_pending_for_shutdown(
 def test_a_retry_finishes_a_channel_whose_subscription_failed(monkeypatch, fail_topic):
     # "bad"'s raid (or playback) subscription raises once it is tracked. It
     # stays tracked (a PubSub message for it is never dropped), without a
-    # retired History record, and passing it again finishes its
-    # subscriptions without loading anything twice.
+    # retired History record, and the retry (passing it again, then
+    # finish_loading) finishes its subscriptions without loading anything
+    # twice.
     from TwitchChannelPointsMiner.classes.Settings import Settings
 
     miner = _real_miner(monkeypatch, fail_for={"bad"}, fail_topic=fail_topic)
@@ -295,7 +296,9 @@ def test_a_retry_finishes_a_channel_whose_subscription_failed(monkeypatch, fail_
     assert journal.JOURNAL._retired == {}
     good = miner.streamers[0]
 
+    # What the watcher does on the next poll.
     miner.add_streamers([Streamer("good"), Streamer("bad")])
+    miner.finish_loading({"good", "bad"})
 
     assert _names(miner) == ["good", "bad"]
     assert miner.streamers[0] is good
@@ -622,7 +625,9 @@ def test_a_retry_subscribes_a_channel_on_a_started_websocket(monkeypatch):
 
     with pytest.raises(RuntimeError, match="can't start new thread"):
         miner.add_streamers([Streamer("bad")])
+    # What the watcher does on the next poll.
     miner.add_streamers([Streamer("bad")])
+    miner.finish_loading({"bad"})
 
     assert _names(miner) == ["bad"]
     assert list(pool.ws) == started[1:]
@@ -804,3 +809,105 @@ def test_a_followed_channel_whose_addition_failed_is_finished_once_it_leaves(
     assert calls == [("add", ["drops"]), ("remove", ["drops"])]
     assert len(started) == 2
     assert miner.sync_campaigns_thread is started[1]
+
+
+def test_a_failed_addition_followers_took_over_still_gets_its_drops_worker(
+    monkeypatch,
+):
+    # The save lists "drops" and turns Followers on (which follows it). Its
+    # addition fails before it is tracked; Followers loads it, and the
+    # campaign sync worker fails to start there. The next poll lists it
+    # again: it is marked configured and the worker is started.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+    from tests.test_source_switch_reload import miner_module
+
+    twitch = _followers_twitch(followed=("drops",))
+    miner = _miner(twitch, [])
+    miner.streamers = CopyOnWriteList([])
+    miner.original_streamers = CopyOnWriteList([])
+    miner.badge_drop_blacklist = set()
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    miner.ws_pool = _Pool(miner)
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    lookups = []
+
+    def get_channel_id(username):
+        lookups.append(username)
+        if len(lookups) == 1:
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    twitch.get_channel_id = get_channel_id
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, **_kwargs):
+            self.name = name
+
+        def start(self):
+            started.append(self)
+            if len(started) == 1:
+                raise RuntimeError("can't start new thread")
+
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(miner_module.threading, "Thread", FakeThread)
+    listed = (b"d1", ["drops"], {"followers": True})
+
+    _watch(monkeypatch, miner, [], [listed] * 4, mine={"followers": False})
+
+    assert _names(miner) == ["drops"]
+    assert miner.streamers[0].explicitly_configured is True
+    assert miner.sync_campaigns_thread is started[-1]
+    assert len(started) == 2
+
+
+def test_a_settings_change_to_a_loaded_member_of_a_failed_batch_warns(
+    monkeypatch, caplog
+):
+    # d1 adds "good" (raids off) and "bad", which fails. Before the retry,
+    # d2 turns raids on for "good": it is loaded already, so the change
+    # needs a restart and the watcher says so.
+    from TwitchChannelPointsMiner.classes.entities.Streamer import StreamerSettings
+
+    miner = _real_miner(monkeypatch)
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+
+    def config(raid):
+        loaded = _config([])
+        loaded.STREAMERS = [
+            Streamer("good", settings=StreamerSettings(follow_raid=raid)),
+            Streamer("bad"),
+        ]
+        return loaded
+
+    files = [(b"d1", config(False)), (b"d2", config(True)), (b"d2", config(True))]
+    initial = _config([])
+    initial.__loaded_digest__ = b"d0"
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+    with caplog.at_level(logging.WARNING, logger=runner.logger.name):
+        runner._watch_config("config.py", miner, initial, 1)
+
+    assert miner.streamers[0].settings.follow_raid is False
+    assert [
+        record
+        for record in caplog.records
+        if "require a restart" in record.getMessage()
+    ]
