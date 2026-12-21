@@ -302,6 +302,23 @@ def _mined_streamers(config):
     return list(config.STREAMERS)
 
 
+def _blacklist(mine_config):
+    """MINE_CONFIG["blacklist"] as the usernames it names: lowercase, without
+    blanks or repeats, in order."""
+    value = mine_config.get("blacklist")
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return []
+    return [
+        username
+        for username in dict.fromkeys(
+            str(username).lower().strip() for username in value
+        )
+        if username
+    ]
+
+
 def _settings(mine_config, defaults):
     """The settings' values with their types: the miner turns a switch on
     only when it `is True`, so 1 -> True is a change although 1 == True."""
@@ -332,10 +349,29 @@ def _watch_config(path, miner, initial_config, interval):
     # it has run, as the refresh that asked isn't run again (#599).
     badge_check_pending = False
     initial_streamers = _mined_streamers(initial_config)
-    known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
-    # A channel that left STREAMERS, Followers or the badge campaigns is
-    # looked for in the mined categories (and badge campaigns) again. Those
-    # triggers fire once, so this stays set until a pass gets to the end:
+    # The list mine() reads (run_config puts it in place): changed in place,
+    # so the miner's scheduled discovery reads the reloaded one.
+    live_blacklist = initial_config.MINE_CONFIG.setdefault("blacklist", [])
+    # What the miner was last given: the shared list is changed by the
+    # miner under its lock, so this is the watcher's own record.
+    # None after a failed apply: the next pass applies what the file says.
+    applied_blacklist: list[str] | None = _blacklist(initial_config.MINE_CONFIG)
+    blocked = set(applied_blacklist or ())
+    # Channels that left the blacklist are loaded again by their sources.
+    # Kept until that is done: the refreshes until a reload goes through
+    # to the end, the follow list until Twitch returns it.
+    pending_unblock = False
+    pending_follow_reload = False
+    # Startup doesn't load a blacklisted channel from STREAMERS.
+    known_streamers = {
+        _streamer_username(streamer)
+        for streamer in initial_streamers
+        if _streamer_username(streamer) not in blocked
+    }
+    # A channel that left STREAMERS, Followers, the badge campaigns or the
+    # blacklist is looked for in the mined categories (and badge campaigns)
+    # again. Those triggers fire once, so this stays set until a pass gets
+    # to the end:
     # a refresh that raised is retried by the next pass (#596).
     source_recheck_pending = False
     streamer_snapshot = {
@@ -365,6 +401,7 @@ def _watch_config(path, miner, initial_config, interval):
     # streamers_enabled applies through the STREAMERS additions and removals.
     hot_reload_mine_keys = (
         "categories",
+        "blacklist",
         "streamers_enabled",
         *hot_reload_mine_defaults,
         *followers_defaults,
@@ -398,10 +435,39 @@ def _watch_config(path, miner, initial_config, interval):
             if current_digest == digest and not reload_incomplete:
                 continue
             updated = _load_config(path)
+            updated_blacklist = _blacklist(updated.MINE_CONFIG)
+            updated_blocked = set(updated_blacklist)
             updated_streamers = {
                 _streamer_username(streamer): streamer
                 for streamer in _mined_streamers(updated)
+                if _streamer_username(streamer) not in updated_blocked
             }
+            # First, so no source loads a channel just blacklisted. One that
+            # left the list is loaded again by its sources below: STREAMERS
+            # through the additions, the others through their refreshes.
+            if updated_blacklist != applied_blacklist:
+                try:
+                    miner.apply_blacklist(updated_blacklist, live_blacklist)
+                except Exception:
+                    # It may have published the new names and retired some
+                    # channels before it raised. Count them as blocked, so a
+                    # save that takes them off again reloads their sources,
+                    # and apply whatever the next save says, even the list
+                    # last applied. A STREAMERS entry among them is added
+                    # again once unblocked (one still tracked is adopted).
+                    applied_blacklist = None
+                    blocked |= updated_blocked
+                    known_streamers -= updated_blocked
+                    raise
+                # Once applied: a reload that fails before retries it.
+                if blocked - updated_blocked:
+                    pending_unblock = pending_follow_reload = True
+                applied_blacklist = updated_blacklist
+                blocked = updated_blocked
+                # Retired now: a STREAMERS entry it names is added again once
+                # unblocked, even if this pass fails before its end.
+                known_streamers -= updated_blocked
+            unblocked = pending_unblock
             additions = [
                 streamer
                 for username, streamer in updated_streamers.items()
@@ -422,14 +488,38 @@ def _watch_config(path, miner, initial_config, interval):
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
-                applied = miner.refresh_followers(initial_config.MINE_CONFIG)
+                # The follow list is read again for a channel that left the
+                # blacklist in the same save.
+                applied = (
+                    miner.refresh_followers(initial_config.MINE_CONFIG, reload=True)
+                    if pending_follow_reload
+                    else miner.refresh_followers(initial_config.MINE_CONFIG)
+                )
                 followers_turned_off = _switch_on(live_followers) and not _switch_on(
                     updated_followers
                 )
-                if applied is not False:
+                turned_on = not _switch_on(live_followers) and _switch_on(
+                    updated_followers
+                )
+                if applied is not False or not turned_on:
+                    # The settings are applied whatever the follow list did,
+                    # unless Followers was turned on and the list didn't
+                    # load: it stays off, and the next reload sees the
+                    # change again and retries.
                     live_followers = updated_followers
-                # else the follow list couldn't be loaded and Followers stays
-                # off: the next reload sees the change again and retries.
+                if applied is not False:
+                    # Turned on, it loaded the whole list; turned off, there
+                    # is nothing to load.
+                    pending_follow_reload = False
+                # else the reload a channel left the blacklist for stays
+                # pending, for the next reload to try again.
+            elif pending_follow_reload:
+                # A followed channel that left the blacklist.
+                if not _switch_on(live_followers) or (
+                    miner.refresh_followers(initial_config.MINE_CONFIG, reload=True)
+                    is not False
+                ):
+                    pending_follow_reload = False
             removals = set(known_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
@@ -438,7 +528,7 @@ def _watch_config(path, miner, initial_config, interval):
             badges_switched = updated_badges != live_badges
             badges_on = _switch_on(updated_badges)
             badges_turned_off = _switch_on(live_badges) and not badges_on
-            if removals or followers_turned_off or badges_turned_off:
+            if removals or followers_turned_off or badges_turned_off or unblocked:
                 source_recheck_pending = True
             if badges_switched:
                 for key, default in badge_defaults.items():
@@ -536,6 +626,8 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
+            # Every refresh an unblock asked for has run.
+            pending_unblock = False
             # Every refresh a retired channel asked for has run.
             source_recheck_pending = False
             digest = getattr(updated, "__loaded_digest__", None) or current_digest
@@ -587,6 +679,8 @@ def run_config(config, path, on_miner_ready=None):
 
     interval = _config_reload_interval()
     config.MINE_CONFIG.setdefault("categories", [])
+    # A list of its own that mine() reads and the watcher changes in place.
+    config.MINE_CONFIG["blacklist"] = _blacklist(config.MINE_CONFIG)
     Settings.config_path = str(path.parent.resolve())
     miner = TwitchChannelPointsMiner(**config.MINER_CONFIG)
     if config.ANALYTICS_CONFIG is not None:

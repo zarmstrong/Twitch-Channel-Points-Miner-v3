@@ -2868,3 +2868,28 @@ def test_record_converted_with_no_lane_picked_since_orders_no_reads(
         later.get("track-1"),
     )
     assert requests_sent(twitch) == sent
+
+
+@pytest.mark.parametrize("selected, exhausted", [("lane-1", False), ("lane-2", True)])
+def test_drops_exhausted_leaves_out_a_lane_not_selected(selected, exhausted, caplog):
+    # A quest whose only unfinished drop is on a lane: earnable only while
+    # that lane is the one selected on Twitch, as the streams get it.
+    record = campaign_from_reward_groups(
+        reward_campaign(laned_repeat(progress())),
+        now=reward_tests.NOW,
+        track_selections=known({"track-1": "lane-1"}),
+    )
+    twitch = reward_tests.bare_twitch()
+    twitch.reward_track_selections = known({"track-1": selected})
+
+    with caplog.at_level(logging.INFO):
+        twitch._Twitch__note_drops_exhausted([Campaign(record)])
+
+    assert twitch.drops_exhausted is exhausted
+    assert (
+        any(
+            getattr(record, "event", None) is twitch_module.Events.DROPS_EXHAUSTED
+            for record in caplog.records
+        )
+        is exhausted
+    )
