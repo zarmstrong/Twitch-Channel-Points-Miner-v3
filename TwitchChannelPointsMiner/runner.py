@@ -512,6 +512,12 @@ def _watch_config(path, miner, initial_config, interval):
                     # already on, reads the list again for the rest (#604).
                     if _switch_on(updated_followers):
                         pending_follow_reload = True
+                    elif _switch_on(live_followers) or _switch_on(published_followers):
+                        # Or turned it off and retired the followed channels
+                        # before a step raised. The retry may see no change
+                        # left to apply, so it looks for them in the other
+                        # sources either way.
+                        source_recheck_pending = True
                     raise
                 # Also when only the miner had it on: an apply that raised
                 # may have loaded followed channels before it did.

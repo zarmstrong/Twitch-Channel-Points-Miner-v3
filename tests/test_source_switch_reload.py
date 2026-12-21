@@ -1734,8 +1734,150 @@ def test_a_follow_load_that_raised_loads_the_rest_of_the_list_on_the_retry(
     assert calls == [(True, None), (True, None)]
     assert twitch.follower_requests == [FollowersOrder.ASC, FollowersOrder.ASC]
     assert miner.followers_enabled is True
-    assert _names(miner) == ["alpha", "beta"]
-    assert "video-playback-by-id.id-beta" in {
-        str(topic) for topic in miner.ws_pool.topics
-    }
+    assert sorted(_names(miner)) == ["alpha", "beta"]
+    # The channel whose subscription failed was taken out and built anew,
+    # with its topic: not adopted half-tracked.
+    assert "alpha" in miner.ws_pool.removed
+    assert sorted(
+        str(topic)
+        for topic in miner.ws_pool.topics
+        if str(topic).startswith("video-playback-by-id.")
+    ) == ["video-playback-by-id.id-alpha", "video-playback-by-id.id-beta"]
     assert loads == [1, 2]
+
+
+class _FailingTopicPool(_TopicPool):
+    """A _TopicPool whose submit also raises once, for the first topic of
+    each name in `fail_submit_for`, before keeping it."""
+
+    def __init__(self, fail_for=(), fail_submit_for=()):
+        super().__init__(fail_for)
+        self.fail_submit_for = set(fail_submit_for)
+
+    def submit(self, topic):
+        username = getattr(topic.streamer, "username", None)
+        if username in self.fail_submit_for:
+            self.fail_submit_for.discard(username)
+            raise RuntimeError("offline injected websocket thread start failure")
+        super().submit(topic)
+
+
+def _tracked_followers_miner(monkeypatch, twitch, followed, pool):
+    """A miner with Followers on, tracking `followed` with History, a chat
+    and a playback topic each, on production CopyOnWriteLists."""
+    from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+    from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+    from TwitchChannelPointsMiner.history import journal
+
+    old = [_followed(username) for username in followed]
+    miner = _miner(twitch, old, followers=True)
+    miner.streamers = CopyOnWriteList(list(miner.streamers))
+    miner.original_streamers = CopyOnWriteList(list(miner.original_streamers))
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    miner.ws_pool = pool
+    for streamer in old:
+        streamer.channel_id = "id-" + streamer.username
+        streamer.irc_chat = FakeIrcChat()
+        pool.submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in old)
+    return miner, old
+
+
+def test_turning_followers_on_after_a_partly_failed_turn_off_builds_them_anew(
+    monkeypatch,
+):
+    # Turning Followers off raises while alpha's topics are removed. The
+    # next save turns it on again: both channels come back fully working,
+    # as new objects, not the torn-down ones adopted as they are.
+    from TwitchChannelPointsMiner.history import journal
+
+    pool = _TopicPool(fail_for={"alpha"})
+    miner, old = _tracked_followers_miner(
+        monkeypatch,
+        _followers_twitch(followed=("alpha", "beta")),
+        ("alpha", "beta"),
+        pool,
+    )
+    streamers, baselines = miner.streamers, miner.original_streamers
+    on = _followers_config(True, None)
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        _followers_config(True, None),
+        [
+            (b"off", _followers_config(False, None)),
+            (b"on", on),
+            (b"on", on),
+        ],
+    )
+
+    assert calls == [(False, None), (True, None)]
+    assert miner.followers_enabled is True
+    assert sorted(_names(miner)) == ["alpha", "beta"]
+    current = list(miner.streamers)
+    assert not any(streamer in current for streamer in old)
+    assert all(streamer.irc_chat.stopped for streamer in old)
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in current)
+    assert all(
+        any(topic.streamer is streamer for streamer in current)
+        for topic in pool.topics
+        if topic.streamer is not None
+    )
+    assert sorted(
+        topic.streamer.username
+        for topic in pool.topics
+        if topic.topic == "video-playback-by-id"
+    ) == ["alpha", "beta"]
+    assert miner.streamers is streamers
+    assert miner.original_streamers is baselines
+    assert len(miner.original_streamers) == len(miner.streamers)
+    assert loads == [1, 2]
+
+
+def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
+    monkeypatch,
+):
+    # Turning Followers on raises at alpha's subscription, and taking alpha
+    # out again raises too (beta is tracked). The next save turns it off
+    # again, and retiring beta raises. The followed channels are gone all
+    # the same, Followers is off, and the retry looks for them in the mined
+    # categories, once.
+    from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    miner = _miner(twitch, [], followers=False)
+    miner.streamers = CopyOnWriteList([])
+    miner.original_streamers = CopyOnWriteList([])
+    miner.ws_pool = _FailingTopicPool(
+        fail_for={"alpha", "beta"}, fail_submit_for={"alpha"}
+    )
+    category_refreshes = []
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "refresh_categories",
+        lambda self, mine_config: category_refreshes.append(
+            mine_config.get("followers")
+        ),
+    )
+    off = _followers_config(False, None, categories=["rust"])
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        _followers_config(False, None, categories=["rust"]),
+        [
+            (b"on", _followers_config(True, None, categories=["rust"])),
+            (b"off", off),
+            (b"off", off),
+            (b"off", off),
+        ],
+    )
+
+    assert calls == [(True, None), (False, None)]
+    assert miner.followers_enabled is False
+    assert _names(miner) == []
+    assert len(miner.original_streamers) == 0
+    assert category_refreshes == [False]
+    assert loads == [1, 2, 3]

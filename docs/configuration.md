@@ -290,7 +290,10 @@ mark, still stops, because that change is saved first.
   back to their earlier values is still applied, undoing what the failed
   attempt changed. After an error while turning `followers` on, the
   watcher's next poll of the same file reads the follow list again and
-  loads the followed channels it didn't get to.
+  loads the followed channels it didn't get to, a channel that failed to
+  load included. Turning it off removes the followed channels even if part
+  of that fails (their PubSub topics or chat, for example), as the
+  `blacklist` does.
   Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
   and turning it off removes the channels that only a badge campaign loaded.
   While it is on, a reload that makes another source drop channels also
