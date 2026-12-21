@@ -362,6 +362,8 @@ def _watch_config(path, miner, initial_config, interval):
     # to the end, the follow list until Twitch returns it.
     pending_unblock = False
     pending_follow_reload = False
+    # Followers is on in the file but its follow list didn't load (#604).
+    follow_load_pending = False
     # Startup doesn't load a blacklisted channel from STREAMERS.
     known_streamers = {
         _streamer_username(streamer)
@@ -484,15 +486,16 @@ def _watch_config(path, miner, initial_config, interval):
             followers_turned_off = False
             updated_followers = _settings(updated.MINE_CONFIG, followers_defaults)
             # What the miner was last given. It runs ahead of live_followers
-            # when an apply raised partway or left Followers off for want of
-            # the follow list, having applied the settings it got to: a save
-            # that goes back to live_followers must still apply (#604).
+            # when an apply raised partway, having applied the settings it
+            # got to: a save that goes back to live_followers must still
+            # apply (#604).
             published_followers = _settings(
                 initial_config.MINE_CONFIG, followers_defaults
             )
             if (
                 updated_followers != live_followers
                 or updated_followers != published_followers
+                or (follow_load_pending and _switch_on(updated_followers))
             ):
                 for key, default in followers_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
@@ -524,15 +527,15 @@ def _watch_config(path, miner, initial_config, interval):
                 followers_turned_off = (
                     _switch_on(live_followers) or _switch_on(published_followers)
                 ) and not _switch_on(updated_followers)
-                turned_on = not _switch_on(live_followers) and _switch_on(
-                    updated_followers
-                )
-                if applied is not False or not turned_on:
-                    # The settings are applied whatever the follow list did,
-                    # unless Followers was turned on and the list didn't
-                    # load: it stays off, and the next reload sees the
-                    # change again and retries.
-                    live_followers = updated_followers
+                # The settings are applied whatever the follow list did.
+                live_followers = updated_followers
+                # Followers is on in the file, but the follow list didn't
+                # load: turned on, Followers stays off; reloaded, it keeps
+                # what it had. Kept apart from the settings, which a later
+                # save may set back to what the watcher last recorded while
+                # the miner's switch is still off (#604): the next reload
+                # tries again whatever it says.
+                follow_load_pending = applied is False and _switch_on(updated_followers)
                 if applied is not False:
                     # Turned on, it loaded the whole list; turned off, there
                     # is nothing to load.

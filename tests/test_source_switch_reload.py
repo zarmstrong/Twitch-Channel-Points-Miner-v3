@@ -1873,6 +1873,52 @@ def test_turning_followers_on_after_a_partly_failed_turn_off_builds_them_anew(
     assert loads == [1, 2]
 
 
+def test_turning_followers_on_again_without_a_follow_list_retries_after_a_failed_turn_off(
+    monkeypatch,
+):
+    # Turning Followers off raises while alpha's topics are removed (the
+    # switch is already off). The next save turns it on again, but Twitch
+    # returns no follow list: Followers stays off, and the next save tries
+    # again although its follower settings match the ones last recorded.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    answers = [None, ["alpha", "beta"]]
+    twitch.get_followers = lambda **kwargs: answers.pop(0)
+    miner, _old = _tracked_followers_miner(
+        monkeypatch, twitch, ("alpha", "beta"), _TopicPool(fail_for={"alpha"})
+    )
+    on = _followers_config(True, None)
+    states = []
+    refresh_followers = TwitchChannelPointsMiner.refresh_followers
+
+    def recorded(self, mine_config, reload=False):
+        try:
+            return refresh_followers(self, mine_config, reload=reload)
+        finally:
+            states.append((self.followers_enabled, sorted(_names(self))))
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_followers", recorded)
+
+    calls, loads = _drive_saves(
+        monkeypatch,
+        miner,
+        _followers_config(True, None),
+        [
+            (b"off", _followers_config(False, None)),
+            (b"on", on),
+            (b"on", on),
+            (b"saved", _followers_config(True, None)),
+            (b"saved", on),
+        ],
+    )
+
+    assert calls == [(False, None), (True, None), (True, None)]
+    # Off with nothing tracked, still off without the list, then loaded.
+    assert states == [(False, []), (False, []), (True, ["alpha", "beta"])]
+    assert miner.followers_enabled is True
+    assert answers == []
+    assert loads == [1, 2, 4]
+
+
 def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
     monkeypatch,
 ):
