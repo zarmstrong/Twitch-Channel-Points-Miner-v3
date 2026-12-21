@@ -911,3 +911,24 @@ def test_a_settings_change_to_a_loaded_member_of_a_failed_batch_warns(
         for record in caplog.records
         if "require a restart" in record.getMessage()
     ]
+
+
+def test_a_tracked_channel_is_finished_while_another_entry_keeps_failing(
+    monkeypatch,
+):
+    # "good" is tracked, then its subscription fails once. "bad" fails its
+    # lookup on every poll. The next poll still finishes "good".
+    miner = _real_miner(monkeypatch, fail_for={"good"})
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+
+    _watch(monkeypatch, miner, [], [(b"d1", ["good", "bad"])] * 3)
+
+    assert _names(miner) == ["good"]
+    assert miner.ws_pool.tracked_at_failure == {"good": True}
+    _assert_consistent(miner)

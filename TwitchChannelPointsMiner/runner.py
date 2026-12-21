@@ -505,19 +505,27 @@ def _watch_config(path, miner, initial_config, interval):
                 added = {_streamer_username(streamer) for streamer in additions}
                 # Entries an earlier addition failed on: it may have left
                 # them tracked without their subscriptions or the Drops
-                # worker, which finish_loading gives them once this one
-                # goes through.
+                # worker, which finish_loading gives them. Run whatever this
+                # addition does, so another entry that keeps failing can't
+                # hold them back.
                 retrying = attempted_streamers & added
                 try:
                     miner.add_streamers(additions)
-                    if retrying:
-                        miner.finish_loading(retrying)
                 except Exception as error:
                     addition_error = error
                     attempted_streamers |= added
                 else:
                     known_streamers |= added
                     attempted_streamers -= added
+                if retrying:
+                    try:
+                        miner.finish_loading(retrying)
+                    except Exception as error:
+                        if addition_error is None:
+                            addition_error = error
+                        # Finished on a later pass.
+                        attempted_streamers |= retrying
+                        known_streamers -= retrying
             # After the additions, so a channel added to STREAMERS isn't
             # loaded with a followed channel's settings, and before the
             # removals, so one that leaves STREAMERS and is followed stays.

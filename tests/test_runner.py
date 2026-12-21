@@ -184,6 +184,7 @@ def _fake_blacklist_miner(calls, follow_answers=None):
         ("add", [_streamer_name(streamer) for streamer in items])
     )
     miner.remove_streamers = lambda names: calls.append(("remove", set(names)))
+    miner.finish_loading = lambda names: calls.append(("finish", sorted(names)))
     miner.refresh_categories = lambda _config: calls.append("categories")
     miner.refresh_followers = refresh_followers
     miner.refresh_badge_drops = lambda _config, check=False: calls.append(
@@ -342,6 +343,7 @@ def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
         "categories",
         ("badges", True),
         ("add", ["two", "new"]),
+        ("finish", ["new", "two"]),
     ]
 
 
