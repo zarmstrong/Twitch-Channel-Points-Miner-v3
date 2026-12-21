@@ -128,7 +128,10 @@ from TwitchChannelPointsMiner.classes.gql.Errors import (
     RetryError,
     is_persisted_query_not_found,
 )
-from TwitchChannelPointsMiner.classes.gql.Integration import GQLFactory
+from TwitchChannelPointsMiner.classes.gql.Integration import (
+    BONUS_POLL_ATTEMPT_STRATEGY,
+    GQLFactory,
+)
 from TwitchChannelPointsMiner.classes.MinuteWatchedSelector import (
     MinuteWatchedSelection,
     MinuteWatchedSelectionHooks,
@@ -527,6 +530,13 @@ def _send_spade_events_status(response):
     return status == 204, str(status)
 
 
+# The bonus-claim fallback (Twitch._poll_bonus_claims_without_push): how long
+# PubSub must be unable to deliver claims before the watched channels are
+# checked instead, and how often they are checked then.
+BONUS_POLL_AFTER_SECONDS = 3 * 60
+BONUS_POLL_SECONDS = 60
+
+
 class Twitch(object):
     __slots__ = [
         "cookies_file",
@@ -647,6 +657,7 @@ class Twitch(object):
         "prompt_claim_last",
         "accepted_drop_claims",
         "unlinked_drop_claims",
+        "drops_exhausted",
         "claim_requests_sent",
         "claim_drop_lock",
         "campaign_game_slugs",
@@ -937,6 +948,9 @@ class Twitch(object):
         # always replaced wholesale, so unlinked_drop_report() reads it
         # without the lock.
         self.unlinked_drop_claims = {}
+        # Whether the last complete campaign refresh left nothing to earn:
+        # None until one has run (see __note_drops_exhausted).
+        self.drops_exhausted = None
         # Claim requests actually sent, so claim passes only pace requests.
         self.claim_requests_sent = 0
         # Serializes claims: the sync and prompt-claim passes can reach the
@@ -10323,7 +10337,14 @@ class Twitch(object):
         ``watch_event_transport`` (how ``_post_minute_watched`` sends
         minute-watched events: ``"spade"`` or ``"gql"``)."""
 
-        __slots__ = ("spade_url_warned", "source_priority", "watch_event_transport")
+        __slots__ = (
+            "spade_url_warned",
+            "source_priority",
+            "watch_event_transport",
+            "claims_push_down_since",
+            "bonus_polling",
+            "bonus_polled_at",
+        )
 
         def __init__(
             self,
@@ -10335,6 +10356,12 @@ class Twitch(object):
             self.spade_url_warned = set()
             self.source_priority = source_priority
             self.watch_event_transport = watch_event_transport
+            # The bonus-claim fallback (see _poll_bonus_claims_without_push):
+            # since when PubSub couldn't deliver claims (monotonic), whether
+            # the watched channels are being checked instead, and when last.
+            self.claims_push_down_since = None
+            self.bonus_polling = False
+            self.bonus_polled_at = None
 
     _MinuteWatchedSelection = MinuteWatchedSelection
 
@@ -10350,6 +10377,7 @@ class Twitch(object):
         watch_status_interval_minutes=15,
         watch_streak_max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
         watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
+        claims_push_available=None,
         pause_schedule=None,
     ):
         """Run the minute watcher until the miner stops.
@@ -10360,6 +10388,9 @@ class Twitch(object):
         window of ``pause_schedule`` (a ``WatchPauseSchedule``) no cycle
         runs, so no watch event is sent; the other threads (bonus claims,
         predictions, Drop claims) keep running.
+        ``claims_push_available``, a callable, says whether PubSub can
+        deliver bonus claims; while it can't, the watched channels are
+        checked for a bonus instead (``_poll_bonus_claims_without_push``).
         """
         state = self._MinuteWatchedLoopState(source_priority, watch_event_transport)
         was_paused = False
@@ -10375,21 +10406,30 @@ class Twitch(object):
                     self.__release_watch_slots(streamers)
                 elif left:
                     self.__restart_drop_stall_clocks()
-                if paused:
-                    continue
-                self._send_minute_watched_cycle(
-                    streamers,
-                    priority,
-                    state,
-                    chunk_size=chunk_size,
-                    streams_watched=streams_watched,
-                    drop_progress_stall_minutes=drop_progress_stall_minutes,
-                    drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
-                    watch_status_interval_minutes=watch_status_interval_minutes,
-                    watch_streak_max_minutes=watch_streak_max_minutes,
-                )
+                # No continue here: the bonus check and the floor sleep
+                # below still run for a paused pass.
+                if not paused:
+                    self._send_minute_watched_cycle(
+                        streamers,
+                        priority,
+                        state,
+                        chunk_size=chunk_size,
+                        streams_watched=streams_watched,
+                        drop_progress_stall_minutes=drop_progress_stall_minutes,
+                        drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+                        watch_status_interval_minutes=watch_status_interval_minutes,
+                        watch_streak_max_minutes=watch_streak_max_minutes,
+                    )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
+            try:
+                self._poll_bonus_claims_without_push(
+                    streamers, state, claims_push_available
+                )
+            except Exception:
+                logger.error(
+                    "Unable to check the watched channels for a bonus", exc_info=True
+                )
             finally:
                 # Early failures raise out of the cycle before its per-stream
                 # sleeps. Keep the watcher from hammering Twitch when an
@@ -10398,6 +10438,105 @@ class Twitch(object):
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
                 )
+
+    def _poll_bonus_claims_without_push(self, streamers, state, claims_push_available):
+        """Claim the watched channels' bonuses without PubSub (#565).
+
+        PubSub announces a bonus on community-points-user-v1. Once that
+        topic has had no open socket, or been refused, for
+        BONUS_POLL_AFTER_SECONDS (a routine reconnect takes about a minute),
+        each watched, online channel's points context is read every
+        BONUS_POLL_SECONDS, which claims a bonus waiting there. It stops as
+        soon as PubSub can deliver claims again.
+        """
+        if claims_push_available is None:
+            return
+        now = time.monotonic()
+        if claims_push_available():
+            if state.bonus_polling:
+                logger.info(
+                    "PubSub delivers bonus claims again; no longer checking "
+                    "the watched channels for a bonus",
+                    extra={"emoji": ":gift:"},
+                )
+            state.claims_push_down_since = None
+            state.bonus_polling = False
+            state.bonus_polled_at = None
+            return
+        if state.claims_push_down_since is None:
+            state.claims_push_down_since = now
+        if now - state.claims_push_down_since < BONUS_POLL_AFTER_SECONDS:
+            return
+        if not state.bonus_polling:
+            state.bonus_polling = True
+            logger.warning(
+                "PubSub hasn't been able to deliver bonus claims for "
+                f"{BONUS_POLL_AFTER_SECONDS // 60} minutes; checking the "
+                "watched channels for a bonus every minute until it can",
+                extra={"emoji": ":warning:"},
+            )
+        if (
+            state.bonus_polled_at is not None
+            and now - state.bonus_polled_at < BONUS_POLL_SECONDS
+        ):
+            return
+        state.bonus_polled_at = now
+        for streamer in list(streamers):
+            if not self.running:
+                return
+            if streamer.is_watching is not True or streamer.is_online is not True:
+                continue
+            try:
+                self.__claim_bonus_without_push(streamer)
+            except Exception:
+                logger.debug(
+                    f"Unable to check {streamer.username} for a bonus",
+                    exc_info=True,
+                )
+
+    def __claim_bonus_without_push(self, streamer):
+        """Read a channel's points context once and claim a bonus waiting
+        there. Unlike load_channel_points_context the read and the claim
+        each send one attempt that a stop cuts short, a failed read is
+        logged at DEBUG (the next pass reads it again) and the community
+        goals are left alone."""
+        stopping = lambda: not self.running  # noqa: E731
+        try:
+            semaphore = getattr(self, "channel_points_semaphore", None)
+            read = functools.partial(
+                self.gql.get_channel_points_context,
+                streamer.username,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=stopping,
+            )
+            if semaphore is None:
+                response = read()
+            else:
+                with semaphore:
+                    response = read()
+        except RetryError as error:
+            logger.debug(f"Unable to check {streamer.username} for a bonus: {error}")
+            return
+        channel = response.community.channel if response.community else None
+        community_points = (
+            channel.edge.community_points
+            if channel is not None and channel.edge is not None
+            else None
+        )
+        if community_points is None:
+            return
+        if community_points.balance is not None:
+            streamer.channel_points = community_points.balance
+        available_claim = community_points.available_claim
+        # Checked again right before the claim is sent: a stop during the
+        # read sends nothing more.
+        if available_claim is not None and not stopping():
+            self.claim_bonus(
+                streamer,
+                available_claim.id,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=stopping,
+            )
 
     @staticmethod
     def __watch_paused(pause_schedule, was_paused) -> bool:
@@ -11181,15 +11320,23 @@ class Twitch(object):
                 },
             )
 
-    def claim_bonus(self, streamer, claim_id):
+    def claim_bonus(self, streamer, claim_id, attempt_strategy=None, should_stop=None):
+        """Claim a bonus. ``attempt_strategy`` and ``should_stop`` replace the
+        shared retries for this claim only (the PubSub fallback sends one
+        attempt that a stop cuts short); other callers leave them out."""
         if Settings.logger.less is False:
             logger.info(
                 f"Claiming the bonus for {streamer}!",
                 extra={"emoji": ":gift:", "event": Events.BONUS_CLAIM},
             )
 
+        retries = {}
+        if attempt_strategy is not None:
+            retries["attempt_strategy"] = attempt_strategy
+        if should_stop is not None:
+            retries["should_stop"] = should_stop
         try:
-            self.gql.claim_community_points(streamer.channel_id, claim_id)
+            self.gql.claim_community_points(streamer.channel_id, claim_id, **retries)
         except RetryError as error:
             logger.error(f"Error claiming bonus for {streamer}: {error}")
 
@@ -16599,10 +16746,13 @@ class Twitch(object):
         campaign_channel_id_by_id: Optional[Dict[str, str]] = None,
         may_be_stale: bool = False,
         failed_ids: Optional[set] = None,
+        missed_ids: Optional[set] = None,
     ):
         # failed_ids, when given, collects the IDs whose request failed (as
         # opposed to Twitch answering with no campaign), so a caller can keep
         # what it already knew about them instead of dropping them.
+        # missed_ids, when given, collects every ID with no campaign in the
+        # answer, for whatever reason: failed, errored, withheld or null.
         def extract_drop_campaign(response_item):
             if not isinstance(response_item, dict):
                 return None
@@ -16691,6 +16841,8 @@ class Twitch(object):
                 misses += len(chunk)
                 if failed_ids is not None:
                     failed_ids.update(str(campaign.get("id")) for campaign in chunk)
+                if missed_ids is not None:
+                    missed_ids.update(str(campaign.get("id")) for campaign in chunk)
                 continue
             retry_campaigns = []
             for index, campaign in enumerate(chunk):
@@ -16703,6 +16855,8 @@ class Twitch(object):
                 else:
                     misses += 1
                     withheld_misses += withheld(response_item)
+                    if missed_ids is not None:
+                        missed_ids.add(str(campaign.get("id")))
 
             if retry_campaigns:
                 retry_data = []
@@ -16725,6 +16879,10 @@ class Twitch(object):
                         failed_ids.update(
                             str(campaign.get("id")) for campaign in retry_campaigns
                         )
+                    if missed_ids is not None:
+                        missed_ids.update(
+                            str(campaign.get("id")) for campaign in retry_campaigns
+                        )
                     continue
                 for index in range(len(retry_campaigns)):
                     response_item = (
@@ -16736,6 +16894,8 @@ class Twitch(object):
                     else:
                         misses += 1
                         withheld_misses += withheld(response_item)
+                        if missed_ids is not None:
+                            missed_ids.add(str(retry_campaigns[index].get("id")))
 
         if self.log_drop_checks is True and misses > 0:
             self.__log_drop_check(
@@ -20168,6 +20328,78 @@ class Twitch(object):
             self.__remove_ineligible_badge_drops(campaigns)
         return campaigns, last_full_success, now
 
+    def __note_drops_exhausted(self, campaigns):
+        """Send DROPS_EXHAUSTED once when nothing is left for the miner to
+        watch for, and again only after a complete refresh has seen
+        something to earn.
+
+        Read with the rules the watching follows: the synced campaigns and
+        the stored quest records still open (a quest the dashboard leaves
+        out is still watched for in its categories), without a campaign
+        the account has completed, a quest drop on a lane not selected on
+        Twitch, or a drop a channel listing reports finished. A drop counts
+        while it is in its dates, unclaimed, short of its minutes and not
+        waiting for a subscription; a finished drop waiting for its claim
+        or a game account link doesn't.
+        """
+        completed = getattr(self, "completed_drop_campaigns", None) or set()
+        selections = getattr(self, "reward_track_selections", None)
+        candidates = list(campaigns) + self.__open_stored_quest_entities(
+            {str(campaign.id) for campaign in campaigns}
+        )
+        candidates = [
+            (
+                campaign.without_unselected_lanes(selections)
+                if getattr(campaign, "reward_categories", None)
+                else campaign
+            )
+            for campaign in candidates
+            if str(campaign.id) not in completed
+        ]
+        earnable = any(
+            campaign.has_watchable_drops()
+            for campaign in self.__without_unclaimable_finished_drops(candidates)
+        )
+        previous = getattr(self, "drops_exhausted", None)
+        self.drops_exhausted = not earnable
+        if earnable:
+            if previous is True:
+                logger.debug("A Drops campaign has something to earn again")
+            return
+        if previous is True:
+            return
+        logger.info(
+            "No Drops campaign has anything left to earn by watching",
+            extra={"emoji": ":package:", "event": Events.DROPS_EXHAUSTED},
+        )
+
+    def __open_stored_quest_entities(self, held_ids):
+        """Campaign entities for the open stored quest records
+        (__open_stored_quests) not in `held_ids`, built and synced from the
+        record as __with_opened_watch_reward_drops does. Like the campaign
+        sync, they leave out the drops the cached Drop badge catalog takes
+        out (__drop_badge_skip_reason: a badge the account owns, or one not
+        earned by watching), which the miner doesn't watch for. Only the
+        built entities change, never the stored records, and nothing is
+        read from Twitch."""
+        entities = []
+        for stored in self.__open_stored_quests():
+            if str(stored.get("id")) in held_ids:
+                continue
+            details = copy.deepcopy(stored)
+            entity = self.__running_campaign_entity(details)
+            if entity is None:
+                continue
+            entity.sync_drops(details["timeBasedDrops"], _reward_claim_already_sent)
+            entity.clear_drops()
+            entity.drops = [
+                drop
+                for drop in entity.drops
+                if self.__drop_badge_skip_reason(entity, drop) is None
+            ]
+            entities.append(entity)
+        return entities
+
     def __without_unclaimable_finished_drops(self, campaigns):
         """`campaigns` without the drops a channel's progress listing reports
         finished (see __remember_finished_reward_groups) that Twitch has
@@ -20397,6 +20629,7 @@ class Twitch(object):
             try:
                 held_campaigns = list(campaigns)
                 campaign_refresh = time.time() >= next_campaigns_refresh
+                refresh_complete = False
                 if campaign_refresh:
                     # Stays at the retry delay unless the refresh completes.
                     next_campaigns_refresh = time.time() + CAMPAIGNS_RETRY_SECONDS
@@ -20460,10 +20693,12 @@ class Twitch(object):
                         if campaign_id in campaign_channel_ids
                     }
                     failed_detail_ids = set()
+                    missed_detail_ids = set()
                     campaigns_details = self.__get_campaigns_details(
                         campaign_candidate_list,
                         campaign_channel_id_by_id=detail_contexts,
                         failed_ids=failed_detail_ids,
+                        missed_ids=missed_detail_ids,
                     )
                     detailed_ids = {
                         str(campaign.get("id"))
@@ -20557,6 +20792,11 @@ class Twitch(object):
                     refreshed_reward_ids = reward_ids | (
                         refreshed_reward_ids if dashboard_unavailable else set()
                     )
+                    # Every campaign answered: a detail lookup that errored
+                    # or came back empty leaves what is earnable unknown.
+                    refresh_complete = not (
+                        dashboard_unavailable or failed_detail_ids or missed_detail_ids
+                    )
                     if dashboard_unavailable or failed_detail_ids:
                         logger.warning(
                             "Drops campaign refresh was incomplete; keeping the "
@@ -20598,6 +20838,19 @@ class Twitch(object):
                         previous_progress_step,
                     )
                 )
+                # Only from a complete list with the inventory's progress: a
+                # failed request must not read as nothing left.
+                if refresh_complete and getattr(
+                    self, "drop_full_inventory_loaded", False
+                ):
+                    try:
+                        self.__note_drops_exhausted(campaigns)
+                    except Exception as error:
+                        # The pass's streamer campaigns still get assigned.
+                        logger.debug(
+                            f"Unable to tell whether any Drop is left: {error}",
+                            exc_info=True,
+                        )
 
                 # Check if user It's currently streaming the same game present in campaigns_details
                 for streamer in list(streamers):
