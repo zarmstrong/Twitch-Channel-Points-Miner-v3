@@ -10468,6 +10468,12 @@ class Twitch(object):
         each watched, online channel's points context is read every
         BONUS_POLL_SECONDS, which claims a bonus waiting there. It stops as
         soon as PubSub can deliver claims again.
+
+        Retirement (a reload, a dropped category or badge campaign, the
+        blacklist) shrinks the shared ``streamers`` list in place and leaves
+        the retired object's ``is_watching`` as it was, so a channel retired
+        during a pass is skipped by an identity check against the live list,
+        both before its read and again before its claim (#612).
         """
         if claims_push_available is None:
             return
@@ -10506,20 +10512,25 @@ class Twitch(object):
                 return
             if streamer.is_watching is not True or streamer.is_online is not True:
                 continue
+            # Iterating a snapshot: skip a channel retired since it was taken.
+            if streamer not in streamers:
+                continue
             try:
-                self.__claim_bonus_without_push(streamer)
+                self.__claim_bonus_without_push(streamer, streamers)
             except Exception:
                 logger.debug(
                     f"Unable to check {streamer.username} for a bonus",
                     exc_info=True,
                 )
 
-    def __claim_bonus_without_push(self, streamer):
+    def __claim_bonus_without_push(self, streamer, streamers):
         """Read a channel's points context once and claim a bonus waiting
         there. Unlike load_channel_points_context the read and the claim
         each send one attempt that a stop cuts short, a failed read is
         logged at DEBUG (the next pass reads it again) and the community
-        goals are left alone."""
+        goals are left alone. A channel no longer in ``streamers`` (the
+        live list) once the read returns was retired during it: its answer
+        is dropped, so it gets no balance update and no claim."""
         stopping = lambda: not self.running  # noqa: E731
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
@@ -10544,6 +10555,12 @@ class Twitch(object):
             else None
         )
         if community_points is None:
+            return
+        if streamer not in streamers:
+            logger.debug(
+                f"{streamer.username} was removed during its bonus check; "
+                "not claiming"
+            )
             return
         if community_points.balance is not None:
             streamer.channel_points = community_points.balance
