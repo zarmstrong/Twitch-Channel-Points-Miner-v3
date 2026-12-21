@@ -4148,7 +4148,7 @@ class TwitchChannelPointsMiner:
                 extra={"emoji": ":heavy_minus_sign:"},
             )
         if errors:
-            # The watcher applies the next save in full again.
+            # The watcher retries this saved configuration on its next poll.
             raise errors[0]
 
     def _enabled_categories(self, categories):
