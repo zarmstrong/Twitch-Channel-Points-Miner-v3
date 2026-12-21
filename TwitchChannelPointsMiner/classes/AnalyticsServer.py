@@ -29,6 +29,7 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from TwitchChannelPointsMiner.constants import GITHUB_REPOSITORY_URL
+from TwitchChannelPointsMiner.durable_files import flush_to_disk, fsync_directory
 
 cli.show_server_banner = lambda *_: None
 logger = logging.getLogger(__name__)
@@ -750,10 +751,20 @@ def dashboard_prefs():
             prefs.pop(key, None)
         else:
             prefs[key] = value
+        # Through a temporary file, so an unclean shutdown mid-write leaves
+        # the old preferences rather than an empty file (#608).
+        temp_path = path + ".temp"
         try:
-            with open(path, "w", encoding="utf-8") as file:
+            with open(temp_path, "w", encoding="utf-8") as file:
                 json.dump(prefs, file)
+                flush_to_disk(file)
+            os.replace(temp_path, path)
+            fsync_directory(os.path.dirname(path))
         except OSError as error:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
             logger.error("Unable to persist dashboard preferences: %s", error)
             return Response(
                 json.dumps({"error": "Unable to save preference."}),

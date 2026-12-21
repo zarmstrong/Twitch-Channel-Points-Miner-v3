@@ -1,0 +1,104 @@
+"""Crash-safe writes of the analytics files, and setting aside unreadable ones.
+
+A temporary file replaced over its target with ``os.replace`` is only atomic
+across a power loss once its data is on disk: ext4, xfs and btrfs can commit
+the rename before the data blocks, leaving the target empty or filled with
+NUL bytes (#608). So writers flush and fsync the temporary file before the
+replace (``flush_to_disk``), and fsync the directory after it
+(``fsync_directory``) so the rename itself is durable.
+
+A file that a crash has already emptied or cut short is never deleted: it is
+moved aside (``set_aside_unreadable``) and recreated by its next write.
+"""
+
+import json
+import logging
+import os
+import time
+from pathlib import Path
+from typing import IO, Any, Union
+
+# What reading an analytics file that a crash emptied, cut short or filled
+# with junk raises: an empty file or invalid JSON, or bytes that aren't UTF-8.
+UNREADABLE_ERRORS = (json.JSONDecodeError, UnicodeDecodeError)
+
+
+def flush_to_disk(handle: IO[Any]) -> None:
+    """Flush ``handle``'s buffer and fsync its file, so its data is on disk
+    before the file is renamed over its target. An ``OSError`` propagates,
+    like a failed write."""
+
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def _directories_can_be_opened() -> bool:
+    # Windows can't open a directory with os.open, and NTFS makes a rename
+    # durable without it.
+    return os.name != "nt"
+
+
+def fsync_directory(path: Union[str, "os.PathLike[str]"]) -> None:
+    """Best effort: fsync the directory ``path``, so a rename into it reaches
+    the disk. Skipped on Windows; a file system that refuses (some network or
+    FUSE mounts) is ignored, as the rename itself has already succeeded."""
+
+    if not _directories_can_be_opened():
+        return
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def _utc_stamp() -> str:
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def set_aside_unreadable(path: Union[str, "os.PathLike[str]"]) -> Path:
+    """Move the unreadable file ``path`` to
+    ``<name>.invalid-<UTC YYYYmmddTHHMMSSZ>.bak`` in the same directory, and
+    return where it went. Nothing is deleted: an earlier set-aside file of
+    the same name and second is kept, and this one becomes
+    ``<name>.invalid-<stamp>-1.bak`` (``-2``, ... the first free one). The
+    name never ends in ``.json``, so nothing that lists the analytics files
+    reads it again.
+
+    The free name is found with an exists check before the ``os.replace``,
+    which is safe because every caller holds the lock its file's writers
+    hold. An ``OSError`` of the move propagates."""
+
+    source = Path(path)
+    base = f"{source.name}.invalid-{_utc_stamp()}"
+    aside = source.with_name(f"{base}.bak")
+    suffix = 1
+    while os.path.lexists(aside):
+        aside = source.with_name(f"{base}-{suffix}.bak")
+        suffix += 1
+    os.replace(source, aside)
+    fsync_directory(source.parent)
+    return aside
+
+
+def log_set_aside(
+    logger: logging.Logger,
+    path: Union[str, "os.PathLike[str]"],
+    aside: Union[str, "os.PathLike[str]"],
+    error: BaseException,
+) -> None:
+    """Log the WARNING for an analytics file ``set_aside_unreadable`` moved."""
+
+    logger.warning(
+        f"Analytics data {path} could not be read ({error}); moved it to "
+        f"{aside}, it will be recreated",
+        extra={"emoji": ":warning:"},
+    )

@@ -73,6 +73,12 @@ User-owned formats are checked when their corresponding feature starts:
 Migrations are idempotent and refuse to overwrite an existing backup or consume
 a format version newer than the running release.
 
+An analytics JSON file that is empty, cut short or not valid UTF-8 (what an
+unclean shutdown can leave behind) does not stop the miner. It is moved to
+`<filename>.invalid-<UTC time>.bak` in the same folder, a warning names both
+files, and the file is recreated by its next write. Nothing is deleted, so the
+set-aside copy is there to inspect or restore by hand.
+
 The runner no longer runs a legacy `run.py` unchanged. Earlier releases fell
 back to it; now the container stops with a `CONFIGURATION UPDATE REQUIRED`
 message that says what to do, in these cases:

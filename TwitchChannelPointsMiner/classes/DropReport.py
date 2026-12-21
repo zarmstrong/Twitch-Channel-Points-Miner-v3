@@ -21,6 +21,13 @@ from typing import Any, Callable
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import is_repeat_drop_id
 from TwitchChannelPointsMiner.classes.Settings import DROPS_FILE_MUTEX, Settings
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
+from TwitchChannelPointsMiner.durable_files import (
+    UNREADABLE_ERRORS,
+    flush_to_disk,
+    fsync_directory,
+    log_set_aside,
+    set_aside_unreadable,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 
 # Twitch's logger name: the file log prints it, and tests filter on it.
@@ -48,6 +55,27 @@ def _now_watching_file_lock(twitch):
         getattr(twitch, "now_watching_file_lock", None)
         or _NOW_WATCHING_FILE_FALLBACK_LOCK
     )
+
+
+def _read_drops_report_file(analytics_file):
+    """The saved Drops data, or ``{}`` when there is none. Called with the
+    report file's lock held.
+
+    A file that can't be read (empty, cut short or not UTF-8, as an unclean
+    shutdown can leave it, #608) is moved aside, under ``DROPS_FILE_MUTEX``
+    like every other move of the file, and the caller writes the file again
+    from ``{}``. An ``OSError`` propagates."""
+    if not os.path.isfile(analytics_file):
+        return {}
+    with open(analytics_file, "rb") as current:
+        raw = current.read()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except UNREADABLE_ERRORS as error:
+        with DROPS_FILE_MUTEX:
+            aside = set_aside_unreadable(analytics_file)
+        log_set_aside(logger, analytics_file, aside, error)
+        return {}
 
 
 class DropReportHooks:
@@ -182,7 +210,9 @@ class DropReport:
         with _now_watching_file_lock(self._state):
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(entries, temp_handle, indent=4)
+                flush_to_disk(temp_handle)
             os.replace(temp_file, analytics_file)
+            fsync_directory(os.path.dirname(analytics_file))
 
     @staticmethod
     def __drop_report_category(
@@ -389,48 +419,44 @@ class DropReport:
             with self._state.analytics_mutex:
                 stored = self._state.drop_report_state.get(report_key)
                 row = stored.copy() if isinstance(stored, dict) else payload
+            # Read before the temporary file is opened, so a read that fails
+            # leaves no temporary file behind.
+            data = _read_drops_report_file(analytics_file)
+
+            if "drops" not in data:
+                data["drops"] = []
+            data["version"] = ANALYTICS_DATA_VERSION
+
+            compacted: dict[str, Any] = {}
+            for item in data["drops"]:
+                identity_key = self.drop_report_identity_key(item)
+                previous = compacted.get(identity_key)
+                if previous is None or (item.get("x") or 0) >= (previous.get("x") or 0):
+                    compacted[identity_key] = item
+
+            data["drops"] = list(compacted.values())
+
+            identity_index = next(
+                (
+                    i
+                    for i, item in enumerate(data["drops"])
+                    if self.drop_report_identity_key(item) == report_key
+                ),
+                None,
+            )
+
+            if identity_index is None:
+                data["drops"].append(row)
+            else:
+                data["drops"][identity_index] = row
+
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
-                data = {}
-                if os.path.isfile(analytics_file):
-                    with open(analytics_file, "r", encoding="utf-8") as current:
-                        try:
-                            data = json.load(current)
-                        except json.JSONDecodeError:
-                            data = {}
-
-                if "drops" not in data:
-                    data["drops"] = []
-                data["version"] = ANALYTICS_DATA_VERSION
-
-                compacted: dict[str, Any] = {}
-                for item in data["drops"]:
-                    identity_key = self.drop_report_identity_key(item)
-                    previous = compacted.get(identity_key)
-                    if previous is None or (item.get("x") or 0) >= (
-                        previous.get("x") or 0
-                    ):
-                        compacted[identity_key] = item
-
-                data["drops"] = list(compacted.values())
-
-                identity_index = next(
-                    (
-                        i
-                        for i, item in enumerate(data["drops"])
-                        if self.drop_report_identity_key(item) == report_key
-                    ),
-                    None,
-                )
-
-                if identity_index is None:
-                    data["drops"].append(row)
-                else:
-                    data["drops"][identity_index] = row
-
                 json.dump(data, temp_handle, indent=4)
+                flush_to_disk(temp_handle)
 
             with DROPS_FILE_MUTEX:
                 os.replace(temp_file, analytics_file)
+            fsync_directory(os.path.dirname(analytics_file))
 
     def drop_report_snapshot(self):
         """Return the latest structured drop state tracked by this session."""
@@ -596,11 +622,7 @@ class DropReport:
         # drop's next write puts memory's row back in the file, and the
         # next inventory scrape reconciles it again.
         with _drops_report_file_lock(self._state):
-            with open(analytics_file, "r", encoding="utf-8") as current:
-                try:
-                    data = json.load(current)
-                except json.JSONDecodeError:
-                    data = {}
+            data = _read_drops_report_file(analytics_file)
 
             drops = data.get("drops")
             if not isinstance(drops, list):
@@ -644,9 +666,11 @@ class DropReport:
 
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
                 json.dump(data, temp_handle, indent=4)
+                flush_to_disk(temp_handle)
 
             with DROPS_FILE_MUTEX:
                 os.replace(temp_file, analytics_file)
+            fsync_directory(os.path.dirname(analytics_file))
 
         # Outside the file lock, and only once the file was saved.
         self.__journal_awarded_game_event_drops(rewards, journalled, drops)

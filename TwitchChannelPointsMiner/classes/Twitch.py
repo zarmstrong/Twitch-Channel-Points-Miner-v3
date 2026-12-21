@@ -158,6 +158,13 @@ from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
     GQLOperations,
 )
+from TwitchChannelPointsMiner.durable_files import (
+    UNREADABLE_ERRORS,
+    flush_to_disk,
+    fsync_directory,
+    log_set_aside,
+    set_aside_unreadable,
+)
 from TwitchChannelPointsMiner.FinishedDropsState import (
     EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
 )
@@ -13690,8 +13697,17 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
             return
-        with open(analytics_file, "r", encoding="utf-8") as current:
-            data = json.load(current)
+        with open(analytics_file, "rb") as current:
+            raw = current.read()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except UNREADABLE_ERRORS as error:
+            # Emptied or cut short by an unclean shutdown (#608): kept aside.
+            # It has no rows to finish; the report's next write recreates it.
+            with DROPS_FILE_MUTEX:
+                aside = set_aside_unreadable(analytics_file)
+            log_set_aside(logger, analytics_file, aside, error)
+            return
         drops = data.get("drops") if isinstance(data, dict) else None
         if not isinstance(drops, list):
             return
@@ -13700,8 +13716,10 @@ class Twitch(object):
         temp_file = analytics_file + ".temp"
         with open(temp_file, "w", encoding="utf-8") as temp_handle:
             json.dump(data, temp_handle, indent=4)
+            flush_to_disk(temp_handle)
         with DROPS_FILE_MUTEX:
             os.replace(temp_file, analytics_file)
+        fsync_directory(os.path.dirname(analytics_file))
 
     @staticmethod
     def __counted_repeat_waits_for_its_claim(drop, was) -> bool:

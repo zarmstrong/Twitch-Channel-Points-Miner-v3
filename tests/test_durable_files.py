@@ -1,0 +1,404 @@
+"""Analytics writers put a file's data on disk before renaming it over its
+target, and make the rename durable (#608); unreadable files are set aside,
+never deleted or overwritten.
+
+``durable_files`` is imported inside the tests that call it directly, so the
+writer tests fail on their behaviour, not on the import, where it is missing.
+"""
+
+import json
+import os
+import stat
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes.AnalyticsServer import AnalyticsServer
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.classes.Settings import Settings
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.data_migration import migrate_analytics_directory
+from TwitchChannelPointsMiner.history import journal as journal_module
+
+
+class DiskOrder:
+    """Records os.fsync and os.replace calls (and makes them).
+
+    A file fsync records the descriptor's size and the size of every file in
+    `directory` at that moment, so a later replace can be tied to an fsync of
+    its source file with all its data (flushed first), on Windows too."""
+
+    def __init__(self, monkeypatch, directory):
+        self.directory = os.path.abspath(directory)
+        self.events = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def fsync(descriptor):
+            info = os.fstat(descriptor)
+            if stat.S_ISDIR(info.st_mode):
+                self.events.append({"kind": "dir-fsync", "stat": info})
+            else:
+                self.events.append(
+                    {"kind": "fsync", "size": info.st_size, "files": self._sizes()}
+                )
+            return real_fsync(descriptor)
+
+        def replace(source, target, *args, **kwargs):
+            self.events.append(
+                {
+                    "kind": "replace",
+                    "source": os.path.abspath(source),
+                    "target": os.path.abspath(target),
+                    "size": os.path.getsize(source),
+                }
+            )
+            return real_replace(source, target, *args, **kwargs)
+
+        monkeypatch.setattr(os, "fsync", fsync)
+        monkeypatch.setattr(os, "replace", replace)
+
+    def _sizes(self):
+        sizes = {}
+        for name in os.listdir(self.directory):
+            path = os.path.join(self.directory, name)
+            if os.path.isfile(path):
+                sizes[path] = os.path.getsize(path)
+        return sizes
+
+    def assert_durable(self, target):
+        target = os.path.abspath(target)
+        replaces = [
+            index
+            for index, event in enumerate(self.events)
+            if event["kind"] == "replace" and event["target"] == target
+        ]
+        assert replaces, f"nothing was replaced into {target}"
+        index = replaces[-1]
+        replaced = self.events[index]
+        assert replaced["size"] > 0
+        # The temporary file was fsynced, with all its data, before the
+        # replace.
+        assert any(
+            event["kind"] == "fsync"
+            and event["files"].get(replaced["source"]) == event["size"]
+            and event["size"] == replaced["size"]
+            for event in self.events[:index]
+        ), f"{replaced['source']} was not fsynced before it replaced {target}"
+        if os.name != "nt":
+            # And the directory after it, so the rename is on disk too.
+            parent = os.stat(os.path.dirname(target))
+            assert any(
+                event["kind"] == "dir-fsync" and os.path.samestat(event["stat"], parent)
+                for event in self.events[index + 1 :]
+            ), f"{os.path.dirname(target)} was not fsynced after the replace"
+
+
+@pytest.fixture
+def analytics(monkeypatch, tmp_path):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    monkeypatch.setattr(Settings, "enable_analytics", True, raising=False)
+    return tmp_path
+
+
+@pytest.fixture
+def twitch(analytics):
+    twitch = object.__new__(Twitch)
+    twitch.analytics_mutex = threading.RLock()
+    twitch.drops_report_file_lock = threading.RLock()
+    twitch.now_watching_file_lock = threading.Lock()
+    twitch.drop_report_state = {}
+    twitch.track_drop_item_art = False
+    return twitch
+
+
+def save_progress(twitch, drop_id="d"):
+    twitch._Twitch__save_drop_claim_analytics(
+        SimpleNamespace(
+            id=drop_id,
+            name=f"Reward {drop_id}",
+            benefit=f"Benefit {drop_id}",
+            current_minutes_watched=10,
+            minutes_required=60,
+            percentage_progress=16,
+            end_at=None,
+            item_art_url=None,
+        ),
+        streamer_username="streamer",
+        status="in_progress",
+        campaign_name_override="Campaign",
+        category_name_override="Example Game",
+    )
+
+
+# --- every analytics writer -------------------------------------------------
+
+
+def test_streamer_analytics_write_is_durable(monkeypatch, analytics):
+    streamer = Streamer("channel")
+    streamer.channel_points = 100
+    streamer.persistent_series()  # an existing file, as usually
+    order = DiskOrder(monkeypatch, analytics)
+
+    streamer.persistent_series()
+
+    order.assert_durable(analytics / "channel.json")
+    assert not (analytics / "channel.json.temp").exists()
+
+
+def test_now_watching_write_is_durable(monkeypatch, analytics, twitch):
+    monkeypatch.setattr(Twitch, "_watch_reason", lambda *args, **kwargs: "points")
+    streamer = SimpleNamespace(
+        username="streamer",
+        stream=SimpleNamespace(game={"displayName": "Example Game"}),
+        channel_points=100,
+    )
+    order = DiskOrder(monkeypatch, analytics)
+
+    twitch._Twitch__save_now_watching_analytics([streamer], [0], lambda i: None)
+
+    order.assert_durable(analytics / "now_watching.json")
+
+
+def test_drops_report_row_write_is_durable(monkeypatch, analytics, twitch):
+    save_progress(twitch, "first")
+    order = DiskOrder(monkeypatch, analytics)
+
+    save_progress(twitch, "second")
+
+    order.assert_durable(analytics / "drops_by_category.json")
+
+
+def test_awarded_drops_reconcile_write_is_durable(monkeypatch, analytics, twitch):
+    save_progress(twitch, "d")
+    order = DiskOrder(monkeypatch, analytics)
+
+    assert (
+        twitch._Twitch__reconcile_awarded_game_event_drops(
+            {
+                "gameEventDrops": [
+                    {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
+                ]
+            }
+        )
+        == 1
+    )
+
+    order.assert_durable(analytics / "drops_by_category.json")
+
+
+def test_finished_report_rows_write_is_durable(monkeypatch, analytics, twitch):
+    save_progress(twitch, "d")
+    order = DiskOrder(monkeypatch, analytics)
+
+    def finish(row):
+        row["status"] = "captured"
+        return True
+
+    Twitch._Twitch__finish_report_file_rows(finish)
+
+    order.assert_durable(analytics / "drops_by_category.json")
+    data = json.loads((analytics / "drops_by_category.json").read_text())
+    assert [row["status"] for row in data["drops"]] == ["captured"]
+
+
+def test_analytics_migration_write_is_durable(monkeypatch, tmp_path):
+    (tmp_path / "channel.json").write_text(
+        json.dumps({"series": [{"x": 1, "y": 10}]}), encoding="utf-8"
+    )
+    order = DiskOrder(monkeypatch, tmp_path)
+
+    assert migrate_analytics_directory(tmp_path) == 1
+
+    order.assert_durable(tmp_path / "channel.json")
+
+
+def test_dashboard_prefs_write_is_durable(monkeypatch, analytics):
+    order = DiskOrder(monkeypatch, analytics)
+    client = AnalyticsServer(password=None).app.test_client()
+
+    response = client.post("/dashboard_prefs", json={"key": "dark-mode", "value": "1"})
+
+    assert response.status_code == 200
+    order.assert_durable(analytics / "dashboard_prefs.json")
+    assert not (analytics / "dashboard_prefs.json.temp").exists()
+
+
+def test_history_journal_atomic_write_is_durable(monkeypatch, tmp_path):
+    order = DiskOrder(monkeypatch, tmp_path)
+
+    journal_module.write_atomic(str(tmp_path / "imported"), "segment\n")
+
+    order.assert_durable(tmp_path / "imported")
+    assert (tmp_path / "imported").read_text(encoding="utf-8") == "segment\n"
+
+
+# --- failures ---------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directories are not fsynced on Windows")
+def test_a_refused_directory_fsync_does_not_fail_the_write(monkeypatch, analytics):
+    real_fsync = os.fsync
+    refused = []
+
+    def fsync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            refused.append(descriptor)
+            raise OSError("not supported on this mount")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    streamer = Streamer("channel")
+    streamer.channel_points = 100
+
+    streamer.persistent_series()
+
+    assert refused
+    payload = json.loads((analytics / "channel.json").read_text(encoding="utf-8"))
+    assert [entry["y"] for entry in payload["series"]] == [100]
+
+
+def test_a_failed_file_fsync_fails_the_streamer_write_and_keeps_the_file(
+    monkeypatch, analytics
+):
+    streamer = Streamer("channel")
+    streamer.channel_points = 100
+    streamer.persistent_series()
+    before = (analytics / "channel.json").read_bytes()
+    real_fsync = os.fsync
+
+    def fsync(descriptor):
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("disk gone")
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    streamer.channel_points = 200
+
+    with pytest.raises(OSError, match="disk gone"):
+        streamer.persistent_series()
+
+    assert (analytics / "channel.json").read_bytes() == before
+
+
+def test_a_failed_dashboard_prefs_write_returns_500_and_keeps_the_file(
+    monkeypatch, analytics
+):
+    prefs = analytics / "dashboard_prefs.json"
+    prefs.write_text(json.dumps({"dark-mode": "true"}), encoding="utf-8")
+    real_replace = os.replace
+
+    def replace(source, target, *args, **kwargs):
+        if str(target).endswith("dashboard_prefs.json"):
+            raise OSError("read-only")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    client = AnalyticsServer(password=None).app.test_client()
+
+    response = client.post(
+        "/dashboard_prefs", json={"key": "dark-mode", "value": "false"}
+    )
+
+    assert response.status_code == 500
+    assert response.get_json() == {"error": "Unable to save preference."}
+    assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "true"}
+    assert not (analytics / "dashboard_prefs.json.temp").exists()
+
+
+# --- the helpers --------------------------------------------------------------
+
+
+def test_flush_to_disk_flushes_before_the_fsync(monkeypatch, tmp_path):
+    from TwitchChannelPointsMiner import durable_files
+
+    sizes = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(
+        os,
+        "fsync",
+        lambda descriptor: (
+            sizes.append(os.fstat(descriptor).st_size),
+            real_fsync(descriptor),
+        )[1],
+    )
+    with open(tmp_path / "file", "w", encoding="utf-8") as handle:
+        handle.write("data")
+        durable_files.flush_to_disk(handle)
+
+    assert sizes == [4]
+
+
+def test_fsync_directory_ignores_errors(monkeypatch, tmp_path):
+    from TwitchChannelPointsMiner import durable_files
+
+    durable_files.fsync_directory(tmp_path)
+    durable_files.fsync_directory(tmp_path / "missing")
+
+    def refuse(*args, **kwargs):
+        raise OSError("refused")
+
+    monkeypatch.setattr(durable_files, "_directories_can_be_opened", lambda: True)
+    monkeypatch.setattr(os, "open", refuse)
+    durable_files.fsync_directory(tmp_path)
+
+
+def test_fsync_directory_is_skipped_on_windows(monkeypatch):
+    from TwitchChannelPointsMiner import durable_files
+
+    opened = []
+
+    def record(*args, **kwargs):
+        opened.append(args)
+        raise OSError("not expected")
+
+    monkeypatch.setattr(os, "open", record)
+    monkeypatch.setattr(os, "fsync", record)
+    # Only os.name: the check reads it on each call. Restored at once, before
+    # anything else (pathlib, tmp_path) can see it.
+    with monkeypatch.context() as patched:
+        patched.setattr(durable_files.os, "name", "nt")
+        durable_files.fsync_directory("analytics")
+
+    assert opened == []
+
+
+def test_set_aside_never_overwrites_an_earlier_set_aside_file(monkeypatch, tmp_path):
+    from TwitchChannelPointsMiner import durable_files
+
+    monkeypatch.setattr(durable_files, "_utc_stamp", lambda: "20261221T000000Z")
+    path = tmp_path / "channel.json"
+    moved = []
+    for content in (b"", b"\x00\x00", b'{"series": ['):
+        path.write_bytes(content)
+        moved.append(durable_files.set_aside_unreadable(path))
+
+    assert [aside.name for aside in moved] == [
+        "channel.json.invalid-20261221T000000Z.bak",
+        "channel.json.invalid-20261221T000000Z-1.bak",
+        "channel.json.invalid-20261221T000000Z-2.bak",
+    ]
+    assert [aside.read_bytes() for aside in moved] == [
+        b"",
+        b"\x00\x00",
+        b'{"series": [',
+    ]
+    assert not path.exists()
+    assert not any(aside.name.endswith(".json") for aside in moved)
+
+
+def test_set_aside_name_has_a_utc_stamp(tmp_path):
+    from TwitchChannelPointsMiner import durable_files
+
+    path = tmp_path / "now_watching.json"
+    path.write_bytes(b"")
+
+    aside = durable_files.set_aside_unreadable(str(path))
+
+    assert aside.parent == tmp_path
+    prefix, stamp = aside.name[: -len(".bak")].split(".invalid-")
+    assert prefix == "now_watching.json"
+    assert len(stamp) == len("20261221T000000Z") and stamp.endswith("Z")
+    assert stamp[8] == "T" and stamp.replace("T", "").replace("Z", "").isdigit()

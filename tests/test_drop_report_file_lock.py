@@ -780,3 +780,86 @@ def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
     # The newer write read the file after the reconcile replaced it: the
     # other drop it marked captured is still so.
     assert read_rows(tmp_path)["e"]["status"] == "captured"
+
+
+# What an unclean shutdown can leave of the file (#608).
+UNREADABLE_REPORTS = pytest.mark.parametrize(
+    "content", [b"", b"\xff\xfe{"], ids=["empty", "invalid-utf8"]
+)
+
+
+def set_aside_reports(tmp_path):
+    return sorted(tmp_path.glob("drops_by_category.json.invalid-*.bak"))
+
+
+def assert_set_aside_with_warning(tmp_path, caplog, content):
+    (aside,) = set_aside_reports(tmp_path)
+    assert aside.read_bytes() == content
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+    assert len(warnings) == 1
+    assert str(tmp_path / "drops_by_category.json") in warnings[0]
+    assert str(aside) in warnings[0]
+
+
+@UNREADABLE_REPORTS
+def test_row_write_sets_aside_an_unreadable_report_and_recreates_it(
+    tmp_path, twitch, caplog, content
+):
+    (tmp_path / "drops_by_category.json").write_bytes(content)
+
+    with caplog.at_level("WARNING"):
+        save_progress(twitch, drop("d"))
+
+    assert list(read_rows(tmp_path)) == ["d"]
+    assert not (tmp_path / "drops_by_category.json.temp").exists()
+    assert_set_aside_with_warning(tmp_path, caplog, content)
+
+
+@UNREADABLE_REPORTS
+def test_reconcile_sets_aside_an_unreadable_report(tmp_path, twitch, caplog, content):
+    (tmp_path / "drops_by_category.json").write_bytes(content)
+
+    with caplog.at_level("WARNING"):
+        assert (
+            twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 0
+        )
+
+    data = json.loads((tmp_path / "drops_by_category.json").read_text())
+    assert data["drops"] == []
+    assert_set_aside_with_warning(tmp_path, caplog, content)
+
+
+@UNREADABLE_REPORTS
+def test_finishing_rows_sets_aside_an_unreadable_report_and_writes_nothing(
+    tmp_path, twitch, caplog, content
+):
+    (tmp_path / "drops_by_category.json").write_bytes(content)
+    finished = []
+
+    with caplog.at_level("WARNING"):
+        Twitch._Twitch__finish_report_file_rows(lambda row: finished.append(row))
+
+    assert finished == []
+    assert not (tmp_path / "drops_by_category.json").exists()
+    assert not (tmp_path / "drops_by_category.json.temp").exists()
+    assert_set_aside_with_warning(tmp_path, caplog, content)
+
+
+def test_earned_rows_are_finished_in_memory_although_the_report_was_unreadable(
+    tmp_path, twitch
+):
+    save_progress(twitch, drop("d", minutes=59))
+    (tmp_path / "drops_by_category.json").write_bytes(b"")
+    twitch.watch_reward_earned_rows = frozenset({("d", True)})
+
+    twitch._Twitch__finish_earned_reward_rows({}, {})
+
+    assert memory_row(twitch, "d")["status"] == "captured"
+    assert len(set_aside_reports(tmp_path)) == 1
+    # The drop's next write recreates the file with memory's row.
+    save_progress(twitch, drop("d", minutes=60))
+    assert read_rows(tmp_path)["d"]["status"] == "captured"
