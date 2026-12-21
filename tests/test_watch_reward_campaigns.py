@@ -7933,8 +7933,10 @@ def test_snapshot_is_written_in_order_without_the_lock_records_are_read_under():
     drop.current_minutes_watched = 4
     with pytest.raises(OSError):
         twitch._Twitch__save_drop_snapshot_if_new("drop-1|art", 4, "in_progress", fail)
-    with pytest.raises(OSError):
-        twitch._Twitch__save_watched_drop_progress_if_new(drop, fail)
+    # The minute watcher's progress save logs a failed write instead, so the
+    # claim of a drop these minutes finished still goes ahead (#608 review
+    # loop round 4).
+    assert twitch._Twitch__save_watched_drop_progress_if_new(drop, fail) == 3
     assert (held_elsewhere(order), held_elsewhere(records)) == (False, False)
 
 

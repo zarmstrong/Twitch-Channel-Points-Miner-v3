@@ -30,6 +30,7 @@ files = [
     "TwitchChannelPointsMiner/constants.py",
     "TwitchChannelPointsMiner/config_requests.py",
     "TwitchChannelPointsMiner/data_migration.py",
+    "TwitchChannelPointsMiner/durable_files.py",
     "TwitchChannelPointsMiner/logger.py",
     "TwitchChannelPointsMiner/runner.py",
     "TwitchChannelPointsMiner/FinishedDropsState.py",

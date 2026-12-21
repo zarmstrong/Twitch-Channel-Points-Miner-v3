@@ -33,6 +33,12 @@ import time
 from contextlib import contextmanager
 from typing import Any, cast
 
+from TwitchChannelPointsMiner.durable_files import (
+    flush_to_disk,
+    fsync_directory,
+    remove_temporary,
+)
+
 logger = logging.getLogger(__name__)
 
 JOURNAL_FORMAT_VERSION = 1
@@ -115,9 +121,15 @@ def read_ack(folder):
 
 def write_atomic(path, text):
     temporary = f"{path}.tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(temporary, path)
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            flush_to_disk(handle)
+        os.replace(temporary, path)
+    except OSError:
+        remove_temporary(temporary)
+        raise
+    fsync_directory(os.path.dirname(path))
 
 
 def journal_end(folder):

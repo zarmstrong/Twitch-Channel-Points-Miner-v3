@@ -29,6 +29,7 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from TwitchChannelPointsMiner.constants import GITHUB_REPOSITORY_URL
+from TwitchChannelPointsMiner.durable_files import flush_to_disk
 
 cli.show_server_banner = lambda *_: None
 logger = logging.getLogger(__name__)
@@ -97,6 +98,11 @@ ALLOWED_DASHBOARD_PREF_KEYS = {
     "selectedDropCategory",
 }
 MAX_DASHBOARD_PREF_VALUE_LENGTH = 256
+# Held while dashboard_prefs.json is open, by its readers and by the save
+# that rewrites it in place, so a page render never reads a half-written
+# file. Its own lock rather than ANALYTICS_FILE_MUTEX, so a page render
+# never waits for a streamer's analytics write.
+DASHBOARD_PREFS_LOCK = Lock()
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ADDRESS_IN_USE_ERRNOS = frozenset(
@@ -628,7 +634,7 @@ def now_watching():
                 data = json.load(file)
             if isinstance(data, list):
                 entries = data
-        except (json.JSONDecodeError, OSError) as error:
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
             logger.error(
                 "Unable to read analytics Now Watching file '%s': %s",
                 now_watching_file,
@@ -656,10 +662,17 @@ def read_dashboard_prefs():
     path = _dashboard_prefs_path()
     if path is None:
         return {}
+    with DASHBOARD_PREFS_LOCK:
+        return _read_dashboard_prefs_file(path)
+
+
+def _read_dashboard_prefs_file(path):
+    """The saved preferences; {} when there are none or the file can't be
+    read. The caller holds DASHBOARD_PREFS_LOCK."""
     try:
         with open(path, "r", encoding="utf-8") as file:
             data = json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -744,15 +757,20 @@ def dashboard_prefs():
         # rest of this session.
         return Response(json.dumps({}), status=200, mimetype="application/json")
 
-    with ANALYTICS_FILE_MUTEX:
-        prefs = read_dashboard_prefs()
+    with DASHBOARD_PREFS_LOCK:
+        prefs = _read_dashboard_prefs_file(path)
         if value is None:
             prefs.pop(key, None)
         else:
             prefs[key] = value
+        # Written in place, not through a temporary file and a replace, which
+        # would fail for a file bind-mounted on its own or under a read-only
+        # folder. A crash mid-write leaves a file that reads as no
+        # preferences, and the next change saves them again.
         try:
             with open(path, "w", encoding="utf-8") as file:
                 json.dump(prefs, file)
+                flush_to_disk(file)
         except OSError as error:
             logger.error("Unable to persist dashboard preferences: %s", error)
             return Response(

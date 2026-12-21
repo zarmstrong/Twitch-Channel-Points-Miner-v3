@@ -1,11 +1,22 @@
 """Version and migrate user-owned analytics data files."""
 
 import json
+import logging
 import os
 import shutil
 import stat
 import tempfile
 from pathlib import Path
+
+from TwitchChannelPointsMiner.durable_files import (
+    UNREADABLE_ERRORS,
+    flush_to_disk,
+    fsync_directory,
+    log_set_aside,
+    set_aside_unreadable,
+)
+
+logger = logging.getLogger(__name__)
 
 ANALYTICS_DATA_VERSION = 1
 
@@ -26,11 +37,26 @@ class DataMigrationError(ValueError):
 
 def _migrate_json_file(path, current_version):
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        raw = path.read_bytes()
+    except OSError as error:
         raise DataMigrationError(
             f"Unable to read analytics data {path}: {error}"
         ) from error
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except UNREADABLE_ERRORS as error:
+        # Empty, cut short or not UTF-8: what an unclean shutdown leaves of a
+        # file being written (#608). Kept aside rather than stopping the
+        # miner; the streamer's next write recreates the file.
+        try:
+            aside = set_aside_unreadable(path)
+        except OSError as move_error:
+            raise DataMigrationError(
+                f"Unable to read analytics data {path}: {error}; and unable to "
+                f"move it aside: {move_error}"
+            ) from move_error
+        log_set_aside(logger, path, aside, error)
+        return False
     if not isinstance(payload, dict):
         raise DataMigrationError(f"Analytics data {path} must contain a JSON object")
 
@@ -62,8 +88,10 @@ def _migrate_json_file(path, current_version):
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             descriptor = None
             json.dump(payload, handle, indent=4, ensure_ascii=False)
+            flush_to_disk(handle)
         os.chmod(temporary, mode)
         os.replace(temporary, path)
+        fsync_directory(path.parent)
     except Exception:
         if descriptor is not None:
             os.close(descriptor)

@@ -20,6 +20,14 @@ from TwitchChannelPointsMiner.classes.Settings import (
 )
 from TwitchChannelPointsMiner.constants import URL, WATCH_STREAK_CLOCK_SKEW_SECONDS
 from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
+from TwitchChannelPointsMiner.durable_files import (
+    UNREADABLE_ERRORS,
+    abandon_failed_write,
+    flush_to_disk,
+    fsync_directory,
+    log_set_aside,
+    set_aside_unreadable,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.utils import _millify
 
@@ -777,21 +785,46 @@ class Streamer(object):
         temp_fname = fname + ".temp"  # Temporary file name
 
         with ANALYTICS_FILE_MUTEX, self.mutex:
-            # Create and write to the temporary file
-            with open(temp_fname, "w", encoding="utf-8") as temp_file:
-                if os.path.isfile(fname):
-                    with open(fname, "r", encoding="utf-8") as analytics_file:
-                        json_data = json.load(analytics_file)
-                else:
+            # Read the current file before the temporary one is opened, so a
+            # read that fails leaves no temporary file behind.
+            json_data = {}
+            if os.path.isfile(fname):
+                with open(fname, "rb") as analytics_file:
+                    raw = analytics_file.read()
+                try:
+                    json_data = json.loads(raw.decode("utf-8"))
+                except UNREADABLE_ERRORS as error:
+                    # Emptied or cut short by an unclean shutdown (#608):
+                    # kept aside, and the file starts again with this entry.
+                    try:
+                        aside = set_aside_unreadable(fname)
+                    except OSError as move_error:
+                        # Can't be moved aside (a file bind-mounted on its
+                        # own, a read-only folder): keep its bytes, skip
+                        # this entry and let the payout's accounting go on.
+                        abandon_failed_write(temp_fname, fname, move_error)
+                        return
+                    log_set_aside(logger, fname, aside, error)
                     json_data = {}
-                json_data["version"] = ANALYTICS_DATA_VERSION
-                if key not in json_data:
-                    json_data[key] = []
-                json_data[key].append(data)
-                json.dump(json_data, temp_file, indent=4)
+            json_data["version"] = ANALYTICS_DATA_VERSION
+            if key not in json_data:
+                json_data[key] = []
+            json_data[key].append(data)
 
-            # Replace the original file with the temporary file
-            os.replace(temp_fname, fname)
+            # Write the temporary file and replace the original with it. Only
+            # the dashboard and History read this file, so a disk that
+            # refuses the write (or can't flush it, NotFlushed) keeps the
+            # previous file and lets the caller, a points payout's
+            # accounting, go on.
+            try:
+                with open(temp_fname, "w", encoding="utf-8") as temp_file:
+                    json.dump(json_data, temp_file, indent=4)
+                    flush_to_disk(temp_file)
+                os.replace(temp_fname, fname)
+            except OSError as error:
+                abandon_failed_write(temp_fname, fname, error)
+                return
+            fsync_directory(os.path.dirname(fname))
 
     def leave_chat(self):
         with _chat_lifecycle_lock:

@@ -178,3 +178,152 @@ def test_streamer_analytics_do_not_share_default_series_data(tmp_path):
     assert series[0]["z"] == "Watch"
     assert series[1]["y"] == 200
     assert "z" not in series[1]
+
+
+# What an unclean shutdown leaves of a file being written (#608): empty, NUL
+# filled, cut short, or bytes that aren't UTF-8.
+UNREADABLE_CONTENTS = {
+    "empty": b"",
+    "nul-filled": b"\x00" * 64,
+    "truncated": b'{"series": [',
+    "invalid-utf8": b"\xff\xfe{",
+}
+
+
+def set_aside_files(directory, name):
+    return sorted(directory.glob(f"{name}.invalid-*.bak"))
+
+
+def warning_messages(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    ]
+
+
+@pytest.mark.parametrize(
+    "content", UNREADABLE_CONTENTS.values(), ids=UNREADABLE_CONTENTS.keys()
+)
+def test_unreadable_analytics_file_is_set_aside_and_the_others_still_migrate(
+    tmp_path, caplog, content
+):
+    broken = tmp_path / "broken.json"
+    broken.write_bytes(content)
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"series": [{"x": 1, "y": 10}]}), encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        assert migrate_analytics_directory(tmp_path) == 1
+
+    assert not broken.exists()
+    (aside,) = set_aside_files(tmp_path, "broken.json")
+    assert aside.read_bytes() == content
+    assert json.loads(other.read_text(encoding="utf-8"))["version"] == (
+        ANALYTICS_DATA_VERSION
+    )
+    (warning,) = warning_messages(caplog)
+    assert str(broken) in warning and str(aside) in warning
+    assert "recreated" in warning
+
+
+def test_set_aside_analytics_files_are_kept_and_not_migrated_again(
+    monkeypatch, tmp_path
+):
+    from TwitchChannelPointsMiner import durable_files
+
+    monkeypatch.setattr(durable_files, "_utc_stamp", lambda: "20261221T000000Z")
+    broken = tmp_path / "broken.json"
+    broken.write_bytes(b"")
+    assert migrate_analytics_directory(tmp_path) == 0
+    # Emptied again within the same second: the first copy is kept.
+    broken.write_bytes(b"\x00\x00")
+    assert migrate_analytics_directory(tmp_path) == 0
+
+    first = tmp_path / "broken.json.invalid-20261221T000000Z.bak"
+    second = tmp_path / "broken.json.invalid-20261221T000000Z-1.bak"
+    assert (first.read_bytes(), second.read_bytes()) == (b"", b"\x00\x00")
+    before = sorted(path.name for path in tmp_path.iterdir())
+
+    assert migrate_analytics_directory(tmp_path) == 0
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == before
+    assert (first.read_bytes(), second.read_bytes()) == (b"", b"\x00\x00")
+
+
+def test_analytics_startup_does_not_fail_on_an_empty_file(tmp_path):
+    (tmp_path / "channel.json").write_bytes(b"")
+    (tmp_path / "now_watching.json").write_bytes(b"")
+
+    assert _migrate_analytics_data(tmp_path) == 0
+
+    assert len(set_aside_files(tmp_path, "channel.json")) == 1
+    # Not migrated, so not read: rewritten wholesale by its next write.
+    assert (tmp_path / "now_watching.json").read_bytes() == b""
+
+
+def test_unreadable_analytics_file_that_cannot_be_moved_still_stops_startup(
+    monkeypatch, tmp_path
+):
+    (tmp_path / "channel.json").write_bytes(b"")
+
+    def refuse(source, target, *args, **kwargs):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+    with pytest.raises(DataMigrationError, match="unable to move it aside"):
+        migrate_analytics_directory(tmp_path)
+    assert (tmp_path / "channel.json").read_bytes() == b""
+
+
+def test_non_object_analytics_file_still_stops_startup(tmp_path):
+    (tmp_path / "channel.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(DataMigrationError, match="must contain a JSON object"):
+        migrate_analytics_directory(tmp_path)
+    assert (tmp_path / "channel.json").read_text(encoding="utf-8") == "[]"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [UNREADABLE_CONTENTS["empty"], UNREADABLE_CONTENTS["invalid-utf8"]],
+    ids=["empty", "invalid-utf8"],
+)
+def test_streamer_write_sets_aside_an_unreadable_file_and_recreates_it(
+    monkeypatch, tmp_path, caplog, content
+):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    path = tmp_path / "channel.json"
+    path.write_bytes(content)
+    streamer = Streamer("channel")
+    streamer.channel_points = 100
+
+    with caplog.at_level("WARNING"):
+        streamer.persistent_series()
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["version"] == ANALYTICS_DATA_VERSION
+    assert sorted(payload) == ["series", "version"]
+    assert [entry["y"] for entry in payload["series"]] == [100]
+    (aside,) = set_aside_files(tmp_path, "channel.json")
+    assert aside.read_bytes() == content
+    assert not (tmp_path / "channel.json.temp").exists()
+    (warning,) = warning_messages(caplog)
+    assert str(path) in warning and str(aside) in warning
+
+
+def test_streamer_annotation_write_sets_aside_an_unreadable_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    path = tmp_path / "channel.json"
+    path.write_bytes(b'{"series": [{"x": 1')
+    streamer = Streamer("channel")
+
+    streamer.persistent_annotations("WIN", "Won 100")
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert sorted(payload) == ["annotations", "version"]
+    assert [entry["label"]["text"] for entry in payload["annotations"]] == ["Won 100"]
+    (aside,) = set_aside_files(tmp_path, "channel.json")
+    assert aside.read_bytes() == b'{"series": [{"x": 1'
+    assert not (tmp_path / "channel.json.temp").exists()
