@@ -1555,11 +1555,18 @@ def _assert_operational(miner, old, pool, names, streamers, baselines):
     # The retirement finished for every old object, the failing step's
     # channel included.
     assert all(streamer.irc_chat.stopped for streamer in old)
-    # The tracked objects record History and have a chat that runs.
+    # The tracked objects record History and have a chat that runs, or can
+    # start one: none holds an old chat or a chat marked retired.
     assert all(journal.JOURNAL.eligible(streamer) for streamer in current)
     assert all(streamer.explicitly_configured is True for streamer in current)
+    old_chats = [streamer.irc_chat for streamer in old]
     assert all(
-        streamer.irc_chat is None or not streamer.irc_chat.stopped
+        streamer.irc_chat is None
+        or (
+            not any(streamer.irc_chat is chat for chat in old_chats)
+            and not streamer.irc_chat.stopped
+            and getattr(streamer.irc_chat, "retired", False) is not True
+        )
         for streamer in current
     )
     # Every channel subscription is bound to a tracked object, one each.
