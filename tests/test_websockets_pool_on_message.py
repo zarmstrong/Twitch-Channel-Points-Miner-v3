@@ -793,6 +793,42 @@ def test_on_message_handles_two_payouts_sent_together(
     assert len(_payout_logs(logger)) == 2
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(OSError(13, "Permission denied"), id="oserror"),
+        pytest.param(TypeError("list indices must be integers"), id="other"),
+    ],
+)
+def test_on_message_accounts_a_payout_whose_analytics_write_fails(
+    logger, monkeypatch, error
+):
+    # #613: the analytics chart is written before the payout's log line,
+    # History entry and prediction-credit bookkeeping; a write that raises
+    # used to skip all of them.
+    target, awards = _payout_streamer(monkeypatch)
+
+    def failing_series(**kwargs):
+        raise error
+
+    target.persistent_series = failing_series
+    websocket = _websocket([target])
+
+    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10))
+
+    assert awards == [("WATCH", 10)]
+    assert target.channel_points == 1010
+    assert target.annotations == ["+10 - WATCH"]
+    assert len(_payout_logs(logger)) == 1
+    chart_errors = [
+        call
+        for call in logger.error.call_args_list
+        if "analytics chart" in call.args[0]
+    ]
+    assert len(chart_errors) == 1
+    assert chart_errors[0].kwargs.get("exc_info") is True
+
+
 def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
     # The same payout from a second PubSub connection is still a duplicate.
     target, awards = _payout_streamer(monkeypatch)

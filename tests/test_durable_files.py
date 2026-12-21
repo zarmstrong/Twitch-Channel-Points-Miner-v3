@@ -359,6 +359,77 @@ def test_a_streamer_file_that_cannot_be_set_aside_is_kept_and_skipped(
     ] == ["WARNING"]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(OSError(errno.EACCES, "Permission denied"), id="open-eacces"),
+        pytest.param(OSError(errno.EIO, "Input/output error"), id="read-eio"),
+    ],
+)
+def test_a_streamer_file_that_cannot_be_read_is_kept_and_skipped(
+    monkeypatch, analytics, caplog, error
+):
+    # A disk that refuses to open or read the streamer's current file (a
+    # permission change on the mounted folder, a failing disk) doesn't raise
+    # into the payout handler, which would skip its accounting (#613). The
+    # file keeps its bytes and only this entry is skipped, warned once.
+    import builtins
+    import logging
+
+    from TwitchChannelPointsMiner import durable_files
+    from TwitchChannelPointsMiner.classes.entities import Streamer as streamer_module
+
+    monkeypatch.setattr(durable_files, "_failed_write_logged", False, raising=False)
+    streamer = Streamer("gamma")
+    streamer.channel_points = 10
+    streamer.persistent_series(event_type="WATCH")
+    target = analytics / "gamma.json"
+    before = target.read_bytes()
+    real_open = builtins.open
+    refused = []
+
+    class RefusingFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+            return False
+
+        def read(self, *_args):
+            refused.append("read")
+            raise error
+
+    def fake_open(file, mode="r", *args, **kwargs):
+        if os.fspath(file) == str(target) and "r" in mode:
+            if error.errno == errno.EACCES:
+                refused.append("open")
+                raise error
+            return RefusingFile(real_open(file, mode, *args, **kwargs))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(streamer_module, "open", fake_open, raising=False)
+
+    with caplog.at_level(logging.DEBUG, logger=durable_files.__name__):
+        streamer.channel_points = 20
+        streamer.persistent_series(event_type="WATCH")
+        streamer.channel_points = 30
+        streamer.persistent_series(event_type="WATCH")
+
+    assert refused == (["open"] * 2 if error.errno == errno.EACCES else ["read"] * 2)
+    assert target.read_bytes() == before
+    assert sorted(os.listdir(analytics)) == ["gamma.json"]
+    assert [
+        record.levelname
+        for record in caplog.records
+        if record.name == durable_files.__name__
+        and error.strerror in record.getMessage()
+    ] == ["WARNING", "DEBUG"]
+
+
 def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(
     monkeypatch, analytics, twitch
 ):
