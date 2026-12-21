@@ -8,6 +8,7 @@ loads.
 """
 
 import importlib
+import itertools
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1495,6 +1496,283 @@ def test_a_streamers_entry_unblocked_after_a_failed_pass_is_added_again(
     )
 
     assert _names(miner) == ["one"]
+
+
+def _drive_saves(monkeypatch, miner, initial, saves):
+    """Run the config watcher for one pass per `(digest, config)` in
+    `saves`; it stops after the last. `initial` is loaded as b"initial", so
+    a save with that digest restores its exact bytes."""
+    from TwitchChannelPointsMiner import runner
+
+    tick = [0]
+    initial.__loaded_digest__ = b"initial"
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > len(saves):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner,
+        "_config_digest",
+        lambda _path: saves[min(tick[0], len(saves)) - 1][0],
+    )
+    monkeypatch.setattr(runner, "_load_config", lambda _path: saves[tick[0] - 1][1])
+    runner._watch_config("config.py", miner, initial, 1)
+
+
+def _operational_miner(monkeypatch, names, fail_topics_for=()):
+    """A miner tracking explicit `names`, each with a subscription and a
+    running chat, on the production CopyOnWriteList and a real Journal."""
+    from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+    from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+    from TwitchChannelPointsMiner.history import journal
+
+    old = [_explicit(name) for name in names]
+    miner = _miner(_followers_twitch(followed=()), old)
+    miner.streamers = CopyOnWriteList(list(miner.streamers))
+    miner.original_streamers = CopyOnWriteList(list(miner.original_streamers))
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    pool = miner.ws_pool = _TopicPool(fail_for=fail_topics_for)
+    for streamer in old:
+        streamer.channel_id = "id-" + streamer.username
+        streamer.irc_chat = FakeIrcChat()
+        pool.submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in old)
+    return miner, old, pool
+
+
+def _assert_operational(miner, old, pool, names, streamers, baselines):
+    from TwitchChannelPointsMiner.history import journal
+
+    assert _names(miner) == list(names)
+    current = list(miner.streamers)
+    # No torn-down object is tracked, and none twice.
+    assert not any(streamer in current for streamer in old)
+    assert len({id(streamer) for streamer in current}) == len(current)
+    # The retirement finished for every old object, the failing step's
+    # channel included.
+    assert all(streamer.irc_chat.stopped for streamer in old)
+    # The tracked objects record History and have a chat that runs.
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in current)
+    assert all(streamer.explicitly_configured is True for streamer in current)
+    assert all(
+        streamer.irc_chat is None or not streamer.irc_chat.stopped
+        for streamer in current
+    )
+    # Every channel subscription is bound to a tracked object, one each.
+    assert all(
+        any(topic.streamer is streamer for streamer in current)
+        for topic in pool.topics
+        if topic.streamer is not None
+    )
+    assert sorted(
+        topic.streamer.username
+        for topic in pool.topics
+        if topic.topic == "video-playback-by-id"
+    ) == sorted(names)
+    # The shared lists are the same objects, with a baseline per channel.
+    assert miner.streamers is streamers
+    assert miner.original_streamers is baselines
+    assert len(miner.original_streamers) == len(miner.streamers)
+
+
+@pytest.mark.parametrize(
+    "revert_digest", [b"reverted", b"initial"], ids=["new-bytes", "exact-bytes"]
+)
+def test_a_streamers_revert_after_a_partial_removal_rebuilds_the_channels(
+    monkeypatch, revert_digest
+):
+    # #605: removing the second of two STREAMERS entries raises partway
+    # (its topics are gone, the close fails). The next save lists both
+    # again, under new bytes or the original file's exact bytes: both come
+    # back fully working, as new objects, not the torn-down ones kept.
+    from tests.test_runner import _blacklist_config
+
+    miner, old, pool = _operational_miner(
+        monkeypatch, ("one", "two"), fail_topics_for={"two"}
+    )
+    streamers, baselines = miner.streamers, miner.original_streamers
+    initial = _blacklist_config([], ("one", "two"))
+    reverted = _blacklist_config([], ("one", "two"))
+
+    _drive_saves(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            (b"removed", _blacklist_config([], ())),
+            (revert_digest, reverted),
+            (revert_digest, reverted),
+        ],
+    )
+
+    _assert_operational(miner, old, pool, ["one", "two"], streamers, baselines)
+
+
+def test_a_failed_removal_is_not_repeated_and_its_recheck_still_runs(monkeypatch):
+    # #605: a retry of the same saved file after the removal raised doesn't
+    # remove the channels again (they left the lists), but still runs the
+    # category recheck their removal asks for, which the raise skipped.
+    from tests.test_runner import _blacklist_config, _watch_same_file_twice
+
+    miner, old, pool = _operational_miner(
+        monkeypatch, ("one", "two"), fail_topics_for={"one"}
+    )
+    streamers, baselines = miner.streamers, miner.original_streamers
+    calls = []
+    remove = TwitchChannelPointsMiner.remove_streamers
+
+    def remove_streamers(self, names):
+        calls.append(("remove", sorted(names)))
+        remove(self, names)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "remove_streamers", remove_streamers)
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "refresh_categories",
+        lambda _self, _config: calls.append("categories"),
+    )
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner,
+        "refresh_badge_drops",
+        lambda _self, _config, check=False: None,
+    )
+
+    _watch_same_file_twice(
+        monkeypatch,
+        miner,
+        _blacklist_config([], ("one", "two"), categories=["rust"]),
+        _blacklist_config([], (), categories=["rust"]),
+    )
+
+    assert calls == [("remove", ["one", "two"]), "categories"]
+    _assert_operational(miner, old, pool, [], streamers, baselines)
+
+
+_REMOVAL_STEPS = ("History", "topics", "chat", "report")
+
+
+@pytest.mark.parametrize("position", [0, 1, 2], ids=["first", "middle", "last"])
+@pytest.mark.parametrize(
+    "failing",
+    [
+        frozenset(steps)
+        for size in range(1, len(_REMOVAL_STEPS) + 1)
+        for steps in itertools.combinations(_REMOVAL_STEPS, size)
+    ],
+    ids=lambda steps: "+".join(sorted(steps)),
+)
+def test_a_removal_step_that_raises_still_retires_every_channel(
+    monkeypatch, position, failing
+):
+    # #605: whichever retirement steps raise, for the first, middle or last
+    # removed channel, every other step and channel still runs, the removed
+    # channels leave both lists, a channel another source keeps stays, and
+    # the first error is raised once the lists are replaced.
+    miner_module = importlib.import_module(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+    )
+    from TwitchChannelPointsMiner.history import journal
+
+    names = ["a", "b", "c"]
+    target = names[position]
+    miner, old, pool = _operational_miner(
+        monkeypatch, names, fail_topics_for={target} if "topics" in failing else ()
+    )
+    kept = _category("kept")
+    kept.explicitly_configured = True
+    kept.irc_chat = FakeIrcChat()
+    stay = _explicit("stay")
+    miner.streamers[:] = [old[0], kept, old[1], stay, old[2]]
+    miner.original_streamers[:] = [10, 20, 30, 40, 50]
+    streamers, baselines = miner.streamers, miner.original_streamers
+    retired = []
+    real_retire = journal.JOURNAL.retire
+
+    def retire(streamer):
+        real_retire(streamer)
+        retired.append(streamer.username)
+        if "History" in failing and streamer.username == target:
+            raise RuntimeError("History failed")
+
+    monkeypatch.setattr(journal.JOURNAL, "retire", retire)
+    real_chat = miner_module._retire_chat_after_unlock
+
+    def retire_chat(owner, streamer):
+        real_chat(owner, streamer)
+        if "chat" in failing and streamer.username == target:
+            raise RuntimeError("chat failed")
+
+    monkeypatch.setattr(miner_module, "_retire_chat_after_unlock", retire_chat)
+    reports = []
+
+    def record_report(_miner, retained):
+        reports.append([streamer.username for streamer in retained])
+        if "report" in failing:
+            raise RuntimeError("report failed")
+
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner, "_record_daily_report_retirements", record_report
+    )
+    first = next(step for step in _REMOVAL_STEPS if step in failing)
+    messages = {
+        "History": "History failed",
+        "topics": "offline injected websocket close failure",
+        "chat": "chat failed",
+        "report": "report failed",
+    }
+
+    with pytest.raises(RuntimeError) as raised:
+        TwitchChannelPointsMiner.remove_streamers(miner, ["A", "kept", "b", " c "])
+
+    assert str(raised.value) == messages[first]
+    assert miner.streamers is streamers
+    assert miner.original_streamers is baselines
+    assert list(miner.streamers) == [kept, stay]
+    assert list(miner.original_streamers) == [20, 40]
+    assert kept.explicitly_configured is False
+    assert stay.explicitly_configured is True
+    assert retired == names
+    assert reports == [["kept", "stay"]]
+    assert all(streamer.irc_chat.stopped for streamer in old)
+    assert not kept.irc_chat.stopped
+    assert not any(topic.streamer in old for topic in pool.topics)
+
+
+def test_a_kept_channel_that_fails_its_hand_over_stays_and_the_rest_retire(
+    monkeypatch,
+):
+    # #605: the hand-over of a channel another source keeps raises: it stays
+    # tracked, and the removed channel after it is still retired.
+    miner_module = importlib.import_module(
+        "TwitchChannelPointsMiner.TwitchChannelPointsMiner"
+    )
+
+    miner, old, pool = _operational_miner(monkeypatch, ("gone",))
+    kept = _category("kept")
+    kept.explicitly_configured = True
+    miner.streamers[:] = [kept, old[0]]
+    miner.original_streamers[:] = [10, 20]
+    real_set = miner_module._set_watch_streak
+
+    def set_watch_streak(streamer, watch_streak):
+        if streamer is kept:
+            raise RuntimeError("hand-over failed")
+        real_set(streamer, watch_streak)
+
+    monkeypatch.setattr(miner_module, "_set_watch_streak", set_watch_streak)
+
+    with pytest.raises(RuntimeError, match="hand-over failed"):
+        TwitchChannelPointsMiner.remove_streamers(miner, ["kept", "gone"])
+
+    assert list(miner.streamers) == [kept]
+    assert list(miner.original_streamers) == [10]
+    assert kept.explicitly_configured is False
+    assert old[0].irc_chat.stopped
+    assert not any(topic.streamer is old[0] for topic in pool.topics)
 
 
 def test_a_reverted_watch_streak_edit_survives_a_failed_follow_reload(monkeypatch):

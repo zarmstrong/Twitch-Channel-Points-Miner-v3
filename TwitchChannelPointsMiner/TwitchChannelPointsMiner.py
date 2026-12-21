@@ -4001,11 +4001,24 @@ class TwitchChannelPointsMiner:
         self.sync_campaigns_thread.start()
 
     def remove_streamers(self, usernames):
-        """Remove explicit streamers from a running miner safely."""
+        """Remove explicit streamers from a running miner safely.
+
+        A channel another source still loads (Followers, a category, a badge
+        campaign) stays tracked as that source's; the others are retired.
+
+        Every named channel is handled even when a step raises for one of
+        them (History, its PubSub topics, its chat, the daily report): the
+        other steps and channels still run, a retired channel leaves the
+        lists all the same, and the first error is raised once the lists are
+        replaced (#605). A half-retired object is never kept, so a channel
+        listed in STREAMERS again is built anew, with its History,
+        subscriptions and chat, rather than adopted as it is.
+        """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         requested = {str(username).lower().strip() for username in usernames}
         followed: frozenset[str] = getattr(self, "followed_usernames", frozenset())
+        errors: list[Exception] = []
         with _config_reload_locked(self):
             retained = []
             retained_baselines = []
@@ -4032,39 +4045,70 @@ class TwitchChannelPointsMiner:
                     or streamer.from_badge_campaign
                 )
                 if kept:
-                    # A channel kept for Drops leaves History here.
-                    with history_journal.JOURNAL.eligibility_change(streamer):
-                        streamer.explicitly_configured = False
-                        if followed_only:
-                            # Its settings stay as STREAMERS gave them until
-                            # a restart, as for a channel kept for Drops.
-                            streamer.from_followers = True
-                    # Except its watch streak, which follows the source that
-                    # keeps it, as startup would build it.
-                    _set_watch_streak(
-                        streamer,
-                        (
-                            _followed_watch_streak(self)
-                            if streamer.from_followers is True
-                            else False
-                        ),
-                    )
+                    # Tracked for that source whatever the steps below do.
                     retained.append(streamer)
                     retained_baselines.append(baseline)
+                    try:
+                        # A channel kept for Drops leaves History here.
+                        with history_journal.JOURNAL.eligibility_change(streamer):
+                            streamer.explicitly_configured = False
+                            if followed_only:
+                                # Its settings stay as STREAMERS gave them
+                                # until a restart, as for a channel kept for
+                                # Drops.
+                                streamer.from_followers = True
+                        # Except its watch streak, which follows the source
+                        # that keeps it, as startup would build it.
+                        _set_watch_streak(
+                            streamer,
+                            (
+                                _followed_watch_streak(self)
+                                if streamer.from_followers is True
+                                else False
+                            ),
+                        )
+                    except Exception as error:
+                        errors.append(error)
+                        logger.warning(
+                            f"Unable to hand {streamer.username} over to the "
+                            f"source that keeps it: {error}",
+                            extra={"emoji": ":warning:"},
+                        )
                     continue
                 streamer.explicitly_configured = False
                 # Removed: this object records nothing more, even from a
-                # stream refresh or request still in flight.
-                history_journal.JOURNAL.retire(streamer)
-                self.ws_pool.remove_streamer_topics(streamer)
-                _retire_chat_after_unlock(self, streamer)
+                # stream refresh or request still in flight. Each step runs
+                # even when an earlier one raised, and the channel leaves the
+                # lists either way.
+                for step, retire in (
+                    ("History", history_journal.JOURNAL.retire),
+                    ("PubSub topics", self.ws_pool.remove_streamer_topics),
+                    ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+                ):
+                    try:
+                        retire(streamer)
+                    except Exception as error:
+                        errors.append(error)
+                        logger.warning(
+                            f"Unable to retire the {step} of removed "
+                            f"{streamer.username}: {error}",
+                            extra={"emoji": ":warning:"},
+                        )
                 logger.info(
                     f"Removed {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_minus_sign:"},
                 )
-            self._record_daily_report_retirements(retained)
+            try:
+                # Reads the lists before they are replaced.
+                self._record_daily_report_retirements(retained)
+            except Exception as error:
+                errors.append(error)
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
+        if errors:
+            # The removed channels are out of the lists: the watcher no
+            # longer counts them as STREAMERS entries (see _watch_config).
+            raise errors[0]
 
     def apply_blacklist(self, blacklist, live=None):
         """Apply a reloaded MINE_CONFIG["blacklist"] to a running miner.

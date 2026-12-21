@@ -522,7 +522,18 @@ def _watch_config(path, miner, initial_config, interval):
                     pending_follow_reload = False
             removals = set(known_streamers) - set(updated_streamers)
             if removals:
-                miner.remove_streamers(removals)
+                try:
+                    miner.remove_streamers(removals)
+                except Exception:
+                    # It handled every channel before it raised: those
+                    # retired are out of the lists, half-retired or not
+                    # (#605). They are no STREAMERS entries any more, so a
+                    # save that lists them again adds them anew (one still
+                    # tracked for another source is adopted), and the source
+                    # recheck their removal asks for runs on the next pass.
+                    known_streamers -= removals
+                    source_recheck_pending = True
+                    raise
             known_streamers = set(updated_streamers)
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
             badges_switched = updated_badges != live_badges
