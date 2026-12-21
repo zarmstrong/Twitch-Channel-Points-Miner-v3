@@ -4074,6 +4074,13 @@ class TwitchChannelPointsMiner:
         the lock reads the new list and can't add a retired channel back.
         A channel that left the list is loaded again by its sources: the
         caller reloads them.
+
+        A blacklisted channel leaves the lists even when a step of its
+        retirement raises (History, its PubSub topics, its chat): the other
+        steps and channels still run, and the first error is raised once
+        the lists are replaced. A half-retired object is never kept, so a
+        channel taken off the list again is built anew by its source, with
+        its History, subscriptions and chat, rather than adopted as it is.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
@@ -4097,6 +4104,7 @@ class TwitchChannelPointsMiner:
             retained = []
             retained_baselines = []
             removed = []
+            errors: list[Exception] = []
             for index, streamer in enumerate(self.streamers):
                 baseline = (
                     self.original_streamers[index]
@@ -4111,11 +4119,26 @@ class TwitchChannelPointsMiner:
                 # as the other retirements do: a flagless channel would count
                 # as a configured one. Removed: this object records nothing
                 # more, and a watch in progress credits nothing more.
-                history_journal.JOURNAL.retire(streamer)
-                self.ws_pool.remove_streamer_topics(streamer)
-                _retire_chat_after_unlock(self, streamer)
+                for step, retire in (
+                    ("History", history_journal.JOURNAL.retire),
+                    ("PubSub topics", self.ws_pool.remove_streamer_topics),
+                    ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+                ):
+                    try:
+                        retire(streamer)
+                    except Exception as error:
+                        errors.append(error)
+                        logger.warning(
+                            f"Unable to retire the {step} of blacklisted "
+                            f"{streamer.username}: {error}",
+                            extra={"emoji": ":warning:"},
+                        )
                 removed.append(streamer.username)
-            self._record_daily_report_retirements(retained)
+            try:
+                # Reads the lists before they are replaced.
+                self._record_daily_report_retirements(retained)
+            except Exception as error:
+                errors.append(error)
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
         if removed:
@@ -4124,6 +4147,9 @@ class TwitchChannelPointsMiner:
                 + ", ".join(removed),
                 extra={"emoji": ":heavy_minus_sign:"},
             )
+        if errors:
+            # The watcher applies the next save in full again.
+            raise errors[0]
 
     def _enabled_categories(self, categories):
         """The categories to mine: none while the Categories source is off."""

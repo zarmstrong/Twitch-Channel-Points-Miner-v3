@@ -296,7 +296,9 @@ mark, still stops, because that change is saved first.
 - `blacklist` is applied without a restart. A channel added to it is removed
   at once, whatever loaded it (`STREAMERS`, Followers, a category or a badge
   campaign), including one being watched, and discovery skips it from then
-  on. A channel taken off it is loaded again by the sources that would load
+  on. It is removed even if part of that fails (its PubSub topics or chat,
+  for example): the error is logged and the next config change applies the
+  list again. A channel taken off it is loaded again by the sources that would load
   it at startup: its `STREAMERS` entry, the follow list (read again from
   Twitch while `followers` is on; if Twitch doesn't return it, the next
   config change tries again), the mined categories and the badge Drop

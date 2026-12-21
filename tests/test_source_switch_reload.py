@@ -1379,6 +1379,94 @@ def test_a_reverted_blacklist_comes_back_after_a_failed_apply(monkeypatch):
     assert "found" in _names(miner)
 
 
+class _TopicPool:
+    """A pool that keeps each topic with the object it was submitted for.
+    Removing a streamer's topics raises once for each name in `fail_for`,
+    after the topics are gone, as a websocket close that fails does."""
+
+    def __init__(self, fail_for=()):
+        self.topics = []
+        self.fail_for = set(fail_for)
+
+    def submit(self, topic):
+        self.topics.append(topic)
+
+    def remove_streamer_topics(self, streamer):
+        self.topics = [topic for topic in self.topics if topic.streamer is not streamer]
+        if streamer.username in self.fail_for:
+            self.fail_for.discard(streamer.username)
+            raise RuntimeError("offline injected websocket close failure")
+
+
+def test_a_blacklist_revert_after_a_partial_retirement_rebuilds_the_channels(
+    monkeypatch,
+):
+    # Retiring the second of two blacklisted channels raises partway. The
+    # next save takes both off the list: both come back fully working, as
+    # new objects, not the torn-down ones adopted as they are.
+    from tests.test_runner import _blacklist_config, _drive_watcher
+    from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+    from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+    from TwitchChannelPointsMiner.history import journal
+
+    old = [_explicit("one"), _explicit("two")]
+    miner = _miner(_followers_twitch(followed=()), old)
+    streamers = miner.streamers = CopyOnWriteList(list(miner.streamers))
+    baselines = miner.original_streamers = CopyOnWriteList(
+        list(miner.original_streamers)
+    )
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    pool = miner.ws_pool = _TopicPool(fail_for={"two"})
+    for streamer in old:
+        streamer.channel_id = "id-" + streamer.username
+        streamer.irc_chat = FakeIrcChat()
+        pool.submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in old)
+    initial = _blacklist_config([], ("one", "two"))
+
+    _drive_watcher(
+        monkeypatch,
+        miner,
+        initial,
+        [
+            _blacklist_config(["one", "two"], ("one", "two")),
+            _blacklist_config([], ("one", "two")),
+            _blacklist_config([], ("one", "two")),
+        ],
+    )
+
+    assert initial.MINE_CONFIG["blacklist"] == []
+    assert miner.badge_drop_blacklist == set()
+    assert _names(miner) == ["one", "two"]
+    current = list(miner.streamers)
+    # The retirement finished for both, the failing step's included.
+    assert not any(streamer in current for streamer in old)
+    assert all(streamer.irc_chat.stopped for streamer in old)
+    # The tracked objects record History and have a chat that runs.
+    assert all(journal.JOURNAL.eligible(streamer) for streamer in current)
+    assert all(
+        streamer.irc_chat is None or not streamer.irc_chat.stopped
+        for streamer in current
+    )
+    # Every channel subscription is bound to a tracked object, one each
+    # (account topics such as user-drop-events have no streamer).
+    assert all(
+        any(topic.streamer is streamer for streamer in current)
+        for topic in pool.topics
+        if topic.streamer is not None
+    )
+    assert sorted(
+        topic.streamer.username
+        for topic in pool.topics
+        if topic.topic == "video-playback-by-id"
+    ) == ["one", "two"]
+    # The shared lists are the same objects, with a baseline per channel.
+    assert miner.streamers is streamers
+    assert miner.original_streamers is baselines
+    assert len(miner.original_streamers) == len(miner.streamers)
+
+
 def test_a_streamers_entry_unblocked_after_a_failed_pass_is_added_again(
     monkeypatch,
 ):
