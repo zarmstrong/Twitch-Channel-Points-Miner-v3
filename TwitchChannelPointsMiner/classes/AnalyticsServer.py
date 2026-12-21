@@ -629,7 +629,7 @@ def now_watching():
                 data = json.load(file)
             if isinstance(data, list):
                 entries = data
-        except (json.JSONDecodeError, OSError) as error:
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
             logger.error(
                 "Unable to read analytics Now Watching file '%s': %s",
                 now_watching_file,
@@ -657,10 +657,19 @@ def read_dashboard_prefs():
     path = _dashboard_prefs_path()
     if path is None:
         return {}
+    # Under the lock the POST handler replaces the file with: on Windows a
+    # replace fails while another handle has the file open.
+    with ANALYTICS_FILE_MUTEX:
+        return _read_dashboard_prefs_file(path)
+
+
+def _read_dashboard_prefs_file(path):
+    """The saved preferences; {} when there are none or the file can't be
+    read. The caller holds ANALYTICS_FILE_MUTEX."""
     try:
         with open(path, "r", encoding="utf-8") as file:
             data = json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -746,7 +755,7 @@ def dashboard_prefs():
         return Response(json.dumps({}), status=200, mimetype="application/json")
 
     with ANALYTICS_FILE_MUTEX:
-        prefs = read_dashboard_prefs()
+        prefs = _read_dashboard_prefs_file(path)
         if value is None:
             prefs.pop(key, None)
         else:

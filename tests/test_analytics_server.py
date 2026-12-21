@@ -218,6 +218,27 @@ def test_now_watching_endpoint_malformed_json_degrades_to_empty_list(
     analytics_module.response_cache.clear()
 
 
+def test_now_watching_endpoint_undecodable_file_degrades_to_empty_list(
+    monkeypatch, tmp_path
+):
+    # What an unclean shutdown can leave behind (#608): bytes that aren't
+    # UTF-8 read like a malformed file, not as a 500.
+    import json as json_module
+
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as analytics_module
+
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "now_watching.json").write_bytes(b"\xff\xfe[")
+    analytics_module.response_cache.clear()
+    server = AnalyticsServer(password=None)
+
+    response = server.app.test_client().get("/now_watching")
+
+    assert response.status_code == 200
+    assert json_module.loads(response.get_data(as_text=True)) == []
+    analytics_module.response_cache.clear()
+
+
 def test_now_watching_endpoint_uses_ttl_cache(monkeypatch, tmp_path):
     import json as json_module
 
@@ -758,6 +779,23 @@ def test_read_dashboard_prefs_ignores_unexpected_keys_and_non_string_values(
     )
 
     assert read_dashboard_prefs() == {"dark-mode": "true"}
+
+
+def test_undecodable_dashboard_prefs_read_as_empty_and_a_save_rewrites_them(
+    tmp_path, monkeypatch
+):
+    # What an unclean shutdown can leave behind (#608): bytes that aren't
+    # UTF-8 read as no preferences, and the next save replaces them.
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "dashboard_prefs.json").write_bytes(b"\xff\xfe{")
+
+    assert read_dashboard_prefs() == {}
+
+    client = AnalyticsServer(password=None).app.test_client()
+    response = client.post("/dashboard_prefs", json={"key": "dark-mode", "value": "1"})
+
+    assert response.status_code == 200
+    assert read_dashboard_prefs() == {"dark-mode": "1"}
 
 
 def test_read_dashboard_prefs_defaults_to_empty_without_analytics_path(monkeypatch):

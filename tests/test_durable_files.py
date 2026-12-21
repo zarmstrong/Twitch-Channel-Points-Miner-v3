@@ -308,6 +308,83 @@ def test_a_failed_dashboard_prefs_write_returns_500_and_keeps_the_file(
     assert not (analytics / "dashboard_prefs.json.temp").exists()
 
 
+def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analytics):
+    # Windows can't replace a file another handle has open. A page render
+    # (index) reading dashboard_prefs.json while a save replaces it must not
+    # fail the save: the read is serialised with the replace (review round 1).
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as analytics_module
+
+    prefs = analytics / "dashboard_prefs.json"
+    prefs.write_text(json.dumps({"dark-mode": "true"}), encoding="utf-8")
+    target = os.path.abspath(prefs)
+    real_open = open
+    real_replace = os.replace
+    open_counts = {target: 0}
+    counts_lock = threading.Lock()
+    reader_holds_file = threading.Event()
+    release_reader = threading.Event()
+    results = {}
+
+    class Handle:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, *args):
+            if threading.current_thread() is reader:
+                reader_holds_file.set()
+                release_reader.wait(5)
+            return self._handle.read(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            with counts_lock:
+                open_counts[target] -= 1
+            return self._handle.__exit__(*exc)
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        if "r" in mode and os.path.abspath(path) == target:
+            with counts_lock:
+                open_counts[target] += 1
+            return Handle(handle)
+        return handle
+
+    def windows_replace(source, destination, *args, **kwargs):
+        with counts_lock:
+            if open_counts.get(os.path.abspath(destination)):
+                raise PermissionError(13, "The file is in use", str(destination))
+        return real_replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(analytics_module, "open", fake_open, raising=False)
+    monkeypatch.setattr(os, "replace", windows_replace)
+    client = AnalyticsServer(password=None).app.test_client()
+
+    def read():
+        results["read"] = analytics_module.read_dashboard_prefs()
+
+    def save():
+        results["save"] = client.post(
+            "/dashboard_prefs", json={"key": "dark-mode", "value": "false"}
+        )
+
+    reader = threading.Thread(target=read)
+    saver = threading.Thread(target=save)
+    reader.start()
+    assert reader_holds_file.wait(5)
+    saver.start()
+    saver.join(0.3)  # with the fix it waits for the reader here
+    release_reader.set()
+    reader.join(5)
+    saver.join(5)
+
+    assert not reader.is_alive() and not saver.is_alive()
+    assert results["read"] == {"dark-mode": "true"}
+    assert results["save"].status_code == 200
+    assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "false"}
+
+
 # --- the helpers --------------------------------------------------------------
 
 
