@@ -128,10 +128,15 @@ class DropsHighlightServiceAvailableDropsResponse:
         ids: list[str],
         campaigns: list[dict] | None = None,
         campaigns_available: bool = False,
+        listed_campaign_ids: list[str] | None = None,
     ):
         self.ids = ids
         self.campaigns = campaigns or []
         self.campaigns_available = campaigns_available
+        # Every campaign ID the answer listed, before conversion left any
+        # out (DropChannelCampaignsProgress only; None for other answers):
+        # what a channel's tray says of the game-tied quests (#563).
+        self.listed_campaign_ids = listed_campaign_ids
 
     def __repr__(self):
         return f"DropsHighlightServiceAvailableDropsResponse({self.__dict__})"

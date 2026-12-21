@@ -10,6 +10,12 @@ from TwitchChannelPointsMiner.utils import percentage
 # campaign shape cannot carry about its reward group.
 REWARD_GROUP_KEY = "_reward_group"
 
+# A reward Twitch delivers as a code to redeem outside Twitch.
+CODE_DISTRIBUTION_TYPE = "CODE"
+
+# Where a claimed code can be read.
+DROPS_INVENTORY_URL = "https://www.twitch.tv/drops/inventory"
+
 
 def parse_datetime(datetime_str):
     for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
@@ -116,6 +122,20 @@ class Drop(object):
         lane = reward_group.get("lane") if isinstance(reward_group, Mapping) else None
         # ("dict" is the argument here, hence Mapping.)
         self.reward_lane = lane if isinstance(lane, Mapping) else None
+
+    def has_code_reward(self) -> bool:
+        """Whether a reward of this drop is a code (``distributionType``
+        ``CODE``): Twitch delivers it to the Drops inventory, where the code
+        has to be read and redeemed by hand."""
+
+        for edge in self.benefit_edges:
+            benefit = edge.get("benefit") if isinstance(edge, Mapping) else None
+            if (
+                isinstance(benefit, Mapping)
+                and benefit.get("distributionType") == CODE_DISTRIBUTION_TYPE
+            ):
+                return True
+        return False
 
     def __extract_item_art_url(self, benefit_edges):
         for edge in benefit_edges:
