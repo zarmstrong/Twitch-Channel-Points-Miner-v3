@@ -563,9 +563,22 @@ def _watch_config(path, miner, initial_config, interval):
             attempted_streamers &= set(updated_streamers)
             known_streamers = set(updated_streamers) - attempted_streamers
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
-            badges_switched = updated_badges != live_badges
+            # What the miner was last given: a refresh that raised leaves the
+            # failed save's value here while live_badges keeps the last
+            # applied one. A save that goes back to that one must still
+            # refresh, or the shared value and the miner's switch keep the
+            # failed one (#606).
+            published_badges = _settings(initial_config.MINE_CONFIG, badge_defaults)
+            badges_switched = (
+                updated_badges != live_badges or updated_badges != published_badges
+            )
             badges_on = _switch_on(updated_badges)
-            badges_turned_off = _switch_on(live_badges) and not badges_on
+            # Published on but not applied: refresh_badge_drops raised, after
+            # it may have switched them on, or the pass raised before calling
+            # it, in a category refresh that this pass then runs again anyway.
+            badges_turned_off = (
+                _switch_on(live_badges) or _switch_on(published_badges)
+            ) and not badges_on
             if removals or followers_turned_off or badges_turned_off or unblocked:
                 source_recheck_pending = True
             if badges_switched:
