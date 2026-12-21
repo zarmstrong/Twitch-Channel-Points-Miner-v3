@@ -32,8 +32,10 @@ The miner checks after each minute-watcher cycle whether that topic has an
 open connection that Twitch hasn't refused. Once it hasn't for at least 3
 minutes (a routine reconnect takes about one), the miner logs a warning and,
 at most once a minute, reads each watched, online channel's points, which
-claims a bonus waiting there. Each read is one request: a failed one is
-logged at DEBUG and read again on the next pass. When PubSub can deliver
+claims a bonus waiting there. Each read, and each claim it sends, is one
+request that a shutdown doesn't retry: a failed read is logged at DEBUG and
+read again on the next pass, and a bonus whose claim failed is still offered
+then. When PubSub can deliver
 claims again the miner logs it and stops after the pass in progress.
 Raids, predictions and moments still need PubSub; a channel going offline
 is still noticed by the regular stream refresh, only later.

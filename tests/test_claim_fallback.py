@@ -298,7 +298,9 @@ def _real_gql_fallback(monkeypatch, post):
     monkeypatch.setattr(
         Twitch,
         "claim_bonus",
-        lambda self, streamer, claim_id: claims.append((streamer.username, claim_id)),
+        lambda self, streamer, claim_id, **_retries: claims.append(
+            (streamer.username, claim_id)
+        ),
     )
     monkeypatch.setattr(
         Twitch,
@@ -350,6 +352,52 @@ def test_a_stalled_read_is_not_retried_after_the_miner_stops(monkeypatch, caplog
     assert contributions == []
     # A failed read is not an error: the next pass reads it again.
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_a_stalled_claim_is_not_retried_after_the_miner_stops(monkeypatch, caplog):
+    # The read offers a bonus; the claim stalls while the miner stops. The
+    # real claim_bonus and GQL send one claim, and no read follows it.
+    import requests
+
+    from tests.test_gql import FakeResponse
+
+    real_claim_bonus = Twitch.claim_bonus
+    holder, sent = {}, []
+
+    def post(url, json, headers):
+        operation = json["operationName"]
+        sent.append(operation)
+        if operation == "ChannelPointsContext":
+            return FakeResponse(_context_payload({"id": "bonus"}))
+        holder["twitch"].running = False
+        raise requests.Timeout("claim timed out")
+
+    twitch, streamers, _claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    holder["twitch"] = twitch
+    for streamer in streamers:
+        streamer.channel_id = "42"
+    monkeypatch.setattr(Twitch, "claim_bonus", real_claim_bonus)
+    monkeypatch.setattr(twitch_module.time, "sleep", lambda _seconds: None)
+
+    with caplog.at_level(logging.DEBUG):
+        poll()
+
+    assert sent == ["ChannelPointsContext", "ClaimCommunityPoints"]
+
+
+def test_other_bonus_claims_keep_the_shared_retries(monkeypatch):
+    # Only the fallback passes its own strategy: PubSub's claim doesn't.
+    twitch = bare_twitch(monkeypatch)
+    calls = []
+    twitch.gql = SimpleNamespace(
+        claim_community_points=lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+
+    twitch.claim_bonus(SimpleNamespace(channel_id="42"), "bonus")
+
+    assert calls == [(("42", "bonus"), {})]
 
 
 def test_a_failed_read_is_logged_at_debug_and_the_next_channel_is_read(

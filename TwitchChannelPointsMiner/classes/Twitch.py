@@ -10492,9 +10492,10 @@ class Twitch(object):
 
     def __claim_bonus_without_push(self, streamer):
         """Read a channel's points context once and claim a bonus waiting
-        there. Unlike load_channel_points_context it sends one attempt that
-        a stop cuts short, logs a failure at DEBUG (the next pass reads it
-        again) and leaves the community goals alone."""
+        there. Unlike load_channel_points_context the read and the claim
+        each send one attempt that a stop cuts short, a failed read is
+        logged at DEBUG (the next pass reads it again) and the community
+        goals are left alone."""
         stopping = lambda: not self.running  # noqa: E731
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
@@ -10523,8 +10524,15 @@ class Twitch(object):
         if community_points.balance is not None:
             streamer.channel_points = community_points.balance
         available_claim = community_points.available_claim
+        # Checked again right before the claim is sent: a stop during the
+        # read sends nothing more.
         if available_claim is not None and not stopping():
-            self.claim_bonus(streamer, available_claim.id)
+            self.claim_bonus(
+                streamer,
+                available_claim.id,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=stopping,
+            )
 
     @staticmethod
     def __watch_paused(pause_schedule, was_paused) -> bool:
@@ -11308,15 +11316,23 @@ class Twitch(object):
                 },
             )
 
-    def claim_bonus(self, streamer, claim_id):
+    def claim_bonus(self, streamer, claim_id, attempt_strategy=None, should_stop=None):
+        """Claim a bonus. ``attempt_strategy`` and ``should_stop`` replace the
+        shared retries for this claim only (the PubSub fallback sends one
+        attempt that a stop cuts short); other callers leave them out."""
         if Settings.logger.less is False:
             logger.info(
                 f"Claiming the bonus for {streamer}!",
                 extra={"emoji": ":gift:", "event": Events.BONUS_CLAIM},
             )
 
+        retries = {}
+        if attempt_strategy is not None:
+            retries["attempt_strategy"] = attempt_strategy
+        if should_stop is not None:
+            retries["should_stop"] = should_stop
         try:
-            self.gql.claim_community_points(streamer.channel_id, claim_id)
+            self.gql.claim_community_points(streamer.channel_id, claim_id, **retries)
         except RetryError as error:
             logger.error(f"Error claiming bonus for {streamer}: {error}")
 
