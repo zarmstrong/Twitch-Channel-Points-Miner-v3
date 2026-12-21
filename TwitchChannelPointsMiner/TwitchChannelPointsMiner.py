@@ -55,6 +55,7 @@ from TwitchChannelPointsMiner.classes.Twitch import (
     FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS,
     Twitch,
 )
+from TwitchChannelPointsMiner.classes.WatchPauseSchedule import WatchPauseSchedule
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.constants import (
     GITHUB_REPOSITORY_URL,
@@ -1198,6 +1199,7 @@ class TwitchChannelPointsMiner:
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
+        watch_pause_schedule: dict | None = None,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1239,6 +1241,7 @@ class TwitchChannelPointsMiner:
                 followers_watch_streak=followers_watch_streak,
                 wildcard_quests=wildcard_quests,
                 watch_event_transport=watch_event_transport,
+                watch_pause_schedule=watch_pause_schedule,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1335,6 +1338,7 @@ class TwitchChannelPointsMiner:
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
+        watch_pause_schedule: dict | None = None,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1375,6 +1379,9 @@ class TwitchChannelPointsMiner:
             watch_event_transport = _normalize_watch_event_transport(
                 watch_event_transport
             )
+            # Read once at startup; a value that can't be read is logged and
+            # leaves the watcher running around the clock.
+            pause_schedule = WatchPauseSchedule.from_config(watch_pause_schedule)
             # Before the streamers load: with "gql" their spade URLs aren't
             # scraped.
             self.twitch.watch_event_transport = watch_event_transport
@@ -1856,6 +1863,7 @@ class TwitchChannelPointsMiner:
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
                     "watch_event_transport": watch_event_transport,
+                    "pause_schedule": pause_schedule,
                 },
             )
             self.minute_watcher_thread.name = "Minute watcher"
@@ -1984,68 +1992,93 @@ class TwitchChannelPointsMiner:
                         refresh_context = time.time()
                         self.__refresh_channel_points_context()
 
-                    # Read each pass: a config reload can turn the Categories
-                    # source on or off. Read again under the lock below.
-                    categories = self._enabled_categories(configured_categories)
-                    if (
-                        (categories or self._wildcard_pass_on())
-                        and next_category_refresh_at is not None
-                        and time.time() >= next_category_refresh_at
-                    ):
-                        # Reschedule even if the refresh fails, so a failing refresh
-                        # waits for its next slot instead of retrying every pass.
-                        try:
-                            self.__refresh_scheduled_categories(
-                                configured_categories,
-                                blacklist=blacklist,
-                                drops_enabled=category_drops_enabled,
-                                limit=category_limit,
-                                sort_by=category_sort,
-                                campaign_order=category_campaign_order,
-                                category_chat=category_chat,
-                                category_log_level=category_log_level,
-                            )
-                        finally:
-                            # A refresh made for an opened reward window that
-                            # evaluated nothing is made again before the
-                            # ordinary interval.
-                            self.twitch.retry_unevaluated_watch_reward_opening()
-                            effective_category_refresh_seconds = (
-                                min(category_refresh_interval_seconds, 5 * 60)
-                                if self.twitch.twitchdrops_app_campaigns
-                                else category_refresh_interval_seconds
-                            )
-                            self.__note_channel_listing_refresh(
-                                effective_category_refresh_seconds,
-                                bool(categories or self._wildcard_pass_on()),
-                            )
-                            next_category_refresh_at = (
-                                time.time()
-                                + effective_category_refresh_seconds
-                                + random.randint(20, 5 * 60)
-                            )
-                            upcoming_drop_start = self.twitch.next_upcoming_drop_start()
-                            if upcoming_drop_start is not None:
-                                next_category_refresh_at = min(
-                                    next_category_refresh_at,
-                                    time.time()
-                                    + max(
-                                        (
-                                            upcoming_drop_start - utc_now()
-                                        ).total_seconds(),
-                                        0,
-                                    )
-                                    + 5,
-                                )
+                    next_category_refresh_at = self.__refresh_categories_when_due(
+                        next_category_refresh_at,
+                        category_refresh_interval_seconds,
+                        configured_categories,
+                        blacklist=blacklist,
+                        drops_enabled=category_drops_enabled,
+                        limit=category_limit,
+                        sort_by=category_sort,
+                        campaign_order=category_campaign_order,
+                        category_chat=category_chat,
+                        category_log_level=category_log_level,
+                    )
                 except Exception:
                     logger.error(
                         "Error in the main loop, retrying on the next pass",
                         exc_info=True,
                     )
+                # After the category refresh due this pass, so the search
+                # sees the channels it added and asks for no second one; and
+                # outside its try, so a step that raised there doesn't skip
+                # the search. It catches its own errors.
+                self.__search_game_tied_quests(category_drops_enabled, blacklist)
             # A requested restart leaves through here without stopping the
             # workers, so keep what was recorded since the last pass.
             self.__save_daily_report_state_safely(retire_all=True)
             self.save_finished_drops()
+
+    def __refresh_categories_when_due(
+        self,
+        next_category_refresh_at,
+        category_refresh_interval_seconds,
+        configured_categories,
+        **options,
+    ):
+        """The main loop's category refresh step: refresh the categories
+        when next_category_refresh_at has come (None: none is due), and
+        return when the next one is due. category_refresh_interval_seconds
+        is the configured interval, 0 with periodic refreshes off: a refresh
+        made then is a one-shot one the game-tied quest search asked for
+        (see __refresh_for_opened_reward_window), and none is due after it.
+        A refresh that fails is logged and waits for its next slot instead
+        of being retried every pass."""
+        # Read each pass: a config reload can turn the Categories source on
+        # or off. Read again under the lock in __refresh_scheduled_categories.
+        categories = self._enabled_categories(configured_categories)
+        if not (
+            (categories or self._wildcard_pass_on())
+            and next_category_refresh_at is not None
+            and time.time() >= next_category_refresh_at
+        ):
+            return next_category_refresh_at
+        try:
+            self.__refresh_scheduled_categories(configured_categories, **options)
+        except Exception:
+            logger.error(
+                "Error in the main loop, retrying on the next pass",
+                exc_info=True,
+            )
+        finally:
+            # A refresh made for an opened reward window that evaluated
+            # nothing is made again before the ordinary interval.
+            self.twitch.retry_unevaluated_watch_reward_opening()
+            effective_category_refresh_seconds = (
+                min(category_refresh_interval_seconds, 5 * 60)
+                if self.twitch.twitchdrops_app_campaigns
+                else category_refresh_interval_seconds
+            )
+            self.__note_channel_listing_refresh(
+                effective_category_refresh_seconds,
+                bool(categories or self._wildcard_pass_on()),
+            )
+        if category_refresh_interval_seconds <= 0:
+            return None
+        next_category_refresh_at = (
+            time.time()
+            + effective_category_refresh_seconds
+            + random.randint(20, 5 * 60)
+        )
+        upcoming_drop_start = self.twitch.next_upcoming_drop_start()
+        if upcoming_drop_start is not None:
+            next_category_refresh_at = min(
+                next_category_refresh_at,
+                time.time()
+                + max((upcoming_drop_start - utc_now()).total_seconds(), 0)
+                + 5,
+            )
+        return next_category_refresh_at
 
     def __note_channel_listing_refresh(self, refresh_seconds, evaluates_categories):
         """Tell Twitch the longest gap between two category evaluations,
@@ -2059,6 +2092,40 @@ class TwitchChannelPointsMiner:
             if evaluates_categories and refresh_seconds > 0
             else None
         )
+
+    def __search_game_tied_quests(self, drops_enabled, blacklist):
+        """The main loop's step for the quests tied to one game (#563): a run
+        of the search for the channels taking part in them (see
+        Twitch.run_game_tied_quest_search), at every pass. It covers the
+        configured categories, or every category while the wildcard pass
+        runs (for every category or for quests, see _wildcard_pass_on), and
+        leaves the blacklisted channels out, as category discovery does. It
+        is given the logins the miner tracks now, so a quest whose live
+        participant is not among them asks for a category refresh.
+        Each quest is served at most once a minute, and a run with no quest
+        due makes no request. Nothing runs with category Drops off, which
+        evaluates no campaign, nor once the miner stops. A run that fails is
+        logged and tried at the next pass.
+
+        It is the pass's last step, after the category refresh due in the
+        pass (if any) and outside the try block that refresh shares with
+        the pass's other checks: the search then sees the channels that
+        refresh added and asks for no second refresh at the next pass, and
+        a step of that block that raised doesn't skip it."""
+        if drops_enabled is False or not self.running:
+            return
+        try:
+            self.twitch.run_game_tied_quest_search(
+                any_category=self._wildcard_pass_on(),
+                excluded_logins=blacklist,
+                tracked_logins=[streamer.username for streamer in self.streamers],
+            )
+        except Exception:
+            logger.error(
+                "Error in the search for channels taking part in game-tied "
+                "quests, retrying on the next pass",
+                exc_info=True,
+            )
 
     def __wait_for_next_pass(self) -> bool:
         """Wait for the main loop's next pass, 20 to 60 seconds away.
@@ -2100,11 +2167,23 @@ class TwitchChannelPointsMiner:
         No claim is sent for the moment: a refused one is sent again by the
         claim thread (see Twitch.__retry_unaccepted_reward_claims). With
         category refreshes off the moment is taken all the same, so that it
-        does not end every wait of the loop."""
+        does not end every wait of the loop, and no refresh is made, unless
+        the game-tied quest search asked for it (#563, see
+        Twitch.take_quest_search_refresh): the channels taking part in those
+        quests are watched only once a refresh adds them, so it is made
+        once (see __refresh_categories_when_due)."""
         if self.twitch.take_opened_watch_reward_start() is not True:
             return next_category_refresh_at
+        # Absent from the stand-ins of tests that drive this step alone.
+        take_quest_search_refresh = getattr(
+            self.twitch, "take_quest_search_refresh", None
+        )
+        quest_search_asked = (
+            take_quest_search_refresh is not None
+            and take_quest_search_refresh() is True
+        )
         if next_category_refresh_at is None:
-            return None
+            return time.time() if quest_search_asked else None
         return min(next_category_refresh_at, time.time())
 
     def __subscribe_user_drop_events(self):

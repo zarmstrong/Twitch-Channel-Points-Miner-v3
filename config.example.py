@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 16
+CONFIG_VERSION = 17
 
 import logging
 from colorama import Fore
@@ -355,6 +355,7 @@ MINE_CONFIG = {
     "drop_pick_stickiness_minutes": 15,
     "watch_status_interval_minutes": 15,  # Repeat an unchanged "Watching for points" line after this many minutes; 0 logs it only when it changes
     "watch_streak_max_minutes": 20,  # Stop prioritizing a pending watch streak that Twitch hasn't confirmed after this many minutes in a watch slot per broadcast (11-60)
+    "watch_pause_schedule": None,  # A daily window with no watch events, e.g. {"start": "01:00", "end": "07:00", "time_zone": "Europe/Berlin"}; may cross midnight, local time without time_zone. Bonus claims, predictions and Drop claims keep running
     "category_drops_override_streamers": False,  # Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched, chosen by streamer_source_priority. When True, a configured/followed streamer's Drops for a game NOT in 'categories' rank below category, wildcard, and badge Drops streams even if STREAMERS/FOLLOWERS rank higher.
     "drop_badge_catalog": True,
     "drop_badge_refresh_interval_hours": 1,
@@ -365,7 +366,7 @@ MINE_CONFIG = {
     "wildcard_category_streamer_limit": 1,  # Streamers pulled per wildcard category (kept small: this is best-effort filler, not a curated list).
     "wildcard_category_pin_active": True,  # Keep an already-tracked wildcard category even if it falls out of the top wildcard_category_limit on a re-sort, as long as its campaign is still active. Prevents needless streamer churn between refresh cycles.
     "wildcard_quests": False,  # With wildcard_categories off: once the 'categories' pass leaves capacity idle, look for channels only in the categories of quests (reward campaigns earned by watching) outside 'categories', as wildcard channels with the wildcard limits above. Needs category_drops_enabled. Changes nothing while wildcard_categories is True.
-    "watch_event_transport": "spade",  # How minute-watched events (which earn watch points and streaks) are sent: "spade" posts them to the channel's spade URL; "gql" sends them through Twitch's sendSpadeEvents GQL mutation like the web client. "gql" is not yet verified with this miner's login, so keep "spade" unless the WATCH_NOT_CREDITED warning appears.
+    "watch_event_transport": "gql",  # How minute-watched events (which earn watch points and streaks) are sent: "gql" (default) uses Twitch's sendSpadeEvents GQL mutation like the web client; "spade" posts them to the channel's spade URL. "gql" earned WATCH points in live TV- and Android-login runs; see docs/settings.md#watch-event-transport for test scope and limits. Existing explicit choices are preserved during migration.
 }
 
 # Leave disabled unless MINER_CONFIG['enable_analytics'] is also set to True.

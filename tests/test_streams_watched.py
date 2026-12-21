@@ -330,6 +330,7 @@ def _run_one_watch_iteration(
         source_priority=source_priority,
         drop_progress_stall_minutes=drop_progress_stall_minutes,
         drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
+        watch_event_transport="spade",  # The fixture records spade HTTP posts.
         **extra_kwargs,
     )
     return posted
@@ -909,6 +910,7 @@ def test_stale_category_streamer_refresh_flips_it_into_watch_rotation(monkeypatc
         [category_streamer],
         [Priority.ORDER],
         streams_watched=1,
+        watch_event_transport="spade",
     )
 
     assert posted == ["https://spade.test/revives"]
@@ -2618,6 +2620,7 @@ def test_category_drop_pick_logs_selection_reason_only_on_change(monkeypatch):
         [division, fortnite],
         [Priority.ORDER],
         streams_watched=1,
+        watch_event_transport="spade",
     )
 
     assert selection_messages() == []
@@ -2668,6 +2671,7 @@ def test_category_drop_pick_log_distinguishes_no_slot_from_no_eligible(monkeypat
         [_watch_streamer("one"), _watch_streamer("two"), category_streamer],
         [Priority.ORDER],
         streams_watched=2,
+        watch_event_transport="spade",
     )
 
     no_slot_messages = [m for m in messages if "eligible but no watch slot free" in m]
@@ -2736,6 +2740,7 @@ def test_category_drop_pick_logs_when_first_candidate_appears_with_no_slot(
         [_watch_streamer("one"), _watch_streamer("two"), category_streamer],
         [Priority.ORDER],
         streams_watched=2,
+        watch_event_transport="spade",
     )
 
     no_slot_messages = [m for m in messages if "eligible but no watch slot free" in m]
@@ -3384,6 +3389,7 @@ def test_covering_decision_is_logged_once_across_discovery_refreshes(monkeypatch
         [second, follower],
         [Priority.DROPS, Priority.ORDER],
         streams_watched=2,
+        watch_event_transport="spade",
     )
 
     # The second cycle made the same covering decision for the new channel.
@@ -3484,7 +3490,9 @@ def test_cover_revocation_lasts_for_the_broadcast(monkeypatch):
 
     def next_cycle():
         twitch.running = True
-        twitch.send_minute_watched_events(scenario, **run)
+        twitch.send_minute_watched_events(
+            scenario, watch_event_transport="spade", **run
+        )
 
     # Same broadcast: the cover stays revoked.
     next_cycle()
@@ -4391,8 +4399,9 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
     )
 
     # The stream source switches (#443) were appended after it the same way,
-    # then wildcard_quests (#358) and watch_event_transport (#564).
-    assert parameters[-7:] == [
+    # then wildcard_quests (#358), watch_event_transport (#564) and
+    # watch_pause_schedule (#566).
+    assert parameters[-8:] == [
         "wildcard_category_pin_active",
         "watch_streak_max_minutes",
         "streamers_enabled",
@@ -4400,6 +4409,7 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
         "followers_watch_streak",
         "wildcard_quests",
         "watch_event_transport",
+        "watch_pause_schedule",
     ]
 
 
