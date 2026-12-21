@@ -92,36 +92,39 @@ class _Syncer(object):
     a slow or stalled disk never holds up a thread that appends a record,
     nor the journal's lock (#609).
 
-    ``file()`` asks for a sync of a segment after a write: it keeps a
-    duplicate of the segment's descriptor, so the sync still reaches a
-    segment closed in the meantime (a rotation, stop()).  A segment that is
-    already waiting isn't queued twice; its sync, which starts only after
-    the request is taken off the queue, covers every write made before that.
-    The thread ends after ``IDLE_SECONDS`` with nothing to do and starts
-    again with the next request."""
+    Requests are paths, opened by the sync thread itself only for the sync,
+    never the journal's own descriptor: on Windows a duplicate of it shares
+    one file object, whose synchronous I/O is serialized, so a stalled sync
+    would block the next append; and descriptors kept while syncs wait would
+    keep pruned segments on disk.  A segment already waiting isn't queued
+    twice; its sync, which starts only after the request is taken off the
+    queue, covers every write made before that.  A segment deleted in the
+    meantime is skipped.  The thread ends after ``IDLE_SECONDS`` with
+    nothing to do; every request starts it again if it isn't running, so one
+    failed start doesn't stop later syncs."""
 
     IDLE_SECONDS = 5.0
 
     def __init__(self):
         self._cond = threading.Condition(threading.Lock())
-        # path -> duplicated descriptor still to fsync; folders to fsync.
-        self._files = {}
+        # Segments and folders still to fsync.
+        self._files = set()
         self._folders = set()
         self._passes = 0
         self._thread = None
         self._last_warning = None
 
-    def file(self, path, descriptor):
-        """Sync ``path``, open as ``descriptor``, soon.  Raises
-        ``OSError`` when the descriptor can't be duplicated."""
+    def file(self, path):
+        """Sync the segment ``path`` soon.  Raises when the sync thread
+        can't be started (the request stays queued for the next one)."""
 
         with self._cond:
-            if path not in self._files:
-                self._files[path] = os.dup(descriptor)
-                self._wake_locked()
+            self._files.add(path)
+            self._wake_locked()
 
     def folder(self, path):
-        """Sync the folder ``path`` (a new name in it) soon."""
+        """Sync the folder ``path`` (a new name in it) soon.  Raises like
+        ``file()``."""
 
         with self._cond:
             self._folders.add(path)
@@ -157,20 +160,12 @@ class _Syncer(object):
                 if not self._files and not self._folders:
                     self._thread = None
                     return
-                files, self._files = self._files, {}
+                files, self._files = self._files, set()
                 folders, self._folders = self._folders, set()
                 self._passes += 1
             try:
-                for path, descriptor in files.items():
-                    try:
-                        sync_descriptor(descriptor, path)
-                    except OSError as error:
-                        self._warn(error)
-                    finally:
-                        try:
-                            os.close(descriptor)
-                        except OSError:
-                            pass
+                for path in sorted(files):
+                    self._sync_file(path)
                 for path in sorted(folders):
                     fsync_directory(path)
             except Exception:
@@ -179,6 +174,26 @@ class _Syncer(object):
                 with self._cond:
                     self._passes -= 1
                     self._cond.notify_all()
+
+    def _sync_file(self, path):
+        # Opened for writing (Windows only fsyncs a handle that can write),
+        # never created: a segment pruned meanwhile has nothing to sync.
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            self._warn(error)
+            return
+        try:
+            sync_descriptor(descriptor, path)
+        except OSError as error:
+            self._warn(error)
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
     def _warn(self, error):
         now = time.monotonic()
@@ -977,8 +992,7 @@ class Journal(object):
         """Ask the syncer to fsync the current segment; never raises."""
 
         try:
-            handle = cast(Any, self._handle)
-            _SYNCER.file(self._path_locked(), handle.fileno())
+            _SYNCER.file(self._path_locked())
         except Exception as error:
             self._warn_locked("Unable to flush the History journal to disk: %s", error)
 

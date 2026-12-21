@@ -238,6 +238,69 @@ def test_stop_does_not_wait_long_for_a_stalled_sync(monkeypatch, journal):
         assert json.loads(handle.read().splitlines()[-1])["kind"] == "run_end"
 
 
+def test_a_failed_sync_thread_start_does_not_stop_later_syncs(monkeypatch, journal):
+    # A thread limit refuses the sync thread once: the record still counts
+    # as written, and the next append starts the thread and gets every
+    # record so far synced.
+    if hasattr(journal_module, "_Syncer"):
+        monkeypatch.setattr(journal_module, "_SYNCER", journal_module._Syncer())
+    log = FsyncLog(monkeypatch)
+    real_start = threading.Thread.start
+    refused = []
+
+    def start(thread):
+        if thread.name == "History journal sync" and not refused:
+            refused.append(thread)
+            raise RuntimeError("can't start new thread")
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    path = segment_path(journal)
+
+    assert journal.append("event", streamer="alice", label="first") is True
+    assert journal.append("event", streamer="alice", label="second") is True
+    assert wait_for_sync(5)
+
+    info = os.stat(path)
+    assert (info.st_ino, info.st_size) in log.events
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd to count"
+)
+def test_waiting_syncs_hold_no_journal_descriptors(monkeypatch, folder):
+    # While a sync is stalled, rotated (and later pruned) segments must not
+    # stay open: a descriptor per waiting segment would keep pruned
+    # segments on disk and run out of descriptors.
+    monkeypatch.setattr(journal_module, "JOURNAL_SEGMENT_BYTES", 200)
+    writer = Journal()
+    assert writer.start(folder)
+    stalled = StalledFsync(monkeypatch)
+
+    def open_journal_files():
+        found = []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(os.path.join("/proc/self/fd", name))
+            except OSError:
+                continue
+            if target.startswith(folder + os.sep) and target.endswith(".jsonl"):
+                found.append(target)
+        return found
+
+    try:
+        assert writer.append("event", streamer="alice", label="x" * 40)
+        assert stalled.entered.wait(5)
+        for index in range(12):
+            assert writer.append("event", streamer="alice", label="x" * 40)
+        assert len(list_segments(folder)) >= 4
+        # The journal's own handle, and the one the stalled sync opened.
+        assert len(open_journal_files()) <= 2
+    finally:
+        stalled.release()
+        writer.stop()
+
+
 def test_a_failed_journal_fsync_keeps_the_record_and_the_handle(
     monkeypatch, journal, caplog
 ):
