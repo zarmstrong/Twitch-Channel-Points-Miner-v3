@@ -1,3 +1,4 @@
+import copy
 import errno
 import os
 import subprocess
@@ -160,6 +161,196 @@ def test_config_watcher_preserves_wildcard_defaults_when_keys_missing(
     assert refreshed_with[0]["wildcard_category_limit"] == 10
     assert refreshed_with[0]["wildcard_category_streamer_limit"] == 1
     assert refreshed_with[0]["wildcard_category_pin_active"] is True
+
+
+def _watch_same_file_twice(monkeypatch, miner, initial, updated):
+    """Run the config watcher for two passes over the same saved file: the
+    second sees the same digest, as after a reload that raised."""
+    tick = [0]
+    initial.__loaded_digest__ = b"initial"
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > 2:
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner, "_config_digest", lambda _path: b"initial" if tick[0] == 0 else b"saved"
+    )
+    monkeypatch.setattr(runner, "_load_config", lambda _path: updated)
+    runner._watch_config("config.py", miner, initial, 1)
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["old"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["old"], "wildcard_categories": False},
+            {"categories": ["old"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_retries_a_category_refresh_that_failed(
+    monkeypatch, caplog, before, after
+):
+    # #593: a refresh that raised is tried again on the next pass over the
+    # same file, for a categories change and a hot-reloaded setting alike.
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append((list(config["categories"]), config.get("wildcard_categories")))
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+    config = lambda mine: SimpleNamespace(  # noqa: E731
+        STREAMERS=[],
+        MINER_CONFIG={},
+        ANALYTICS_CONFIG=None,
+        MINE_CONFIG=copy.deepcopy(mine),
+    )
+    initial = config(before)
+    live = initial.MINE_CONFIG["categories"]
+
+    _watch_same_file_twice(monkeypatch, miner, initial, config(after))
+
+    expected = (after["categories"], after.get("wildcard_categories", False))
+    assert attempts == [expected, expected]
+    # The list the scheduled refresh reads, still changed in place.
+    assert initial.MINE_CONFIG["categories"] is live
+    assert live == after["categories"]
+    assert "Unable to reload configuration: Twitch is down" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ({"categories": ["old"]}, {"categories": ["new"]}),
+        (
+            {"categories": ["old"], "wildcard_categories": False},
+            {"categories": ["old"], "wildcard_categories": True},
+        ),
+    ],
+)
+def test_config_watcher_restores_a_reverted_change_whose_refresh_failed(
+    monkeypatch, before, after
+):
+    # The refresh of a change fails; the next save reverts the file. The
+    # live copies took the failed values, so they are refreshed back.
+    attempts = []
+
+    def refresh_categories(config):
+        attempts.append(
+            (list(config["categories"]), config.get("wildcard_categories", False))
+        )
+        if len(attempts) == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda _items: None,
+        refresh_categories=refresh_categories,
+    )
+
+    def config(mine):
+        return SimpleNamespace(
+            STREAMERS=[],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG=copy.deepcopy(mine),
+        )
+
+    initial = config(before)
+    initial.__loaded_digest__ = b"d0"
+    live = initial.MINE_CONFIG["categories"]
+    files = [(b"d1", config(after)), (b"d2", config(before))]
+    tick = [0]
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] > len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(
+        runner,
+        "_config_digest",
+        lambda _path: b"d0" if tick[0] == 0 else files[min(tick[0], 2) - 1][0],
+    )
+    monkeypatch.setattr(
+        runner, "_load_config", lambda _path: files[min(tick[0], 2) - 1][1]
+    )
+
+    runner._watch_config("config.py", miner, initial, 1)
+
+    original = (before["categories"], before.get("wildcard_categories", False))
+    assert attempts[-1] == original
+    assert live == before["categories"]
+    assert initial.MINE_CONFIG["categories"] is live
+    assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        # A STREAMERS entry removed.
+        ({"streamers": ["one", "two"]}, {"streamers": ["one"]}),
+        # Followers turned off.
+        ({"followers": True}, {"followers": False}),
+    ],
+)
+def test_config_watcher_retries_a_source_recheck_that_failed(
+    monkeypatch, before, after
+):
+    # #596: the category refresh a retired channel asks for is retried on
+    # the next pass over the same file when it raises, and the badge check
+    # after it runs.
+    calls = []
+
+    def refresh_categories(_config):
+        calls.append("categories")
+        if calls.count("categories") == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda names: calls.append(("remove", sorted(names))),
+        refresh_categories=refresh_categories,
+        refresh_followers=lambda _config, reload=False: calls.append("followers")
+        or True,
+        refresh_badge_drops=lambda _config, check=False: calls.append(
+            ("badges", check)
+        ),
+    )
+
+    def config(settings):
+        return SimpleNamespace(
+            STREAMERS=[Streamer(name) for name in settings.get("streamers", ["one"])],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG={
+                "categories": ["rust"],
+                "followers": settings.get("followers", False),
+                "auto_mine_badge_drops": True,
+            },
+        )
+
+    _watch_same_file_twice(monkeypatch, miner, config(before), config(after))
+
+    assert calls.count("categories") == 2
+    assert calls[-2:] == ["categories", ("badges", True)]
 
 
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
@@ -1215,15 +1406,20 @@ def test_requested_restart_warns_when_a_quest_claim_is_still_being_sent(caplog):
         stop_drop_claim_workers=lambda: calls.append("stop"),
         wait_for_reward_claim_pass=lambda timeout: calls.append(("pass", timeout))
         or False,
+        wait_for_drop_claim=lambda timeout: calls.append(("claim", timeout)) or False,
         join_drop_claim_workers=lambda timeout: calls.append(("claims", timeout)) or [],
     )
 
     with caplog.at_level("WARNING", logger=runner.logger.name):
         runner._stop_drop_claims_before_restart(SimpleNamespace(twitch=twitch))
 
-    # Still stopped in order, and the restart goes on.
-    assert calls == ["stop", ("pass", 60), ("claims", 60)]
-    assert "still being sent at the restart" in caplog.text
+    # Still stopped in order, and the restart goes on: the inline claim
+    # before the claim threads, whose report writer it may queue rows for.
+    assert calls == ["stop", ("pass", 60), ("claim", 60), ("claims", 60)]
+    assert "A reward campaign claim was still being sent at the restart" in (
+        caplog.text
+    )
+    assert "A Drop claim was still being sent at the restart" in caplog.text
 
 
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(

@@ -325,11 +325,20 @@ def _watch_config(path, miner, initial_config, interval):
     digest = getattr(initial_config, "__loaded_digest__", None) or _config_digest(path)
     initial_streamers = _mined_streamers(initial_config)
     known_streamers = {_streamer_username(streamer) for streamer in initial_streamers}
+    # A channel that left STREAMERS, Followers or the badge campaigns is
+    # looked for in the mined categories (and badge campaigns) again. Those
+    # triggers fire once, so this stays set until a pass gets to the end:
+    # a refresh that raised is retried by the next pass (#596).
+    source_recheck_pending = False
     streamer_snapshot = {
         _streamer_username(streamer): _streamer_settings_snapshot(streamer)
         for streamer in initial_streamers
     }
     live_categories = initial_config.MINE_CONFIG.setdefault("categories", [])
+    # The categories the miner last refreshed with: live_categories, which
+    # the scheduled refresh reads, changes before the refresh, and a failed
+    # refresh must still be retried (#593).
+    applied_categories = list(live_categories)
     hot_reload_mine_defaults: dict[str, object] = {
         "categories_enabled": True,
         "wildcard_categories": False,
@@ -421,6 +430,8 @@ def _watch_config(path, miner, initial_config, interval):
             badges_switched = updated_badges != live_badges
             badges_on = _switch_on(updated_badges)
             badges_turned_off = _switch_on(live_badges) and not badges_on
+            if removals or followers_turned_off or badges_turned_off:
+                source_recheck_pending = True
             if badges_switched:
                 for key, default in badge_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
@@ -445,9 +456,14 @@ def _watch_config(path, miner, initial_config, interval):
                 updated.MINE_CONFIG, hot_reload_mine_defaults
             )
             categories_refreshed = False
+            # Also when the live copies differ from the file: a save that
+            # reverts a change whose refresh failed must restore them.
             if (
-                updated_categories != live_categories
+                updated_categories != applied_categories
+                or updated_categories != live_categories
                 or updated_hot_reload_settings != live_hot_reload_settings
+                or updated_hot_reload_settings
+                != _settings(initial_config.MINE_CONFIG, hot_reload_mine_defaults)
             ):
                 categories_refreshed = True
                 live_categories[:] = updated_categories
@@ -455,9 +471,12 @@ def _watch_config(path, miner, initial_config, interval):
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
-                live_hot_reload_settings = updated_hot_reload_settings
                 miner.refresh_categories(initial_config.MINE_CONFIG)
-            elif (removals or followers_turned_off or badges_turned_off) and (
+                # Once applied: a refresh that raised is tried again by the
+                # next pass, which loads the same file.
+                applied_categories = updated_categories
+                live_hot_reload_settings = updated_hot_reload_settings
+            elif source_recheck_pending and (
                 (
                     initial_config.MINE_CONFIG.get("categories_enabled", True) is True
                     and live_categories
@@ -472,10 +491,7 @@ def _watch_config(path, miner, initial_config, interval):
                 # refresh.
                 miner.refresh_categories(initial_config.MINE_CONFIG)
             if badges_on and (
-                badges_switched
-                or removals
-                or followers_turned_off
-                or categories_refreshed
+                badges_switched or source_recheck_pending or categories_refreshed
             ):
                 # Last, so the check sees what the other sources kept. Badge
                 # discovery skips a channel another source has loaded, so one
@@ -508,6 +524,8 @@ def _watch_config(path, miner, initial_config, interval):
                 )
             streamer_snapshot = updated_streamer_snapshot
             restart_snapshot = updated_restart_snapshot
+            # Every refresh a retired channel asked for has run.
+            source_recheck_pending = False
             digest = getattr(updated, "__loaded_digest__", None) or current_digest
             logger.info(
                 "Configuration reloaded from %s", path, extra={"emoji": ":repeat:"}
@@ -619,6 +637,11 @@ def _stop_drop_claims_before_restart(miner):
             logger.warning(
                 "A reward campaign claim was still being sent at the restart"
             )
+        # The campaign sync also claims game Drops inline (#589): a claim it
+        # is still sending is finished, and recorded, before History stops.
+        wait_for_drop_claim = getattr(twitch, "wait_for_drop_claim", None)
+        if wait_for_drop_claim is not None and not wait_for_drop_claim(timeout=60):
+            logger.warning("A Drop claim was still being sent at the restart")
     except Exception:
         logger.warning(
             "Unable to stop the reward campaign claim thread before restarting",
