@@ -1965,7 +1965,7 @@ def test_a_reverted_watch_streak_edit_survives_a_failed_follow_reload(monkeypatc
 # --- Followers settings after an apply that didn't finish (#604) ----------
 
 
-def _drive_saves(monkeypatch, miner, initial, saves):
+def _drive_follower_saves(monkeypatch, miner, initial, saves):
     """Run the config watcher for one poll per (digest, config) entry of
     `saves`; it stops after the last. An entry repeating the previous
     digest is a poll of an unchanged file, and b"initial" is the digest of
@@ -2041,7 +2041,7 @@ def test_a_followers_revert_after_a_partly_failed_turn_on_restores_it(
     initial = _followers_config(False, True, categories=["rust"])
     revert = _followers_config(False, True, categories=["rust"])
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         initial,
@@ -2081,7 +2081,7 @@ def test_a_followers_revert_after_the_follow_list_failed_restores_the_streak(
     initial = _followers_config(False, True)
     revert = _followers_config(False, True)
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         initial,
@@ -2115,7 +2115,7 @@ def test_a_streak_revert_after_a_follow_reload_that_raised_reaches_every_channel
     initial = _followers_config(True, True, blacklist=["beta"])
     revert = _followers_config(True, True)
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         initial,
@@ -2147,7 +2147,7 @@ def test_a_followed_channel_that_failed_to_load_is_loaded_by_the_next_reload(
     initial = _followers_config(False, None)
     turned_on = _followers_config(True, None)
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         initial,
@@ -2266,7 +2266,7 @@ def test_turning_followers_on_after_a_partly_failed_turn_off_builds_them_anew(
     streamers, baselines = miner.streamers, miner.original_streamers
     on = _followers_config(True, None)
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         _followers_config(True, None),
@@ -2325,7 +2325,7 @@ def test_turning_followers_on_again_without_a_follow_list_retries_after_a_failed
 
     monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_followers", recorded)
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         _followers_config(True, None),
@@ -2373,7 +2373,7 @@ def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
     )
     off = _followers_config(False, None, categories=["rust"])
 
-    calls, loads = _drive_saves(
+    calls, loads = _drive_follower_saves(
         monkeypatch,
         miner,
         _followers_config(False, None, categories=["rust"]),
