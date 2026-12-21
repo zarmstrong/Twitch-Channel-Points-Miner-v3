@@ -99,7 +99,9 @@ def test_one_cycle_posts_for_selected_streamers_without_touching_running(events)
     twitch = _twitch()
     streamers = [_watch_streamer("first"), _watch_streamer("second")]
 
-    _cycle(twitch, streamers, Twitch._MinuteWatchedLoopState())
+    _cycle(
+        twitch, streamers, Twitch._MinuteWatchedLoopState(watch_event_transport="spade")
+    )
 
     # Each watched stream gets its share of the 20 s cycle after its post,
     # and there is no idle sleep while something is watched.
@@ -119,7 +121,7 @@ def test_spade_url_warning_state_carries_across_cycles(events, caplog):
     broken = _watch_streamer("broken")
     broken.stream.spade_url = None
     healthy = _watch_streamer("healthy")
-    state = Twitch._MinuteWatchedLoopState()
+    state = Twitch._MinuteWatchedLoopState(watch_event_transport="spade")
 
     def spade_levels():
         levels = [
@@ -161,7 +163,7 @@ def test_spade_url_warning_state_carries_across_cycles(events, caplog):
 def test_cycle_stores_normalized_source_priority(events):
     twitch = _twitch()
     caller_priority = [StreamerSource.CATEGORIES]
-    state = Twitch._MinuteWatchedLoopState(caller_priority)
+    state = Twitch._MinuteWatchedLoopState(caller_priority, "spade")
     expected = [
         StreamerSource.CATEGORIES,
         StreamerSource.STREAMERS,

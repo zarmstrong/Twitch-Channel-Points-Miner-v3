@@ -407,10 +407,19 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 
     monkeypatch.setattr(runner.time, "sleep", sleep)
     monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
-    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+    loads = []
+
+    def load_config(_path):
+        loads.append(files[tick[0] - 1][0])
+        return files[tick[0] - 1][1]
+
+    monkeypatch.setattr(runner, "_load_config", load_config)
 
     runner._watch_config("config.py", miner, initial, 1)
 
+    # The failed save, the repair, and no load of the restored file after
+    # the repair went through.
+    assert loads == [b"d1", b"d0"]
     original = (before["categories"], before.get("wildcard_categories", False))
     # The failed refresh, then one repair, and nothing once it went through.
     assert attempts == [
@@ -425,27 +434,38 @@ def test_config_watcher_repairs_live_values_when_the_file_is_restored_exactly(
 def test_config_watcher_skips_an_unchanged_file_after_a_successful_reload(
     monkeypatch,
 ):
-    # The fast path stays: with nothing failed, the same bytes aren't loaded.
+    # The fast path stays: with nothing failed, the same bytes aren't loaded,
+    # neither the initial file nor a changed save that went through.
     loads = []
     miner = SimpleNamespace(running=True, ws_pool=object())
-    initial = SimpleNamespace(
-        STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
-    )
+
+    def config():
+        return SimpleNamespace(
+            STREAMERS=[], MINER_CONFIG={}, ANALYTICS_CONFIG=None, MINE_CONFIG={}
+        )
+
+    initial = config()
     initial.__loaded_digest__ = b"d0"
+    # By pass: two unchanged polls, a changed save, two unchanged polls.
+    digests = [b"d0", b"d0", b"d1", b"d1", b"d1"]
     tick = [0]
 
     def sleep(_interval):
         tick[0] += 1
-        if tick[0] > 3:
+        if tick[0] > len(digests):
             miner.running = False
 
+    def load_config(_path):
+        loads.append(digests[tick[0] - 1])
+        return config()
+
     monkeypatch.setattr(runner.time, "sleep", sleep)
-    monkeypatch.setattr(runner, "_config_digest", lambda _path: b"d0")
-    monkeypatch.setattr(runner, "_load_config", lambda _path: loads.append(1))
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: digests[tick[0] - 1])
+    monkeypatch.setattr(runner, "_load_config", load_config)
 
     runner._watch_config("config.py", miner, initial, 1)
 
-    assert loads == []
+    assert loads == [b"d1"]
 
 
 @pytest.mark.parametrize(
@@ -1559,15 +1579,20 @@ def test_requested_restart_warns_when_a_quest_claim_is_still_being_sent(caplog):
         stop_drop_claim_workers=lambda: calls.append("stop"),
         wait_for_reward_claim_pass=lambda timeout: calls.append(("pass", timeout))
         or False,
+        wait_for_drop_claim=lambda timeout: calls.append(("claim", timeout)) or False,
         join_drop_claim_workers=lambda timeout: calls.append(("claims", timeout)) or [],
     )
 
     with caplog.at_level("WARNING", logger=runner.logger.name):
         runner._stop_drop_claims_before_restart(SimpleNamespace(twitch=twitch))
 
-    # Still stopped in order, and the restart goes on.
-    assert calls == ["stop", ("pass", 60), ("claims", 60)]
-    assert "still being sent at the restart" in caplog.text
+    # Still stopped in order, and the restart goes on: the inline claim
+    # before the claim threads, whose report writer it may queue rows for.
+    assert calls == ["stop", ("pass", 60), ("claim", 60), ("claims", 60)]
+    assert "A reward campaign claim was still being sent at the restart" in (
+        caplog.text
+    )
+    assert "A Drop claim was still being sent at the restart" in caplog.text
 
 
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(

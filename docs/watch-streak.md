@@ -147,7 +147,7 @@ events.
 
 After 15 minutes without a payout (about three missed payouts, so a
 channel capped by `watch_streak_max_minutes` is still checked) it logs a
-warning such as:
+warning such as this example with `"spade"` selected:
 
 ```
 some-channel: 15 minutes of accepted minute-watched posts (spade) but no WATCH points from Twitch. Twitch may have stopped crediting this path; try watch_event_transport="gql"

@@ -227,7 +227,9 @@ def test_posting_watches_and_posts_only_the_selected_streams(monkeypatch, events
         is_drop_stream=is_drop_stream,
     )
 
-    _post(twitch, selection, Twitch._MinuteWatchedLoopState())
+    _post(
+        twitch, selection, Twitch._MinuteWatchedLoopState(watch_event_transport="spade")
+    )
 
     assert [streamer.is_watching for streamer in streamers] == [True, False, True]
     # Polls use the selection's own Drops check, in watch order.
@@ -253,7 +255,9 @@ def test_posting_an_empty_selection_makes_only_the_idle_sleep(events):
         is_drop_stream=lambda index: False,
     )
 
-    _post(twitch, selection, Twitch._MinuteWatchedLoopState())
+    _post(
+        twitch, selection, Twitch._MinuteWatchedLoopState(watch_event_transport="spade")
+    )
 
     assert streamer.is_watching is False
     assert events == [("sleep", 20, 3)]

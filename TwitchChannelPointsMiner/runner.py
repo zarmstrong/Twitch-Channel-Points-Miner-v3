@@ -651,6 +651,11 @@ def _stop_drop_claims_before_restart(miner):
             logger.warning(
                 "A reward campaign claim was still being sent at the restart"
             )
+        # The campaign sync also claims game Drops inline (#589): a claim it
+        # is still sending is finished, and recorded, before History stops.
+        wait_for_drop_claim = getattr(twitch, "wait_for_drop_claim", None)
+        if wait_for_drop_claim is not None and not wait_for_drop_claim(timeout=60):
+            logger.warning("A Drop claim was still being sent at the restart")
     except Exception:
         logger.warning(
             "Unable to stop the reward campaign claim thread before restarting",

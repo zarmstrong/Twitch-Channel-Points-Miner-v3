@@ -42,6 +42,7 @@ def test_failed_stream_info_does_not_mark_streamer_online(monkeypatch):
 
 def test_online_streamer_without_spade_url_retries_extraction(monkeypatch):
     twitch = object.__new__(Twitch)
+    twitch.watch_event_transport = "spade"
     streamer = _offline_streamer()
     streamer.is_online = True
     calls = []
@@ -183,9 +184,16 @@ def _sync_campaigns_harness(monkeypatch, dashboards, details, passes):
             for item in json_data
         ]
 
+    def post_gql_request_raw(operation_name, json_data):
+        # The quest listing the sync reads when the dashboard's answer has
+        # none (as these do): no quest.
+        assert operation_name == "MinerRewardCampaignsRaw"
+        return {"data": {"rewardCampaignsAvailableToUser": []}}
+
     twitch.gql = SimpleNamespace(
         get_viewer_drops_dashboard=get_viewer_drops_dashboard,
         post_gql_request_batch_raw=post_gql_request_batch_raw,
+        post_gql_request_raw=post_gql_request_raw,
     )
     monkeypatch.setattr(twitch_module.time, "time", lambda: clock["now"])
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["now"])
