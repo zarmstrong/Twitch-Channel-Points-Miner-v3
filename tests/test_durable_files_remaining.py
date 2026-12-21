@@ -5,7 +5,8 @@ raced the miner's replaces on Windows (#609).
   the journal's own sync thread, and new segments' and folders' names are
   synced into their folders too.
 - The migration backup is on disk before the migrated file replaces the
-  original.
+  original, and a failed migration removes it even when it took a read-only
+  file's mode on Windows (#614).
 - The dashboard reads ``<streamer>.json`` and ``now_watching.json`` under the
   lock the miner replaces them under (on Windows a replace fails while
   another handle has the file open), and parses outside it.
@@ -447,6 +448,142 @@ def test_a_backup_made_by_someone_else_meanwhile_is_never_removed(
 
     assert backup.read_bytes() == b"someone else's"
     assert (tmp_path / "channel.json").read_bytes() == original
+
+
+def windows_read_only_rules(monkeypatch, folder):
+    """Applies Windows' rules for read-only files inside ``folder`` (#614):
+    one can't be deleted, nor be the target of a replace, whatever the
+    folder's permissions (on POSIX only the folder's count, and root ignores
+    even those). The replace's refusal carries a marker so a test can tell
+    it apart from a cleanup's."""
+
+    real_unlink, real_replace = os.unlink, os.replace
+    folder = os.path.abspath(folder)
+
+    def read_only(path):
+        path = os.path.abspath(path)
+        return (
+            os.path.dirname(path) == folder
+            and os.path.isfile(path)
+            and not os.stat(path).st_mode & stat.S_IWRITE
+        )
+
+    def unlink(path, *args, **kwargs):
+        if read_only(path):
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        return real_unlink(path, *args, **kwargs)
+
+    def replace(source, target, *args, **kwargs):
+        if read_only(target):
+            raise PermissionError(errno.EACCES, "replace refused", str(target))
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "remove", unlink)
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def test_a_read_only_file_on_windows_leaves_no_backup_behind(monkeypatch, tmp_path):
+    # The migrated temporary file and the backup both take the source's
+    # read-only mode, so the replace fails, and so would deleting either
+    # of them. The replace's own error reaches the caller, nothing is left
+    # beside the file, and the next start fails for the same reason rather
+    # than refusing an existing backup; once the file is writable again it
+    # migrates.
+    source = tmp_path / "channel.json"
+    original = json.dumps({"series": []}).encode("utf-8")
+    source.write_bytes(original)
+    os.chmod(source, stat.S_IREAD)
+    windows_read_only_rules(monkeypatch, tmp_path)
+    try:
+        for _start in range(2):
+            with pytest.raises(PermissionError, match="replace refused"):
+                migrate_analytics_directory(tmp_path)
+            assert sorted(os.listdir(tmp_path)) == ["channel.json"]
+            assert source.read_bytes() == original
+            assert not os.stat(source).st_mode & stat.S_IWRITE
+    finally:
+        os.chmod(source, stat.S_IREAD | stat.S_IWRITE)
+
+    assert migrate_analytics_directory(tmp_path) == 1
+    assert json.loads(source.read_text(encoding="utf-8"))["version"] == 1
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        PermissionError(errno.EACCES, "Access is denied"),
+        OSError(errno.EIO, "I/O error"),
+    ],
+    ids=["permission", "other"],
+)
+def test_a_backup_that_cannot_be_removed_is_named_and_the_real_error_raised(
+    monkeypatch, tmp_path, caplog, refusal
+):
+    # The cleanup never replaces the migration's own error, and a backup it
+    # can't remove is named with what to do about it.
+    source = tmp_path / "channel.json"
+    source.write_text(json.dumps({"series": []}), encoding="utf-8")
+    backup = tmp_path / "channel.json.v0.bak"
+    real_unlink = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if os.path.abspath(path) == os.path.abspath(backup):
+            raise refusal
+        return real_unlink(path, *args, **kwargs)
+
+    def replace(_source, _target, *args, **kwargs):
+        raise OSError(errno.ENOSPC, "replace refused")
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(os, "remove", unlink)
+    monkeypatch.setattr(os, "replace", replace)
+
+    with caplog.at_level(logging.WARNING, logger=data_migration.__name__):
+        with pytest.raises(OSError, match="replace refused"):
+            migrate_analytics_directory(tmp_path)
+
+    assert sorted(os.listdir(tmp_path)) == ["channel.json", "channel.json.v0.bak"]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == data_migration.__name__
+    ]
+    assert len(warnings) == 1
+    assert str(backup) in warnings[0]
+    assert "remove it by hand" in warnings[0]
+
+
+def test_a_failed_close_of_the_temporary_descriptor_still_cleans_up(
+    monkeypatch, tmp_path
+):
+    # Opening the temporary file's descriptor fails and closing it fails
+    # too: the temporary file and the backup are still removed, and the
+    # open's error is the one raised.
+    source = tmp_path / "channel.json"
+    original = json.dumps({"series": []}).encode("utf-8")
+    source.write_bytes(original)
+    real_close = os.close
+    refused = []
+
+    def fdopen(descriptor, *args, **kwargs):
+        refused.append(descriptor)
+        raise OSError(errno.EMFILE, "fdopen refused")
+
+    def close(descriptor):
+        real_close(descriptor)
+        if descriptor in refused:
+            raise OSError(errno.EBADF, "close refused")
+
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    monkeypatch.setattr(os, "close", close)
+
+    with pytest.raises(OSError, match="fdopen refused"):
+        migrate_analytics_directory(tmp_path)
+
+    assert refused
+    assert sorted(os.listdir(tmp_path)) == ["channel.json"]
+    assert source.read_bytes() == original
 
 
 # --- dashboard readers --------------------------------------------------------

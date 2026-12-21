@@ -71,7 +71,12 @@ User-owned formats are checked when their corresponding feature starts:
   project schema. Authentication remains responsible for validating it.
 
 Migrations are idempotent and refuse to overwrite an existing backup or consume
-a format version newer than the running release.
+a format version newer than the running release. A migration that fails
+removes the backup it made, so the next start migrates again instead of
+refusing that backup, and the error shown is the migration's own. This includes
+a backup of a read-only file on Windows, which copies that file's read-only
+mode. If the backup still can't be removed, a warning names it; remove it by
+hand before the next start.
 
 A per-streamer analytics file or `drops_by_category.json` that is empty, cut
 short or not valid UTF-8 (what an unclean shutdown can leave behind) does not
