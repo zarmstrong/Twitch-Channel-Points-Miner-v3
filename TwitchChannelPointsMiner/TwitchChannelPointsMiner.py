@@ -55,6 +55,7 @@ from TwitchChannelPointsMiner.classes.Twitch import (
     FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS,
     Twitch,
 )
+from TwitchChannelPointsMiner.classes.WatchPauseSchedule import WatchPauseSchedule
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.constants import (
     GITHUB_REPOSITORY_URL,
@@ -1198,6 +1199,7 @@ class TwitchChannelPointsMiner:
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
+        watch_pause_schedule: dict | None = None,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1239,6 +1241,7 @@ class TwitchChannelPointsMiner:
                 followers_watch_streak=followers_watch_streak,
                 wildcard_quests=wildcard_quests,
                 watch_event_transport=watch_event_transport,
+                watch_pause_schedule=watch_pause_schedule,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1335,6 +1338,7 @@ class TwitchChannelPointsMiner:
         followers_watch_streak: bool | None = None,
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
+        watch_pause_schedule: dict | None = None,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1375,6 +1379,9 @@ class TwitchChannelPointsMiner:
             watch_event_transport = _normalize_watch_event_transport(
                 watch_event_transport
             )
+            # Read once at startup; a value that can't be read is logged and
+            # leaves the watcher running around the clock.
+            pause_schedule = WatchPauseSchedule.from_config(watch_pause_schedule)
             # Before the streamers load: with "gql" their spade URLs aren't
             # scraped.
             self.twitch.watch_event_transport = watch_event_transport
@@ -1856,6 +1863,7 @@ class TwitchChannelPointsMiner:
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
                     "watch_event_transport": watch_event_transport,
+                    "pause_schedule": pause_schedule,
                 },
             )
             self.minute_watcher_thread.name = "Minute watcher"
