@@ -368,6 +368,14 @@ def _watch_config(path, miner, initial_config, interval):
         for streamer in initial_streamers
         if _streamer_username(streamer) not in blocked
     }
+    # The STREAMERS entries an add_streamers call that raised was given: it
+    # may have added some, or marked a channel another source loaded as
+    # configured, before it did. Until a pass gets to the end, the file's
+    # STREAMERS is compared with these too, so a save (or the exact bytes)
+    # that takes them off again removes them (#607). One the file still
+    # lists is passed again, and add_streamers adds only what it doesn't
+    # track.
+    attempted_streamers: set[str] = set()
     # A channel that left STREAMERS, Followers, the badge campaigns or the
     # blacklist is looked for in the mined categories (and badge campaigns)
     # again. Those triggers fire once, so this stays set until a pass gets
@@ -458,6 +466,7 @@ def _watch_config(path, miner, initial_config, interval):
                     applied_blacklist = None
                     blocked |= updated_blocked
                     known_streamers -= updated_blocked
+                    attempted_streamers -= updated_blocked
                     raise
                 # Once applied: a reload that fails before retries it.
                 if blocked - updated_blocked:
@@ -467,6 +476,7 @@ def _watch_config(path, miner, initial_config, interval):
                 # Retired now: a STREAMERS entry it names is added again once
                 # unblocked, even if this pass fails before its end.
                 known_streamers -= updated_blocked
+                attempted_streamers -= updated_blocked
             unblocked = pending_unblock
             additions = [
                 streamer
@@ -474,7 +484,13 @@ def _watch_config(path, miner, initial_config, interval):
                 if username not in known_streamers
             ]
             if additions:
-                miner.add_streamers(additions)
+                try:
+                    miner.add_streamers(additions)
+                except Exception:
+                    attempted_streamers |= {
+                        _streamer_username(streamer) for streamer in additions
+                    }
+                    raise
                 known_streamers |= {
                     _streamer_username(streamer) for streamer in additions
                 }
@@ -520,10 +536,14 @@ def _watch_config(path, miner, initial_config, interval):
                     is not False
                 ):
                     pending_follow_reload = False
-            removals = set(known_streamers) - set(updated_streamers)
+            # With what a failed addition may have added: a channel it marked
+            # configured that another source loaded stays, as that source's.
+            removals = (known_streamers | attempted_streamers) - set(updated_streamers)
             if removals:
                 miner.remove_streamers(removals)
             known_streamers = set(updated_streamers)
+            # Every one still listed was added above, the others removed.
+            attempted_streamers = set()
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
             badges_switched = updated_badges != live_badges
             badges_on = _switch_on(updated_badges)

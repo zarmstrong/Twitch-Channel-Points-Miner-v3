@@ -263,6 +263,13 @@ mark, still stops, because that change is saved first.
   that source. Its watch streak follows that source, as at startup; its
   other `STREAMERS` settings stay until a restart. A loaded channel that
   is listed in `STREAMERS` again gets the watch streak its entry gives it.
+  New entries are loaded one at a time, so if one fails (Twitch doesn't
+  answer, for example), the ones before it may already be loaded. The error
+  is logged and the watcher applies the same file again on its next poll,
+  loading the entries still missing once each. A save that takes the new
+  entries out again, even one that restores the file's earlier bytes, removes
+  the ones already loaded, and a channel another source loaded stays under
+  that source.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
   detects the edit. Previously discovered channels remain loaded until restart.
 - `streamers_enabled`, `categories_enabled`, `wildcard_categories` and

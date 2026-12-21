@@ -4184,6 +4184,9 @@ class TwitchChannelPointsMiner:
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
         for configured in streamers:
+            # The object being loaded once History tracks it again, so an
+            # error after that undoes what this channel got (#607).
+            loading = None
             username = (
                 configured.username
                 if isinstance(configured, Streamer)
@@ -4213,6 +4216,7 @@ class TwitchChannelPointsMiner:
                 streamer.explicitly_configured = True
                 # Tracked again: History records this object again, also
                 # one removed earlier and passed back in.
+                loading = streamer
                 history_journal.JOURNAL.reinstate(streamer)
                 # Same durable streak state as streamers built at startup.
                 streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
@@ -4265,6 +4269,54 @@ class TwitchChannelPointsMiner:
                     f"Streamer {username} does not exist",
                     extra={"emoji": ":cry:"},
                 )
+            except Exception:
+                if loading is not None:
+                    self.__unload_streamer(loading)
+                raise
+
+    def __unload_streamer(self, streamer):
+        """Undo what _add_streamers gave a channel whose loading raised, as
+        remove_streamers retires one: tracked without the subscriptions
+        and baseline the rest of the loading gives it, the retry of the same
+        save would skip it as already tracked (#607). Each step runs even
+        when another raises; the caller raises the loading error."""
+        streamer.explicitly_configured = False
+        for step in (
+            history_journal.JOURNAL.retire,
+            lambda unloaded: _ws_pool(self).remove_streamer_topics(unloaded),
+            lambda unloaded: _retire_chat_after_unlock(self, unloaded),
+        ):
+            try:
+                step(streamer)
+            except Exception as error:
+                logger.debug(
+                    "Undoing the loading of %s: %s",
+                    streamer.username,
+                    type(error).__name__,
+                )
+        if not any(tracked is streamer for tracked in self.streamers):
+            return
+        retained = []
+        retained_baselines = []
+        for index, tracked in enumerate(self.streamers):
+            if tracked is streamer:
+                continue
+            retained.append(tracked)
+            retained_baselines.append(
+                self.original_streamers[index]
+                if index < len(self.original_streamers)
+                else tracked.channel_points
+            )
+        try:
+            self._record_daily_report_retirements(retained)
+        except Exception as error:
+            logger.debug(
+                "Undoing the loading of %s: %s",
+                streamer.username,
+                type(error).__name__,
+            )
+        self.streamers[:] = retained
+        self.original_streamers[:] = retained_baselines
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""

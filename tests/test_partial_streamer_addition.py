@@ -1,0 +1,332 @@
+"""A STREAMERS addition that raises partway through a config reload (#607).
+
+add_streamers loads the channels one at a time, so one that raises can
+leave the channels before it loaded (or a channel another source loaded
+marked as configured). The config watcher then removes them when a save
+takes them off again, also when it restores the exact bytes of the file
+it last applied, and a retry of the same save loads what is missing
+without loading anything twice. A channel whose own loading raises after
+it was tracked is unloaded again, so that retry doesn't skip it as tracked.
+"""
+
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from TwitchChannelPointsMiner import runner
+from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.history import journal
+from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
+from tests.test_source_switch_reload import (
+    _category,
+    _followers_twitch,
+    _miner,
+    _names,
+)
+
+
+class _Pool:
+    """Keeps each topic with the object it was submitted for. Submitting
+    `fail_topic` for a channel named in `fail_for` raises once per name."""
+
+    def __init__(self, miner, fail_for=(), fail_topic="video-playback-by-id"):
+        self.miner = miner
+        self.topics = []
+        self.fail_for = set(fail_for)
+        self.fail_topic = fail_topic
+        # Whether each failing channel was tracked when its submit raised.
+        self.tracked_at_failure = {}
+
+    def submit(self, topic):
+        streamer = topic.streamer
+        if (
+            streamer is not None
+            and topic.topic == self.fail_topic
+            and streamer.username in self.fail_for
+        ):
+            self.fail_for.discard(streamer.username)
+            self.tracked_at_failure[streamer.username] = any(
+                tracked is streamer for tracked in self.miner.streamers
+            )
+            raise RuntimeError("Twitch is down")
+        self.topics.append(topic)
+
+    def remove_streamer_topics(self, streamer):
+        self.topics = [topic for topic in self.topics if topic.streamer is not streamer]
+
+
+def _real_miner(monkeypatch, streamers=(), fail_for=(), fail_topic=None):
+    miner = _miner(_followers_twitch(followed=()), list(streamers))
+    miner.streamers = CopyOnWriteList(list(miner.streamers))
+    miner.original_streamers = CopyOnWriteList(list(miner.original_streamers))
+    miner.badge_drop_blacklist = set()
+    monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
+    kwargs = {} if fail_topic is None else {"fail_topic": fail_topic}
+    miner.ws_pool = _Pool(miner, fail_for=fail_for, **kwargs)
+    for streamer in streamers:
+        streamer.channel_id = "id-" + streamer.username
+        miner.ws_pool.submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    return miner
+
+
+def _playback_subscriptions(miner):
+    return sorted(
+        topic.streamer.username
+        for topic in miner.ws_pool.topics
+        if topic.topic == "video-playback-by-id"
+    )
+
+
+def _assert_consistent(miner):
+    """Every tracked channel loaded once and fully; nothing else is."""
+    current = list(miner.streamers)
+    assert len(set(_names(miner))) == len(current)
+    assert len(miner.original_streamers) == len(current)
+    assert _playback_subscriptions(miner) == sorted(_names(miner))
+    assert all(
+        any(topic.streamer is streamer for streamer in current)
+        for topic in miner.ws_pool.topics
+        if topic.streamer is not None
+    )
+    # None is retired from History: each records as its source says.
+    assert all(
+        journal.JOURNAL.eligible(streamer) is journal.history_eligible(streamer)
+        for streamer in current
+    )
+
+
+def _config(streamers):
+    return SimpleNamespace(
+        STREAMERS=[Streamer(name) for name in streamers],
+        MINER_CONFIG={},
+        ANALYTICS_CONFIG=None,
+        MINE_CONFIG={"categories": [], "blacklist": []},
+    )
+
+
+def _watch(monkeypatch, miner, initial, files):
+    """Run the config watcher for one poll per (digest, STREAMERS) entry of
+    `files`: the file saved at that poll. Each load builds new objects, as
+    loading the file does. Returns the digests loaded and the add and
+    remove calls."""
+    initial = _config(initial)
+    initial.__loaded_digest__ = b"d0"
+    tick = [0]
+    loads = []
+    calls = []
+
+    def sleep(_interval):
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last file.
+        if tick[0] >= len(files):
+            miner.running = False
+
+    def load_config(_path):
+        digest, streamers = files[tick[0] - 1]
+        loads.append(digest)
+        return _config(streamers)
+
+    _record_calls(monkeypatch, calls)
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", load_config)
+    runner._watch_config("config.py", miner, initial, 1)
+    return loads, calls
+
+
+def _record_calls(monkeypatch, calls):
+    """Record the miner's add_streamers and remove_streamers calls (on the
+    class: the miner has __slots__)."""
+    add = TwitchChannelPointsMiner.add_streamers
+    remove = TwitchChannelPointsMiner.remove_streamers
+
+    def add_streamers(self, streamers):
+        calls.append(("add", [streamer.username for streamer in streamers]))
+        return add(self, streamers)
+
+    def remove_streamers(self, usernames):
+        calls.append(("remove", sorted(usernames)))
+        return remove(self, usernames)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "add_streamers", add_streamers)
+    monkeypatch.setattr(TwitchChannelPointsMiner, "remove_streamers", remove_streamers)
+
+
+def _reload_errors(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ]
+
+
+def test_add_streamers_keeps_the_channels_loaded_before_one_that_fails(
+    monkeypatch,
+):
+    # The production helper loads one channel at a time: "good" is tracked
+    # before "bad" raises, which is why the watcher must reconcile.
+    miner = _real_miner(monkeypatch)
+
+    def get_channel_id(username):
+        if username == "bad":
+            raise RuntimeError("Twitch is down")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+
+    with pytest.raises(RuntimeError):
+        miner.add_streamers([Streamer("good"), Streamer("bad")])
+
+    assert _names(miner) == ["good"]
+    _assert_consistent(miner)
+
+
+def test_a_channel_whose_loading_fails_once_tracked_is_unloaded(monkeypatch):
+    # "bad" is tracked, then its subscription raises: it leaves the lists,
+    # History and PubSub again, so the same call can load it later.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+    bad = Streamer("bad")
+
+    with pytest.raises(RuntimeError):
+        miner.add_streamers([Streamer("good"), bad])
+
+    # It was tracked when the injected failure hit.
+    assert miner.ws_pool.tracked_at_failure == {"bad": True}
+    assert _names(miner) == ["good"]
+    assert not journal.JOURNAL.eligible(bad)
+    _assert_consistent(miner)
+
+    miner.add_streamers([Streamer("good"), Streamer("bad")])
+
+    assert _names(miner) == ["good", "bad"]
+    _assert_consistent(miner)
+
+
+def test_unloading_goes_on_when_a_step_raises(monkeypatch, caplog):
+    # Removing the topics of the channel being unloaded raises too: it still
+    # leaves the lists and History, and the loading error is the one raised.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+    bad = Streamer("bad")
+
+    def remove_streamer_topics(_streamer):
+        raise ValueError("websocket close failed")
+
+    miner.ws_pool.remove_streamer_topics = remove_streamer_topics
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(RuntimeError, match="Twitch is down"):
+            miner.add_streamers([bad])
+
+    assert _names(miner) == []
+    assert list(miner.original_streamers) == []
+    assert not journal.JOURNAL.eligible(bad)
+    assert "Undoing the loading of bad: ValueError" in caplog.text
+
+
+@pytest.mark.parametrize("revert_digest", [b"d0", b"d2"])
+@pytest.mark.parametrize("fail_topic", ["video-playback-by-id", "raid"])
+def test_a_revert_removes_what_a_failed_addition_loaded(
+    monkeypatch, caplog, revert_digest, fail_topic
+):
+    # d0 lists nothing; d1 adds "good" and "bad", and "bad" raises after
+    # "good" loaded. Then d0 again: its exact bytes (b"d0") or the same
+    # list saved differently (b"d2"). "good" goes, and the polls after the
+    # repair load and change nothing.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch, fail_for={"bad"}, fail_topic=fail_topic)
+    # _real_miner gave Settings fresh defaults: this changes only those.
+    monkeypatch.setattr(Settings.streamer_settings, "follow_raid", fail_topic == "raid")
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        loads, calls = _watch(
+            monkeypatch,
+            miner,
+            [],
+            [(b"d1", ["good", "bad"])] + [(revert_digest, [])] * 3,
+        )
+
+    assert _reload_errors(caplog) == ["Unable to reload configuration: Twitch is down"]
+    assert loads == [b"d1", revert_digest]
+    assert calls == [("add", ["good", "bad"]), ("remove", ["bad", "good"])]
+    assert _names(miner) == []
+    assert miner.ws_pool.topics == [] or all(
+        topic.streamer is None for topic in miner.ws_pool.topics
+    )
+    _assert_consistent(miner)
+
+
+def test_a_retry_of_the_same_save_loads_each_channel_once(monkeypatch, caplog):
+    # d1's addition fails on "bad" after "good" loaded; the next poll of the
+    # same file loads "bad" and keeps "good" as it is, and nothing repeats.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        loads, calls = _watch(monkeypatch, miner, [], [(b"d1", ["good", "bad"])] * 4)
+    good = miner.streamers[0]
+
+    assert _reload_errors(caplog) == ["Unable to reload configuration: Twitch is down"]
+    assert loads == [b"d1", b"d1"]
+    assert calls == [("add", ["good", "bad"]), ("add", ["good", "bad"])]
+    assert _names(miner) == ["good", "bad"]
+    assert good.explicitly_configured is True
+    _assert_consistent(miner)
+
+
+@pytest.mark.parametrize("revert_digest", [b"d0", b"d2"])
+def test_a_revert_gives_a_marked_channel_back_to_its_source(monkeypatch, revert_digest):
+    # "found" was loaded from a category. d1 lists it with "bad", whose
+    # loading fails after "found" was marked configured. The revert leaves
+    # it tracked as the category's channel again, as before d1.
+    found = _category("found")
+    miner = _real_miner(monkeypatch, [found], fail_for={"bad"})
+
+    _, calls = _watch(
+        monkeypatch,
+        miner,
+        [],
+        [(b"d1", ["found", "bad"]), (revert_digest, []), (revert_digest, [])],
+    )
+
+    assert calls == [("add", ["found", "bad"]), ("remove", ["bad", "found"])]
+    assert _names(miner) == ["found"]
+    assert miner.streamers[0] is found
+    assert found.explicitly_configured is False
+    assert found.from_category is True
+    assert found.settings.watch_streak is False
+    _assert_consistent(miner)
+
+
+def test_a_failed_addition_blacklisted_by_the_next_save_is_not_removed_twice(
+    monkeypatch,
+):
+    # The save after the failure blacklists "good": the blacklist retires
+    # it, and the STREAMERS removals don't name it again.
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+    initial = _config([])
+    initial.__loaded_digest__ = b"d0"
+    blacklisted = _config(["good"])
+    blacklisted.MINE_CONFIG["blacklist"] = ["good"]
+    files = [(b"d1", _config(["good", "bad"])), (b"d2", blacklisted)] + [
+        (b"d2", blacklisted)
+    ]
+    tick = [0]
+    calls = []
+    _record_calls(monkeypatch, calls)
+
+    def sleep(_interval):
+        tick[0] += 1
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+    monkeypatch.setattr(runner, "_config_digest", lambda _path: files[tick[0] - 1][0])
+    monkeypatch.setattr(runner, "_load_config", lambda _path: files[tick[0] - 1][1])
+    runner._watch_config("config.py", miner, initial, 1)
+
+    assert [call for call in calls if call[0] == "remove"] == [("remove", ["bad"])]
+    assert _names(miner) == []
+    _assert_consistent(miner)
