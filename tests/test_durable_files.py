@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -360,6 +361,34 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
     monkeypatch.setattr(analytics_module, "open", fake_open, raising=False)
     monkeypatch.setattr(os, "replace", windows_replace)
     client = AnalyticsServer(password=None).app.test_client()
+    saver_blocked = threading.Event()
+
+    class ObservedLock:
+        """The prefs lock, noting when the saver has to wait for it."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def acquire(self, blocking=True, timeout=-1):
+            if self._lock.acquire(False):
+                return True
+            if threading.current_thread() is saver:
+                saver_blocked.set()
+            return self._lock.acquire(blocking, timeout)
+
+        def release(self):
+            self._lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+
+    monkeypatch.setattr(
+        analytics_module, "DASHBOARD_PREFS_LOCK", ObservedLock(), raising=False
+    )
 
     def read():
         results["read"] = analytics_module.read_dashboard_prefs()
@@ -369,13 +398,21 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
             "/dashboard_prefs", json={"key": "dark-mode", "value": "false"}
         )
 
-    reader = threading.Thread(target=read)
-    saver = threading.Thread(target=save)
-    reader.start()
-    assert reader_holds_file.wait(5)
-    saver.start()
-    saver.join(0.3)  # with the fix it waits for the reader here
-    release_reader.set()
+    reader = threading.Thread(target=read, daemon=True)
+    saver = threading.Thread(target=save, daemon=True)
+    try:
+        reader.start()
+        assert reader_holds_file.wait(5)
+        saver.start()
+        # The save has reached the contested step while the reader still has
+        # the file open: it either waits for the prefs lock, or (unlocked
+        # reader) has already tried its replace and returned.
+        deadline = time.monotonic() + 5
+        while not saver_blocked.is_set() and saver.is_alive():
+            assert time.monotonic() < deadline, "the save neither waited nor ended"
+            time.sleep(0.01)
+    finally:
+        release_reader.set()
     reader.join(5)
     saver.join(5)
 
@@ -383,6 +420,32 @@ def test_a_page_render_reading_the_prefs_does_not_fail_a_save(monkeypatch, analy
     assert results["read"] == {"dark-mode": "true"}
     assert results["save"].status_code == 200
     assert json.loads(prefs.read_text(encoding="utf-8")) == {"dark-mode": "false"}
+
+
+def test_a_page_render_does_not_wait_for_a_streamer_analytics_write(analytics):
+    # Reading the prefs takes their own lock, not ANALYTICS_FILE_MUTEX, which
+    # a streamer's analytics write holds across its read, write and fsyncs
+    # (review round 2).
+    from TwitchChannelPointsMiner.classes import AnalyticsServer as analytics_module
+    from TwitchChannelPointsMiner.classes.Settings import ANALYTICS_FILE_MUTEX
+
+    (analytics / "dashboard_prefs.json").write_text(
+        json.dumps({"dark-mode": "true"}), encoding="utf-8"
+    )
+    results = {}
+
+    def read():
+        results["read"] = analytics_module.read_dashboard_prefs()
+
+    reader = threading.Thread(target=read, daemon=True)
+    with ANALYTICS_FILE_MUTEX:  # a streamer write in progress
+        reader.start()
+        reader.join(2)
+        finished_while_held = not reader.is_alive()
+    reader.join(5)
+
+    assert finished_while_held
+    assert results["read"] == {"dark-mode": "true"}
 
 
 # --- the helpers --------------------------------------------------------------

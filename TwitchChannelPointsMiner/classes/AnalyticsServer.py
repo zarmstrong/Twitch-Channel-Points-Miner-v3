@@ -98,6 +98,11 @@ ALLOWED_DASHBOARD_PREF_KEYS = {
     "selectedDropCategory",
 }
 MAX_DASHBOARD_PREF_VALUE_LENGTH = 256
+# Held while dashboard_prefs.json is open, by its readers and by the save
+# that replaces it: on Windows a replace fails while another handle has the
+# file open. Its own lock rather than ANALYTICS_FILE_MUTEX, so a page render
+# never waits for a streamer's analytics write.
+DASHBOARD_PREFS_LOCK = Lock()
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ADDRESS_IN_USE_ERRNOS = frozenset(
@@ -657,15 +662,13 @@ def read_dashboard_prefs():
     path = _dashboard_prefs_path()
     if path is None:
         return {}
-    # Under the lock the POST handler replaces the file with: on Windows a
-    # replace fails while another handle has the file open.
-    with ANALYTICS_FILE_MUTEX:
+    with DASHBOARD_PREFS_LOCK:
         return _read_dashboard_prefs_file(path)
 
 
 def _read_dashboard_prefs_file(path):
     """The saved preferences; {} when there are none or the file can't be
-    read. The caller holds ANALYTICS_FILE_MUTEX."""
+    read. The caller holds DASHBOARD_PREFS_LOCK."""
     try:
         with open(path, "r", encoding="utf-8") as file:
             data = json.load(file)
@@ -754,7 +757,7 @@ def dashboard_prefs():
         # rest of this session.
         return Response(json.dumps({}), status=200, mimetype="application/json")
 
-    with ANALYTICS_FILE_MUTEX:
+    with DASHBOARD_PREFS_LOCK:
         prefs = _read_dashboard_prefs_file(path)
         if value is None:
             prefs.pop(key, None)
