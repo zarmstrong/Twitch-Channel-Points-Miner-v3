@@ -3,10 +3,12 @@
 import importlib
 import json
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
 
+from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
 from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
@@ -124,7 +126,7 @@ def _fallback(monkeypatch):
     monkeypatch.setattr(
         Twitch,
         "_Twitch__claim_bonus_without_push",
-        lambda self, streamer: loaded.append(streamer.username),
+        lambda self, streamer, _streamers: loaded.append(streamer.username),
     )
     state = Twitch._MinuteWatchedLoopState()
     streamers = [
@@ -213,7 +215,7 @@ def test_a_failed_check_does_not_stop_the_others(monkeypatch):
     monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock["now"])
     loaded = []
 
-    def load(self, streamer):
+    def load(self, streamer, _streamers):
         if streamer.username == "first":
             raise RuntimeError("Twitch is down")
         loaded.append(streamer.username)
@@ -307,16 +309,24 @@ def _real_gql_fallback(monkeypatch, post):
         "contribute_to_community_goals",
         lambda self, streamer: contributions.append(streamer.username),
     )
-    streamers = [
+    # The miner shares a CopyOnWriteList, which retirement shrinks in place.
+    streamers = CopyOnWriteList(
         SimpleNamespace(
             username=name,
+            channel_id=f"id-{name}",
             is_watching=True,
             is_online=True,
             channel_points=0,
             settings=SimpleNamespace(community_goals=True),
+            explicitly_configured=True,
+            from_followers=False,
+            from_category=False,
+            from_badge_campaign=False,
+            mark_chat_retired=lambda: None,
+            retire_chat=lambda: None,
         )
         for name in ("first", "second")
-    ]
+    )
     state = Twitch._MinuteWatchedLoopState()
 
     def poll():
@@ -428,6 +438,193 @@ def test_a_failed_read_is_logged_at_debug_and_the_next_channel_is_read(
     assert streamers[1].channel_points == 1234
     assert "Unable to check first for a bonus" in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_a_channel_retired_during_its_read_is_not_claimed(monkeypatch, caplog):
+    # #612: the read is in flight when the channel is retired. Its answer
+    # offers a bonus, but the channel gets no claim and no balance update.
+    from tests.test_gql import FakeResponse
+
+    holder, requests_sent = {}, []
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        requests_sent.append(login)
+        streamers = holder["streamers"]
+        if login == "first":
+            streamers.remove(streamers[0])
+        return FakeResponse(_context_payload({"id": f"claim-{login}"}))
+
+    _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    holder["streamers"] = streamers
+    first = streamers[0]
+
+    with caplog.at_level(logging.DEBUG):
+        poll()
+
+    assert first not in streamers
+    assert requests_sent == ["first", "second"]
+    assert claims == [("second", "claim-second")]
+    assert first.channel_points == 0
+    assert "first was removed during its bonus check" in caplog.text
+
+
+def test_a_channel_retired_before_its_turn_in_the_pass_is_not_read(monkeypatch):
+    # #612: the pass's snapshot still holds a channel retired while an
+    # earlier channel was being read; it gets no read and no claim.
+    from tests.test_gql import FakeResponse
+
+    holder, requests_sent = {}, []
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        requests_sent.append(login)
+        streamers = holder["streamers"]
+        if login == "first":
+            streamers.remove(streamers[1])
+        return FakeResponse(_context_payload({"id": f"claim-{login}"}))
+
+    _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    holder["streamers"] = streamers
+    second = streamers[1]
+
+    poll()
+
+    assert second not in streamers
+    # The retired object keeps is_watching, so only the list says it's gone.
+    assert second.is_watching is True
+    assert requests_sent == ["first"]
+    assert claims == [("first", "claim-first")]
+
+
+def test_a_channel_removed_by_a_reload_during_its_read_is_not_claimed(monkeypatch):
+    # #612 through a real retirement path: remove_streamers on a reload,
+    # sharing the miner's list with the minute watcher as the miner does.
+    from tests.test_gql import FakeResponse
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        TwitchChannelPointsMiner,
+    )
+
+    holder, requests_sent = {}, []
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        requests_sent.append(login)
+        if login == "first":
+            TwitchChannelPointsMiner.remove_streamers(holder["miner"], ["first"])
+        return FakeResponse(_context_payload({"id": f"claim-{login}"}))
+
+    _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    removed_topics = []
+    holder["miner"] = SimpleNamespace(
+        running=True,
+        ws_pool=SimpleNamespace(remove_streamer_topics=removed_topics.append),
+        config_reload_lock=threading.Lock(),
+        streamers=streamers,
+        original_streamers=[0, 0],
+        _record_daily_report_retirements=lambda retained: None,
+    )
+    first = streamers[0]
+
+    poll()
+
+    # The reload really retired it, from the very list the pass iterates.
+    assert removed_topics == [first]
+    assert [streamer.username for streamer in streamers] == ["second"]
+    assert requests_sent == ["first", "second"]
+    assert claims == [("second", "claim-second")]
+
+
+def test_a_channel_retired_while_waiting_for_a_read_slot_is_not_read(monkeypatch):
+    # #612 review round 1: the read slots (channel_points_semaphore) are
+    # busy, and the channel is retired while its read waits for one.
+    from tests.test_gql import FakeResponse
+
+    requests_sent = []
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        requests_sent.append(login)
+        return FakeResponse(_context_payload({"id": f"claim-{login}"}))
+
+    twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    first = streamers[0]
+
+    class _SlotFreedAfterRetirement:
+        def __enter__(self):
+            # The first acquire waits while first is retired.
+            if first in streamers:
+                streamers.remove(first)
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    twitch.channel_points_semaphore = _SlotFreedAfterRetirement()
+
+    poll()
+
+    assert first not in streamers
+    assert requests_sent == ["second"]
+    assert claims == [("second", "claim-second")]
+
+
+class _RetiredOnBalanceUpdate:
+    """A channel retired by another thread just as its balance is stored:
+    after the post-read check, before the claim."""
+
+    def __init__(self, streamers, **fields):
+        self.__dict__.update(fields)
+        self._streamers = streamers
+        self._points = 0
+
+    @property
+    def channel_points(self):
+        return self._points
+
+    @channel_points.setter
+    def channel_points(self, value):
+        self._points = value
+        if self in self._streamers:
+            self._streamers.remove(self)
+
+
+def test_a_channel_retired_after_the_read_check_is_still_not_claimed(monkeypatch):
+    # #612 review round 1: the retirement check is repeated as late as
+    # possible, right before the claim request.
+    from tests.test_gql import FakeResponse
+
+    def post(url, json, headers):
+        login = json["variables"]["channelLogin"]
+        return FakeResponse(_context_payload({"id": f"claim-{login}"}))
+
+    _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
+        monkeypatch, post
+    )
+    template = streamers[0]
+    first = _RetiredOnBalanceUpdate(
+        streamers,
+        username="first",
+        channel_id="id-first",
+        is_watching=True,
+        is_online=True,
+        settings=template.settings,
+    )
+    streamers[:] = [first, streamers[1]]
+
+    poll()
+
+    assert first not in streamers
+    assert first.channel_points == 1234
+    assert claims == [("second", "claim-second")]
 
 
 def test_the_fallback_claims_the_bonus_and_leaves_the_goals_alone(monkeypatch):
