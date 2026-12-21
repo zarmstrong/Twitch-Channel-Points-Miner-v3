@@ -2346,6 +2346,53 @@ def test_turning_followers_on_again_without_a_follow_list_retries_after_a_failed
     assert loads == [1, 2, 4]
 
 
+def test_a_followers_revert_to_on_that_raises_is_retried_with_a_reload(
+    monkeypatch,
+):
+    # Turning Followers off raises after it retired the followed channels.
+    # The next save turns it back on, the very settings the watcher last
+    # recorded, and that apply raises before it loads anything, once the
+    # shared config already says on. The retry sees nothing left to change
+    # in the settings, so only the pending follow-list reload makes it read
+    # the list again.
+    twitch = _followers_twitch(followed=("alpha", "beta"))
+    miner = _miner(twitch, [_followed("alpha"), _followed("beta")], followers=True)
+    on = _followers_config(True, None)
+    reloads = []
+    refresh_followers = TwitchChannelPointsMiner.refresh_followers
+
+    def failing(self, mine_config, reload=False):
+        reloads.append(reload)
+        if len(reloads) == 1:
+            refresh_followers(self, mine_config, reload=reload)
+            raise RuntimeError("offline injected turn-off failure")
+        if len(reloads) == 2:
+            raise RuntimeError("offline injected turn-on failure")
+        return refresh_followers(self, mine_config, reload=reload)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_followers", failing)
+
+    calls, loads = _drive_follower_saves(
+        monkeypatch,
+        miner,
+        _followers_config(True, None),
+        [
+            (b"off", _followers_config(False, None)),
+            (b"on", on),
+            (b"on", on),
+            (b"on", on),
+        ],
+    )
+
+    # Off (raised), back on (raised before loading), then the retry.
+    assert calls == [(False, None), (True, None), (True, None)]
+    assert reloads == [False, False, True]
+    assert miner.followers_enabled is True
+    assert sorted(_names(miner)) == ["alpha", "beta"]
+    # The pass after the retry finds nothing left to do.
+    assert loads == [1, 2, 3]
+
+
 def test_a_followers_revert_whose_retirement_raises_still_retires_and_rechecks(
     monkeypatch,
 ):
