@@ -184,6 +184,75 @@ def test_add_streamers_keeps_the_channels_loaded_before_one_that_fails(
     _assert_consistent(miner)
 
 
+def test_repeated_failures_before_a_channel_is_tracked_keep_nothing(monkeypatch):
+    # Every retry builds a new object, and none of them was tracked: History
+    # keeps no retired record of them, so retries can't grow it.
+    miner = _real_miner(monkeypatch)
+
+    def get_channel_id(_username):
+        raise RuntimeError("Twitch is down")
+
+    miner.twitch.get_channel_id = get_channel_id
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            miner.add_streamers([Streamer("bad")])
+
+    assert _names(miner) == []
+    assert journal.JOURNAL._retired == {}
+
+
+class _StuckChat:
+    """A chat that doesn't stop: its stop raises, or its join times out."""
+
+    def __init__(self, stop_raises):
+        self.stop_raises = stop_raises
+        self.retired = False
+        self.channel = "bad"
+        self.stops = 0
+
+    def is_alive(self):
+        return True
+
+    def stop(self):
+        self.stops += 1
+        if self.stop_raises:
+            raise OSError("socket closed")
+
+    def join(self, timeout=None):
+        pass
+
+
+@pytest.mark.parametrize("stop_raises", [True, False])
+def test_the_chat_of_an_unloaded_channel_stays_pending_for_shutdown(
+    monkeypatch, stop_raises
+):
+    # "bad" gets a chat, is tracked, then its subscription raises. Its chat
+    # is stopped once the lock is free; one that doesn't stop stays in
+    # chats_to_retire, where shutdown stops it again.
+    from TwitchChannelPointsMiner.classes.Chat import ChatPresence
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+    from tests.test_source_switch_reload import miner_module
+
+    miner = _real_miner(monkeypatch, fail_for={"bad"})
+    monkeypatch.setattr(Settings.streamer_settings, "chat", ChatPresence.ONLINE)
+    chats = []
+
+    def thread_chat(*_args):
+        chats.append(_StuckChat(stop_raises))
+        return chats[-1]
+
+    monkeypatch.setattr(miner_module, "ThreadChat", thread_chat)
+
+    with pytest.raises(RuntimeError, match="Twitch is down"):
+        miner.add_streamers([Streamer("bad")])
+
+    assert _names(miner) == []
+    assert len(chats) == 1
+    assert chats[0].retired is True
+    assert chats[0].stops == 1
+    assert miner.chats_to_retire == chats
+
+
 def test_a_channel_whose_loading_fails_once_tracked_is_unloaded(monkeypatch):
     # "bad" is tracked, then its subscription raises: it leaves the lists,
     # History and PubSub again, so the same call can load it later.

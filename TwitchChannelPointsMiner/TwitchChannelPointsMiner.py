@@ -3963,7 +3963,10 @@ class TwitchChannelPointsMiner:
         """Add explicitly configured streamers to a running miner."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
-        with self.config_reload_lock:
+        # Through _config_reload_locked, so the chat of a channel whose
+        # loading raised is stopped once the lock is free and stays pending
+        # for shutdown until it has (#607).
+        with _config_reload_locked(self):
             if self._stopping():
                 # Shutdown took its snapshot under the lock and won't
                 # retire a channel added after it.
@@ -4279,22 +4282,28 @@ class TwitchChannelPointsMiner:
         remove_streamers retires one: tracked without the subscriptions
         and baseline the rest of the loading gives it, the retry of the same
         save would skip it as already tracked (#607). Each step runs even
-        when another raises; the caller raises the loading error."""
+        when another raises; the caller raises the loading error.
+
+        One that raised before it was tracked only has its chat stopped:
+        nothing else reached it, and History keeps no retired record of an
+        object nobody tracked (a retry builds a new one each time)."""
         streamer.explicitly_configured = False
-        for step in (
-            history_journal.JOURNAL.retire,
-            lambda unloaded: _ws_pool(self).remove_streamer_topics(unloaded),
-            lambda unloaded: _retire_chat_after_unlock(self, unloaded),
-        ):
+        tracked = any(other is streamer for other in self.streamers)
+        steps = []
+        if tracked:
+            steps.append(lambda: history_journal.JOURNAL.retire(streamer))
+            steps.append(lambda: _ws_pool(self).remove_streamer_topics(streamer))
+        steps.append(lambda: _retire_chat_after_unlock(self, streamer))
+        for step in steps:
             try:
-                step(streamer)
+                step()
             except Exception as error:
                 logger.debug(
                     "Undoing the loading of %s: %s",
                     streamer.username,
                     type(error).__name__,
                 )
-        if not any(tracked is streamer for tracked in self.streamers):
+        if not tracked:
             return
         retained = []
         retained_baselines = []
