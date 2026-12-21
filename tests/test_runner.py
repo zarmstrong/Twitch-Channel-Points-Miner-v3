@@ -300,6 +300,59 @@ def test_config_watcher_restores_a_reverted_change_whose_refresh_failed(
     assert initial.MINE_CONFIG.get("wildcard_categories", False) == original[1]
 
 
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        # A STREAMERS entry removed.
+        ({"streamers": ["one", "two"]}, {"streamers": ["one"]}),
+        # Followers turned off.
+        ({"followers": True}, {"followers": False}),
+    ],
+)
+def test_config_watcher_retries_a_source_recheck_that_failed(
+    monkeypatch, before, after
+):
+    # #596: the category refresh a retired channel asks for is retried on
+    # the next pass over the same file when it raises, and the badge check
+    # after it runs.
+    calls = []
+
+    def refresh_categories(_config):
+        calls.append("categories")
+        if calls.count("categories") == 1:
+            raise RuntimeError("Twitch is down")
+
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        add_streamers=lambda _items: None,
+        remove_streamers=lambda names: calls.append(("remove", sorted(names))),
+        refresh_categories=refresh_categories,
+        refresh_followers=lambda _config, reload=False: calls.append("followers")
+        or True,
+        refresh_badge_drops=lambda _config, check=False: calls.append(
+            ("badges", check)
+        ),
+    )
+
+    def config(settings):
+        return SimpleNamespace(
+            STREAMERS=[Streamer(name) for name in settings.get("streamers", ["one"])],
+            MINER_CONFIG={},
+            ANALYTICS_CONFIG=None,
+            MINE_CONFIG={
+                "categories": ["rust"],
+                "followers": settings.get("followers", False),
+                "auto_mine_badge_drops": True,
+            },
+        )
+
+    _watch_same_file_twice(monkeypatch, miner, config(before), config(after))
+
+    assert calls.count("categories") == 2
+    assert calls[-2:] == ["categories", ("badges", True)]
+
+
 def test_main_still_converts_existing_legacy_runner(tmp_path, monkeypatch):
     config_dir = tmp_path / "config"
     config_dir.mkdir()
@@ -1353,15 +1406,20 @@ def test_requested_restart_warns_when_a_quest_claim_is_still_being_sent(caplog):
         stop_drop_claim_workers=lambda: calls.append("stop"),
         wait_for_reward_claim_pass=lambda timeout: calls.append(("pass", timeout))
         or False,
+        wait_for_drop_claim=lambda timeout: calls.append(("claim", timeout)) or False,
         join_drop_claim_workers=lambda timeout: calls.append(("claims", timeout)) or [],
     )
 
     with caplog.at_level("WARNING", logger=runner.logger.name):
         runner._stop_drop_claims_before_restart(SimpleNamespace(twitch=twitch))
 
-    # Still stopped in order, and the restart goes on.
-    assert calls == ["stop", ("pass", 60), ("claims", 60)]
-    assert "still being sent at the restart" in caplog.text
+    # Still stopped in order, and the restart goes on: the inline claim
+    # before the claim threads, whose report writer it may queue rows for.
+    assert calls == ["stop", ("pass", 60), ("claim", 60), ("claims", 60)]
+    assert "A reward campaign claim was still being sent at the restart" in (
+        caplog.text
+    )
+    assert "A Drop claim was still being sent at the restart" in caplog.text
 
 
 def test_requested_restart_goes_on_when_stopping_drop_claims_fails(
