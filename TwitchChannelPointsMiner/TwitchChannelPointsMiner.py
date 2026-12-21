@@ -2189,14 +2189,11 @@ class TwitchChannelPointsMiner:
             return time.time() if quest_search_asked else None
         return min(next_category_refresh_at, time.time())
 
-    def __subscribe_user_drop_events(self, adding=()):
+    def __subscribe_user_drop_events(self):
         # Claim drops as soon as Twitch reports them claimable. Only needed when
         # some streamer claims drops; submit() is idempotent per topic.
-        # `adding`: channels being loaded that aren't in the list yet.
         if (
-            at_least_one_value_in_settings_is(
-                [*self.streamers, *adding], "claim_drops", True
-            )
+            at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
             is not True
         ):
             return
@@ -4188,6 +4185,31 @@ class TwitchChannelPointsMiner:
         return _followers_get_watch_streaks(self)
 
     def _add_streamers(self, streamers):
+        def finish_loading(streamer):
+            # The loading steps of an added channel once it is tracked: its
+            # daily-report baseline and PubSub subscriptions. Each is a
+            # no-op where already done (submit() is idempotent per topic,
+            # the baseline is kept once set), so a retry runs them again.
+            self._record_daily_report_streamers([streamer])
+            _ws_pool(self).submit(
+                PubsubTopic("video-playback-by-id", streamer=streamer)
+            )
+            if streamer.settings.follow_raid is True:
+                _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
+            if streamer.settings.make_predictions is True:
+                _ws_pool(self).submit(
+                    PubsubTopic("predictions-channel-v1", streamer=streamer)
+                )
+            if streamer.settings.claim_moments is True:
+                _ws_pool(self).submit(
+                    PubsubTopic("community-moments-channel-v1", streamer=streamer)
+                )
+            if streamer.settings.community_goals is True:
+                _ws_pool(self).submit(
+                    PubsubTopic("community-points-channel-v1", streamer=streamer)
+                )
+            self.__subscribe_user_drop_events()
+
         existing = {streamer.username for streamer in self.streamers}
         for configured in streamers:
             # The object being loaded, from when History records it again
@@ -4205,6 +4227,9 @@ class TwitchChannelPointsMiner:
                 # source does not retire a channel the user now lists.
                 for tracked in self.streamers:
                     if tracked.username == username:
+                        # Already configured: a reload whose loading of it
+                        # raised once it was tracked passes it again (#607).
+                        resume = tracked.explicitly_configured is True
                         # A Drops channel now listed joins History.
                         with history_journal.JOURNAL.eligibility_change(tracked):
                             tracked.explicitly_configured = True
@@ -4213,6 +4238,10 @@ class TwitchChannelPointsMiner:
                         # startup would build it: the source it came from
                         # may have turned it off.
                         _set_watch_streak(tracked, _configured_watch_streak(configured))
+                        if resume:
+                            # The steps after the append run again; each
+                            # leaves what is already done as it is.
+                            finish_loading(tracked)
                 continue
             try:
                 streamer = (
@@ -4245,36 +4274,15 @@ class TwitchChannelPointsMiner:
                 # An object added back can still be online from before it was
                 # removed, with no transition for the check to record.
                 history_journal.JOURNAL.record_live(streamer)
-                # Everything that can fail comes before the channel is
-                # tracked: one whose loading raises was never in the lists,
-                # so nothing else picked it up and unloading it keeps no
-                # record of it (#607). A PubSub message for it that arrives
-                # before the append below is dropped as for an untracked
-                # channel.
-                _ws_pool(self).submit(
-                    PubsubTopic("video-playback-by-id", streamer=streamer)
-                )
-                if streamer.settings.follow_raid is True:
-                    _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
-                if streamer.settings.make_predictions is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("predictions-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.claim_moments is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-moments-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.community_goals is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-points-channel-v1", streamer=streamer)
-                    )
-                self.__subscribe_user_drop_events(adding=(streamer,))
                 self.streamers.append(streamer)
                 self.original_streamers.append(streamer.channel_points)
-                # Tracked: an error from here on leaves it loaded.
+                # Tracked, before its subscriptions, so no PubSub message for
+                # it is dropped as one for an untracked channel. An error
+                # from here on leaves it tracked, and the retry of the same
+                # save finishes it (the `resume` above).
                 loading = None
-                self._record_daily_report_streamers([streamer])
                 existing.add(username)
+                finish_loading(streamer)
                 logger.info(
                     f"Added {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_plus_sign:"},
@@ -4291,13 +4299,13 @@ class TwitchChannelPointsMiner:
 
     def __unload_streamer(self, streamer):
         """Undo what _add_streamers gave a channel whose loading raised
-        before it was tracked (#607): its PubSub topics, the `live` History
-        recorded when the online check found it live, and its chat. Nothing
-        else reached it, so the retry of the same save loads it from the
-        start, and History keeps no retired record of it (each retry builds
-        a new object). Each step runs even when another raises; the caller
-        raises the loading error."""
-        steps = [lambda: _ws_pool(self).remove_streamer_topics(streamer)]
+        before it was tracked (#607): the `live` History recorded when the
+        online check found it live, and its chat. Nothing else reached it,
+        so the retry of the same save loads it from the start, and History
+        keeps no retired record of it (each retry builds a new object).
+        Each step runs even when another raises; the caller raises the
+        loading error."""
+        steps = []
         if getattr(streamer, "is_online", False) is True:
             # Before explicitly_configured goes: History only writes it for
             # a channel it records.

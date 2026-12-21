@@ -1370,7 +1370,7 @@ def test_add_streamers_attaches_the_watch_streak_cache(monkeypatch):
         watch_streak_cache=cache,
         ws_pool=SimpleNamespace(submit=lambda topic: None),
         _record_daily_report_streamers=lambda streamers: None,
-        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda **_: None,
+        _TwitchChannelPointsMiner__subscribe_user_drop_events=lambda: None,
     )
 
     TwitchChannelPointsMiner._add_streamers(miner, ["newcomer"])
