@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.30.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.1...3.30.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **analytics:** a failed migration no longer leaves a read-only backup that blocks later starts on Windows ([#625](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/625)) ([837fbf6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/837fbf6a3c052bfc8719ce41931f67c31da4ee7f))
+* **analytics:** keep a payout's accounting when its analytics file can't be read ([#622](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/622)) ([6825cac](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6825cac9dab0457f4f4634ecce99e71a7116da0e)), refs [#613](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/613)
+* **config:** finish every STREAMERS removal when a retirement step raises ([#627](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/627)) ([89e88ff](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/89e88ffbc2c5def67693e3c8cd8902e12488a6b1))
+* **config:** restore follower settings after a partially failed reload ([#624](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/624)) ([c82b051](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/c82b051d624953042f7ee15f5c19f2d178b4d34d))
+* **config:** restore the badge switch when a failed reload is reverted ([#633](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/633)) ([0d23284](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0d23284663d43c74a5250a1eccbb613738376654))
+* **pubsub:** skip channels retired during a bonus-claim fallback pass ([#619](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/619)) ([7f87ae8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/7f87ae837198a805b15a90cf10fc53ac171bab19))
+
+
+### Documentation
+
+* **config:** say a failed config reload is retried on the next poll ([#618](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/618)) ([25e1c2b](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/25e1c2b50463784a81245a6fe49421eceba38fa0)), refs [#611](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/611)
+
 ## [3.30.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.0...3.30.1) (2026-12-21)
 
 
