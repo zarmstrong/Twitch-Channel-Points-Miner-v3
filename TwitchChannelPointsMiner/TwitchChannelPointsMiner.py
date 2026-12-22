@@ -388,6 +388,29 @@ def _ws_pool(miner: "TwitchChannelPointsMiner") -> WebSocketsPool:
     return cast(WebSocketsPool, miner.ws_pool)
 
 
+def _finish_loading_streamer(miner, streamer):
+    """The loading steps of a STREAMERS channel once it is tracked: its
+    daily-report baseline and PubSub subscriptions. Each is a no-op where
+    already done (submit() is idempotent per topic, the baseline is kept
+    once set), so a retry runs them again (#607). Module-level, so the
+    tests that call _add_streamers on a SimpleNamespace miner reach it."""
+    miner._record_daily_report_streamers([streamer])
+    _ws_pool(miner).submit(PubsubTopic("video-playback-by-id", streamer=streamer))
+    if streamer.settings.follow_raid is True:
+        _ws_pool(miner).submit(PubsubTopic("raid", streamer=streamer))
+    if streamer.settings.make_predictions is True:
+        _ws_pool(miner).submit(PubsubTopic("predictions-channel-v1", streamer=streamer))
+    if streamer.settings.claim_moments is True:
+        _ws_pool(miner).submit(
+            PubsubTopic("community-moments-channel-v1", streamer=streamer)
+        )
+    if streamer.settings.community_goals is True:
+        _ws_pool(miner).submit(
+            PubsubTopic("community-points-channel-v1", streamer=streamer)
+        )
+    miner._TwitchChannelPointsMiner__subscribe_user_drop_events()
+
+
 def _retire_chat_after_unlock(miner, streamer):
     """Retire a streamer's chat, after config_reload_lock is released when
     this thread holds it through _config_reload_locked (now otherwise).
@@ -3988,7 +4011,10 @@ class TwitchChannelPointsMiner:
         """Add explicitly configured streamers to a running miner."""
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
-        with self.config_reload_lock:
+        # Through _config_reload_locked, so the chat of a channel whose
+        # loading raised is stopped once the lock is free and stays pending
+        # for shutdown until it has (#607).
+        with _config_reload_locked(self):
             if self._stopping():
                 # Shutdown took its snapshot under the lock and won't
                 # retire a channel added after it.
@@ -4003,12 +4029,38 @@ class TwitchChannelPointsMiner:
                 # channels this call appended count (one already tracked
                 # was loaded by a source that started the worker if it
                 # needed one), including those appended before an error.
+                # The watcher's finish_loading starts it for a channel an
+                # earlier call appended but couldn't start it for (#607).
                 if any(
                     id(streamer) not in tracked_before
                     and streamer.settings.claim_drops is True
                     for streamer in self.streamers
                 ):
                     self.__start_campaign_sync_worker()
+
+    def finish_loading(self, usernames):
+        """Finish loading the tracked channels named, whose STREAMERS
+        addition raised in an earlier reload (#607): the daily-report
+        baseline and PubSub subscriptions their settings ask for, and the
+        campaign sync worker that addition may not have started. Whichever
+        source holds them now (STREAMERS again, or Followers that took one
+        over). Each step is a no-op where already done, so the watcher calls
+        it until it goes through. A name no longer tracked is skipped."""
+        if not self.running or self.ws_pool is None:
+            raise RuntimeError("The miner is not ready for live configuration changes")
+        requested = {str(username).lower().strip() for username in usernames}
+        with _config_reload_locked(self):
+            if self._stopping():
+                return
+            finishing = [
+                streamer
+                for streamer in self.streamers
+                if streamer.username in requested
+            ]
+            for streamer in finishing:
+                _finish_loading_streamer(self, streamer)
+            if any(streamer.settings.claim_drops is True for streamer in finishing):
+                self.__start_campaign_sync_worker()
 
     def __start_campaign_sync_worker(self):
         """Start the Sync campaigns/inventory worker unless one exists.
@@ -4260,6 +4312,10 @@ class TwitchChannelPointsMiner:
     def _add_streamers(self, streamers):
         existing = {streamer.username for streamer in self.streamers}
         for configured in streamers:
+            # The object being loaded, from when History records it again
+            # until it is tracked: an error in between undoes what this
+            # channel got (#607).
+            loading = None
             username = (
                 configured.username
                 if isinstance(configured, Streamer)
@@ -4289,6 +4345,7 @@ class TwitchChannelPointsMiner:
                 streamer.explicitly_configured = True
                 # Tracked again: History records this object again, also
                 # one removed earlier and passed back in.
+                loading = streamer
                 history_journal.JOURNAL.reinstate(streamer)
                 # Same durable streak state as streamers built at startup.
                 streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
@@ -4312,26 +4369,13 @@ class TwitchChannelPointsMiner:
                 history_journal.JOURNAL.record_live(streamer)
                 self.streamers.append(streamer)
                 self.original_streamers.append(streamer.channel_points)
-                self._record_daily_report_streamers([streamer])
+                # Tracked, before its subscriptions, so no PubSub message for
+                # it is dropped as one for an untracked channel. An error
+                # from here on leaves it tracked, and the watcher has
+                # finish_loading finish it.
+                loading = None
                 existing.add(username)
-                _ws_pool(self).submit(
-                    PubsubTopic("video-playback-by-id", streamer=streamer)
-                )
-                if streamer.settings.follow_raid is True:
-                    _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
-                if streamer.settings.make_predictions is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("predictions-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.claim_moments is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-moments-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.community_goals is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-points-channel-v1", streamer=streamer)
-                    )
-                self.__subscribe_user_drop_events()
+                _finish_loading_streamer(self, streamer)
                 logger.info(
                     f"Added {streamer.username} from the reloaded configuration",
                     extra={"emoji": ":heavy_plus_sign:"},
@@ -4341,6 +4385,35 @@ class TwitchChannelPointsMiner:
                     f"Streamer {username} does not exist",
                     extra={"emoji": ":cry:"},
                 )
+            except Exception:
+                if loading is not None:
+                    self.__unload_streamer(loading)
+                raise
+
+    def __unload_streamer(self, streamer):
+        """Undo what _add_streamers gave a channel whose loading raised
+        before it was tracked (#607): the `live` History recorded when the
+        online check found it live, and its chat. Nothing else reached it,
+        so the retry of the same save loads it from the start, and History
+        keeps no retired record of it (each retry builds a new object).
+        Each step runs even when another raises; the caller raises the
+        loading error."""
+        steps = []
+        if getattr(streamer, "is_online", False) is True:
+            # Before explicitly_configured goes: History only writes it for
+            # a channel it records.
+            steps.append(lambda: history_journal.JOURNAL.record_untracked(streamer))
+        steps.append(lambda: _retire_chat_after_unlock(self, streamer))
+        for step in steps:
+            try:
+                step()
+            except Exception as error:
+                logger.debug(
+                    "Undoing the loading of %s: %s",
+                    streamer.username,
+                    type(error).__name__,
+                )
+        streamer.explicitly_configured = False
 
     def refresh_categories(self, mine_config):
         """Apply the current configured category list to a running miner."""

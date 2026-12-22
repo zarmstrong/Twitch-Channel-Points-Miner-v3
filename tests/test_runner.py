@@ -184,6 +184,7 @@ def _fake_blacklist_miner(calls, follow_answers=None):
         ("add", [_streamer_name(streamer) for streamer in items])
     )
     miner.remove_streamers = lambda names: calls.append(("remove", set(names)))
+    miner.finish_loading = lambda names: calls.append(("finish", sorted(names)))
     miner.refresh_categories = lambda _config: calls.append("categories")
     miner.refresh_followers = refresh_followers
     miner.refresh_badge_drops = lambda _config, check=False: calls.append(
@@ -316,7 +317,9 @@ def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
     monkeypatch,
 ):
     # The save that unblocks "two" also adds "new" to STREAMERS, which fails
-    # once: the retry still has the sources load "two" again.
+    # once: the sources still load "two" again. Since #607 the rest of the
+    # failed pass runs (the sources' reloads included) and only the
+    # additions are retried by the next poll.
     initial = _blacklist_config(["two"], **_ALL_SOURCES)
     calls = []
     miner = _fake_blacklist_miner(calls)
@@ -336,10 +339,11 @@ def test_config_watcher_keeps_an_unblock_pending_through_a_failed_reload(
 
     assert calls == [
         ("blacklist", []),
-        ("add", ["two", "new"]),
         ("followers", True),
         "categories",
         ("badges", True),
+        ("add", ["two", "new"]),
+        ("finish", ["new", "two"]),
     ]
 
 

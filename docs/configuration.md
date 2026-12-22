@@ -263,6 +263,17 @@ mark, still stops, because that change is saved first.
   that source. Its watch streak follows that source, as at startup; its
   other `STREAMERS` settings stay until a restart. A loaded channel that
   is listed in `STREAMERS` again gets the watch streak its entry gives it.
+  New entries are loaded one at a time, so if one fails (Twitch doesn't
+  answer, for example), the ones before it may already be loaded. The error
+  is logged and the watcher applies the same file again on its next poll,
+  loading the entries still missing once each. A save that takes the new
+  entries out again, even one that restores the file's earlier bytes, removes
+  the ones already loaded, and a channel another source loaded stays under
+  that source. The rest of the save is applied meanwhile, so entries it
+  takes out are removed even while another entry keeps failing to load. If
+  another source (Followers, for example) loads a failing entry before it
+  loads, the channel keeps that source's settings, apart from the watch
+  streak `STREAMERS` gives it, until a restart.
   A removal goes through even if part of it fails (a channel's PubSub
   topics or chat, for example): the error is logged, the other removals
   still run, and a removed channel listed in `STREAMERS` again is loaded

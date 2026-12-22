@@ -368,6 +368,14 @@ def _watch_config(path, miner, initial_config, interval):
         for streamer in initial_streamers
         if _streamer_username(streamer) not in blocked
     }
+    # The STREAMERS entries an add_streamers call that raised was given: it
+    # may have added some, or marked a channel another source loaded as
+    # configured, before it did. Until a pass gets to the end, the file's
+    # STREAMERS is compared with these too, so a save (or the exact bytes)
+    # that takes them off again removes them (#607). One the file still
+    # lists is passed again, and add_streamers adds only what it doesn't
+    # track.
+    attempted_streamers: set[str] = set()
     # The removals of a remove_streamers call that raised: asked for again
     # until a call goes through, so a channel another source keeps, whose
     # hand-over to that source failed, gets it. Those it retired are gone
@@ -435,6 +443,9 @@ def _watch_config(path, miner, initial_config, interval):
         time.sleep(1)
     while miner.running:
         time.sleep(interval)
+        # The loading errors this pass keeps to raise at its end: a later
+        # step that raises first doesn't hide them from the log.
+        loading_errors: list[Exception] = []
         try:
             current_digest = _config_digest(path)
             if current_digest == digest and not reload_incomplete:
@@ -446,6 +457,14 @@ def _watch_config(path, miner, initial_config, interval):
                 _streamer_username(streamer): streamer
                 for streamer in _mined_streamers(updated)
                 if _streamer_username(streamer) not in updated_blocked
+            }
+            # As the file gives them: add_streamers fills in the defaults of
+            # the objects it loads, which the next load of the same file
+            # doesn't have, so a snapshot taken after it reports a settings
+            # change on every later save (#607).
+            updated_streamer_snapshot = {
+                username: _streamer_settings_snapshot(streamer)
+                for username, streamer in updated_streamers.items()
             }
             # First, so no source loads a channel just blacklisted. One that
             # left the list is loaded again by its sources below: STREAMERS
@@ -463,6 +482,7 @@ def _watch_config(path, miner, initial_config, interval):
                     applied_blacklist = None
                     blocked |= updated_blocked
                     known_streamers -= updated_blocked
+                    attempted_streamers -= updated_blocked
                     raise
                 # Once applied: a reload that fails before retries it.
                 if blocked - updated_blocked:
@@ -472,17 +492,45 @@ def _watch_config(path, miner, initial_config, interval):
                 # Retired now: a STREAMERS entry it names is added again once
                 # unblocked, even if this pass fails before its end.
                 known_streamers -= updated_blocked
+                attempted_streamers -= updated_blocked
             unblocked = pending_unblock
             additions = [
                 streamer
                 for username, streamer in updated_streamers.items()
                 if username not in known_streamers
             ]
+            # Raised at the end of the pass: the rest of it still runs in
+            # its order, so the entries this save takes out go (after the
+            # follow list, which may keep them) also while an addition keeps
+            # failing on every poll (#607).
+            addition_error = None
             if additions:
-                miner.add_streamers(additions)
-                known_streamers |= {
-                    _streamer_username(streamer) for streamer in additions
-                }
+                added = {_streamer_username(streamer) for streamer in additions}
+                # Entries an earlier addition failed on: it may have left
+                # them tracked without their subscriptions or the Drops
+                # worker, which finish_loading gives them. Run whatever this
+                # addition does, so another entry that keeps failing can't
+                # hold them back.
+                retrying = attempted_streamers & added
+                try:
+                    miner.add_streamers(additions)
+                except Exception as error:
+                    addition_error = error
+                    loading_errors.append(error)
+                    attempted_streamers |= added
+                else:
+                    known_streamers |= added
+                    attempted_streamers -= added
+                if retrying:
+                    try:
+                        miner.finish_loading(retrying)
+                    except Exception as error:
+                        if addition_error is None:
+                            addition_error = error
+                        loading_errors.append(error)
+                        # Finished on a later pass.
+                        attempted_streamers |= retrying
+                        known_streamers -= retrying
             # After the additions, so a channel added to STREAMERS isn't
             # loaded with a followed channel's settings, and before the
             # removals, so one that leaves STREAMERS and is followed stays.
@@ -551,8 +599,12 @@ def _watch_config(path, miner, initial_config, interval):
                     is not False
                 ):
                     pending_follow_reload = False
+            # With what a failed addition may have added: a channel it marked
+            # configured that another source loaded stays, as that source's.
             # A pending one listed again is left to the additions above.
-            removals = (known_streamers | pending_removals) - set(updated_streamers)
+            removals = (known_streamers | attempted_streamers | pending_removals) - set(
+                updated_streamers
+            )
             if removals:
                 try:
                     miner.remove_streamers(removals)
@@ -564,12 +616,22 @@ def _watch_config(path, miner, initial_config, interval):
                     # tracked for another source is adopted), and the source
                     # recheck their removal asks for runs on the next pass.
                     # Until a call goes through they are asked for again.
+                    # A failed addition's entry among them stays attempted,
+                    # so its finish_loading below still runs then.
                     known_streamers -= removals
                     pending_removals = removals
                     source_recheck_pending = True
                     raise
             pending_removals = set()
-            known_streamers = set(updated_streamers)
+            # One whose addition failed once it was tracked and that another
+            # source keeps (Followers adopted it meanwhile) didn't get all
+            # of its loading: finished until that goes through.
+            left_streamers = attempted_streamers - set(updated_streamers)
+            if left_streamers:
+                miner.finish_loading(left_streamers)
+            # The ones still listed whose addition failed are passed again.
+            attempted_streamers &= set(updated_streamers)
+            known_streamers = set(updated_streamers) - attempted_streamers
             updated_badges = _settings(updated.MINE_CONFIG, badge_defaults)
             # What the miner was last given: a refresh that raised leaves the
             # failed save's value here while live_badges keeps the last
@@ -598,10 +660,6 @@ def _watch_config(path, miner, initial_config, interval):
                     # Before the categories, which may load what it retires.
                     miner.refresh_badge_drops(initial_config.MINE_CONFIG)
                     live_badges = updated_badges
-            updated_streamer_snapshot = {
-                username: _streamer_settings_snapshot(streamer)
-                for username, streamer in updated_streamers.items()
-            }
             changed_streamer_settings = any(
                 username in streamer_snapshot
                 and updated_streamer_snapshot[username] != streamer_snapshot[username]
@@ -683,12 +741,26 @@ def _watch_config(path, miner, initial_config, interval):
                     "a restart.",
                     extra={"event": Events.CONFIGURATION},
                 )
-            streamer_snapshot = updated_streamer_snapshot
+            # An entry whose addition failed counts once the miner tracks
+            # it: one never loaded loads with the settings of the save that
+            # does load it, so a change before then needs no restart.
+            tracked = {
+                getattr(streamer, "username", None)
+                for streamer in list(getattr(miner, "streamers", None) or ())
+            }
+            streamer_snapshot = {
+                username: snapshot
+                for username, snapshot in updated_streamer_snapshot.items()
+                if username not in attempted_streamers or username in tracked
+            }
             restart_snapshot = updated_restart_snapshot
             # Every refresh an unblock asked for has run.
             pending_unblock = False
             # Every refresh a retired channel asked for has run.
             source_recheck_pending = False
+            if addition_error is not None:
+                # The next poll loads the same file again and retries it.
+                raise addition_error
             digest = getattr(updated, "__loaded_digest__", None) or current_digest
             reload_incomplete = False
             logger.info(
@@ -696,10 +768,17 @@ def _watch_config(path, miner, initial_config, interval):
             )
         except Exception as error:
             reload_incomplete = True
-            logger.error(
-                f"Unable to reload configuration: {error}",
-                extra={"event": Events.CONFIGURATION},
-            )
+            # Each once, in the pass's order: the one raised may be a kept
+            # loading error.
+            logged: list[Exception] = []
+            for failure in [*loading_errors, error]:
+                if any(failure is earlier for earlier in logged):
+                    continue
+                logged.append(failure)
+                logger.error(
+                    f"Unable to reload configuration: {failure}",
+                    extra={"event": Events.CONFIGURATION},
+                )
 
 
 CONFIG_RELOAD_ENV = "TCPM_CONFIG_RELOAD_SECONDS"
