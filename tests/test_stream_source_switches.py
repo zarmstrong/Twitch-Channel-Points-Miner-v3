@@ -1312,7 +1312,9 @@ def _watch_reloads(monkeypatch, initial, *updates, followers_results=()):
     calls = []
     followers_results = list(followers_results)
 
-    def refresh_followers(config):
+    def refresh_followers(config, reload=False):
+        # reload: the watcher's retry of a follow list that didn't load
+        # passes reload=True (#604); it is the same call for these tests.
         calls.append(
             (
                 "followers",

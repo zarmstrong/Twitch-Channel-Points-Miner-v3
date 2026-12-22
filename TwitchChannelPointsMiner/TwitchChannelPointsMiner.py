@@ -4018,12 +4018,19 @@ class TwitchChannelPointsMiner:
         once shutdown began."""
         if getattr(self, "sync_campaigns_thread", None) is not None:
             return
-        self.sync_campaigns_thread = threading.Thread(
+        thread = threading.Thread(
             target=self.twitch.sync_campaigns,
             args=(self.streamers,),
             name="Sync campaigns/inventory",
         )
-        self.sync_campaigns_thread.start()
+        self.sync_campaigns_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            # A thread that never ran would keep every later caller from
+            # starting one (#604).
+            self.sync_campaigns_thread = None
+            raise
 
     def remove_streamers(self, usernames):
         """Remove explicit streamers from a running miner safely.
@@ -4412,7 +4419,10 @@ class TwitchChannelPointsMiner:
 
         Returns False when the follow list couldn't be loaded, so the next
         reload tries again: turned on, Followers stays off with nothing
-        loaded; reloaded, it stays on with what it had. True otherwise.
+        loaded; reloaded, it stays on with what it had. Also False when a
+        followed channel couldn't be tracked (it is taken out again) or the
+        campaign sync worker for them didn't start: Followers stays on with
+        the others, and the next reload reads the list again. True otherwise.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
@@ -4468,6 +4478,10 @@ class TwitchChannelPointsMiner:
         setting = mine_config.get("followers_watch_streak")
         to_build = []
         generation = None
+        errors: list[Exception] = []
+        # Followed channels that couldn't be loaded: logged, and False is
+        # returned, so the watcher's next reload reads the list again.
+        load_errors: list[Exception] = []
         with _config_reload_locked(self):
             self.followers_watch_streak = None if setting is None else setting is True
             if switched:
@@ -4479,29 +4493,37 @@ class TwitchChannelPointsMiner:
                 if enabled:
                     to_build = self.__adopt_followed_streamers(followed)
                 else:
-                    self.__retire_followed_streamers()
+                    self.__retire_followed_streamers(errors)
             elif reload and not self._stopping():
                 self.followed_usernames = frozenset(followed)
                 generation = self.followers_generation = (
                     getattr(self, "followers_generation", 0) + 1
                 )
                 to_build = self.__adopt_followed_streamers(followed)
+            if getattr(self, "followers_enabled", False) is True:
+                # Also for channels an earlier reload tracked, if the worker
+                # didn't start then, whatever this one's follow list did.
+                self.__start_followed_drops_worker(load_errors)
             self.__apply_followed_watch_streaks()
 
-        if not to_build:
-            return applied
-        # The new channels are built without the lock (each makes requests to
-        # Twitch), then tracked under it if Followers is still on from this
-        # reload. A built channel isn't checked online until it is tracked,
-        # so one that isn't tracked is left without a chat, History record or
-        # websocket topic.
-        built = self.__build_followed_streamers(to_build, generation)
-        added = []
-        if built:
-            with _config_reload_locked(self):
-                added = self.__track_followed_streamers(built, generation)
-        self.__finish_followed_streamers(added)
-        return applied
+        if errors:
+            # The watcher retries this saved configuration on its next poll.
+            raise errors[0]
+        if to_build:
+            # The new channels are built without the lock (each makes
+            # requests to Twitch), then tracked under it if Followers is
+            # still on from this reload. A built channel isn't checked
+            # online until it is tracked, so one that isn't tracked is left
+            # without a chat, History record or websocket topic.
+            built = self.__build_followed_streamers(to_build, generation)
+            added = []
+            if built:
+                with _config_reload_locked(self):
+                    added = self.__track_followed_streamers(
+                        built, generation, load_errors
+                    )
+            self.__finish_followed_streamers(added)
+        return False if load_errors else applied
 
     def __apply_followed_watch_streaks(self):
         """Give the followed channels not in STREAMERS the Followers watch
@@ -4521,8 +4543,15 @@ class TwitchChannelPointsMiner:
             and getattr(self, "followers_generation", 0) == generation
         )
 
-    def __retire_followed_streamers(self):
-        """Followers turned off: retire the channels only it loaded."""
+    def __retire_followed_streamers(self, errors):
+        """Followers turned off: retire the channels only it loaded.
+
+        A channel leaves the lists even when a step of its retirement raises
+        (History, its PubSub topics, its chat): the other steps and channels
+        still run, and each error is appended to `errors`, for the caller to
+        raise once the lock is released. A half-retired object is never kept,
+        so turning Followers on again builds it anew rather than adopting it
+        as it is (#604)."""
         retained = []
         retained_baselines = []
         removed = []
@@ -4542,8 +4571,12 @@ class TwitchChannelPointsMiner:
                 or streamer.from_badge_campaign
             ):
                 # Still loaded by another source: it stays under that one.
-                with history_journal.JOURNAL.eligibility_change(streamer):
+                try:
+                    with history_journal.JOURNAL.eligibility_change(streamer):
+                        streamer.from_followers = False
+                except Exception as error:
                     streamer.from_followers = False
+                    errors.append(error)
                 if not streamer.explicitly_configured:
                     # Startup builds discovered channels without streaks.
                     _set_watch_streak(streamer, False)
@@ -4553,11 +4586,26 @@ class TwitchChannelPointsMiner:
             # Leave its from_followers alone while it is still in the list,
             # as the other retirements do: a flagless channel would count as
             # a configured one.
-            history_journal.JOURNAL.retire(streamer)
-            _ws_pool(self).remove_streamer_topics(streamer)
-            _retire_chat_after_unlock(self, streamer)
+            for step, retire in (
+                ("History", history_journal.JOURNAL.retire),
+                ("PubSub topics", _ws_pool(self).remove_streamer_topics),
+                ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+            ):
+                try:
+                    retire(streamer)
+                except Exception as error:
+                    errors.append(error)
+                    logger.warning(
+                        f"Unable to retire the {step} of followed channel "
+                        f"{streamer.username}: {error}",
+                        extra={"emoji": ":warning:"},
+                    )
             removed.append(streamer.username)
-        self._record_daily_report_retirements(retained)
+        try:
+            # Reads the lists before they are replaced.
+            self._record_daily_report_retirements(retained)
+        except Exception as error:
+            errors.append(error)
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
@@ -4605,9 +4653,10 @@ class TwitchChannelPointsMiner:
                 built.append(streamer)
         return built
 
-    def __track_followed_streamers(self, built, generation):
+    def __track_followed_streamers(self, built, generation, errors):
         """Track the followed channels built for the reload of `generation`
-        (under the lock). Returns the ones tracked."""
+        (under the lock). Returns the ones tracked; the error of each one
+        that couldn't be is appended to `errors`."""
         if self._stopping() or not self.__followers_load_current(generation):
             # Shutdown retires the chats of the channels it finds tracked,
             # and a reload that turned Followers off has retired the followed
@@ -4630,7 +4679,18 @@ class TwitchChannelPointsMiner:
                 # now also followed.
                 self.__adopt_followed_streamer(existing)
                 continue
-            self.__track_streamer(streamer)
+            try:
+                self.__track_streamer(streamer)
+            except Exception as error:
+                # Taken out again; the others are still tracked. The caller
+                # returns False once they are finished loading, so the
+                # watcher's next reload reads the follow list again (#604).
+                errors.append(error)
+                logger.warning(
+                    f"Unable to load followed channel {streamer.username}: {error}",
+                    extra={"emoji": ":warning:"},
+                )
+                continue
             tracked[streamer.username] = streamer
             added.append(streamer)
         # followers_watch_streak may have changed while they were built.
@@ -4641,13 +4701,32 @@ class TwitchChannelPointsMiner:
                 + ", ".join(streamer.username for streamer in added),
                 extra={"emoji": ":heavy_plus_sign:"},
             )
-        if (
-            any(streamer.settings.claim_drops is True for streamer in added)
-            and getattr(self, "sync_campaigns_thread", None) is None
-        ):
-            # As startup does when a loaded channel claims Drops.
-            self.__start_campaign_sync_worker()
+        self.__start_followed_drops_worker(errors)
         return added
+
+    def __start_followed_drops_worker(self, errors):
+        """Start the Sync campaigns/inventory worker when a tracked followed
+        channel claims Drops and none runs, as startup does (under the
+        lock). Also for channels an earlier reload tracked whose worker
+        failed to start. An error is logged and appended to `errors`."""
+        if getattr(self, "sync_campaigns_thread", None) is not None or (
+            self._stopping()
+        ):
+            return
+        if not any(
+            streamer.from_followers is True and streamer.settings.claim_drops is True
+            for streamer in self.streamers
+        ):
+            return
+        try:
+            self.__start_campaign_sync_worker()
+        except Exception as error:
+            errors.append(error)
+            logger.warning(
+                f"Unable to start the Drops campaign sync for followed channels: "
+                f"{error}",
+                extra={"emoji": ":warning:"},
+            )
 
     def __finish_followed_streamers(self, added):
         """Finish loading the channels Followers just tracked, without the
@@ -4717,12 +4796,55 @@ class TwitchChannelPointsMiner:
         return None
 
     def __track_streamer(self, streamer):
-        """Add a loaded streamer to the running miner (under the lock)."""
+        """Add a loaded streamer to the running miner (under the lock).
+
+        If a step raises (a PubSub subscription, for example), the streamer
+        is taken out again before the error propagates: a half-tracked
+        object would be adopted as it is by a retry, without its topics
+        (#604)."""
         self.streamers.append(streamer)
         self.original_streamers.append(streamer.channel_points)
-        self._record_daily_report_streamers([streamer])
-        history_journal.JOURNAL.record_live(streamer)
-        self.__subscribe_streamer_topics(streamer)
+        try:
+            self._record_daily_report_streamers([streamer])
+            history_journal.JOURNAL.record_live(streamer)
+            self.__subscribe_streamer_topics(streamer)
+        except Exception:
+            self.__untrack_streamer(streamer)
+            raise
+
+    def __untrack_streamer(self, streamer):
+        """Undo a __track_streamer that raised (under the lock). Every step
+        runs even when another raises; those errors are only logged, as
+        the caller raises the one that made it fail."""
+        retained = []
+        retained_baselines = []
+        for index, tracked in enumerate(self.streamers):
+            if tracked is streamer:
+                continue
+            retained.append(tracked)
+            retained_baselines.append(
+                self.original_streamers[index]
+                if index < len(self.original_streamers)
+                else tracked.channel_points
+            )
+        for step, retire in (
+            ("History", history_journal.JOURNAL.retire),
+            ("PubSub topics", _ws_pool(self).remove_streamer_topics),
+            # A topic subscribed before the failure can already have started
+            # an online check on another thread, which may join the chat.
+            ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+            ("daily report", lambda _: self._record_daily_report_retirements(retained)),
+        ):
+            try:
+                retire(streamer)
+            except Exception as error:
+                logger.warning(
+                    f"Unable to undo the {step} of {streamer.username}, which "
+                    f"couldn't be loaded: {error}",
+                    extra={"emoji": ":warning:"},
+                )
+        self.streamers[:] = retained
+        self.original_streamers[:] = retained_baselines
 
     def __subscribe_streamer_topics(self, streamer):
         _ws_pool(self).submit(PubsubTopic("video-playback-by-id", streamer=streamer))
