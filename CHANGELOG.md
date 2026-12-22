@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.30.3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.2...3.30.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **config:** reconcile partially added streamers when a failed reload is reverted ([#631](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/631)) ([43db952](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/43db95238d6778a4ed2ad436f2c7d557509deb55))
+
 ## [3.30.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.1...3.30.2) (2026-12-22)
 
 
