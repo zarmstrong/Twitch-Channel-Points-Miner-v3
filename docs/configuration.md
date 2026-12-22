@@ -300,6 +300,20 @@ mark, still stops, because that change is saved first.
   that source, and the miner looks for the removed ones in the mined
   categories straight away. `followers_watch_streak` changes the watch
   streak of the loaded followed channels that aren't in `STREAMERS`.
+  If applying `followers` or `followers_watch_streak` stops partway (an
+  error is logged, or the follow list doesn't load), a save that sets them
+  back to their earlier values is still applied, undoing what the failed
+  attempt changed. When a followed channel can't be added while `followers`
+  is on (its PubSub subscription fails, for example), or the Drops campaign
+  sync it needs doesn't start, the error is logged and the next config
+  change reads the follow list again and loads what is missing, as when
+  Twitch doesn't return the follow list. A followed channel whose channel
+  id doesn't load from Twitch is logged and skipped, as at startup, and
+  loaded only when the follow list is next read: Followers turned on again,
+  a channel taken off the `blacklist`, a reload after such an error, or a
+  restart. Turning it off removes the followed channels even if part of
+  that fails (their PubSub topics or chat, for example), as the `blacklist`
+  does.
   Turning `auto_mine_badge_drops` on runs a badge Drop check straight away,
   and turning it off removes the channels that only a badge campaign loaded.
   While it is on, a reload that makes another source drop channels also
