@@ -932,3 +932,98 @@ def test_a_tracked_channel_is_finished_while_another_entry_keeps_failing(
     assert _names(miner) == ["good"]
     assert miner.ws_pool.tracked_at_failure == {"good": True}
     _assert_consistent(miner)
+
+
+def test_a_failed_addition_is_logged_when_the_follow_list_then_raises(
+    monkeypatch, caplog
+):
+    # d1 adds "good" and "bad" and turns Followers on. "bad"'s lookup fails
+    # after "good" loaded; the follow list, which runs next, raises too and
+    # ends the pass. Both errors are logged, once each; the retry of the
+    # same file then goes through.
+    miner = _real_miner(monkeypatch)
+    lookups = []
+
+    def get_channel_id(username):
+        lookups.append(username)
+        if username == "bad" and lookups.count("bad") == 1:
+            raise RuntimeError("lookup failed")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+    refresh = TwitchChannelPointsMiner.refresh_followers
+    refreshes = []
+
+    def refresh_followers(self, mine_config, reload=False):
+        refreshes.append(reload)
+        if len(refreshes) == 1:
+            raise RuntimeError("Followers down")
+        return refresh(self, mine_config, reload=reload)
+
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner, "refresh_followers", refresh_followers
+    )
+    saved = (b"d1", ["good", "bad"], {"followers": True})
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        loads, calls = _watch(
+            monkeypatch, miner, [], [saved] * 4, mine={"followers": False}
+        )
+
+    # The first pass failed in both steps; the second went through.
+    assert lookups.count("bad") == 2
+    assert len(refreshes) == 2
+    assert loads == [b"d1", b"d1"]
+    assert calls == [("add", ["good", "bad"]), ("add", ["good", "bad"])]
+    assert _reload_errors(caplog) == [
+        "Unable to reload configuration: lookup failed",
+        "Unable to reload configuration: Followers down",
+    ]
+    assert _names(miner) == ["good", "bad"]
+    _assert_consistent(miner)
+
+
+def test_a_failed_finish_loading_is_logged_with_the_failed_addition(
+    monkeypatch, caplog
+):
+    # d1 adds "good" and "bad"; "bad"'s lookup fails after "good" loaded.
+    # The retry's addition fails on "bad" again, and finishing the loading
+    # of the entries the first one failed on raises too: both are logged,
+    # once each. The third poll loads "bad" and finishes both.
+    miner = _real_miner(monkeypatch)
+    lookups = []
+
+    def get_channel_id(username):
+        if username == "bad":
+            lookups.append(username)
+            if len(lookups) <= 2:
+                raise RuntimeError(f"lookup {len(lookups)} failed")
+        return "id-" + username
+
+    miner.twitch.get_channel_id = get_channel_id
+    finish = TwitchChannelPointsMiner.finish_loading
+    finished = []
+
+    def finish_loading(self, usernames):
+        finished.append(sorted(usernames))
+        if len(finished) == 1:
+            raise RuntimeError("finish failed")
+        return finish(self, usernames)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "finish_loading", finish_loading)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        loads, calls = _watch(monkeypatch, miner, [], [(b"d1", ["good", "bad"])] * 5)
+
+    # The second pass failed in both steps; the third went through.
+    assert len(lookups) == 3
+    assert finished == [["bad", "good"], ["bad", "good"]]
+    assert loads == [b"d1", b"d1", b"d1"]
+    assert calls == [("add", ["good", "bad"])] * 3
+    assert _reload_errors(caplog) == [
+        "Unable to reload configuration: lookup 1 failed",
+        "Unable to reload configuration: lookup 2 failed",
+        "Unable to reload configuration: finish failed",
+    ]
+    assert _names(miner) == ["good", "bad"]
+    _assert_consistent(miner)

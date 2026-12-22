@@ -443,6 +443,9 @@ def _watch_config(path, miner, initial_config, interval):
         time.sleep(1)
     while miner.running:
         time.sleep(interval)
+        # The loading errors this pass keeps to raise at its end: a later
+        # step that raises first doesn't hide them from the log.
+        loading_errors: list[Exception] = []
         try:
             current_digest = _config_digest(path)
             if current_digest == digest and not reload_incomplete:
@@ -513,6 +516,7 @@ def _watch_config(path, miner, initial_config, interval):
                     miner.add_streamers(additions)
                 except Exception as error:
                     addition_error = error
+                    loading_errors.append(error)
                     attempted_streamers |= added
                 else:
                     known_streamers |= added
@@ -523,6 +527,7 @@ def _watch_config(path, miner, initial_config, interval):
                     except Exception as error:
                         if addition_error is None:
                             addition_error = error
+                        loading_errors.append(error)
                         # Finished on a later pass.
                         attempted_streamers |= retrying
                         known_streamers -= retrying
@@ -763,10 +768,17 @@ def _watch_config(path, miner, initial_config, interval):
             )
         except Exception as error:
             reload_incomplete = True
-            logger.error(
-                f"Unable to reload configuration: {error}",
-                extra={"event": Events.CONFIGURATION},
-            )
+            # Each once, in the pass's order: the one raised may be a kept
+            # loading error.
+            logged: list[Exception] = []
+            for failure in [*loading_errors, error]:
+                if any(failure is earlier for earlier in logged):
+                    continue
+                logged.append(failure)
+                logger.error(
+                    f"Unable to reload configuration: {failure}",
+                    extra={"event": Events.CONFIGURATION},
+                )
 
 
 CONFIG_RELOAD_ENV = "TCPM_CONFIG_RELOAD_SECONDS"
