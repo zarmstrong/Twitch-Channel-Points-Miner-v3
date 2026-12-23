@@ -223,3 +223,50 @@ def test_cycle_with_nothing_watched_makes_the_idle_sleep(events):
     _cycle(twitch, [], Twitch._MinuteWatchedLoopState())
 
     assert events == [("sleep", 20, 3)]
+
+
+def test_the_watch_loop_survives_an_unwritable_now_watching_file(
+    monkeypatch, tmp_path, events, caplog
+):
+    # now_watching.json only feeds the dashboard: while it can't be written,
+    # every pass still polls segments and sends its watch events (#603).
+    # The real writer runs, against an analytics folder that isn't there.
+    monkeypatch.setattr(Settings, "enable_analytics", True)
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path / "missing"))
+    monkeypatch.setattr(
+        Twitch,
+        "_poll_stream_segments",
+        lambda self, streamer, drop_stream: events.append(("poll", streamer.username)),
+    )
+
+    # Runs once per pass, right before the loop's floor sleep.
+    def _end_of_pass(self, *_args):
+        events.append(("pass over",))
+        self.running = events.count(("pass over",)) < 2
+
+    monkeypatch.setattr(Twitch, "_poll_bonus_claims_without_push", _end_of_pass)
+    twitch = _twitch()
+    twitch.running = True
+    streamers = [_watch_streamer("first"), _watch_streamer("second")]
+
+    with caplog.at_level(logging.WARNING):
+        twitch.send_minute_watched_events(
+            streamers, [Priority.ORDER], watch_event_transport="spade"
+        )
+
+    one_pass = [
+        ("poll", "first"),
+        ("poll", "second"),
+        ("post", "https://spade.test/first"),
+        ("sleep", 10.0, 3),
+        ("post", "https://spade.test/second"),
+        ("sleep", 10.0, 3),
+        ("pass over",),
+        # The floor sleep: the posts' own sleeps already used up the 20 s.
+        ("sleep", 0.0, 3),
+    ]
+    assert events == one_pass * 2
+    assert [streamer.is_watching for streamer in streamers] == [True, True]
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("Now Watching file" in message for message in messages) == 2
+    assert not any("Exception raised" in message for message in messages)
