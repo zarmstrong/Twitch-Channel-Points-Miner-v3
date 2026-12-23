@@ -44,6 +44,7 @@ import os
 import time
 from contextlib import nullcontext
 
+from TwitchChannelPointsMiner.analytics_files import chart_username
 from TwitchChannelPointsMiner.history.importer import (
     JournalImporter,
     _int,
@@ -481,9 +482,7 @@ class AnalyticsBackfill(object):
         self._folder_error_logged = False
         files: dict[str, str] = {}
         for name in sorted(names):
-            if not name.endswith(".json"):
-                continue
-            streamer = clean_streamer(name[: -len(".json")])
+            streamer = clean_streamer(chart_username(name))
             if streamer:
                 files.setdefault(streamer, name)
         return files

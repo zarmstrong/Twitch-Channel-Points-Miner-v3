@@ -110,6 +110,11 @@ ANALYTICS_CONFIG = {
 }
 ```
 
+Each streamer's points chart is stored in `analytics/<username>/<streamer>.json`.
+A channel whose name the miner already uses for a file there (`now_watching`,
+`drops_by_category` or `dashboard_prefs`) gets `<streamer>.channel.json` instead;
+the dashboard still shows it under its own name.
+
 The optional durable session, watch-time, streak, drop and per-game history is
 stored in `analytics/<username>/history/` and
 `analytics/<username>/history.sqlite3`. See

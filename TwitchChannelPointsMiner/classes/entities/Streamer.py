@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from threading import Lock, RLock, Thread
 
+from TwitchChannelPointsMiner.analytics_files import chart_file_name
 from TwitchChannelPointsMiner.classes.Chat import (
     DEFAULT_GIFT_SUB_MESSAGE,
     ChatPresence,
@@ -781,7 +782,7 @@ class Streamer(object):
             if event_type is not None:
                 data.update({"z": event_type.replace("_", " ").title()})
 
-        fname = os.path.join(Settings.analytics_path, f"{self.username}.json")
+        fname = os.path.join(Settings.analytics_path, chart_file_name(self.username))
         temp_fname = fname + ".temp"  # Temporary file name
 
         with ANALYTICS_FILE_MUTEX, self.mutex:

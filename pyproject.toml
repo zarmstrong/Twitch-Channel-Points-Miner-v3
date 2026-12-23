@@ -12,6 +12,7 @@ extend-exclude = '^/\.claude/'
 # Widen the list one module at a time; see "Type checking" in CONTRIBUTING.md.
 python_version = "3.11"
 files = [
+    "TwitchChannelPointsMiner/analytics_files.py",
     "TwitchChannelPointsMiner/config_types.py",
     "TwitchChannelPointsMiner/config_migration.py",
     "TwitchChannelPointsMiner/config_editor.py",

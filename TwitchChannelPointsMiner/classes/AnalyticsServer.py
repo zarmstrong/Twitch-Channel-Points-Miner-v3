@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from flask import Flask, Response, cli, g, render_template, request
 
 from TwitchChannelPointsMiner import __version__, config_requests
+from TwitchChannelPointsMiner.analytics_files import chart_file_name, chart_username
 from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import (
     ANALYTICS_FILE_MUTEX,
@@ -374,19 +375,25 @@ def _read_bytes_under(lock, path):
             return file.read()
 
 
+def _chart_path(streamer):
+    """The file of a name streamers_available() returned."""
+
+    return os.path.join(
+        Settings.analytics_path, chart_file_name(streamer.removesuffix(".json"))
+    )
+
+
 def streamers_available():
+    """``<username>.json`` of every streamer with a chart. That is the name
+    the dashboard uses; the file itself has another one when a report file
+    already has that name (see ``_chart_path``)."""
+
     path = Settings.analytics_path
-    excluded_files = {
-        "drops_by_category.json",
-        "now_watching.json",
-        DASHBOARD_PREFS_FILENAME,
-    }
     available = [
-        f
+        f"{username}.json"
         for f in os.listdir(path)
-        if os.path.isfile(os.path.join(path, f))
-        and f.endswith(".json")
-        and f not in excluded_files
+        if (username := chart_username(f)) is not None
+        and os.path.isfile(os.path.join(path, f))
     ]
     logger.debug("Analytics points scan path='%s' files=%s", path, sorted(available))
     return available
@@ -481,7 +488,6 @@ def read_json(streamer, return_response=True):
     start_date = request.args.get("startDate", type=str)
     end_date = request.args.get("endDate", type=str)
 
-    path = Settings.analytics_path
     streamer = streamer if streamer.endswith(".json") else f"{streamer}.json"
 
     # Only files returned by streamers_available() may be read. Besides
@@ -500,7 +506,7 @@ def read_json(streamer, return_response=True):
             return {"error": error_message}
 
     try:
-        raw = _read_bytes_under(ANALYTICS_FILE_MUTEX, os.path.join(path, streamer))
+        raw = _read_bytes_under(ANALYTICS_FILE_MUTEX, _chart_path(streamer))
         data = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         # The parser's position details stay in the log; the client only
@@ -528,8 +534,7 @@ def read_json(streamer, return_response=True):
 
 def get_streamer_summary(streamer):
     """Read the latest points record without running the chart-data pipeline."""
-    filename = streamer if streamer.endswith(".json") else f"{streamer}.json"
-    file_path = os.path.join(Settings.analytics_path, filename)
+    file_path = _chart_path(streamer)
     try:
         raw = _read_bytes_under(ANALYTICS_FILE_MUTEX, file_path)
         series = json.loads(raw.decode("utf-8")).get("series", []) or []
@@ -827,7 +832,7 @@ def delete_streamer_analytics(streamer):
             mimetype="application/json",
         )
 
-    path = os.path.join(Settings.analytics_path, filename)
+    path = _chart_path(filename)
     removal = {}
 
     def remove_file():
