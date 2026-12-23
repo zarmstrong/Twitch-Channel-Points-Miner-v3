@@ -13771,13 +13771,21 @@ def test_sync_still_calls_a_finished_campaign_the_channel_left_captured(
     ) in stopped_line(caplog)
 
 
-@pytest.mark.parametrize("minutes_left, offered", [(97, True), (96, False)])
-def test_sync_does_not_say_a_drop_out_of_time_is_no_longer_offered(
-    monkeypatch, caplog, minutes_left, offered
+@pytest.mark.parametrize(
+    "minutes_left, preconditions_met, reason",
+    [
+        (97, True, "it no longer offers"),
+        (97, None, "it no longer offers"),
+        (96, True, "there is not enough time left to finish"),
+        (97, False, "an earlier drop has to be earned first in"),
+    ],
+)
+def test_sync_says_why_a_drop_still_to_earn_cannot_be(
+    monkeypatch, caplog, minutes_left, preconditions_met, reason
 ):
-    # A channel's check leaves out a listed campaign once its drop can't be
-    # finished in time, which says nothing of what the channel offers. The
-    # drop has 97 minutes to go.
+    # A channel's check also leaves out a campaign the channel lists, once
+    # its drop can't be finished in time or needs another first: that says
+    # nothing of what the channel offers. The drop has 97 minutes to go.
     gql, _ = channel_listing()
     loop = drop_campaign_loop(monkeypatch, bare_twitch(gql))
     loop.streamer.stream.campaigns_ids = ["campaign-1"]
@@ -13785,6 +13793,13 @@ def test_sync_does_not_say_a_drop_out_of_time_is_no_longer_offered(
     def left_out_by_the_check():
         [campaign] = loop.synced
         campaign.drops[0].end_at = loop.now + timedelta(minutes=minutes_left)
+        # As the inventory answers from now on, for a pass that reads it.
+        inventory = ordinary_campaign(minutes=3)
+        inventory["timeBasedDrops"][0]["self"][
+            "hasPreconditionsMet"
+        ] = preconditions_met
+        loop.inventory = [inventory]
+        campaign.drops[0].has_preconditions_met = preconditions_met
         loop.streamer.stream.campaigns_ids = ["other-campaign"]
 
     loop.before_pass[1] = left_out_by_the_check
@@ -13793,7 +13808,11 @@ def test_sync_does_not_say_a_drop_out_of_time_is_no_longer_offered(
         loop.run(2)
 
     assert loop.synced[0].drops[0].current_minutes_watched == 3
-    assert ("it no longer offers" in stopped_line(caplog)) is offered
+    line = stopped_line(caplog)
+    assert (
+        f"quest-channel for Example Game because {reason} Example Game drop "
+        "campaign 'Example Campaign'"
+    ) in line
 
 
 def test_sync_says_a_channel_switched_away_from_a_quests_categories(

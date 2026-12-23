@@ -20536,67 +20536,66 @@ class Twitch(object):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
 
-    def __campaigns_no_longer_offered(self, previous_campaigns, campaigns, stream):
-        """Which of `previous_campaigns`, those a channel was watched for, it
-        left with drops still to earn, and whether for another game: (the
-        campaigns, True when the channel's game is not the one it was watched
-        for one of them in).
+    def __why_campaign_left(self, previous, campaigns, stream):
+        """Why a channel watched for `previous` is no longer, when drops of
+        it are still to earn: "other game" (the channel changed game), "not
+        offered" (its last check no longer counted the campaign), "out of
+        time" (none left can be finished by watching before it ends) or
+        "earlier drop" (those left need another drop first). None when
+        nothing is left to earn, or the channel still has the campaign: see
+        __stopped_watching_reason for those.
 
-        A campaign is left when the channel changed game, or its last check
-        no longer counted the campaign. What is still to earn is
-        read from `campaigns`, the sync's own, with the rules a stream's
-        campaigns are picked by: a drop captured, on a lane no longer
-        selected or finished as far as Twitch says is not. Nor is anything
-        of a campaign the sync no longer has, or one that is completed.
+        What is still to earn is read from `campaigns`, the sync's own, with
+        the rules a stream's campaigns are picked by: a drop captured, on a
+        lane no longer selected or finished as far as Twitch says is not. Nor
+        is anything of a campaign the sync no longer has, or one that is
+        completed.
 
-        A channel's check also leaves out a listed campaign none of whose
-        drops can be finished by watching in the time left. On an unchanged
-        game that is not told apart from a campaign the channel stopped
-        offering, so such a campaign is not returned."""
-        synced = {campaign.id: campaign for campaign in campaigns}
+        The last two are why a channel's check leaves out a campaign the
+        channel does list (see __active_incomplete_drop_deadline), so there
+        nothing is said of what the channel offers."""
+        campaign = next((x for x in campaigns if x.id == previous.id), None)
         completed = getattr(self, "completed_drop_campaigns", None) or set()
-        now = utc_now()
-        left = []
-        changed_game = False
-        for previous in previous_campaigns:
-            campaign = synced.get(previous.id)
-            if campaign is None or str(previous.id) in completed:
-                continue
-            now_view = self.__campaign_for_stream(previous, stream)
-            # A quest can count in the new game too, by other drops.
-            other_game = now_view is None or (
-                bool(getattr(previous, "reward_categories", None))
-                and now_view.game != previous.game
+        if campaign is None or str(previous.id) in completed:
+            return None
+        now_view = self.__campaign_for_stream(previous, stream)
+        # A quest can count in the new game too, by other drops.
+        other_game = now_view is None or (
+            bool(getattr(previous, "reward_categories", None))
+            and now_view.game != previous.game
+        )
+        if not other_game and previous.id in stream.campaigns_ids:
+            return None
+        if getattr(campaign, "reward_categories", None):
+            # The part the channel was watched for.
+            category = previous.game or {}
+            if category.get("id") is None:
+                return None
+            campaign = campaign.in_reward_category(category).without_unselected_lanes(
+                getattr(self, "reward_track_selections", None)
             )
-            if not other_game and previous.id in stream.campaigns_ids:
-                continue
-            if getattr(campaign, "reward_categories", None):
-                # The part the channel was watched for.
-                category = previous.game or {}
-                if category.get("id") is None:
-                    continue
-                campaign = campaign.in_reward_category(
-                    category
-                ).without_unselected_lanes(
-                    getattr(self, "reward_track_selections", None)
-                )
-            to_earn = [
-                drop
-                for kept in self.__without_unclaimable_finished_drops([campaign])
-                for drop in kept.watchable_drops()
-                if other_game
-                or (
-                    drop.has_preconditions_met is not False
-                    and timedelta(
-                        minutes=drop.minutes_required - drop.current_minutes_watched
-                    )
-                    <= drop.end_at - now
-                )
-            ]
-            if to_earn:
-                left.append(previous)
-                changed_game = changed_game or other_game
-        return left, changed_game
+        to_earn = [
+            drop
+            for kept in self.__without_unclaimable_finished_drops([campaign])
+            for drop in kept.watchable_drops()
+        ]
+        if not to_earn:
+            return None
+        if other_game:
+            return "other game"
+        startable = [
+            drop for drop in to_earn if drop.has_preconditions_met is not False
+        ]
+        if not startable:
+            return "earlier drop"
+        now = utc_now()
+        if any(
+            timedelta(minutes=drop.minutes_required - drop.current_minutes_watched)
+            <= drop.end_at - now
+            for drop in startable
+        ):
+            return "not offered"
+        return "out of time"
 
     @staticmethod
     def __running_campaign_entity(details):
@@ -21068,36 +21067,34 @@ class Twitch(object):
                             elif previous_signature != "" and current_signature == "":
                                 # The closed quests were left out because
                                 # Twitch closed them, others because the
-                                # channel left them for another game or no
-                                # longer offers them, and the rest because
-                                # their drops were captured. Each is named
-                                # with its own reason.
+                                # channel left them with drops still to earn
+                                # (see __why_campaign_left), and the rest
+                                # because their drops were captured. Each is
+                                # named with its own reason.
                                 closed_campaign_ids = {
                                     campaign.id for campaign in closed_campaigns
                                 }
-                                not_closed_campaigns = [
-                                    campaign
-                                    for campaign in previous_campaigns
-                                    if campaign.id not in closed_campaign_ids
-                                ]
-                                left_campaigns, changed_game = (
-                                    self.__campaigns_no_longer_offered(
-                                        not_closed_campaigns,
-                                        campaigns,
-                                        streamer.stream,
+                                captured_campaigns = []
+                                left_campaigns = {}
+                                for campaign in previous_campaigns:
+                                    if campaign.id in closed_campaign_ids:
+                                        continue
+                                    why = self.__why_campaign_left(
+                                        campaign, campaigns, streamer.stream
                                     )
+                                    if why is None:
+                                        captured_campaigns.append(campaign)
+                                    else:
+                                        left_campaigns.setdefault(why, []).append(
+                                            campaign
+                                        )
+                                # A line that names the game the channel
+                                # switched to does not name it here too.
+                                switched = (
+                                    "other game" in left_campaigns
+                                    and game_label != "Unknown"
                                 )
-                                left_campaign_ids = {
-                                    campaign.id for campaign in left_campaigns
-                                }
-                                captured_campaigns = [
-                                    campaign
-                                    for campaign in not_closed_campaigns
-                                    if campaign.id not in left_campaign_ids
-                                ]
-                                # Named as the game it switched to instead,
-                                # when the line says so.
-                                watched_for = f" for {game_label}"
+                                watched_for = "" if switched else f" for {game_label}"
                                 reasons = []
                                 if captured_campaigns:
                                     # Captured, or (master's #474) waiting
@@ -21108,14 +21105,21 @@ class Twitch(object):
                                     reasons.append(
                                         f"{reason} for {self.__describe_campaigns(captured_campaigns)}"
                                     )
-                                if left_campaigns:
-                                    switched = ""
-                                    if changed_game and game_label != "Unknown":
-                                        switched = f"switched to {game_label} and "
-                                        watched_for = ""
-                                    reasons.append(
-                                        f"it {switched}no longer offers {self.__describe_campaigns(left_campaigns)}"
-                                    )
+                                left_reasons = {
+                                    "other game": (
+                                        f"it switched to {game_label} and no longer offers"
+                                        if switched
+                                        else "it no longer offers"
+                                    ),
+                                    "not offered": "it no longer offers",
+                                    "out of time": "there is not enough time left to finish",
+                                    "earlier drop": "an earlier drop has to be earned first in",
+                                }
+                                reasons.extend(
+                                    f"{reason} {self.__describe_campaigns(left_campaigns[why])}"
+                                    for why, reason in left_reasons.items()
+                                    if why in left_campaigns
+                                )
                                 if closed_campaigns:
                                     reasons.append(
                                         f"{self.__describe_campaigns(closed_campaigns)} ended"
