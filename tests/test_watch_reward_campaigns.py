@@ -14152,6 +14152,51 @@ def test_failed_channel_check_does_not_say_the_channel_stopped_being_watched(
     ].count(True) == 1
 
 
+@pytest.mark.parametrize(
+    "checks, left",
+    [
+        ([(CATEGORY, []), (CATEGORY, "failed")], True),
+        ([(CATEGORY, []), (CATEGORY, "failed"), (CATEGORY, "failed")], True),
+        ([(CATEGORY, "failed"), (CATEGORY, "failed")], False),
+        # Listed again since the answer that had nothing.
+        (
+            [(CATEGORY, []), (CATEGORY, [ordinary_campaign]), (CATEGORY, "failed")],
+            False,
+        ),
+        # The answer was for the game the channel played in between.
+        ([(OTHER_CATEGORY, []), (CATEGORY, "failed")], False),
+    ],
+    ids=["one failed", "two failed", "no answer", "listed since", "another game"],
+)
+def test_failed_check_leaves_the_empty_answer_before_it_standing(
+    monkeypatch, caplog, checks, left
+):
+    # All of them between two passes of the sync.
+    loop = checked_channel_loop(
+        monkeypatch,
+        {
+            number: (
+                game,
+                (
+                    [campaign() for campaign in answer]
+                    if isinstance(answer, list)
+                    else answer
+                ),
+            )
+            for number, (game, answer) in enumerate(checks, 101)
+        },
+    )
+    run = [loop.before_pass.pop(number) for number in sorted(loop.before_pass)]
+    loop.before_pass[1] = lambda: [check() for check in run]
+
+    with caplog.at_level(logging.INFO):
+        loop.run(3)
+
+    assert loop.streamer.stream.campaigns_ids == []
+    assert watched_ids(loop) == [["campaign-1"]] + [[] if left else ["campaign-1"]] * 2
+    assert len(stopped_lines(caplog)) == left
+
+
 def test_sync_does_not_take_a_failed_checks_ids_for_the_next_checks_answer(
     monkeypatch, caplog
 ):
@@ -14264,6 +14309,21 @@ def test_current_drops_pick_is_said_to_be_left_once_it_is(monkeypatch, caplog, g
         1 if held else 3
     )
     assert "Example Game drop campaign 'Example Campaign'" in stopped_line(caplog)
+
+
+def test_configured_channel_found_by_discovery_too_is_said_to_be_left(
+    monkeypatch, caplog
+):
+    # Its slot hangs on the category's verdict, as any discovered channel's.
+    loop = checked_channel_loop(monkeypatch, {1: (CATEGORY, [])})
+    loop.streamer.explicitly_configured = True
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.twitch._Twitch__drops_condition(loop.streamer) is False
+    assert watched_ids(loop) == [["campaign-1"], []]
+    assert "because its last check no longer lists " in stopped_line(caplog)
 
 
 @pytest.mark.parametrize("answer", [[], "failed"], ids=["answered", "failed"])

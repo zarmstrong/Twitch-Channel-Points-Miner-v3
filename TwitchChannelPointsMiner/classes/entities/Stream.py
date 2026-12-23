@@ -89,9 +89,10 @@ class Stream(object):
         # The category campaigns_ids were resolved for.
         self.campaigns_ids_game_slug = None
         # The campaigns_ids list Twitch's answer to the channel's query gave,
-        # the same object, or None after a check whose query failed. An empty
-        # campaigns_ids says the channel has no campaign only when it is this
-        # list (see Twitch.__stream_left_its_campaigns).
+        # the same object, or None after a check whose query failed. (One that
+        # failed after an empty answer for the same game leaves that answer
+        # standing.) An empty campaigns_ids says the channel has no campaign
+        # only when it is this list (see Twitch.__stream_left_its_campaigns).
         self.answered_campaigns_ids = None
         # The closed quests a refresh was already requested for on this
         # broadcast (see Twitch.__category_drops_condition). A frozenset,

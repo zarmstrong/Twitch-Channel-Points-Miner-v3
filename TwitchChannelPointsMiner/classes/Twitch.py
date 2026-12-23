@@ -11532,7 +11532,8 @@ class Twitch(object):
                 if campaign_id in campaign_ids
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
-        prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
+        last_ids = getattr(streamer.stream, "campaigns_ids", None)
+        prior_ids = list(last_ids or [])
         prior_game_slug = getattr(streamer.stream, "campaigns_ids_game_slug", None)
         game_name = streamer.stream.game_name()
         game_slug = self.__slugify(game_name) if game_name else ""
@@ -11567,11 +11568,19 @@ class Twitch(object):
                 if campaign_id not in campaign_ids
                 and game_slugs.get(campaign_id) in (None, game_slug)
             ]
+        # A failed query doesn't undo an answer that the channel has nothing in
+        # this game: the sync may not have acted on it yet.
+        still_answered_empty = (
+            campaign_ids == []
+            and last_ids == []
+            and last_ids is getattr(streamer.stream, "answered_campaigns_ids", None)
+            and prior_game_slug == game_slug
+        )
         # The list itself, not a flag: the caller stores it as campaigns_ids
         # after this, and until then the sync must not take the last check's
         # IDs for this one's answer.
         streamer.stream.answered_campaigns_ids = (
-            campaign_ids if channel_query_answered else None
+            campaign_ids if channel_query_answered or still_answered_empty else None
         )
         return campaign_ids
 
@@ -20557,9 +20566,11 @@ class Twitch(object):
         count then stands (see __category_drops_condition), and the minute
         watcher keeps its current pick while the inventory has a drop of the
         game in progress (see __previous_pick_still_farming). Nor on a
-        configured or followed channel, which can be watched for points all
-        along: no line is logged for one, and the minute watcher saves the
-        progress of the campaigns its stream holds."""
+        channel that is only configured or followed, which can be watched for
+        points all along: no line is logged for one, and the minute watcher
+        saves the progress of the campaigns its stream holds. One that was
+        discovered as well is not watched at all while neither of the two
+        above holds (see MinuteWatchedSelector.select)."""
         held = list(streamer.stream.campaigns)
         if not held or not is_drop_discovered(streamer):
             return False
