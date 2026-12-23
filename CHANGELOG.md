@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.30.4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.3...3.30.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **drops:** say when a category channel switched games instead of calling its drops captured ([#639](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/639)) ([50b6bc5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/50b6bc50f050784e5bc2a5f022181fb8ca0ceafe))
+
 ## [3.30.3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.2...3.30.3) (2026-12-22)
 
 
