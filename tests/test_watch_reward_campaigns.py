@@ -13826,6 +13826,50 @@ def test_sync_says_a_channel_switched_away_from_a_quests_categories(
     ) in stopped_line(caplog)
 
 
+@pytest.mark.parametrize("campaigns_ids", [["quest-1"], ["other-campaign"]])
+def test_sync_says_a_channel_switched_between_two_categories_of_a_quest(
+    monkeypatch, caplog, campaigns_ids
+):
+    # The quest counts in both games by a drop each. The one the channel was
+    # watched for still has minutes to go, and the other game's was claimed
+    # and waits for its next window to open. The IDs are the old game's until
+    # the channel's check has answered.
+    claimed = progress("CLAIMED", 60, 1, open_window(), next_at=stamp(OPENS_AT))
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [
+            convert(
+                watch_group(progress(minutes=12, window=open_window())),
+                watch_group(claimed, categories=[OTHER_CATEGORY])
+                | {"id": "group-other"},
+            )
+        ]
+    )
+    list_on_a_channel(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    def switched():
+        loop.streamer.stream.game = OTHER_CATEGORY
+        loop.streamer.stream.campaigns_ids = list(campaigns_ids)
+
+    loop.before_pass[1] = switched
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    [quest] = loop.campaigns[1]
+    assert drop_ids([quest]) == [["group-watch#0"]]
+    # A quest of both games all the same.
+    assert [category["id"] for category in quest.reward_categories] == ["777", "888"]
+    assert drop_ids(loop.stream_campaigns[0]) == [["group-watch#0"]]
+    assert loop.stream_campaigns[1] == []
+    assert (
+        "quest-channel because it switched to Other Game and no longer offers "
+        "Example Game drop campaign 'Launch Celebration'"
+    ) in stopped_line(caplog)
+
+
 def test_drop_campaigns_are_synced_the_same_beside_a_reward_campaign(monkeypatch):
     gql, _ = channel_listing()
     alone = drop_campaign_loop(monkeypatch, bare_twitch(gql)).run(6)

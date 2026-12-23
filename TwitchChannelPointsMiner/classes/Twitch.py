@@ -20539,10 +20539,11 @@ class Twitch(object):
     def __campaigns_no_longer_offered(self, previous_campaigns, campaigns, stream):
         """Which of `previous_campaigns`, those a channel was watched for, it
         left with drops still to earn, and whether for another game: (the
-        campaigns, True when the channel's game is one they don't count in).
+        campaigns, True when the channel's game is not the one it was watched
+        for one of them in).
 
-        A campaign is left when the channel changed to such a game, or its
-        last check no longer counted the campaign. What is still to earn is
+        A campaign is left when the channel changed game, or its last check
+        no longer counted the campaign. What is still to earn is
         read from `campaigns`, the sync's own, with the rules a stream's
         campaigns are picked by: a drop captured, on a lane no longer
         selected or finished as far as Twitch says is not. Nor is anything
@@ -20561,7 +20562,12 @@ class Twitch(object):
             campaign = synced.get(previous.id)
             if campaign is None or str(previous.id) in completed:
                 continue
-            other_game = self.__campaign_for_stream(previous, stream) is None
+            now_view = self.__campaign_for_stream(previous, stream)
+            # A quest can count in the new game too, by other drops.
+            other_game = now_view is None or (
+                bool(getattr(previous, "reward_categories", None))
+                and now_view.game != previous.game
+            )
             if not other_game and previous.id in stream.campaigns_ids:
                 continue
             if getattr(campaign, "reward_categories", None):
