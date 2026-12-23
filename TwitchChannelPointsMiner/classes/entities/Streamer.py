@@ -27,6 +27,7 @@ from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
     log_set_aside,
+    require_shape,
     set_aside_unreadable,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
@@ -802,9 +803,11 @@ class Streamer(object):
                     return
                 try:
                     json_data = json.loads(raw.decode("utf-8"))
+                    require_shape(json_data, ("series", "annotations"))
                 except UNREADABLE_ERRORS as error:
-                    # Emptied or cut short by an unclean shutdown (#608):
-                    # kept aside, and the file starts again with this entry.
+                    # Emptied or cut short by an unclean shutdown (#608), or
+                    # JSON an entry can't be added to (#620): kept aside, and
+                    # the file starts again with this entry.
                     try:
                         aside = set_aside_unreadable(fname)
                     except OSError as move_error:

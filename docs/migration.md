@@ -79,11 +79,13 @@ mode. If the backup still can't be removed, a warning names it; remove it by
 hand before the next start.
 
 A per-streamer analytics file or `drops_by_category.json` that is empty, cut
-short or not valid UTF-8 (what an unclean shutdown can leave behind) does not
-stop the miner. It is moved to `<filename>.invalid-<UTC time>.bak` in the same
-folder, a warning names both files, and the file is recreated by its next
-write. Nothing is deleted, so the set-aside copy is there to inspect or restore
-by hand. `now_watching.json` and `dashboard_prefs.json` hold no history (the
+short or not valid UTF-8 (what an unclean shutdown can leave behind), or that
+isn't a JSON object, does not stop the miner. It is moved to
+`<filename>.invalid-<UTC time>.bak` in the same folder, a warning names both
+files, and the file is recreated by its next write. Nothing is deleted, so the
+set-aside copy is there to inspect or restore by hand. A per-streamer file whose
+`series` or `annotations` isn't a list is moved aside the same way, by that
+streamer's next write rather than at startup. `now_watching.json` and `dashboard_prefs.json` hold no history (the
 first is rewritten every watch cycle, the second on every dashboard preference
 change): an unreadable one is read as empty and replaced by its next write,
 without a copy.

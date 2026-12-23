@@ -13,6 +13,7 @@ from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
     log_set_aside,
+    require_shape,
     set_aside_unreadable,
 )
 
@@ -44,10 +45,14 @@ def _migrate_json_file(path, current_version):
         ) from error
     try:
         payload = json.loads(raw.decode("utf-8"))
+        # Only that it is an object: the lists in it are checked by the
+        # streamer's next write, so one of the wrong type in a file that
+        # can't be moved aside doesn't stop the miner here.
+        require_shape(payload)
     except UNREADABLE_ERRORS as error:
         # Empty, cut short or not UTF-8: what an unclean shutdown leaves of a
-        # file being written (#608). Kept aside rather than stopping the
-        # miner; the streamer's next write recreates the file.
+        # file being written (#608); or not a JSON object (#620). Kept aside
+        # rather than stopping the miner; the file's next write recreates it.
         try:
             aside = set_aside_unreadable(path)
         except OSError as move_error:
@@ -57,8 +62,6 @@ def _migrate_json_file(path, current_version):
             ) from move_error
         log_set_aside(logger, path, aside, error)
         return False
-    if not isinstance(payload, dict):
-        raise DataMigrationError(f"Analytics data {path} must contain a JSON object")
 
     version = payload.get("version", 0)
     if not isinstance(version, int):
