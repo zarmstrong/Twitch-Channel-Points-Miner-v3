@@ -12,6 +12,10 @@ import TwitchChannelPointsMiner as package
 from TwitchChannelPointsMiner.classes import AnalyticsServer as server_module
 from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Settings import Settings
+from TwitchChannelPointsMiner.data_migration import (
+    ANALYTICS_DATA_VERSION,
+    migrate_analytics_directory,
+)
 from TwitchChannelPointsMiner.history.backfill import AnalyticsBackfill
 
 REPORT_NAMES = ["dashboard_prefs", "drops_by_category", "now_watching"]
@@ -58,6 +62,36 @@ def test_other_channels_keep_their_file_name(analytics):
         "alice.json",
         "now_watching_.json",
     ]
+
+
+def test_every_username_has_its_own_file():
+    from TwitchChannelPointsMiner.analytics_files import (
+        REPORT_FILES,
+        chart_file_name,
+        chart_username,
+    )
+
+    usernames = [*REPORT_NAMES, "alice", "json", "channel", "now_watching_channel"]
+    charts = [chart_file_name(username) for username in usernames]
+    files = [*charts, *REPORT_FILES]
+
+    assert [chart_username(chart) for chart in charts] == usernames
+    assert [chart_username(report) for report in REPORT_FILES] == [None] * 3
+    assert len({*files, *(f"{name}.temp" for name in files)}) == 2 * len(files)
+
+
+@pytest.mark.parametrize("name", REPORT_NAMES)
+def test_the_startup_migration_covers_the_chart(analytics, name):
+    mine(name)
+    (chart,) = analytics.iterdir()
+    data = json.loads(chart.read_text(encoding="utf-8"))
+    del data["version"]
+    chart.write_text(json.dumps(data), encoding="utf-8")
+
+    assert migrate_analytics_directory(analytics) == 1
+
+    migrated = json.loads(chart.read_text(encoding="utf-8"))
+    assert migrated == {**data, "version": ANALYTICS_DATA_VERSION}
 
 
 @pytest.mark.parametrize("name", REPORT_NAMES)
