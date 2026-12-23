@@ -14225,6 +14225,47 @@ def test_sync_does_not_say_it_stopped_a_badge_channel_still_watched(
     assert stopped_lines(caplog) == []
 
 
+@pytest.mark.parametrize("game", [CATEGORY, OTHER_CATEGORY], ids=["same", "other"])
+def test_current_drops_pick_is_said_to_be_left_once_it_is(monkeypatch, caplog, game):
+    # The inventory has the drop in progress, so the minute watcher keeps its
+    # current pick although the channel's check lists nothing. The channel is
+    # left when another one is picked, or at once when it switches game.
+    loop = checked_channel_loop(monkeypatch, {1: (game, [])})
+    twitch = loop.twitch
+    twitch.last_drop_pick_streamer = "quest-channel"
+    read_inventory = loop.get_inventory
+
+    def get_inventory():
+        # As the real read does.
+        inventory = read_inventory()
+        twitch._Twitch__cache_drop_inventory_progress(inventory)
+        return inventory
+
+    loop.get_inventory = get_inventory
+    still_farming = []
+    sleep = loop.slept
+
+    def slept():
+        still_farming.append(twitch._Twitch__previous_pick_still_farming(loop.streamer))
+        sleep()
+
+    loop.slept = slept
+    loop.before_pass[3] = lambda: setattr(
+        twitch, "last_drop_pick_streamer", "another-channel"
+    )
+
+    with caplog.at_level(logging.INFO):
+        loop.run(4)
+
+    held = game is CATEGORY
+    assert still_farming == [True, held, held, False]
+    assert twitch._Twitch__category_drops_condition(loop.streamer) is False
+    assert watched_ids(loop) == [["campaign-1"]] * (3 if held else 1) + [[]] * (
+        1 if held else 3
+    )
+    assert "Example Game drop campaign 'Example Campaign'" in stopped_line(caplog)
+
+
 @pytest.mark.parametrize("answer", [[], "failed"], ids=["answered", "failed"])
 def test_configured_channel_left_with_no_campaigns_keeps_saving_progress(
     monkeypatch, caplog, answer

@@ -20554,7 +20554,9 @@ class Twitch(object):
 
         Not while the channel is still watched for Drops all the same: an
         answer can come without a verdict on a badge channel, whose last
-        count then stands (see __category_drops_condition). Nor on a
+        count then stands (see __category_drops_condition), and the minute
+        watcher keeps its current pick while the inventory has a drop of the
+        game in progress (see __previous_pick_still_farming). Nor on a
         configured or followed channel, which can be watched for points all
         along: no line is logged for one, and the minute watcher saves the
         progress of the campaigns its stream holds."""
@@ -20566,7 +20568,10 @@ class Twitch(object):
             for campaign in held
         ):
             return False
-        return self.__category_drops_condition(streamer) is not True
+        return (
+            self.__category_drops_condition(streamer) is not True
+            and self.__previous_pick_still_farming(streamer) is not True
+        )
 
     def __why_campaign_left(self, previous, campaigns, stream):
         """Why a channel watched for `previous` is no longer, when drops of
