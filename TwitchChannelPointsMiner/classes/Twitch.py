@@ -11571,16 +11571,30 @@ class Twitch(object):
         # A failed query doesn't undo an answer that the channel has nothing in
         # this game: the sync may not have acted on it yet.
         still_answered_empty = (
-            campaign_ids == []
-            and last_ids == []
+            last_ids == []
             and last_ids is getattr(streamer.stream, "answered_campaigns_ids", None)
             and prior_game_slug == game_slug
         )
+        if (
+            still_answered_empty
+            and not channel_query_answered
+            and campaign_ids
+            and is_drop_discovered(streamer)
+            and self.__category_drops_condition(streamer) is not True
+        ):
+            # Nor do the campaigns known for the game, which the resolver
+            # falls back to: the channel is not watched for them while the
+            # answer's verdict stands, and with their IDs the sync would say
+            # that it is. Once the channel counts again (the verdict lapsed,
+            # and discovery found it anew) they do stand in, as before.
+            campaign_ids = []
         # The list itself, not a flag: the caller stores it as campaigns_ids
         # after this, and until then the sync must not take the last check's
         # IDs for this one's answer.
         streamer.stream.answered_campaigns_ids = (
-            campaign_ids if channel_query_answered or still_answered_empty else None
+            campaign_ids
+            if channel_query_answered or (still_answered_empty and not campaign_ids)
+            else None
         )
         return campaign_ids
 
@@ -20551,15 +20565,17 @@ class Twitch(object):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
 
-    def __stream_left_its_campaigns(self, streamer, checked) -> bool:
+    def __stream_left_its_campaigns(self, streamer, checked, campaigns) -> bool:
         """Whether a discovered channel left with no campaign IDs is known to
         have none of the campaigns its stream holds any more. `checked` is
-        the sync's one reading of the stream.
+        the sync's one reading of the stream, and `campaigns` are the sync's.
 
         An empty list alone doesn't say so: a check whose requests failed
         leaves one too, and the next check can list the same campaigns again.
-        Either Twitch answered the channel's query, or the channel is in a
-        game none of them is for, which its stream info says without one.
+        Either Twitch answered the channel's query, or none of them has a
+        drop for the game the channel is in, which its stream info says
+        without one. A quest can count in the new game too, by drops the
+        stream's part of it leaves out: the sync's own has them all.
 
         Not while the channel is still watched for Drops all the same: an
         answer can come without a verdict on a badge channel, whose last
@@ -20574,11 +20590,14 @@ class Twitch(object):
         held = list(streamer.stream.campaigns)
         if not held or not is_drop_discovered(streamer):
             return False
-        if checked.campaigns_ids is not checked.answered_campaigns_ids and any(
-            self.__campaign_for_stream(campaign, checked) is not None
-            for campaign in held
-        ):
-            return False
+        if checked.campaigns_ids is not checked.answered_campaigns_ids:
+            synced = {campaign.id: campaign for campaign in campaigns}
+            for campaign in held:
+                here = self.__campaign_for_stream(
+                    synced.get(campaign.id, campaign), checked
+                )
+                if here is not None and here.drops != []:
+                    return False
         return (
             self.__category_drops_condition(streamer) is not True
             and self.__previous_pick_still_farming(streamer) is not True
@@ -21086,7 +21105,9 @@ class Twitch(object):
                             # Nor does a channel that switched to a game with
                             # no Drops, or stopped listing its campaign, have
                             # any (#641).
-                            or self.__stream_left_its_campaigns(streamer, checked)
+                            or self.__stream_left_its_campaigns(
+                                streamer, checked, campaigns
+                            )
                         )
                     ):
                         previous_campaigns = list(streamer.stream.campaigns)
