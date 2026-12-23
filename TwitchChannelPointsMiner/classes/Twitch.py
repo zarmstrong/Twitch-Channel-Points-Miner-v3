@@ -20586,10 +20586,12 @@ class Twitch(object):
             drop for drop in campaign.watchable_drops() if str(drop.id) not in finished
         ]
         if not to_earn:
-            # The sync takes out a drop that is over, a quest's as its window
-            # ends: not captured, if it was watched for and not finished.
+            # The sync takes out a drop outside its dates: one that is over,
+            # or a quest's, whose window ended or is too short to finish it
+            # and which waits for the next. Not captured, if it was watched
+            # for and not finished.
             ended = any(
-                drop.end_at <= now
+                (drop.dt_match is not True or drop.end_at <= now)
                 and drop.is_claimed is False
                 and drop.current_minutes_watched < drop.minutes_required
                 and drop.needs_subscription() is False

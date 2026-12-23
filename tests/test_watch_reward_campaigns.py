@@ -13868,6 +13868,7 @@ def test_sync_says_why_a_campaign_a_refresh_left_out_is_not_watched(
     ) in stopped_line(caplog)
 
 
+@pytest.mark.parametrize("window_left", [-1, 40], ids=["ended", "too short"])
 @pytest.mark.parametrize("campaigns_ids", [["quest-1"], ["other-campaign"]])
 @pytest.mark.parametrize(
     "finished, reason",
@@ -13877,24 +13878,30 @@ def test_sync_says_why_a_campaign_a_refresh_left_out_is_not_watched(
     ],
 )
 def test_sync_does_not_call_a_quest_drop_whose_window_ended_captured(
-    monkeypatch, caplog, finished, reason, campaigns_ids
+    monkeypatch, caplog, finished, reason, campaigns_ids, window_left
 ):
     # 12 of the 60 minutes are in when the window of the quest's only drop
-    # ends, and the sync takes it out.
+    # ends, or a listing finds 40 minutes left of it and dates the drop from
+    # the next window. The sync takes it out.
     window = {
         "startedAt": stamp(NOW - timedelta(hours=1)),
         "expiresAt": stamp(NOW + timedelta(hours=2)),
     }
+    group = watch_group(progress(minutes=12, window=window))
     gql, _ = channel_listing()
     twitch = bare_twitch(gql)
-    twitch._Twitch__store_listed_watch_rewards(
-        [convert(watch_group(progress(minutes=12, window=window)))]
-    )
+    twitch._Twitch__store_listed_watch_rewards([convert(group)])
     list_on_a_channel(twitch)
     loop = CampaignSyncLoop(monkeypatch, twitch)
 
     def window_ended():
-        loop.now = NOW + timedelta(hours=2, minutes=1)
+        loop.now = NOW + timedelta(hours=2, minutes=-window_left)
+        if window_left > 0:
+            twitch._Twitch__store_listed_watch_rewards(
+                [campaign_from_reward_groups(reward_campaign(group), now=loop.now)]
+            )
+            [drop] = twitch.watch_reward_campaigns["quest-1"]["timeBasedDrops"]
+            assert drop["startAt"] == window["expiresAt"]
         # A full read of the inventory syncs the quest from its record.
         twitch.drop_full_inventory_loaded = False
         loop.streamer.stream.campaigns_ids = list(campaigns_ids)
