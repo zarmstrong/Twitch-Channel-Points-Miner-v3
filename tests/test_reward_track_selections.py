@@ -1350,6 +1350,44 @@ def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog, still_lis
     assert "captured" not in line
 
 
+def test_quest_left_with_a_drop_on_no_lane_is_not_put_down_to_the_lane(
+    monkeypatch, caplog
+):
+    # The lane is un-picked, and the quest still has a drop on no lane to
+    # watch for: the channel is left because it no longer offers the quest.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = listing_twitch(
+        [*lane_choice(), reward_tests.watch_group(progress())], reads, clock
+    )
+    listed(twitch)
+    assert listed(twitch) == [POKEMON, "group-watch#0"]
+    reward_tests.list_on_a_channel(twitch)
+    loop = reward_tests.CampaignSyncLoop(monkeypatch, twitch)
+
+    def un_picked():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        listed(twitch)
+
+    def no_longer_offered():
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = un_picked
+    loop.before_pass[2] = no_longer_offered
+    with caplog.at_level(logging.INFO):
+        loop.run(3)
+
+    # The lane alone did not take the channel off the quest.
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [
+        [POKEMON, "group-watch#0"],
+        ["group-watch#0"],
+        [],
+    ]
+    line = reward_tests.stopped_line(caplog)
+    assert "because it no longer offers " in line
+    assert "lane" not in line
+
+
 def test_failed_channel_lookup_is_not_retried_for_a_lane_not_selected():
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, {})
