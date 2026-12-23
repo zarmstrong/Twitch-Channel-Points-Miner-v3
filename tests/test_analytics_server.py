@@ -1,5 +1,6 @@
 import base64
 import errno
+import json
 import logging
 import os
 import re
@@ -1640,6 +1641,31 @@ def test_read_json_hides_parser_details_for_a_corrupt_file(monkeypatch, tmp_path
     # the log only.
     assert "line 1" not in body and "Expecting" not in body
     assert data == {"error": "Analytics data in 'broken.json' could not be read."}
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[]", "null", "5", '"text"', '{"series": {}}', '{"annotations": null}'],
+)
+def test_streamer_file_of_the_wrong_shape_reads_as_empty(
+    monkeypatch, tmp_path, content
+):
+    # Until the streamer's next write sets such a file aside (#620), the
+    # dashboard shows it like a streamer without data.
+    from flask import Flask
+
+    from TwitchChannelPointsMiner.classes.AnalyticsServer import read_json
+
+    (tmp_path / "broken.json").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+
+    with Flask(__name__).test_request_context("/json/broken?startDate=2026-12-01"):
+        response = read_json("broken")
+
+    assert response.status_code == 200
+    data = json.loads(response.get_data(as_text=True))
+    assert (data["series"], data["annotations"]) == ([], [])
+    assert get_streamer_summary("broken") == {"points": 0, "last_activity": 0}
 
 
 def test_non_ascii_dashboard_credentials_authenticate():

@@ -325,8 +325,13 @@ def test_a_failed_streamer_write_keeps_the_previous_file_and_warns_once(
     assert failures == ["WARNING", "DEBUG"]
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"[]", b'{"series": {}}'],
+    ids=["empty", "not-an-object", "series-not-a-list"],
+)
 def test_a_streamer_file_that_cannot_be_set_aside_is_kept_and_skipped(
-    monkeypatch, analytics, caplog
+    monkeypatch, analytics, caplog, content
 ):
     # An unreadable streamer file that can't be moved aside (EBUSY for a
     # file bind-mounted on its own, EACCES under a read-only folder) keeps
@@ -339,7 +344,7 @@ def test_a_streamer_file_that_cannot_be_set_aside_is_kept_and_skipped(
     monkeypatch.setattr(durable_files, "_failed_write_logged", False, raising=False)
     streamer = Streamer("alpha")
     streamer.channel_points = 10
-    (analytics / "alpha.json").write_bytes(b"")
+    (analytics / "alpha.json").write_bytes(content)
 
     def busy(*_args, **_kwargs):
         raise OSError(errno.EBUSY, "Device or resource busy")
@@ -349,7 +354,7 @@ def test_a_streamer_file_that_cannot_be_set_aside_is_kept_and_skipped(
     with caplog.at_level(logging.DEBUG, logger=durable_files.__name__):
         streamer.persistent_series(event_type="WATCH")
 
-    assert (analytics / "alpha.json").read_bytes() == b""
+    assert (analytics / "alpha.json").read_bytes() == content
     assert sorted(os.listdir(analytics)) == ["alpha.json"]
     assert [
         record.levelname
