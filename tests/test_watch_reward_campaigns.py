@@ -13731,7 +13731,17 @@ def test_sync_names_captured_left_and_closed_campaigns_each_with_its_reason(
 
 
 @pytest.mark.parametrize("game", [CATEGORY, OTHER_CATEGORY], ids=["same", "other"])
-@pytest.mark.parametrize("why", ["claimed", "completed", "watched in full"])
+@pytest.mark.parametrize(
+    "why",
+    [
+        "claimed",
+        "completed",
+        "watched in full",
+        "accepted_drop_ids",
+        "restored_finished_drop_ids",
+        "drop_inventory_finished_ids",
+    ],
+)
 def test_sync_still_calls_a_finished_campaign_the_channel_left_captured(
     monkeypatch, caplog, why, game
 ):
@@ -13754,8 +13764,12 @@ def test_sync_still_calls_a_finished_campaign_the_channel_left_captured(
                 errors=[],
             )
             loop.inventory = [ordinary_campaign(minutes=100)]
-        else:
+        elif why == "claimed":
             loop.synced[0].drops[0].is_claimed = True
+        else:
+            # Known to be finished, while the sync's drop still has minutes
+            # to go: the inventory has not shown the claim yet.
+            setattr(twitch, why, frozenset({"drop-1"}))
         loop.streamer.stream.game = game
         loop.streamer.stream.campaigns_ids = ["other-campaign"]
 

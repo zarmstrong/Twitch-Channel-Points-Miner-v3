@@ -20545,11 +20545,10 @@ class Twitch(object):
         nothing is left to earn, or the channel still has the campaign: see
         __stopped_watching_reason for those.
 
-        What is still to earn is read from `campaigns`, the sync's own, with
-        the rules a stream's campaigns are picked by: a drop captured, on a
-        lane no longer selected or finished as far as Twitch says is not. Nor
-        is anything of a campaign the sync no longer has, or one that is
-        completed.
+        What is still to earn is read from `campaigns`, the sync's own: a
+        drop on a lane no longer selected or known to be finished (see
+        __finished_drop_ids) is not, nor is anything of a campaign the sync
+        no longer has, or one that is completed.
 
         The last two are why a channel's check leaves out a campaign the
         channel does list (see __active_incomplete_drop_deadline). Nor does
@@ -20575,10 +20574,11 @@ class Twitch(object):
             campaign = campaign.in_reward_category(category).without_unselected_lanes(
                 getattr(self, "reward_track_selections", None)
             )
+        # The entity can lag behind: a claim just accepted, or one from before
+        # a restart, that the inventory has not shown yet.
+        finished = self.__finished_drop_ids()
         to_earn = [
-            drop
-            for kept in self.__without_unclaimable_finished_drops([campaign])
-            for drop in kept.watchable_drops()
+            drop for drop in campaign.watchable_drops() if str(drop.id) not in finished
         ]
         if not to_earn:
             return None
