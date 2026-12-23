@@ -13651,13 +13651,13 @@ def stopped_line(caplog):
         (
             None,
             ["campaign-1"],
-            "quest-channel for Unknown because it no longer offers "
+            "quest-channel for Unknown because it left the game and no longer offers "
             "Example Game drop campaign 'Example Campaign'",
         ),
         (
             CATEGORY,
             ["other-campaign"],
-            "quest-channel for Example Game because it no longer offers "
+            "quest-channel for Example Game because its last check no longer lists "
             "Example Game drop campaign 'Example Campaign'",
         ),
     ],
@@ -13774,8 +13774,8 @@ def test_sync_still_calls_a_finished_campaign_the_channel_left_captured(
 @pytest.mark.parametrize(
     "minutes_left, preconditions_met, reason",
     [
-        (97, True, "it no longer offers"),
-        (97, None, "it no longer offers"),
+        (97, True, "its last check no longer lists"),
+        (97, None, "its last check no longer lists"),
         (96, True, "there is not enough time left to finish"),
         (97, False, "an earlier drop has to be earned first in"),
     ],

@@ -1354,7 +1354,7 @@ def test_quest_left_with_a_drop_on_no_lane_is_not_put_down_to_the_lane(
     monkeypatch, caplog
 ):
     # The lane is un-picked, and the quest still has a drop on no lane to
-    # watch for: the channel is left because it no longer offers the quest.
+    # watch for: the channel is left because its check no longer lists the quest.
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, {})
     twitch = listing_twitch(
@@ -1369,11 +1369,11 @@ def test_quest_left_with_a_drop_on_no_lane_is_not_put_down_to_the_lane(
         clock.now += TRACK_SELECTION_REFRESH_SECONDS
         listed(twitch)
 
-    def no_longer_offered():
+    def no_longer_listed():
         loop.streamer.stream.campaigns_ids = ["other-campaign"]
 
     loop.before_pass[1] = un_picked
-    loop.before_pass[2] = no_longer_offered
+    loop.before_pass[2] = no_longer_listed
     with caplog.at_level(logging.INFO):
         loop.run(3)
 
@@ -1384,7 +1384,7 @@ def test_quest_left_with_a_drop_on_no_lane_is_not_put_down_to_the_lane(
         [],
     ]
     line = reward_tests.stopped_line(caplog)
-    assert "because it no longer offers " in line
+    assert "because its last check no longer lists " in line
     assert "lane" not in line
 
 

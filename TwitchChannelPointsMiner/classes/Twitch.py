@@ -20539,7 +20539,7 @@ class Twitch(object):
     def __why_campaign_left(self, previous, campaigns, stream):
         """Why a channel watched for `previous` is no longer, when drops of
         it are still to earn: "other game" (the channel changed game), "not
-        offered" (its last check no longer counted the campaign), "out of
+        listed" (its last check no longer counted the campaign), "out of
         time" (none left can be finished by watching before it ends) or
         "earlier drop" (those left need another drop first). None when
         nothing is left to earn, or the channel still has the campaign: see
@@ -20552,8 +20552,9 @@ class Twitch(object):
         completed.
 
         The last two are why a channel's check leaves out a campaign the
-        channel does list (see __active_incomplete_drop_deadline), so there
-        nothing is said of what the channel offers."""
+        channel does list (see __active_incomplete_drop_deadline). Nor does
+        "not listed" say the channel stopped offering it: a check whose
+        requests failed can answer from the campaigns known for the game."""
         campaign = next((x for x in campaigns if x.id == previous.id), None)
         completed = getattr(self, "completed_drop_campaigns", None) or set()
         if campaign is None or str(previous.id) in completed:
@@ -20594,7 +20595,7 @@ class Twitch(object):
             <= drop.end_at - now
             for drop in startable
         ):
-            return "not offered"
+            return "not listed"
         return "out of time"
 
     @staticmethod
@@ -21109,9 +21110,9 @@ class Twitch(object):
                                     "other game": (
                                         f"it switched to {game_label} and no longer offers"
                                         if switched
-                                        else "it no longer offers"
+                                        else "it left the game and no longer offers"
                                     ),
-                                    "not offered": "it no longer offers",
+                                    "not listed": "its last check no longer lists",
                                     "out of time": "there is not enough time left to finish",
                                     "earlier drop": "an earlier drop has to be earned first in",
                                 }
