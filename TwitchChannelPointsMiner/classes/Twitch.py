@@ -20568,17 +20568,17 @@ class Twitch(object):
             bool(getattr(previous, "reward_categories", None))
             and now_view.game != previous.game
         )
-        listed = previous.id in stream.campaigns_ids
-        if synced is not None and listed and not other_game:
-            return None
         if getattr(campaign, "reward_categories", None):
             # The part the channel was watched for.
             category = previous.game or {}
             if category.get("id") is None:
                 return None
+            selections = getattr(self, "reward_track_selections", None)
             campaign = campaign.in_reward_category(category).without_unselected_lanes(
-                getattr(self, "reward_track_selections", None)
+                selections
             )
+            previous = previous.without_unselected_lanes(selections)
+        now = utc_now()
         # The entity can lag behind: a claim just accepted, or one from before
         # a restart, that the inventory has not shown yet.
         finished = self.__finished_drop_ids()
@@ -20586,15 +20586,27 @@ class Twitch(object):
             drop for drop in campaign.watchable_drops() if str(drop.id) not in finished
         ]
         if not to_earn:
-            return None
+            # The sync takes out a drop that is over, a quest's as its window
+            # ends: not captured, if it was watched for and not finished.
+            ended = any(
+                drop.end_at <= now
+                and drop.is_claimed is False
+                and drop.current_minutes_watched < drop.minutes_required
+                and drop.needs_subscription() is False
+                and str(drop.id) not in finished
+                for drop in previous.drops
+            )
+            return "out of time" if ended else None
         if other_game:
             return "other game"
+        listed = previous.id in stream.campaigns_ids
+        if synced is not None and listed:
+            return None
         startable = [
             drop for drop in to_earn if drop.has_preconditions_met is not False
         ]
         if not startable:
             return "earlier drop"
-        now = utc_now()
         if any(
             timedelta(minutes=drop.minutes_required - drop.current_minutes_watched)
             <= drop.end_at - now

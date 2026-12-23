@@ -13868,6 +13868,51 @@ def test_sync_says_why_a_campaign_a_refresh_left_out_is_not_watched(
     ) in stopped_line(caplog)
 
 
+@pytest.mark.parametrize("campaigns_ids", [["quest-1"], ["other-campaign"]])
+@pytest.mark.parametrize(
+    "finished, reason",
+    [
+        (False, "there is not enough time left to finish"),
+        (True, "all drops were captured for"),
+    ],
+)
+def test_sync_does_not_call_a_quest_drop_whose_window_ended_captured(
+    monkeypatch, caplog, finished, reason, campaigns_ids
+):
+    # 12 of the 60 minutes are in when the window of the quest's only drop
+    # ends, and the sync takes it out.
+    window = {
+        "startedAt": stamp(NOW - timedelta(hours=1)),
+        "expiresAt": stamp(NOW + timedelta(hours=2)),
+    }
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=window)))]
+    )
+    list_on_a_channel(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    def window_ended():
+        loop.now = NOW + timedelta(hours=2, minutes=1)
+        # A full read of the inventory syncs the quest from its record.
+        twitch.drop_full_inventory_loaded = False
+        loop.streamer.stream.campaigns_ids = list(campaigns_ids)
+        if finished:
+            twitch.accepted_drop_ids = frozenset({"group-watch#0"})
+
+    loop.before_pass[1] = window_ended
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert drop_ids(loop.stream_campaigns[0]) == [["group-watch#0"]]
+    assert loop.stream_campaigns[1] == []
+    assert (
+        f"because {reason} Example Game drop campaign 'Launch Celebration'"
+    ) in stopped_line(caplog)
+
+
 def test_sync_gives_the_reason_of_the_check_it_left_the_campaign_on(
     monkeypatch, caplog
 ):
