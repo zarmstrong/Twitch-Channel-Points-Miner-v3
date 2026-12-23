@@ -277,12 +277,114 @@ def test_unreadable_analytics_file_that_cannot_be_moved_still_stops_startup(
     assert (tmp_path / "channel.json").read_bytes() == b""
 
 
-def test_non_object_analytics_file_still_stops_startup(tmp_path):
-    (tmp_path / "channel.json").write_text("[]", encoding="utf-8")
+@pytest.mark.parametrize("name", ["channel.json", "drops_by_category.json"])
+@pytest.mark.parametrize("content", ["[]", "null", "5", '"text"'])
+def test_non_object_analytics_file_is_set_aside_at_startup(
+    tmp_path, caplog, content, name
+):
+    # Valid JSON of another shape is treated like undecodable content (#620):
+    # it used to stop the miner.
+    broken = tmp_path / name
+    broken.write_text(content, encoding="utf-8")
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"series": [{"x": 1, "y": 10}]}), encoding="utf-8")
 
-    with pytest.raises(DataMigrationError, match="must contain a JSON object"):
-        migrate_analytics_directory(tmp_path)
-    assert (tmp_path / "channel.json").read_text(encoding="utf-8") == "[]"
+    with caplog.at_level("WARNING"):
+        assert _migrate_analytics_data(tmp_path) == 1
+
+    assert not broken.exists()
+    (aside,) = set_aside_files(tmp_path, name)
+    assert aside.read_text(encoding="utf-8") == content
+    assert json.loads(other.read_text(encoding="utf-8"))["version"] == (
+        ANALYTICS_DATA_VERSION
+    )
+    (warning,) = warning_messages(caplog)
+    assert str(broken) in warning and str(aside) in warning
+    assert "not a JSON object" in warning
+
+
+def test_startup_leaves_a_list_of_the_wrong_type_to_the_next_write(
+    monkeypatch, tmp_path
+):
+    # Such a file never stopped the miner. Moving it at startup would, where
+    # it can't be moved (bind-mounted on its own), so only the write does.
+    content = {"version": ANALYTICS_DATA_VERSION, "series": {}}
+    path = tmp_path / "channel.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+
+    def refuse(source, target, *args, **kwargs):
+        raise OSError("device or resource busy")
+
+    monkeypatch.setattr(os, "replace", refuse)
+
+    assert _migrate_analytics_data(tmp_path) == 0
+    assert json.loads(path.read_text(encoding="utf-8")) == content
+
+
+# Valid JSON a chart entry or an annotation can't be added to (#620).
+WRONG_SHAPES = {
+    "list": "[]",
+    "null": "null",
+    "number": "5",
+    "text": '"series"',
+    "series-object": '{"version": 1, "series": {}}',
+    "series-null": '{"version": 1, "series": null, "annotations": []}',
+    "annotations-object": '{"version": 1, "series": [], "annotations": {}}',
+}
+
+
+@pytest.mark.parametrize("key", ["series", "annotations"])
+@pytest.mark.parametrize("content", WRONG_SHAPES.values(), ids=WRONG_SHAPES.keys())
+def test_streamer_write_sets_aside_a_file_of_the_wrong_shape(
+    monkeypatch, tmp_path, caplog, content, key
+):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    path = tmp_path / "channel.json"
+    path.write_text(content, encoding="utf-8")
+    streamer = Streamer("channel")
+
+    def write():
+        if key == "series":
+            streamer.persistent_series()
+        else:
+            streamer.persistent_annotations("WIN", "Won 100")
+
+    with caplog.at_level("WARNING"):
+        write()
+        write()
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert sorted(payload) == sorted([key, "version"])
+    assert len(payload[key]) == 2
+    (aside,) = set_aside_files(tmp_path, "channel.json")
+    assert aside.read_text(encoding="utf-8") == content
+    assert not (tmp_path / "channel.json.temp").exists()
+    (warning,) = warning_messages(caplog)
+    assert str(path) in warning and str(aside) in warning
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"version": 1},
+        {"version": 1, "series": [{"x": 1, "y": 10}]},
+        {"version": 1, "annotations": [], "extra": {"kept": True}},
+    ],
+    ids=["no-lists", "series-only", "unknown-key"],
+)
+def test_streamer_write_keeps_a_file_that_misses_a_list(monkeypatch, tmp_path, content):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    path = tmp_path / "channel.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+
+    Streamer("channel").persistent_annotations("WIN", "Won 100")
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    (added,) = payload.pop("annotations")
+    assert added["label"]["text"] == "Won 100"
+    content.pop("annotations", None)
+    assert payload == content
+    assert set_aside_files(tmp_path, "channel.json") == []
 
 
 @pytest.mark.parametrize(

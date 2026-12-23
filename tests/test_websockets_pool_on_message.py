@@ -7,6 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from TwitchChannelPointsMiner.classes.entities.Message import Message
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
@@ -827,6 +829,31 @@ def test_on_message_accounts_a_payout_whose_analytics_write_fails(
     ]
     assert len(chart_errors) == 1
     assert chart_errors[0].kwargs.get("exc_info") is True
+
+
+@pytest.mark.parametrize("content", ["[]", '{"series": {}, "annotations": {}}'])
+def test_on_message_logs_no_error_for_an_analytics_file_of_the_wrong_shape(
+    logger, monkeypatch, tmp_path, content
+):
+    # #620: both writes of a watch streak (the chart's and the annotation's)
+    # used to raise, for every payout, as long as the file kept that shape.
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    path = tmp_path / "payout-target.json"
+    path.write_text(content, encoding="utf-8")
+    target, awards = _payout_streamer(monkeypatch)
+    writer = Streamer(target.username)
+    target.persistent_series = writer.persistent_series
+    target.persistent_annotations = writer.persistent_annotations
+
+    WebSocketsPool.on_message(_websocket([target]), _points_earned("WATCH_STREAK", 450))
+
+    assert awards == [("WATCH_STREAK", 450)]
+    assert logger.error.call_args_list == []
+    assert logger.exception.call_args_list == []
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert (len(payload["series"]), len(payload["annotations"])) == (1, 1)
+    (aside,) = tmp_path.glob("payout-target.json.invalid-*.bak")
+    assert aside.read_text(encoding="utf-8") == content
 
 
 def test_on_message_handles_a_repeated_payout_once(logger, monkeypatch):
