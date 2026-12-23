@@ -48,6 +48,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     with_claim_instance_ids,
     with_reward_category,
 )
+from TwitchChannelPointsMiner.classes.entities.Stream import Stream
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.gql.Integration import GQL
 from TwitchChannelPointsMiner.classes.Settings import Events
@@ -14020,6 +14021,255 @@ def test_sync_says_a_channel_switched_between_two_categories_of_a_quest(
         "quest-channel because it switched to Other Game and no longer offers "
         "Example Game drop campaign 'Launch Celebration'"
     ) in stopped_line(caplog)
+
+
+def checked_channel_loop(monkeypatch, answers):
+    """A sync loop over a Drop campaign, on a channel with a real Stream.
+    Before each pass of `answers`, the channel is in the game given and its
+    real check runs; the channel's queries answer with the campaigns given,
+    with no list for None, or fail."""
+    current = [None]
+
+    def channel_query(channel_id):
+        if current[0] == "failed":
+            raise RetryError("DropChannelCampaignsProgress", [])
+        return SimpleNamespace(
+            campaigns=copy.deepcopy(current[0] or []),
+            campaigns_available=current[0] is not None,
+        )
+
+    twitch = bare_twitch(
+        SimpleNamespace(
+            get_channel_drop_campaigns_progress=channel_query,
+            get_available_drops=channel_query,
+        )
+    )
+    twitch.discovered_open_drop_campaigns = []
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    stream = Stream()
+    stream.game = dict(CATEGORY, name=CATEGORY["displayName"])
+    stream.campaigns_ids = ["campaign-1"]
+    loop.streamer.stream = stream
+
+    def check(game, answer):
+        stream.game = {} if game is None else dict(game, name=game["displayName"])
+        current[0] = answer
+        twitch._update_stream_campaigns(loop.streamer)
+
+    for number, (game, answer) in answers.items():
+        loop.before_pass[number] = functools.partial(check, game, answer)
+    return loop
+
+
+def watched_ids(loop):
+    return [[campaign.id for campaign in held] for held in loop.stream_campaigns]
+
+
+@pytest.mark.parametrize(
+    "game, answer, line",
+    [
+        (
+            OTHER_CATEGORY,
+            [],
+            "quest-channel because it switched to Other Game and no longer offers",
+        ),
+        (
+            CATEGORY,
+            [],
+            "quest-channel for Example Game because its last check no longer lists",
+        ),
+        # Answered, with no list.
+        (
+            CATEGORY,
+            None,
+            "quest-channel for Example Game because its last check no longer lists",
+        ),
+        # The stream info says it: with no game nothing is asked, and a
+        # failed query doesn't bring back a campaign of the game it left.
+        (
+            None,
+            "failed",
+            "quest-channel for Unknown because it left the game and no longer offers",
+        ),
+        (
+            OTHER_CATEGORY,
+            "failed",
+            "quest-channel because it switched to Other Game and no longer offers",
+        ),
+    ],
+    ids=["other game", "same game", "no list", "no game", "other game, failed"],
+)
+def test_sync_says_why_a_channel_left_with_no_campaigns_is_not_watched(
+    monkeypatch, caplog, game, answer, line
+):
+    loop = checked_channel_loop(monkeypatch, {1: (game, answer)})
+
+    with caplog.at_level(logging.INFO):
+        loop.run(3)
+
+    assert loop.streamer.stream.campaigns_ids == []
+    # On the pass after the check, and once.
+    assert watched_ids(loop) == [["campaign-1"], [], []]
+    assert (
+        f"Stopped watching category channel {line} Example Game drop campaign "
+        "'Example Campaign'"
+    ) in stopped_line(caplog)
+
+
+def test_failed_channel_check_does_not_say_the_channel_stopped_being_watched(
+    monkeypatch, caplog
+):
+    # Its requests failed twice, then the channel lists the campaign still:
+    # nothing happened. The answer that lists nothing after that counts, also
+    # when another failed check comes right after it.
+    loop = checked_channel_loop(
+        monkeypatch,
+        {
+            1: (CATEGORY, "failed"),
+            2: (CATEGORY, "failed"),
+            3: (CATEGORY, [ordinary_campaign()]),
+            4: (CATEGORY, "failed"),
+            5: (CATEGORY, []),
+            6: (CATEGORY, "failed"),
+        },
+    )
+    ids = []
+    for number, check in list(loop.before_pass.items()):
+        loop.before_pass[number] = lambda check=check: (
+            check(),
+            ids.append(loop.streamer.stream.campaigns_ids),
+        )
+
+    with caplog.at_level(logging.INFO):
+        loop.run(7)
+
+    assert ids == [[], [], ["campaign-1"], [], [], []]
+    assert watched_ids(loop) == [["campaign-1"]] * 5 + [[], []]
+    assert "because its last check no longer lists " in stopped_line(caplog)
+    # Said once, when the first pass picked the campaign up.
+    assert [
+        "Watching category channel" in record.getMessage() for record in caplog.records
+    ].count(True) == 1
+
+
+def test_sync_does_not_take_a_failed_checks_ids_for_the_next_checks_answer(
+    monkeypatch, caplog
+):
+    # The next check has its answer and has not stored its IDs yet: the empty
+    # list the sync reads is still the failed check's.
+    loop = checked_channel_loop(monkeypatch, {1: (CATEGORY, "failed")})
+    failed = loop.before_pass[1]
+
+    def next_check_half_way():
+        failed()
+        loop.streamer.stream.answered_campaigns_ids = []
+
+    loop.before_pass[1] = next_check_half_way
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert watched_ids(loop) == [["campaign-1"]] * 2
+    assert stopped_lines(caplog) == []
+
+
+def test_check_that_fails_while_the_sync_reads_the_stream_is_no_reason(
+    monkeypatch, caplog
+):
+    # The IDs the pass decides on are those it judges the campaigns by, not
+    # the ones a check that failed meanwhile left.
+    loop = checked_channel_loop(monkeypatch, {})
+    reads = []
+
+    class CheckedMeanwhile(Stream):
+        @property
+        def campaigns_ids(self):
+            if loop.passes != 1:
+                return ["campaign-1"]
+            reads.append(True)
+            return ["campaign-1"] if len(reads) == 1 else []
+
+        @campaigns_ids.setter
+        def campaigns_ids(self, value):
+            pass
+
+    stream = CheckedMeanwhile()
+    stream.game = loop.streamer.stream.game
+    loop.streamer.stream = stream
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert reads
+    assert watched_ids(loop) == [["campaign-1"]] * 2
+    assert stopped_lines(caplog) == []
+
+
+def test_sync_does_not_say_it_stopped_a_badge_channel_still_watched(
+    monkeypatch, caplog
+):
+    # An answer with no list is no verdict on a badge channel: its last count
+    # stands, and the channel goes on being watched for Drops.
+    loop = checked_channel_loop(monkeypatch, {1: (CATEGORY, None)})
+    loop.streamer.from_category = False
+    loop.streamer.from_badge_campaign = True
+    twitch = loop.twitch
+    twitch.category_campaign_eligibility = {("special-events", "quest-channel"): (1, 1)}
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.streamer.stream.campaigns_ids == []
+    assert twitch._Twitch__category_drops_condition(loop.streamer) is True
+    assert watched_ids(loop) == [["campaign-1"]] * 2
+    assert stopped_lines(caplog) == []
+
+
+@pytest.mark.parametrize("answer, held", [([], []), ("failed", ["campaign-1"])])
+def test_configured_channel_left_with_no_campaigns_is_let_go_of_quietly(
+    monkeypatch, caplog, answer, held
+):
+    loop = checked_channel_loop(monkeypatch, {1: (CATEGORY, answer)})
+    loop.streamer.from_category = False
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert watched_ids(loop) == [["campaign-1"], held]
+    assert stopped_lines(caplog) == []
+
+
+def test_drop_waiting_for_a_link_is_not_called_captured_when_the_channel_left_it(
+    monkeypatch, caplog
+):
+    # The only drop is earned and waits for a game account link when the
+    # channel switches to a game with no Drops.
+    loop = checked_channel_loop(monkeypatch, {1: (OTHER_CATEGORY, [])})
+    switched = loop.before_pass[1]
+
+    def earned_and_switched():
+        loop.twitch.reward_group_latest_status = {
+            "drop-1": (
+                (1.0, 1),
+                "CLAIMABLE",
+                "https://example.test/link",
+                time.monotonic(),
+                "campaign-1",
+                None,
+            )
+        }
+        loop.twitch.reward_group_finished_ids = frozenset({"drop-1"})
+        switched()
+
+    loop.before_pass[1] = earned_and_switched
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert watched_ids(loop) == [["campaign-1"], []]
+    line = stopped_line(caplog)
+    assert "no drops are left to watch (some wait for a game account link)" in line
+    assert "captured" not in line
 
 
 def test_drop_campaigns_are_synced_the_same_beside_a_reward_campaign(monkeypatch):
