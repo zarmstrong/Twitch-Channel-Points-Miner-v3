@@ -789,6 +789,61 @@ def test_config_watcher_retries_an_invalid_file_on_each_poll_without_a_new_save(
 
 
 @pytest.mark.parametrize(
+    "stop, call",
+    [
+        ("import sys\nsys.exit()\n", "exit()"),
+        ("import sys\nsys.exit(0)\n", "exit(0)"),
+        ("raise SystemExit('Set TWITCH_USER')\n", "exit('Set TWITCH_USER')"),
+    ],
+)
+def test_config_watcher_survives_a_config_that_calls_exit(
+    monkeypatch, caplog, tmp_path, stop, call
+):
+    # #617: loading runs config.py, and SystemExit isn't an Exception, so it
+    # ended the watcher thread. The file is loaded for real here.
+    path = tmp_path / "config.py"
+
+    def source(categories):
+        return (
+            f"CONFIG_VERSION = {CONFIG_VERSION}\nMINER_CONFIG = {{}}\n"
+            "STREAMERS = []\nANALYTICS_CONFIG = None\n"
+            f"MINE_CONFIG = {{'categories': {categories!r}}}\n"
+        )
+
+    path.write_text(source(["rust"]), encoding="utf-8")
+    initial = _load_config(path)
+    refreshed = []
+    miner = SimpleNamespace(
+        running=True,
+        ws_pool=object(),
+        refresh_categories=lambda config: refreshed.append(list(config["categories"])),
+    )
+    # By pass: the file that exits, polled twice, then its fix.
+    files = [stop + source(["new"])] * 2 + [source(["new"])]
+    tick = [0]
+
+    def sleep(_interval):
+        path.write_text(files[tick[0]], encoding="utf-8")
+        tick[0] += 1
+        # The poll after this sleep still runs: stop on the last file.
+        if tick[0] >= len(files):
+            miner.running = False
+
+    monkeypatch.setattr(runner.time, "sleep", sleep)
+
+    with caplog.at_level(logging.ERROR, logger=runner.logger.name):
+        runner._watch_config(path, miner, initial, 1)
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "Unable to reload configuration" in record.getMessage()
+    ] == [f"Unable to reload configuration: config.py called {call}"] * 2
+    # The fixed file was loaded and applied.
+    assert refreshed == [["new"]]
+
+
+@pytest.mark.parametrize(
     "before, after",
     [
         ({"categories": ["rust"]}, {"categories": ["new"]}),

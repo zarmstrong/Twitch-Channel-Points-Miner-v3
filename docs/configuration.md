@@ -338,7 +338,9 @@ mark, still stops, because that change is saved first.
   non-category `MINE_CONFIG` options require a restart.
 - Invalid configuration is logged and ignored. The watcher doesn't wait for
   another save: it loads the same file again on its next poll and logs the
-  error each time, until a reload goes through.
+  error each time, until a reload goes through. A `config.py` that calls
+  `exit()` or `sys.exit()` while it is reloaded is treated the same way; the
+  miner keeps running.
 
 ## Supervisor (optional)
 
