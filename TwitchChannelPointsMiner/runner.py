@@ -450,7 +450,14 @@ def _watch_config(path, miner, initial_config, interval):
             current_digest = _config_digest(path)
             if current_digest == digest and not reload_incomplete:
                 continue
-            updated = _load_config(path)
+            try:
+                updated = _load_config(path)
+            except SystemExit as error:
+                # Loading runs the file's own code. An exit() there isn't an
+                # Exception, so it would end this thread, and with it every
+                # later reload, without a log line (#617).
+                code = "" if error.code is None else repr(error.code)
+                raise RuntimeError(f"config.py called exit({code})") from error
             updated_blacklist = _blacklist(updated.MINE_CONFIG)
             updated_blocked = set(updated_blacklist)
             updated_streamers = {
