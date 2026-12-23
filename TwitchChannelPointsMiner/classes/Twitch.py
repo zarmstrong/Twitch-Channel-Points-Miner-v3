@@ -11532,7 +11532,8 @@ class Twitch(object):
                 if campaign_id in campaign_ids
             ]
         streamer.stream.channel_campaign_ids = channel_campaign_ids
-        prior_ids = list(getattr(streamer.stream, "campaigns_ids", None) or [])
+        last_ids = getattr(streamer.stream, "campaigns_ids", None)
+        prior_ids = list(last_ids or [])
         prior_game_slug = getattr(streamer.stream, "campaigns_ids_game_slug", None)
         game_name = streamer.stream.game_name()
         game_slug = self.__slugify(game_name) if game_name else ""
@@ -11567,6 +11568,34 @@ class Twitch(object):
                 if campaign_id not in campaign_ids
                 and game_slugs.get(campaign_id) in (None, game_slug)
             ]
+        # A failed query doesn't undo an answer that the channel has nothing in
+        # this game: the sync may not have acted on it yet.
+        still_answered_empty = (
+            last_ids == []
+            and last_ids is getattr(streamer.stream, "answered_campaigns_ids", None)
+            and prior_game_slug == game_slug
+        )
+        if (
+            still_answered_empty
+            and not channel_query_answered
+            and campaign_ids
+            and is_drop_discovered(streamer)
+            and self.__category_drops_condition(streamer) is not True
+        ):
+            # Nor do the campaigns known for the game, which the resolver
+            # falls back to: the channel is not watched for them while the
+            # answer's verdict stands, and with their IDs the sync would say
+            # that it is. Once the channel counts again (the verdict lapsed,
+            # and discovery found it anew) they do stand in, as before.
+            campaign_ids = []
+        # The list itself, not a flag: the caller stores it as campaigns_ids
+        # after this, and until then the sync must not take the last check's
+        # IDs for this one's answer.
+        streamer.stream.answered_campaigns_ids = (
+            campaign_ids
+            if channel_query_answered or (still_answered_empty and not campaign_ids)
+            else None
+        )
         return campaign_ids
 
     def __resolve_campaign_ids_from_streamer(self, streamer):
@@ -20536,6 +20565,44 @@ class Twitch(object):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
 
+    def __stream_left_its_campaigns(self, streamer, checked, campaigns) -> bool:
+        """Whether a discovered channel left with no campaign IDs is known to
+        have none of the campaigns its stream holds any more. `checked` is
+        the sync's one reading of the stream, and `campaigns` are the sync's.
+
+        An empty list alone doesn't say so: a check whose requests failed
+        leaves one too, and the next check can list the same campaigns again.
+        Either Twitch answered the channel's query, or none of them has a
+        drop for the game the channel is in, which its stream info says
+        without one. A quest can count in the new game too, by drops the
+        stream's part of it leaves out: the sync's own has them all.
+
+        Not while the channel is still watched for Drops all the same: an
+        answer can come without a verdict on a badge channel, whose last
+        count then stands (see __category_drops_condition), and the minute
+        watcher keeps its current pick while the inventory has a drop of the
+        game in progress (see __previous_pick_still_farming). Nor on a
+        channel that is only configured or followed, which can be watched for
+        points all along: no line is logged for one, and the minute watcher
+        saves the progress of the campaigns its stream holds. One that was
+        discovered as well is not watched at all while neither of the two
+        above holds (see MinuteWatchedSelector.select)."""
+        held = list(streamer.stream.campaigns)
+        if not held or not is_drop_discovered(streamer):
+            return False
+        if checked.campaigns_ids is not checked.answered_campaigns_ids:
+            synced = {campaign.id: campaign for campaign in campaigns}
+            for campaign in held:
+                here = self.__campaign_for_stream(
+                    synced.get(campaign.id, campaign), checked
+                )
+                if here is not None and here.drops != []:
+                    return False
+        return (
+            self.__category_drops_condition(streamer) is not True
+            and self.__previous_pick_still_farming(streamer) is not True
+        )
+
     def __why_campaign_left(self, previous, campaigns, stream):
         """Why a channel watched for `previous` is no longer, when drops of
         it are still to earn: "other game" (the channel changed game), "not
@@ -21013,11 +21080,21 @@ class Twitch(object):
                     # were retired since it was taken.
                     if streamer not in streamers:
                         continue
+                    # Read once: a channel check on another thread can change
+                    # them before the log line below gives its reasons, which
+                    # must be those of this choice.
+                    checked = SimpleNamespace(
+                        campaigns_ids=streamer.stream.campaigns_ids,
+                        answered_campaigns_ids=getattr(
+                            streamer.stream, "answered_campaigns_ids", None
+                        ),
+                        game=getattr(streamer.stream, "game", None),
+                    )
                     if (
                         streamer.settings.claim_drops is True
                         and streamer.is_online is True
                         and (
-                            streamer.stream.campaigns_ids != []
+                            checked.campaigns_ids != []
                             # A channel check that left the quest out as
                             # closed can leave the stream no IDs: what it
                             # held still goes, with the reason.
@@ -21025,19 +21102,18 @@ class Twitch(object):
                                 self.__quest_named_closed(campaign.id)
                                 for campaign in streamer.stream.campaigns
                             )
+                            # Nor does a channel that switched to a game with
+                            # no Drops, or stopped listing its campaign, have
+                            # any (#641).
+                            or self.__stream_left_its_campaigns(
+                                streamer, checked, campaigns
+                            )
                         )
                     ):
                         previous_campaigns = list(streamer.stream.campaigns)
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!
                         # With 'campaigns_ids' we are also sure that this streamer have the campaign active.
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!
-                        # Read once: a channel check on another thread can
-                        # change both before the log line below gives its
-                        # reasons, which must be those of this choice.
-                        checked = SimpleNamespace(
-                            campaigns_ids=streamer.stream.campaigns_ids,
-                            game=getattr(streamer.stream, "game", None),
-                        )
                         current_campaigns = [
                             campaign
                             for campaign in (
