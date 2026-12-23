@@ -7,8 +7,9 @@ NUL bytes (#608). So writers flush and fsync the temporary file before the
 replace (``flush_to_disk``), and fsync the directory after it
 (``fsync_directory``) so the rename itself is durable.
 
-A file that a crash has already emptied or cut short is never deleted: it is
-moved aside (``set_aside_unreadable``) and recreated by its next write.
+A file that a crash has already emptied or cut short, or whose JSON isn't
+shaped like analytics data (#620), is never deleted: it is moved aside
+(``set_aside_unreadable``) and recreated by its next write.
 """
 
 import errno
@@ -18,13 +19,19 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import IO, Any, Union
+from typing import IO, Any, Iterable, Union
 
 logger = logging.getLogger(__name__)
 
+
+class WrongShape(ValueError):
+    """An analytics file holds valid JSON its writers can't add to (#620)."""
+
+
 # What reading an analytics file that a crash emptied, cut short or filled
-# with junk raises: an empty file or invalid JSON, or bytes that aren't UTF-8.
-UNREADABLE_ERRORS = (json.JSONDecodeError, UnicodeDecodeError)
+# with junk raises: an empty file or invalid JSON, bytes that aren't UTF-8,
+# or JSON of another shape (``require_shape``).
+UNREADABLE_ERRORS = (json.JSONDecodeError, UnicodeDecodeError, WrongShape)
 
 # What fsync raises on a file system that can write and rename files but
 # can't sync them (some network, FUSE and VM shared-folder mounts). Not a
@@ -150,6 +157,17 @@ def fsync_directory(path: Union[str, "os.PathLike[str]"]) -> None:
             os.close(descriptor)
         except OSError:
             pass
+
+
+def require_shape(payload: Any, list_keys: Iterable[str] = ()) -> None:
+    """Raise ``WrongShape`` unless ``payload``, an analytics file's parsed
+    JSON, is an object whose ``list_keys``, when present, are lists."""
+
+    if not isinstance(payload, dict):
+        raise WrongShape("it is not a JSON object")
+    for key in list_keys:
+        if key in payload and not isinstance(payload[key], list):
+            raise WrongShape(f'its "{key}" is not a list')
 
 
 def _utc_stamp() -> str:
