@@ -1320,7 +1320,8 @@ def test_reward_to_claim_on_a_lane_un_picked_keeps_the_quest_waiting(monkeypatch
     assert loop.stream_campaigns == [[]]
 
 
-def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
+@pytest.mark.parametrize("still_listed", [True, False])
+def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog, still_listed):
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, {})
     twitch = stored_with_lane_one(reads, clock)
@@ -1331,6 +1332,9 @@ def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
     def un_pick():
         clock.now += TRACK_SELECTION_REFRESH_SECONDS
         listed(twitch)
+        if not still_listed:
+            # The channel's check leaves the quest out for the same reason.
+            loop.streamer.stream.campaigns_ids = ["other-campaign"]
 
     loop.before_pass[1] = un_pick
     with caplog.at_level(logging.INFO):

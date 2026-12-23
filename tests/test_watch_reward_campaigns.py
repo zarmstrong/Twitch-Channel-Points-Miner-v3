@@ -13607,6 +13607,225 @@ def test_sync_says_why_each_campaign_left_a_category_channel(monkeypatch, caplog
         assert "ended" not in reason and "Launch Celebration" not in reason
 
 
+def second_campaign(minutes=0, **fields):
+    """Another Drop campaign of the same game."""
+    campaign = ordinary_campaign(minutes) | {
+        "id": "campaign-2",
+        "name": "Second Campaign",
+        **fields,
+    }
+    campaign["timeBasedDrops"][0]["id"] = "drop-2"
+    return campaign
+
+
+def stopped_lines(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "Stopped watching" in record.getMessage()
+    ]
+
+
+def stopped_line(caplog):
+    [line] = stopped_lines(caplog)
+    return line
+
+
+@pytest.mark.parametrize(
+    "game, campaigns_ids, line",
+    [
+        (
+            OTHER_CATEGORY,
+            ["other-campaign"],
+            "quest-channel because it switched to Other Game and no longer offers "
+            "Example Game drop campaign 'Example Campaign'",
+        ),
+        # The channel's game is applied before its campaigns are looked up:
+        # the IDs can still be those of the game it left.
+        (
+            OTHER_CATEGORY,
+            ["campaign-1"],
+            "quest-channel because it switched to Other Game and no longer offers "
+            "Example Game drop campaign 'Example Campaign'",
+        ),
+        (
+            None,
+            ["campaign-1"],
+            "quest-channel for Unknown because it no longer offers "
+            "Example Game drop campaign 'Example Campaign'",
+        ),
+        (
+            CATEGORY,
+            ["other-campaign"],
+            "quest-channel for Example Game because it no longer offers "
+            "Example Game drop campaign 'Example Campaign'",
+        ),
+    ],
+    ids=["other game", "other game, IDs not looked up yet", "no game", "same game"],
+)
+def test_sync_does_not_call_a_campaign_the_channel_left_captured(
+    monkeypatch, caplog, game, campaigns_ids, line
+):
+    # A few of the drop's 100 minutes are in: it goes on on other channels.
+    gql, _ = channel_listing()
+    loop = drop_campaign_loop(monkeypatch, bare_twitch(gql))
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+
+    def channel_left_the_campaign():
+        loop.streamer.stream.game = game
+        loop.streamer.stream.campaigns_ids = list(campaigns_ids)
+
+    loop.before_pass[1] = channel_left_the_campaign
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert [campaign.id for campaign in loop.stream_campaigns[0]] == ["campaign-1"]
+    assert loop.stream_campaigns[1] == []
+    # Still the sync's, for the channels that offer it.
+    assert [campaign.id for campaign in loop.campaigns[1]] == ["campaign-1"]
+    assert f"Stopped watching category channel {line}" in stopped_line(caplog)
+
+
+def test_sync_names_captured_left_and_closed_campaigns_each_with_its_reason(
+    monkeypatch, caplog
+):
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    loop.dashboard.append(second_campaign())
+    loop.details["campaign-2"] = second_campaign()
+    loop.inventory.append(second_campaign(minutes=5))
+    loop.streamer.stream.campaigns_ids = ["campaign-1", "campaign-2", "quest-1"]
+
+    def captured_left_and_closed():
+        for campaign in loop.synced:
+            if campaign.id == "campaign-1":
+                for drop in campaign.drops:
+                    drop.is_claimed = True
+        name_closed(twitch)
+        loop.streamer.stream.game = OTHER_CATEGORY
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = captured_left_and_closed
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert sorted(campaign.id for campaign in loop.stream_campaigns[0]) == [
+        "campaign-1",
+        "campaign-2",
+        "quest-1",
+    ]
+    assert loop.stream_campaigns[1] == []
+    assert (
+        "quest-channel because all drops were captured for Example Game drop "
+        "campaign 'Example Campaign' and it switched to Other Game and no longer "
+        "offers Example Game drop campaign 'Second Campaign' and "
+        "Example Game drop campaign 'Launch Celebration' ended"
+    ) in stopped_line(caplog)
+
+
+@pytest.mark.parametrize("game", [CATEGORY, OTHER_CATEGORY], ids=["same", "other"])
+@pytest.mark.parametrize("why", ["claimed", "completed", "watched in full"])
+def test_sync_still_calls_a_finished_campaign_the_channel_left_captured(
+    monkeypatch, caplog, why, game
+):
+    # The channel's check leaves a finished campaign out as well: that the
+    # channel no longer lists it is not why it is no longer watched.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+
+    def finished():
+        if why == "completed":
+            twitch.completed_drop_campaigns.add("campaign-1")
+        elif why == "watched in full":
+            twitch.gql.get_drop_current_session = lambda channel_id: SimpleNamespace(
+                has_session=True,
+                drop_id="drop-1",
+                current_minutes_watched=100,
+                required_minutes_watched=100,
+                errors=[],
+            )
+            loop.inventory = [ordinary_campaign(minutes=100)]
+        else:
+            loop.synced[0].drops[0].is_claimed = True
+        loop.streamer.stream.game = game
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = finished
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.stream_campaigns[1] == []
+    assert (
+        f"for {game['displayName']} because all drops were captured for "
+        "Example Game drop campaign 'Example Campaign'"
+    ) in stopped_line(caplog)
+
+
+@pytest.mark.parametrize("minutes_left, offered", [(97, True), (96, False)])
+def test_sync_does_not_say_a_drop_out_of_time_is_no_longer_offered(
+    monkeypatch, caplog, minutes_left, offered
+):
+    # A channel's check leaves out a listed campaign once its drop can't be
+    # finished in time, which says nothing of what the channel offers. The
+    # drop has 97 minutes to go.
+    gql, _ = channel_listing()
+    loop = drop_campaign_loop(monkeypatch, bare_twitch(gql))
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+
+    def left_out_by_the_check():
+        [campaign] = loop.synced
+        campaign.drops[0].end_at = loop.now + timedelta(minutes=minutes_left)
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = left_out_by_the_check
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert loop.synced[0].drops[0].current_minutes_watched == 3
+    assert ("it no longer offers" in stopped_line(caplog)) is offered
+
+
+def test_sync_says_a_channel_switched_away_from_a_quests_categories(
+    monkeypatch, caplog
+):
+    # The quest is judged by the part the channel was watched for: it has
+    # nothing of its own in the category the channel is in now.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    twitch._Twitch__store_listed_watch_rewards(
+        [convert(watch_group(progress(minutes=12, window=open_window())))]
+    )
+    list_on_a_channel(twitch)
+    loop = CampaignSyncLoop(monkeypatch, twitch)
+
+    def switched():
+        loop.streamer.stream.game = OTHER_CATEGORY
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = switched
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert drop_ids(loop.stream_campaigns[0]) == [["group-watch#0"]]
+    assert loop.stream_campaigns[1] == []
+    assert (
+        "quest-channel because it switched to Other Game and no longer offers "
+        "Example Game drop campaign 'Launch Celebration'"
+    ) in stopped_line(caplog)
+
+
 def test_drop_campaigns_are_synced_the_same_beside_a_reward_campaign(monkeypatch):
     gql, _ = channel_listing()
     alone = drop_campaign_loop(monkeypatch, bare_twitch(gql)).run(6)
