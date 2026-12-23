@@ -13829,6 +13829,73 @@ def test_sync_says_why_a_drop_still_to_earn_cannot_be(
     ) in line
 
 
+@pytest.mark.parametrize(
+    "why, reason",
+    [
+        ("withheld", "the last campaign refresh left out"),
+        ("ended", "there is not enough time left to finish"),
+        ("captured", "all drops were captured for"),
+    ],
+)
+def test_sync_says_why_a_campaign_a_refresh_left_out_is_not_watched(
+    monkeypatch, caplog, why, reason
+):
+    # The channel lists it still; the refresh 15 minutes on has nothing of it.
+    gql, _ = channel_listing()
+    loop = drop_campaign_loop(monkeypatch, bare_twitch(gql))
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+
+    def left_out_by_the_refresh():
+        [drop] = loop.synced[0].drops
+        assert drop.current_minutes_watched < 100
+        if why == "ended":
+            drop.end_at = loop.now
+        elif why == "captured":
+            drop.is_claimed = True
+        loop.dashboard = []
+        loop.inventory = []
+
+    loop.before_pass[15] = left_out_by_the_refresh
+
+    with caplog.at_level(logging.INFO):
+        loop.run(16)
+
+    assert "dashboard" in loop.asked_in(15)
+    assert loop.campaigns[15] == [] and loop.stream_campaigns[15] == []
+    assert (
+        f"quest-channel for Example Game because {reason} Example Game drop "
+        "campaign 'Example Campaign'"
+    ) in stopped_line(caplog)
+
+
+def test_sync_gives_the_reason_of_the_check_it_left_the_campaign_on(
+    monkeypatch, caplog
+):
+    # Another thread's check lists the campaign again once the sync has left
+    # it out, before the line is logged. The next pass picks it up again.
+    gql, _ = channel_listing()
+    loop = drop_campaign_loop(monkeypatch, bare_twitch(gql))
+    stream = loop.streamer.stream
+    stream.campaigns_ids = ["campaign-1"]
+    loop.before_pass[1] = lambda: setattr(stream, "campaigns_ids", ["other-campaign"])
+    signature = Twitch._Twitch__campaign_signature
+
+    def checked_meanwhile(self, campaigns):
+        if loop.passes == 1:
+            stream.campaigns_ids = ["campaign-1"]
+        return signature(self, campaigns)
+
+    monkeypatch.setattr(Twitch, "_Twitch__campaign_signature", checked_meanwhile)
+
+    with caplog.at_level(logging.INFO):
+        loop.run(3)
+
+    assert [
+        [campaign.id for campaign in watched] for watched in loop.stream_campaigns
+    ] == [["campaign-1"], [], ["campaign-1"]]
+    assert "because its last check no longer lists " in stopped_line(caplog)
+
+
 def test_sync_says_a_channel_switched_away_from_a_quests_categories(
     monkeypatch, caplog
 ):
