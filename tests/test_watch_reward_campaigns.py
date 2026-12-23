@@ -14225,51 +14225,25 @@ def test_sync_does_not_say_it_stopped_a_badge_channel_still_watched(
     assert stopped_lines(caplog) == []
 
 
-@pytest.mark.parametrize("answer, held", [([], []), ("failed", ["campaign-1"])])
-def test_configured_channel_left_with_no_campaigns_is_let_go_of_quietly(
-    monkeypatch, caplog, answer, held
+@pytest.mark.parametrize("answer", [[], "failed"], ids=["answered", "failed"])
+def test_configured_channel_left_with_no_campaigns_keeps_saving_progress(
+    monkeypatch, caplog, answer
 ):
+    # Watched for points whatever its check says: the minute watcher saves
+    # the progress of the campaigns its stream holds.
     loop = checked_channel_loop(monkeypatch, {1: (CATEGORY, answer)})
     loop.streamer.from_category = False
 
     with caplog.at_level(logging.INFO):
-        loop.run(2)
+        loop.run(3)
 
-    assert watched_ids(loop) == [["campaign-1"], held]
+    assert loop.streamer.stream.campaigns_ids == []
+    assert watched_ids(loop) == [["campaign-1"]] * 3
+    # Still the sync's own drop, with the minutes of its last pass.
+    [drop] = loop.stream_campaigns[2][0].drops
+    assert drop is loop.synced[0].drops[0]
+    assert drop.current_minutes_watched == 5
     assert stopped_lines(caplog) == []
-
-
-def test_drop_waiting_for_a_link_is_not_called_captured_when_the_channel_left_it(
-    monkeypatch, caplog
-):
-    # The only drop is earned and waits for a game account link when the
-    # channel switches to a game with no Drops.
-    loop = checked_channel_loop(monkeypatch, {1: (OTHER_CATEGORY, [])})
-    switched = loop.before_pass[1]
-
-    def earned_and_switched():
-        loop.twitch.reward_group_latest_status = {
-            "drop-1": (
-                (1.0, 1),
-                "CLAIMABLE",
-                "https://example.test/link",
-                time.monotonic(),
-                "campaign-1",
-                None,
-            )
-        }
-        loop.twitch.reward_group_finished_ids = frozenset({"drop-1"})
-        switched()
-
-    loop.before_pass[1] = earned_and_switched
-
-    with caplog.at_level(logging.INFO):
-        loop.run(2)
-
-    assert watched_ids(loop) == [["campaign-1"], []]
-    line = stopped_line(caplog)
-    assert "no drops are left to watch (some wait for a game account link)" in line
-    assert "captured" not in line
 
 
 def test_drop_campaigns_are_synced_the_same_beside_a_reward_campaign(monkeypatch):

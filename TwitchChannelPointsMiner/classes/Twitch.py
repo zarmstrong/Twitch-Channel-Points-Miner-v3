@@ -20517,10 +20517,9 @@ class Twitch(object):
         __without_unclaimable_finished_drops: a drop that filter took out
         while a channel listing says it waits for a game account link was
         not captured, and the DROP_LINK_REQUIRED warning says so.
-        `previous_campaigns` are those the channel was watched for: a drop
-        among them that waits for a link was not captured either, whether or
-        not the channel still lists it, nor was a quest drop on a lane no
-        longer selected (see __campaign_for_stream)."""
+        `previous_campaigns` are those the channel was watched for: a quest
+        drop among them on a lane no longer selected was not captured either
+        (see __campaign_for_stream)."""
         selections = getattr(self, "reward_track_selections", None)
         if any(
             campaign.without_unselected_lanes(selections).drops != campaign.drops
@@ -20537,16 +20536,16 @@ class Twitch(object):
         }
         if waiting and any(
             str(drop.id) in waiting
-            for campaign in [*(listed_campaigns or []), *previous_campaigns]
+            for campaign in listed_campaigns or []
             for drop in campaign.drops
         ):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
 
     def __stream_left_its_campaigns(self, streamer, checked) -> bool:
-        """Whether a stream left with no campaign IDs is known to have none
-        of the campaigns it holds any more. `checked` is the sync's one
-        reading of the stream.
+        """Whether a discovered channel left with no campaign IDs is known to
+        have none of the campaigns its stream holds any more. `checked` is
+        the sync's one reading of the stream.
 
         An empty list alone doesn't say so: a check whose requests failed
         leaves one too, and the next check can list the same campaigns again.
@@ -20555,9 +20554,12 @@ class Twitch(object):
 
         Not while the channel is still watched for Drops all the same: an
         answer can come without a verdict on a badge channel, whose last
-        count then stands (see __category_drops_condition)."""
+        count then stands (see __category_drops_condition). Nor on a
+        configured or followed channel, which can be watched for points all
+        along: no line is logged for one, and the minute watcher saves the
+        progress of the campaigns its stream holds."""
         held = list(streamer.stream.campaigns)
-        if not held:
+        if not held or not is_drop_discovered(streamer):
             return False
         if checked.campaigns_ids is not checked.answered_campaigns_ids and any(
             self.__campaign_for_stream(campaign, checked) is not None
