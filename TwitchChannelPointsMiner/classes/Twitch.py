@@ -35,7 +35,7 @@ from threading import (
     current_thread,
     local,
 )
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -20536,6 +20536,87 @@ class Twitch(object):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
 
+    def __why_campaign_left(self, previous, campaigns, stream):
+        """Why a channel watched for `previous` is no longer, when drops of
+        it are still to earn: "other game" (the channel changed game), "not
+        listed" (its last check no longer counted the campaign), "out of
+        time" (none left can be finished by watching before it ends),
+        "earlier drop" (those left need another drop first) or "not
+        refreshed" (the channel lists it, and the last refresh of the
+        campaigns left it out). None when nothing is left to earn, or the
+        channel still has the campaign: see __stopped_watching_reason for
+        those.
+
+        What is still to earn is read from `campaigns`, the sync's own, or
+        from `previous` for a campaign the sync no longer has. A drop on a
+        lane no longer selected or known to be finished (see
+        __finished_drop_ids) is not, nor is anything of a campaign that is
+        completed.
+
+        "out of time" and "earlier drop" are why a channel's check leaves out a campaign the
+        channel does list (see __active_incomplete_drop_deadline). Nor does
+        "not listed" say the channel stopped offering it: a check whose
+        requests failed can answer from the campaigns known for the game."""
+        completed = getattr(self, "completed_drop_campaigns", None) or set()
+        if str(previous.id) in completed:
+            return None
+        synced = next((x for x in campaigns if x.id == previous.id), None)
+        campaign = previous if synced is None else synced
+        now_view = self.__campaign_for_stream(previous, stream)
+        # A quest can count in the new game too, by other drops.
+        other_game = now_view is None or (
+            bool(getattr(previous, "reward_categories", None))
+            and now_view.game != previous.game
+        )
+        if getattr(campaign, "reward_categories", None):
+            # The part the channel was watched for.
+            category = previous.game or {}
+            if category.get("id") is None:
+                return None
+            selections = getattr(self, "reward_track_selections", None)
+            campaign = campaign.in_reward_category(category).without_unselected_lanes(
+                selections
+            )
+            previous = previous.without_unselected_lanes(selections)
+        now = utc_now()
+        # The entity can lag behind: a claim just accepted, or one from before
+        # a restart, that the inventory has not shown yet.
+        finished = self.__finished_drop_ids()
+        to_earn = [
+            drop for drop in campaign.watchable_drops() if str(drop.id) not in finished
+        ]
+        if not to_earn:
+            # The sync takes out a drop outside its dates: one that is over,
+            # or a quest's, whose window ended or is too short to finish it
+            # and which waits for the next. Not captured, if it was watched
+            # for and not finished.
+            ended = any(
+                (drop.dt_match is not True or drop.end_at <= now)
+                and drop.is_claimed is False
+                and drop.current_minutes_watched < drop.minutes_required
+                and drop.needs_subscription() is False
+                and str(drop.id) not in finished
+                for drop in previous.drops
+            )
+            return "out of time" if ended else None
+        if other_game:
+            return "other game"
+        listed = previous.id in stream.campaigns_ids
+        if synced is not None and listed:
+            return None
+        startable = [
+            drop for drop in to_earn if drop.has_preconditions_met is not False
+        ]
+        if not startable:
+            return "earlier drop"
+        if any(
+            timedelta(minutes=drop.minutes_required - drop.current_minutes_watched)
+            <= drop.end_at - now
+            for drop in startable
+        ):
+            return "not refreshed" if listed else "not listed"
+        return "out of time"
+
     @staticmethod
     def __running_campaign_entity(details):
         """The entity the campaign sync keeps for a campaign's details: None
@@ -20950,12 +21031,19 @@ class Twitch(object):
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!
                         # With 'campaigns_ids' we are also sure that this streamer have the campaign active.
                         # yes! The streamer has the drops_tags enabled and we It's currently stream a game with campaign active!
+                        # Read once: a channel check on another thread can
+                        # change both before the log line below gives its
+                        # reasons, which must be those of this choice.
+                        checked = SimpleNamespace(
+                            campaigns_ids=streamer.stream.campaigns_ids,
+                            game=getattr(streamer.stream, "game", None),
+                        )
                         current_campaigns = [
                             campaign
                             for campaign in (
-                                self.__campaign_for_stream(x, streamer.stream)
+                                self.__campaign_for_stream(x, checked)
                                 for x in campaigns
-                                if x.id in streamer.stream.campaigns_ids
+                                if x.id in checked.campaigns_ids
                             )
                             if campaign is not None and campaign.drops != []
                         ]
@@ -20968,7 +21056,7 @@ class Twitch(object):
                             previous_campaigns
                         )
                         current_signature = self.__campaign_signature(current_campaigns)
-                        game_label = self.__stream_game_label(streamer.stream)
+                        game_label = self.__stream_game_label(checked)
                         if (
                             previous_signature != current_signature
                             and is_drop_discovered(streamer)
@@ -21005,17 +21093,35 @@ class Twitch(object):
                                 )
                             elif previous_signature != "" and current_signature == "":
                                 # The closed quests were left out because
-                                # Twitch closed them; the other campaigns
+                                # Twitch closed them, others because the
+                                # channel left them with drops still to earn
+                                # (see __why_campaign_left), and the rest
                                 # because their drops were captured. Each is
                                 # named with its own reason.
                                 closed_campaign_ids = {
                                     campaign.id for campaign in closed_campaigns
                                 }
-                                captured_campaigns = [
-                                    campaign
-                                    for campaign in previous_campaigns
-                                    if campaign.id not in closed_campaign_ids
-                                ]
+                                captured_campaigns = []
+                                left_campaigns = {}
+                                for campaign in previous_campaigns:
+                                    if campaign.id in closed_campaign_ids:
+                                        continue
+                                    why = self.__why_campaign_left(
+                                        campaign, campaigns, checked
+                                    )
+                                    if why is None:
+                                        captured_campaigns.append(campaign)
+                                    else:
+                                        left_campaigns.setdefault(why, []).append(
+                                            campaign
+                                        )
+                                # A line that names the game the channel
+                                # switched to does not name it here too.
+                                switched = (
+                                    "other game" in left_campaigns
+                                    and game_label != "Unknown"
+                                )
+                                watched_for = "" if switched else f" for {game_label}"
                                 reasons = []
                                 if captured_campaigns:
                                     # Captured, or (master's #474) waiting
@@ -21026,12 +21132,28 @@ class Twitch(object):
                                     reasons.append(
                                         f"{reason} for {self.__describe_campaigns(captured_campaigns)}"
                                     )
+                                left_reasons = {
+                                    "other game": (
+                                        f"it switched to {game_label} and no longer offers"
+                                        if switched
+                                        else "it left the game and no longer offers"
+                                    ),
+                                    "not listed": "its last check no longer lists",
+                                    "out of time": "there is not enough time left to finish",
+                                    "earlier drop": "an earlier drop has to be earned first in",
+                                    "not refreshed": "the last campaign refresh left out",
+                                }
+                                reasons.extend(
+                                    f"{reason} {self.__describe_campaigns(left_campaigns[why])}"
+                                    for why, reason in left_reasons.items()
+                                    if why in left_campaigns
+                                )
                                 if closed_campaigns:
                                     reasons.append(
                                         f"{self.__describe_campaigns(closed_campaigns)} ended"
                                     )
                                 logger.info(
-                                    f"{Fore.RED}Stopped watching category channel {streamer.username} for {game_label} because {' and '.join(reasons)}{Fore.RESET}",
+                                    f"{Fore.RED}Stopped watching category channel {streamer.username}{watched_for} because {' and '.join(reasons)}{Fore.RESET}",
                                     extra={
                                         "event": Events.DROP_STATUS,
                                         **SKIP_NOTIFICATIONS,

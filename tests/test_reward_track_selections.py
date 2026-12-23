@@ -1320,7 +1320,8 @@ def test_reward_to_claim_on_a_lane_un_picked_keeps_the_quest_waiting(monkeypatch
     assert loop.stream_campaigns == [[]]
 
 
-def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
+@pytest.mark.parametrize("still_listed", [True, False])
+def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog, still_listed):
     clock = Clock()
     reads = Reads({"track-1": "lane-1"}, {})
     twitch = stored_with_lane_one(reads, clock)
@@ -1331,6 +1332,9 @@ def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
     def un_pick():
         clock.now += TRACK_SELECTION_REFRESH_SECONDS
         listed(twitch)
+        if not still_listed:
+            # The channel's check leaves the quest out for the same reason.
+            loop.streamer.stream.campaigns_ids = ["other-campaign"]
 
     loop.before_pass[1] = un_pick
     with caplog.at_level(logging.INFO):
@@ -1344,6 +1348,44 @@ def test_category_channel_left_for_a_lane_says_so(monkeypatch, caplog):
     ]
     assert "the lane it was watched for is no longer the one selected" in line
     assert "captured" not in line
+
+
+def test_quest_left_with_a_drop_on_no_lane_is_not_put_down_to_the_lane(
+    monkeypatch, caplog
+):
+    # The lane is un-picked, and the quest still has a drop on no lane to
+    # watch for: the channel is left because its check no longer lists the quest.
+    clock = Clock()
+    reads = Reads({"track-1": "lane-1"}, {})
+    twitch = listing_twitch(
+        [*lane_choice(), reward_tests.watch_group(progress())], reads, clock
+    )
+    listed(twitch)
+    assert listed(twitch) == [POKEMON, "group-watch#0"]
+    reward_tests.list_on_a_channel(twitch)
+    loop = reward_tests.CampaignSyncLoop(monkeypatch, twitch)
+
+    def un_picked():
+        clock.now += TRACK_SELECTION_REFRESH_SECONDS
+        listed(twitch)
+
+    def no_longer_listed():
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[1] = un_picked
+    loop.before_pass[2] = no_longer_listed
+    with caplog.at_level(logging.INFO):
+        loop.run(3)
+
+    # The lane alone did not take the channel off the quest.
+    assert [view_drop_ids(views) for views in loop.stream_campaigns] == [
+        [POKEMON, "group-watch#0"],
+        ["group-watch#0"],
+        [],
+    ]
+    line = reward_tests.stopped_line(caplog)
+    assert "because its last check no longer lists " in line
+    assert "lane" not in line
 
 
 def test_failed_channel_lookup_is_not_retried_for_a_lane_not_selected():
