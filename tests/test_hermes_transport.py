@@ -13,6 +13,7 @@ import logging
 import socket
 import threading
 import time
+from queue import SimpleQueue
 from types import SimpleNamespace
 
 import pytest
@@ -30,20 +31,42 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import _normalize_push_tr
 from tests.test_twitch_drop_claim import bare_twitch
 
 REAL_SEND = WebSocketApp.send
+REAL_SEND_REQUESTS = TwitchHermesWebSocket._send_requests
+EMPTY = SimpleQueue()
 TOKEN = "hermes-oauth-token-0123456789"
 twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
 
 
+class _Sent(list):
+    """Every frame sent, as (socket, frame)."""
+
+    def __init__(self):
+        super().__init__()
+        self.pools = []
+
+    def flush(self):
+        """Do the sending threads' work, at a moment the test picks."""
+        for pool in self.pools:
+            for websocket in pool.ws:
+                while not getattr(websocket, "requests", EMPTY).empty():
+                    websocket.send(websocket.requests.get())
+
+
 @pytest.fixture
 def sent(monkeypatch):
-    """Every frame sent, as (socket, frame); no thread connects."""
-    frames = []
+    """The frames sent; no thread connects or sends."""
+    frames = _Sent()
     monkeypatch.setattr(
         WebSocketApp, "send", lambda self, data: frames.append((self, json.loads(data)))
     )
     monkeypatch.setattr(WebSocketApp, "close", lambda self, **kwargs: None)
-    monkeypatch.setattr(WebSocketsPool, "_WebSocketsPool__start", lambda *_: None)
+    monkeypatch.setattr(
+        WebSocketsPool,
+        "_WebSocketsPool__start",
+        lambda pool, _: frames.pools.append(pool),
+    )
+    monkeypatch.setattr(TwitchHermesWebSocket, "_send_requests", lambda self: None)
     return frames
 
 
@@ -79,6 +102,7 @@ def _receive(websocket, kind, body=None, **fields):
 
 
 def _frames(sent, kind):
+    sent.flush()
     return [frame for _, frame in sent if frame["type"] == kind]
 
 
@@ -244,9 +268,10 @@ def test_a_refused_login_still_gets_the_channel_topics(sent, monkeypatch, caplog
     assert "ERR_BADAUTH" not in caplog.text
     assert websocket.refused_topics == {"community-points-user-v1.1"}
     assert pool.claims_push_available() is False
-    # Asking again can't help a refused login.
+    # A new connection would be refused too, so this one is kept.
+    websocket.last_ping = 0
     websocket.ping()
-    assert len(_frames(sent, "subscribe")) == 2
+    assert websocket.last_ping > 0
 
 
 def test_a_socket_closed_before_it_connected_is_closed_on_connect(sent, monkeypatch):
@@ -528,53 +553,6 @@ def test_an_unsubscribe_waits_for_the_subscriptions_answer(sent, monkeypatch):
     assert delivered == []
 
 
-@pytest.mark.parametrize("wanted", [True, False])
-def test_a_topic_hermes_still_sends_is_taken_over(sent, monkeypatch, caplog, wanted):
-    # An unsubscribe Hermes didn't carry out, and the channel added again: it
-    # refuses the new subscription and names the old one.
-    topic = _channel_topic()
-    _, websocket = _connected(sent, monkeypatch, topic)
-    (first,) = _frames(sent, "subscribe")
-    old_id = first["subscribe"]["id"]
-    _answer(websocket, first)
-    websocket.unlisten(topic, TOKEN)
-    websocket.listen(topic, TOKEN)
-    _, second = _frames(sent, "subscribe")
-    if not wanted:
-        websocket.unlisten(topic, TOKEN)
-    sent.clear()
-    delivered = []
-    websocket.pool_on_message = lambda ws, message: delivered.append(
-        json.loads(message)
-    )
-
-    _receive(
-        websocket,
-        "subscribeResponse",
-        {
-            "subscription": {"id": second["subscribe"]["id"]},
-            "SUB004": {"existingSubscriptionId": old_id},
-            "result": "error",
-            "error": "duplicate subscription",
-            "errorCode": "SUB004",
-        },
-        parentId=second["id"],
-    )
-    _notify(websocket, old_id, {"type": "viewcount"})
-
-    if wanted:
-        assert websocket.can_deliver(topic) is True
-        assert [frame["type"] for frame in delivered] == ["RESPONSE", "MESSAGE"]
-        assert delivered[0]["error"] == ""
-        assert sent == []
-    else:
-        assert delivered == []
-        (unsubscribe,) = _frames(sent, "unsubscribe")
-        assert unsubscribe["unsubscribe"] == {"id": old_id}
-    websocket.ping()
-    assert _frames(sent, "subscribe") == []
-
-
 def test_a_topic_wanted_again_before_the_answer_keeps_its_subscription(
     sent, monkeypatch
 ):
@@ -607,180 +585,132 @@ def test_answers_may_come_in_any_order(sent, monkeypatch):
     }
 
 
-def test_topics_refused_while_cancelled_ones_filled_the_connection_are_retried(
-    sent, monkeypatch
+# --- health and reconnects -------------------------------------------------
+
+
+@pytest.mark.parametrize("trouble", ["full", "duplicate", "revoked", "unanswered"])
+def test_a_missing_topic_makes_the_connection_unhealthy(
+    sent, monkeypatch, caplog, trouble
 ):
-    # A reload that swaps channels before Hermes answered the first ones: the
-    # cancelled subscriptions still count there, up to 150 per connection.
-    old = [_channel_topic(str(n)) for n in range(100)]
-    pool, websocket = _connected(sent, monkeypatch, *old)
-    for topic in old[1:]:
-        pool.remove_streamer_topics(topic.streamer)
-    new = [_channel_topic(str(n)) for n in range(1000, 1099)]
-    for topic in new:
-        pool.submit(topic)
-    assert len(pool.ws) == 1
-
-    held, seen = set(), 0
-
-    def hermes_answers():
-        nonlocal seen
-        while seen < len(sent):
-            frame = sent[seen][1]
-            seen += 1
-            if frame["type"] == "unsubscribe":
-                held.discard(frame["unsubscribe"]["id"])
-            elif frame["type"] == "subscribe":
-                if len(held) >= 150:
-                    _answer(websocket, frame, "error", "SUB006", "too many")
-                else:
-                    held.add(frame["subscribe"]["id"])
-                    late.append(frame)
-        while late:
-            _answer(websocket, late.pop(0))
-
-    late = []
-    hermes_answers()
-    hermes_answers()
-    assert len(websocket.refused_topics) == 49
-
+    # The main loop replaces a socket whose last_ping gets old, and the new
+    # one asks for every topic again.
+    channel = _channel_topic()
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), channel)
+    user, request = _frames(sent, "subscribe")
+    _answer(websocket, user)
+    websocket.last_ping = 0
     websocket.ping()
-    hermes_answers()
+    # Hermes may still answer.
+    assert websocket.last_ping > 0
 
-    assert websocket.refused_topics == set()
-    assert {name for name, s in websocket.subscriptions.items() if s.confirmed} == {
-        str(topic) for topic in [old[0], *new]
-    }
-    assert held == {s.id for s in websocket.subscriptions.values()}
-
-
-def test_a_connection_that_stays_full_is_replaced(sent, monkeypatch):
-    # Hermes didn't carry out the unsubscribes: the subscriptions it keeps
-    # fill the connection, and asking again can't change that.
-    kept, late = _channel_topic("1"), _channel_topic("2")
-    _, websocket = _connected(sent, monkeypatch, kept, late)
-    first, _ = _frames(sent, "subscribe")
-    _answer(websocket, first)
-    for _ in range(3):
-        request = _frames(sent, "subscribe")[-1]
+    if trouble == "full":
         _answer(websocket, request, "error", "SUB006", "too many subscriptions")
-        websocket.last_ping = 0
-        for _ in range(4):
-            websocket.ping()
-        # The main loop reconnects a socket whose last_ping gets old.
-        assert websocket.last_ping == 0
-
-    # Room again in time: healthy.
-    _answer(websocket, _frames(sent, "subscribe")[-1])
-    websocket.ping()
-    assert websocket.last_ping > 0
-
-
-def test_a_removed_topic_no_longer_makes_a_full_connection_unhealthy(sent, monkeypatch):
-    topic = _channel_topic()
-    pool, websocket = _connected(sent, monkeypatch, _user_topic(), topic)
-    user, channel = _frames(sent, "subscribe")
-    _answer(websocket, user)
-    _answer(websocket, channel, "error", "SUB006", "too many subscriptions")
-    pool.remove_streamer_topics(topic.streamer)
-    websocket.last_ping = 0
-
-    websocket.ping()
-
-    assert websocket.last_ping > 0
-
-
-def test_a_refused_topic_is_retried_for_good_but_ever_less_often(sent, monkeypatch):
-    _, websocket = _connected(sent, monkeypatch, _channel_topic())
-    asked_at = []
-    for ping in range(1, 95):
-        requests = _frames(sent, "subscribe")
-        if len(requests) > len(asked_at):
-            asked_at.append(ping - 1)
-            _answer(websocket, requests[-1], "error", "SUB006", "full")
-        websocket.ping()
-
-    # In pings: 1, 2, 4, 8, 16 and then 20 after the refusal before.
-    assert asked_at == [0, 1, 3, 7, 15, 31, 51, 71, 91]
-
-
-def test_each_revocation_after_a_recovery_is_retried_at_the_next_ping(
-    sent, monkeypatch
-):
-    _, websocket = _connected(sent, monkeypatch, _channel_topic())
-    for round_number in range(1, 5):
-        requests = _frames(sent, "subscribe")
-        assert len(requests) == round_number
-        _answer(websocket, requests[-1])
-        _receive(
-            websocket,
-            "subscriptionRevocation",
-            {"subscription": {"id": requests[-1]["subscribe"]["id"]}},
-        )
-        websocket.ping()
-
-
-def test_an_unanswered_subscribe_ends_in_a_reconnect(sent, monkeypatch):
-    # Keepalives go on, so nothing else shows that the topic is missing.
-    pool, websocket = _connected(sent, monkeypatch, _user_topic(), _channel_topic())
-    user, channel = _frames(sent, "subscribe")
-    _answer(websocket, channel)
-    websocket.last_ping = 0
-    websocket.ping()
-    assert websocket.last_ping > 0
-
-    websocket.subscriptions["community-points-user-v1.1"].asked_at -= 61
-    websocket.last_ping = 0
-    websocket.ping()
-    # The main loop reconnects a socket whose last_ping gets old.
-    assert websocket.last_ping == 0
-    assert pool.claims_push_available() is False
-
-    _answer(websocket, user)
-    websocket.ping()
-    assert websocket.last_ping > 0
-    assert pool.claims_push_available() is True
-
-
-def test_a_removed_topic_is_not_retried(sent, monkeypatch):
-    topic = _channel_topic()
-    pool, websocket = _connected(sent, monkeypatch, topic, _user_topic())
-    _answer(websocket, _frames(sent, "subscribe")[0], "error", "SUB006", "full")
-
-    pool.remove_streamer_topics(topic.streamer)
-    websocket.ping()
-
-    assert len(_frames(sent, "subscribe")) == 2
-
-
-def test_a_revoked_claims_topic_counts_as_down_until_it_is_back(
-    sent, monkeypatch, caplog
-):
-    pool, websocket = _connected(sent, monkeypatch, _user_topic())
-    (request,) = _frames(sent, "subscribe")
-    _answer(websocket, request)
-    assert pool.claims_push_available() is True
-
-    with caplog.at_level(logging.WARNING):
+    elif trouble == "duplicate":
+        _answer(websocket, request, "error", "SUB004", "duplicate subscription")
+    elif trouble == "revoked":
+        _answer(websocket, request)
         _receive(
             websocket,
             "subscriptionRevocation",
             {"subscription": {"id": request["subscribe"]["id"]}},
         )
-
-    assert pool.claims_push_available() is False
-    assert (
-        "Hermes ended the subscription to community-points-user-v1.1; "
-        "the miner will ask for it again"
-    ) in caplog.text
-
+        assert f"Hermes ended the subscription to {channel}" in caplog.text
+    else:
+        websocket.subscriptions[str(channel)].asked_at -= 61
+    websocket.last_ping = 0
     websocket.ping()
-    _, again = _frames(sent, "subscribe")
-    _answer(websocket, again)
+    assert websocket.last_ping == 0
+    # The others go on meanwhile.
+    assert websocket.can_deliver(channel) is False
     assert pool.claims_push_available() is True
 
+    if trouble != "unanswered":
+        # A topic nobody wants any more is no reason to reconnect.
+        pool.remove_streamer_topics(channel.streamer)
+        websocket.ping()
+        assert websocket.last_ping > 0
 
-# --- health and reconnects -------------------------------------------------
+
+def test_a_revoked_claims_topic_counts_as_down(sent, monkeypatch):
+    pool, websocket = _connected(sent, monkeypatch, _user_topic())
+    (request,) = _frames(sent, "subscribe")
+    _answer(websocket, request)
+    assert pool.claims_push_available() is True
+
+    _receive(
+        websocket,
+        "subscriptionRevocation",
+        {"subscription": {"id": request["subscribe"]["id"]}},
+    )
+
+    assert pool.claims_push_available() is False
+
+
+def test_a_send_that_hangs_holds_up_nothing_and_ends_in_a_reconnect(sent, monkeypatch):
+    # A real socket whose other end reads nothing, and the real sending thread.
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), _channel_topic())
+    for request in _frames(sent, "subscribe"):
+        _answer(websocket, request)
+    near, far = socket.socketpair()
+    connection = WebSocket()
+    connection.sock, connection.connected = near, True
+    websocket.sock = connection
+    monkeypatch.setattr(WebSocketApp, "send", REAL_SEND)
+    sender = threading.Thread(target=REAL_SEND_REQUESTS, args=(websocket,), daemon=True)
+    results = []
+
+    def others():
+        pool.submit(_channel_topic("7" * 8_000_000))
+        _wait_until(lambda: websocket.sending_since is not None)
+        pool.remove_streamer_topics(websocket.topics[1].streamer)
+        results.append(pool.claims_push_available())
+        websocket.last_ping = 0
+        websocket.ping()
+        # It may still get through.
+        results.append(websocket.last_ping > 0)
+        websocket.sending_since -= 61
+        websocket.last_ping = 0
+        websocket.ping()
+        results.append(websocket.last_ping)
+
+    other = threading.Thread(target=others, daemon=True)
+    try:
+        sender.start()
+        other.start()
+        other.join(10)
+        assert results == [True, True, 0]
+        assert sender.is_alive()
+
+        monkeypatch.setattr(f"{POOL_MODULE}.time.sleep", lambda _: None)
+        monkeypatch.setattr(
+            f"{POOL_MODULE}.internet_connection_available", lambda: True
+        )
+        WebSocketsPool.handle_reconnection(websocket)
+        sender.join(10)
+        assert not sender.is_alive()
+    finally:
+        near.close()
+        far.close()
+    assert pool.ws[0] is not websocket
+
+
+def test_the_sending_thread_keeps_the_order_and_ends_with_the_socket(sent, monkeypatch):
+    _, websocket = _connected(sent, monkeypatch, _user_topic())
+    sent.flush()
+    sent.clear()
+    sender = threading.Thread(target=REAL_SEND_REQUESTS, args=(websocket,), daemon=True)
+    sender.start()
+
+    for channel in range(20):
+        websocket.listen(_channel_topic(str(channel)), TOKEN)
+    _wait_until(lambda: len(sent) == 20)
+
+    assert [frame["subscribe"]["pubsub"]["topic"] for _, frame in sent] == [
+        f"video-playback-by-id.{channel}" for channel in range(20)
+    ]
+    websocket.is_closed = True
+    sender.join(5)
+    assert not sender.is_alive()
 
 
 def test_a_failed_send_stops_the_ping_clock(sent, monkeypatch):
@@ -795,101 +725,11 @@ def test_a_failed_send_stops_the_ping_clock(sent, monkeypatch):
     monkeypatch.setattr(WebSocketApp, "send", failing_send)
     websocket.last_ping = 0
     websocket.listen(_channel_topic("43"), TOKEN)
+    sent.flush()
     websocket.ping()
 
     assert websocket.is_closed is True
     assert websocket.last_ping == 0
-
-
-def test_a_hanging_send_holds_up_no_other_thread(sent, monkeypatch):
-    # A send on a dead connection can hang until the socket is aborted. The
-    # minute watcher asks about claims, the reader thread gets messages and
-    # a reload retires channels meanwhile.
-    gone = _channel_topic("2")
-    pool, websocket = _connected(sent, monkeypatch, _user_topic(), gone)
-    user, channel = _frames(sent, "subscribe")
-    _answer(websocket, user)
-    _answer(websocket, channel)
-    delivered = []
-    websocket.pool_on_message = lambda ws, message: delivered.append(message)
-    hanging, release = threading.Event(), threading.Event()
-    record = WebSocketApp.send
-
-    def hang(self, data):
-        if not hanging.is_set():
-            hanging.set()
-            assert release.wait(20)
-        record(self, data)
-
-    monkeypatch.setattr(WebSocketApp, "send", hang)
-    sent.clear()
-    sender = threading.Thread(target=websocket.listen, args=(_channel_topic("3"),))
-    sender.start()
-    assert hanging.wait(5)
-    results = []
-
-    def others():
-        results.append(pool.claims_push_available())
-        _notify(websocket, user["subscribe"]["id"], {"type": "points-earned"})
-        pool.remove_streamer_topics(gone.streamer)
-        websocket.ping()
-        results.append("done")
-
-    other = threading.Thread(target=others, daemon=True)
-    other.start()
-    other.join(5)
-    finished = list(results)
-    release.set()
-    sender.join(5)
-    other.join(5)
-
-    assert finished == [True, "done"]
-    assert len(delivered) == 1
-    # What was decided meanwhile goes out after it, in order.
-    assert [frame["type"] for _, frame in sent] == ["subscribe", "unsubscribe"]
-    assert list(websocket.requests) == []
-
-
-def test_a_send_that_hangs_too_long_is_cut_off(sent, monkeypatch, caplog):
-    # A real socket whose other end reads nothing: the unsubscribe blocks in
-    # it, on the thread that retires the channel.
-    topic = _channel_topic()
-    pool, websocket = _connected(sent, monkeypatch, _user_topic(), topic)
-    for request in _frames(sent, "subscribe"):
-        _answer(websocket, request)
-    near, far = socket.socketpair()
-    connection = WebSocket()
-    connection.sock, connection.connected = near, True
-    websocket.sock = connection
-    # The id is what an unsubscribe carries.
-    websocket.subscriptions[str(topic)].id = "7" * 8_000_000
-    monkeypatch.setattr(WebSocketApp, "send", REAL_SEND)
-    retiring = threading.Thread(
-        target=pool.remove_streamer_topics, args=(topic.streamer,), daemon=True
-    )
-    try:
-        retiring.start()
-        _wait_until(lambda: websocket.send_started is not None)
-        retiring.join(0.3)
-        assert retiring.is_alive()
-
-        websocket.ping()
-        retiring.join(0.3)
-        # Not while it may still get through.
-        assert retiring.is_alive()
-
-        websocket.send_started -= 61
-        with caplog.at_level(logging.WARNING):
-            websocket.ping()
-        retiring.join(5)
-        assert not retiring.is_alive()
-    finally:
-        near.close()
-        far.close()
-
-    assert websocket.is_closed is True
-    assert websocket.send_started is None
-    assert "A send to Hermes hangs; reconnecting" in caplog.text
 
 
 def test_a_reconnect_opens_hermes_again_and_asks_for_every_topic(

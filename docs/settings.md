@@ -111,6 +111,11 @@ and ending. `MINE_CONFIG["push_transport"]` chooses the socket they arrive on:
   carries the same topics and messages. The miner puts up to 100 topics on one
   Hermes connection, and up to 50 on a PubSub one.
 
+If Hermes refuses a topic, stops sending it or doesn't answer, the miner
+replaces that connection once a topic has been missing for more than 10
+minutes. Its topics (up to 100) then get no events for about a minute. An
+account topic refused because of the login doesn't cause this.
+
 The miner doesn't switch between them by itself. With either one, it falls back
 to [checking for bonuses itself](logs.md#bonus-claims-without-pubsub) when the
 socket can't deliver bonus claims.
