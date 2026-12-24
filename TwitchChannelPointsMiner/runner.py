@@ -425,6 +425,10 @@ def _watch_config(path, miner, initial_config, interval):
     )
     live_followers = _settings(initial_config.MINE_CONFIG, followers_defaults)
     live_badges = _settings(initial_config.MINE_CONFIG, badge_defaults)
+    # Badge campaigns were turned off while a channel another source keeps
+    # still lacked a part of its loading: refresh_badge_drops is called again
+    # until it has it (#658).
+    badge_channels_unfinished = False
     restart_snapshot = {
         "miner": _freeze(initial_config.MINER_CONFIG),
         "analytics": _freeze(initial_config.ANALYTICS_CONFIG),
@@ -658,15 +662,21 @@ def _watch_config(path, miner, initial_config, interval):
             ) and not badges_on
             if removals or followers_turned_off or badges_turned_off or unblocked:
                 source_recheck_pending = True
-            if badges_switched:
+            if badges_switched or (badge_channels_unfinished and not badges_on):
                 for key, default in badge_defaults.items():
                     initial_config.MINE_CONFIG[key] = updated.MINE_CONFIG.get(
                         key, default
                     )
                 if not badges_on:
                     # Before the categories, which may load what it retires.
-                    miner.refresh_badge_drops(initial_config.MINE_CONFIG)
+                    unfinished = miner.refresh_badge_drops(initial_config.MINE_CONFIG)
                     live_badges = updated_badges
+                    badge_channels_unfinished = bool(unfinished)
+                    if unfinished:
+                        # Raised at the end of the pass, as an addition's.
+                        loading_errors.extend(unfinished)
+                        if addition_error is None:
+                            addition_error = unfinished[0]
             changed_streamer_settings = any(
                 username in streamer_snapshot
                 and updated_streamer_snapshot[username] != streamer_snapshot[username]

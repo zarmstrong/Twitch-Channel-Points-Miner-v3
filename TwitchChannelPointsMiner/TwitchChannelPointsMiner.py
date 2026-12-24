@@ -5079,19 +5079,21 @@ class TwitchChannelPointsMiner:
         would load one of them as a badge channel.
 
         Turned off, no later badge check finishes a channel whose loading
-        raised and which another source keeps, so that is tried here (#658).
-        A step that raises again is only logged: raising it would keep the
-        rest of the saved configuration from being applied while it lasts.
+        raised and which another source keeps, so that is tried here, on
+        every call (#658). The errors of steps that raise again are logged
+        and returned, not raised: the watcher first applies the rest of the
+        saved configuration, then calls this again on its next poll.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         enabled = mine_config.get("auto_mine_badge_drops", False) is True
+        errors: list[Exception] = []
         with _config_reload_locked(self):
             was_enabled = self.auto_mine_badge_drops is True
             self.auto_mine_badge_drops = enabled
+            if not enabled and not self._stopping():
+                errors = self.__finish_tracked_streamers()
             if was_enabled and not enabled:
-                if not self._stopping():
-                    self.__finish_tracked_streamers()
                 self.__reconcile_badge_campaign_streamers(
                     [],
                     earned_badge_changed=False,
@@ -5099,6 +5101,7 @@ class TwitchChannelPointsMiner:
                 )
         if enabled and (check or not was_enabled):
             self.__start_badge_check()
+        return errors
 
     def end(self, signum, frame):
         if not self.running:

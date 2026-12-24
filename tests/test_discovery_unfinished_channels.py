@@ -153,6 +153,15 @@ def _warnings(caplog):
     ]
 
 
+def _reload_errors(caplog):
+    prefix = "Unable to reload configuration: "
+    return [
+        record.getMessage()[len(prefix) :]
+        for record in caplog.records
+        if record.getMessage().startswith(prefix)
+    ]
+
+
 @every_path
 @pytest.mark.parametrize(
     "failing", [f"{topic}.id-one" for topic in CHANNEL_TOPICS] + [USER_TOPIC]
@@ -473,20 +482,45 @@ def test_a_badge_channel_is_finished_while_the_badge_inventory_is_down():
     assert miner.ws_pool.held() == _topics("one")
 
 
-def test_turning_badges_off_finishes_a_channel_another_source_keeps():
-    # No badge check runs any more, and there may be no category to refresh.
+def test_turning_badges_off_finishes_a_channel_another_source_keeps(
+    monkeypatch, caplog
+):
+    # No badge check runs any more, and there is no category to refresh. The
+    # step still raises when the save is applied and on the retry after it:
+    # the watcher goes on until the channel is finished, then goes quiet.
+    from tests.test_runner import _blacklist_config
+
     miner, check = _discovering("badge", ["one", "two"])
-    miner.ws_pool.failing = {"raid.id-one"}
+    failing = "raid.id-one"
+    miner.ws_pool.failing = {failing}
     check()
     one = miner.streamers[0]
     one.explicitly_configured = True
-    miner.ws_pool.failing = set()
+    applied = []
+    refresh = TwitchChannelPointsMiner.refresh_badge_drops
 
-    miner.refresh_badge_drops({"auto_mine_badge_drops": False})
+    def recorded(self, mine_config, check=False):
+        applied.append(mine_config["auto_mine_badge_drops"])
+        if len(applied) == 3:
+            self.ws_pool.failing = set()
+        return refresh(self, mine_config, check=check)
 
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_badge_drops", recorded)
+    saved = _blacklist_config([], ("one",), auto_mine_badge_drops=False)
+
+    with caplog.at_level("ERROR"):
+        _drive_saves(
+            monkeypatch,
+            miner,
+            _blacklist_config([], ("one",), auto_mine_badge_drops=True),
+            [(b"saved", saved)] * 6,
+        )
+
+    assert applied == [False] * 3
     assert list(miner.streamers) == [one]
     assert one.from_badge_campaign is False
     assert miner.ws_pool.held() == _topics("one")
+    assert _reload_errors(caplog) == [f"no thread for {failing}"] * 2
 
 
 def test_an_unfinished_channel_does_not_block_the_save_that_retires_it(
@@ -516,14 +550,9 @@ def test_an_unfinished_channel_does_not_block_the_save_that_retires_it(
     assert miner.auto_mine_badge_drops is False
     assert _names(miner) == []
     assert miner.ws_pool.held() == []
-    # The category refresh tried the channel once more before it retired it;
-    # the retry of the save had nothing left to try.
-    errors = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.ERROR
-    ]
-    assert errors == [f"Unable to reload configuration: no thread for {failing}"]
+    # The badge step and the category refresh each tried the channel once
+    # more before it was retired; the retry of the save had none left to try.
+    assert _reload_errors(caplog) == [f"no thread for {failing}"] * 2
 
 
 @category_paths
