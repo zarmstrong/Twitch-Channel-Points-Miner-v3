@@ -13908,6 +13908,14 @@ def inventory_lists(twitch, *claimed, **campaign):
             ],
             LINK_WAIT,
         ),
+        (
+            [
+                (inventory_lists, "no ID"),
+                (claim_answered, False, "ELIGIBLE_FOR_ALL", "i1"),
+                (inventory_lists, "no ID", False),
+            ],
+            LINK_WAIT,
+        ),
         # Twitch can leave the campaign's game out.
         (
             [
@@ -13974,6 +13982,7 @@ def inventory_lists(twitch, *claimed, **campaign):
         "listed, then claimed with no instance ID",
         "refused, then claimed with no instance ID",
         "refused, earlier instance with no ID",
+        "delivered with no ID, next one refused",
         "listed, then claimed with no game",
         "refused, campaign not known",
         "listed, in the inventory",
@@ -14100,6 +14109,43 @@ def test_sync_names_the_link_only_for_the_campaign_whose_drop_waits(
         f"because {reason} for Example Game drop campaign 'Example Campaign'"
         in stopped_line(caplog)
     )
+
+
+def test_drop_delivered_while_the_reason_is_worked_out_is_not_said_to_wait(
+    monkeypatch, caplog
+):
+    # A claim on another thread is accepted once the sync has begun to read
+    # what waits.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+    monkeypatch.setattr(
+        Twitch, "_Twitch__save_drop_claim_analytics", lambda *args, **kwargs: None
+    )
+    refused_claims = Twitch._Twitch__unlinked_drop_claims_alive
+    accepted = []
+
+    def accepted_meanwhile(self, now):
+        claims = refused_claims(self, now)
+        if not accepted:
+            accepted.append(True)
+            claim_answered(twitch, True)
+        return claims
+
+    def finished():
+        listed_as_waiting_for_a_link(twitch)
+        monkeypatch.setattr(
+            Twitch, "_Twitch__unlinked_drop_claims_alive", accepted_meanwhile
+        )
+
+    loop.before_pass[1] = finished
+
+    with caplog.at_level(logging.INFO):
+        loop.run(2)
+
+    assert accepted
+    assert f"because {CAPTURED} for Example Game drop campaign" in stopped_line(caplog)
 
 
 def test_sync_knows_a_waiting_drop_whose_own_dates_are_over(monkeypatch, caplog):

@@ -17653,36 +17653,12 @@ class Twitch(object):
         claim is forgotten by a later claim pass, and no listing may come
         after the claim. So the rewards known to be delivered are left out.
         accepted_drop_ids doesn't say so: it has the refused claims too."""
-        delivered = getattr(self, "delivered_drop_instances", None) or frozenset()
-        delivered_ids = {drop_id for drop_id, _ in delivered}
+        refused = self.__unlinked_drop_claims_alive(time.monotonic())
         latest = getattr(self, "reward_group_latest_status", None) or {}
-        claimed_ids = {
-            drop_id
-            for drop_id, entry in latest.items()
-            if entry[1] in CLAIMED_GROUP_STATUSES
-        }
-        refused = {
-            (entry["campaign_id"], entry.get("drop_id"))
-            for instance_id, entry in self.__unlinked_drop_claims_alive(
-                time.monotonic()
-            ).items()
-            if entry.get("drop_id") not in claimed_ids
-            and not delivered
-            & {(entry.get("drop_id"), instance_id), (entry.get("drop_id"), None)}
-        }
-        # Listings name no instance. They leave repeatable drops out (see
-        # campaign_from_channel_progress), so any that went out is the one.
-        listed = {
-            (entry[4] or None, drop_id)
-            for drop_id, entry in latest.items()
-            if entry[1] == CLAIMABLE_GROUP_STATUS
-            and entry[2]
-            and drop_id not in delivered_ids
-        }
         # The inventory never lists a quest: its record says when the reward
         # was claimed on Twitch, which does not end the hold, and no longer
         # has a repeat that is over.
-        held = {
+        waiting = {
             (campaign_id, drop_id)
             for campaign_id, drop_id in getattr(
                 self, "watch_reward_unlinked_warned", None
@@ -17691,7 +17667,26 @@ class Twitch(object):
             if (stored := self.__stored_watch_reward_drop(drop_id)) is not None
             and (stored.get("self") or {}).get("isClaimed") is not True
         }
-        return refused | listed | held
+        # Read last: a claim on another thread can deliver one meanwhile.
+        delivered = getattr(self, "delivered_drop_instances", None) or frozenset()
+        for instance_id, claim in refused.items():
+            drop_id = claim.get("drop_id")
+            if not delivered & {(drop_id, instance_id), (drop_id, None)} and (
+                drop_id not in latest
+                or latest[drop_id][1] not in CLAIMED_GROUP_STATUSES
+            ):
+                waiting.add((claim["campaign_id"], drop_id))
+        # Listings name no instance. They leave repeatable drops out (see
+        # campaign_from_channel_progress), so any that went out is the one.
+        delivered_ids = {drop_id for drop_id, _ in delivered}
+        for drop_id, entry in latest.items():
+            if (
+                entry[1] == CLAIMABLE_GROUP_STATUS
+                and entry[2]
+                and drop_id not in delivered_ids
+            ):
+                waiting.add((entry[4] or None, drop_id))
+        return waiting
 
     def __mark_drop_accepted(self, drop, defer_report=False):
         # Twitch accepted the claim (even one it will not deliver until the
@@ -19101,6 +19096,10 @@ class Twitch(object):
                     prune_at = getattr(self, "reward_group_prune_at", None)
                     if prune_at is None or due < prune_at:
                         self.reward_group_prune_at = due
+            # One that went out with no instance ID known was an earlier one.
+            self.delivered_drop_instances = frozenset(
+                getattr(self, "delivered_drop_instances", None) or ()
+            ) - {(str(getattr(drop, "id", None)), None)}
             self.unlinked_drop_claims = {
                 **alive,
                 instance_id: {
