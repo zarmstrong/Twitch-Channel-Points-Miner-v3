@@ -375,10 +375,11 @@ class Streamer(object):
         # Twitch sent a late message.
         self.online_history: tuple[tuple[str | None, float], ...] = ()
         self.offline_at: float = 0
-        self._channel_points = 0
-        # Holds starting_balance once known. A dict, for its atomic
-        # setdefault: no lock, which end() could wait for as a signal handler.
-        self._first_balance: dict[str, int] = {}
+        self._channel_points: int | None = None
+        # Holds (starting_balance, the balance that came with it) once known.
+        # A dict, for its atomic setdefault: no lock, which end() could wait
+        # for as a signal handler.
+        self._first_balance: dict[str, tuple[int, int]] = {}
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -398,7 +399,11 @@ class Streamer(object):
 
     @property
     def channel_points(self) -> int:
-        return self._channel_points
+        points = self._channel_points
+        if points is None:
+            first = self._first_balance.get("first")
+            points = 0 if first is None else first[1]
+        return points
 
     @channel_points.setter
     def channel_points(self, balance: int) -> None:
@@ -409,22 +414,22 @@ class Streamer(object):
         """The first balance known for this channel, None while none is (its
         load failed, say): channel_points reads 0 until then, which isn't a
         balance to count gains from."""
-        return self._first_balance.get("balance")
+        first = self._first_balance.get("first")
+        return None if first is None else first[0]
 
     def set_balance(self, balance: int, payout: int = 0) -> None:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it."""
-        # In this order: a thread that sees a starting balance must not see
-        # the 0 from before it.
-        self._channel_points = balance
-        if self.starting_balance is None:
+        if balance is not None and not self._first_balance:
             # Twitch's numbers, unchecked so far (json reads 1e309 as
             # infinity): only whole ones are counted with.
             whole = type(balance) is int and type(payout) is int
-            first = balance - payout if whole else balance
-            if first is not None:
-                # One step: of two threads bringing it, the first one sets it.
-                self._first_balance.setdefault("balance", first)
+            start = balance - payout if whole else balance
+            # Both in one step, before the balance below: of two threads
+            # bringing the first one, one sets it, and a thread that sees a
+            # starting balance never sees the 0 from before it.
+            self._first_balance.setdefault("first", (start, balance))
+        self._channel_points = balance
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"

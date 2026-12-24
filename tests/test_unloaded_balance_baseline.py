@@ -6,7 +6,7 @@ the first balance known since is the baseline. The production loader runs
 here, with only Twitch's answers replaced.
 """
 
-import json
+import sys
 import threading
 from datetime import date, datetime
 from importlib import import_module
@@ -306,10 +306,9 @@ def test_a_balance_that_never_loads_reports_no_gain():
     assert miner.daily_report_streamers == {}
 
 
-def test_what_arrives_from_an_earlier_tracking_sets_no_balance(monkeypatch):
-    # A refresh and a payout from while the channel was tracked before are
-    # handled as it is added back.
-    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+def test_a_request_from_an_earlier_tracking_sets_no_balance():
+    # A refresh sent while the channel was tracked before is answered as it
+    # is added back.
     twitch = _followers_twitch(("alpha",))
     _load_balances(twitch, {"alpha": [5000, 5300]})
     load = twitch.load_channel_points_context
@@ -317,24 +316,17 @@ def test_what_arrives_from_an_earlier_tracking_sets_no_balance(monkeypatch):
     miner = _miner(twitch)
     _with_daily_report(miner)
 
-    def load_after_the_old_answers(streamer, claim=True):
+    def load_after_the_old_answer(streamer, claim=True):
         load(earlier)
-        WebSocketsPool.on_message(
-            _websocket([earlier]),
-            _pubsub(
-                "community-points-user-v1",
-                earlier.channel_id,
-                json.loads(json.loads(_points_earned("WATCH", 10))["data"]["message"]),
-            ),
-        )
         load(streamer)
 
-    twitch.load_channel_points_context = load_after_the_old_answers
+    twitch.load_channel_points_context = load_after_the_old_answer
     miner.add_streamers([earlier])
     (alpha,) = miner.streamers
     alpha.update_history("WATCH", 10)
     alpha.channel_points = 5310
 
+    assert earlier.channel_points == 5000
     assert _session_gains(miner) == ["10"]
     assert "alpha: +10 channel points" in _daily_report(miner)
 
@@ -537,20 +529,47 @@ def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
     assert (streamer.channel_points, streamer.starting_balance) == (5010, 5010)
 
 
+def test_another_thread_sees_the_first_balance_and_its_baseline_together():
+    # Read at every line of the update, where another thread can come in: a
+    # refresh that finds a balance with no baseline would set its own, without
+    # the payout, and a report that finds a baseline with the 0 from before
+    # would count the balance as lost.
+    streamer = Streamer("alpha")
+    seen = set()
+
+    def look(_frame, _event, _arg):
+        sys.settrace(None)
+        seen.add((streamer.channel_points, streamer.starting_balance))
+        sys.settrace(look)
+        return look
+
+    previous = sys.gettrace()
+    sys.settrace(look)
+    try:
+        streamer.set_balance(5010, payout=10)
+    finally:
+        sys.settrace(previous)
+
+    assert seen == {(0, None), (5010, 5000)}
+
+    # A refresh from then on leaves the baseline alone.
+    streamer.channel_points = 5010
+    assert streamer.starting_balance == 5000
+
+
 def test_two_threads_bringing_the_first_balance_set_one_baseline():
-    # A load finds no first balance, and a payout brings one (5000 before
-    # it) before the load stores its own.
     streamer = Streamer("alpha")
 
-    class PaidMeanwhile(dict):
+    class SetMeanwhile(dict):
         def setdefault(self, key, value):
-            super().setdefault(key, 5000)
+            # The refresh's thread gets there first.
+            super().setdefault(key, (4990, 4990))
             return super().setdefault(key, value)
 
-    streamer._first_balance = PaidMeanwhile()
-    streamer.channel_points = 4990
+    streamer._first_balance = SetMeanwhile()
+    streamer.set_balance(5010, payout=10)
 
-    assert streamer.starting_balance == 5000
+    assert (streamer.channel_points, streamer.starting_balance) == (5010, 4990)
 
 
 def test_a_spend_that_brings_the_first_balance_is_the_baseline(monkeypatch):

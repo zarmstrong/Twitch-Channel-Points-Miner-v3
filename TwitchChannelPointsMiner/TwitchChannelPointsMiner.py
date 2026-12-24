@@ -398,9 +398,9 @@ def _known_balance(streamer):
 
 def _streamer_to_mine(streamer):
     """The Streamer object given in STREAMERS, or a new one like it when that
-    was loaded before (it has its channel ID). Requests and PubSub messages
-    from then may still update the old object, and its balance and stream are
-    from then too."""
+    was loaded before (it has its channel ID): its balance and stream are from
+    then, and so is what a request still out for it brings. (A PubSub message
+    goes to the object tracked when it is handled.)"""
     if not streamer.channel_id:
         return streamer
     return Streamer(streamer.username, settings=streamer.settings)
