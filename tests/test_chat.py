@@ -1000,7 +1000,9 @@ def test_stopping_a_chat_interrupts_a_stalled_tls_handshake(monkeypatch):
 
         started = time.monotonic()
         chat.stop()
-        chat.join(timeout=3)
+        # Generous for a loaded machine, but well under the connect timeout
+        # that ends the handshake when stop() doesn't.
+        chat.join(timeout=10)
         stopped_promptly = not chat.is_alive()
         elapsed = time.monotonic() - started
     finally:
@@ -1068,6 +1070,135 @@ def test_cancel_interrupts_a_stalled_tcp_connect():
     assert not thread.is_alive()
     assert isinstance(result.get("error"), OSError)
     assert elapsed < 3
+
+
+class _PollLikeMacOS:
+    """A socket whose connect waits the way poll() does on macOS: shutdown()
+    makes it ready, but if the socket is closed before the waiting thread gets
+    to run, the wake-up is lost and the wait goes on."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.closed_by = []
+        self.waiting = threading.Event()
+        self.shut_down = threading.Event()
+        self.scheduled = threading.Event()
+
+    def connect(self, address):
+        self.waiting.set()
+        self.shut_down.wait(timeout=10)
+        self.scheduled.wait(timeout=10)
+        raise OSError("lost wake-up" if self.closed_by else "shut down")
+
+    def shutdown(self, how):
+        self.shut_down.set()
+
+    def close(self):
+        self.closed_by.append(threading.current_thread())
+        self.raw.close()
+
+
+@pytest.mark.parametrize("close_to_interrupt", [False, True])
+def test_cancel_closes_a_waiting_socket_only_where_that_is_needed(
+    monkeypatch, close_to_interrupt
+):
+    monkeypatch.setattr(
+        Chat, "_CLOSE_TO_INTERRUPT_CONNECT", close_to_interrupt, raising=False
+    )
+    socks = []
+
+    def wrapper(raw):
+        socks.append(_PollLikeMacOS(raw))
+        return socks[0]
+
+    factory = Chat._StoppableConnectFactory(wrapper=wrapper, timeout=30)
+    thread, result = _run_in_thread(lambda: factory(("127.0.0.1", 1)))
+    _wait_for_pending(factory)
+    assert socks[0].waiting.wait(timeout=5)
+
+    # The connecting thread doesn't get to run until cancel() has returned.
+    factory.cancel()
+    closed_by_cancel = list(socks[0].closed_by)
+    socks[0].scheduled.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert isinstance(result.get("error"), OSError)
+    assert closed_by_cancel == (
+        [threading.current_thread()] if close_to_interrupt else []
+    )
+    assert socks[0].closed_by[-1] is thread
+
+
+def _cancel_during(method_name, server, resume_in_shutdown=False):
+    """Connects over TLS to `server` and cancels just before the connecting
+    thread enters the socket's `method_name`. That thread goes on once
+    cancel() has returned or, with resume_in_shutdown, runs to its end right
+    after cancel() has shut the socket down."""
+    reached = threading.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+
+    def paused(self, *args, **kwargs):
+        reached.set()
+        assert resume.wait(timeout=10)
+        return getattr(ssl.SSLSocket, method_name)(self, *args, **kwargs)
+
+    def shutdown(self, how):
+        ssl.SSLSocket.shutdown(self, how)
+        if resume_in_shutdown:
+            resume.set()
+            assert finished.wait(timeout=10)
+
+    def connect():
+        try:
+            return factory(server.getsockname())
+        finally:
+            finished.set()
+
+    context = Chat._irc_tls_context()
+    context.sslsocket_class = type(
+        "PausedSSLSocket",
+        (ssl.SSLSocket,),
+        {method_name: paused, "shutdown": shutdown},
+    )
+    factory = Chat._StoppableConnectFactory(
+        wrapper=functools.partial(context.wrap_socket, server_hostname="localhost"),
+        timeout=30,
+    )
+    thread, result = _run_in_thread(connect)
+    assert reached.wait(timeout=5)
+    factory.cancel()
+    resume.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert factory._pending is None
+    return result
+
+
+def test_cancel_between_the_connect_and_the_handshake_fails_the_connect():
+    # irc only treats an OSError as a failed connect; anything else ended the
+    # chat thread with a traceback.
+    server = _silent_listener()
+    try:
+        result = _cancel_during("do_handshake", server, resume_in_shutdown=True)
+    finally:
+        server.close()
+
+    assert isinstance(result.get("error"), OSError), result
+
+
+def test_cancel_before_the_connect_starts_prevents_it():
+    server = _silent_listener()
+    server.settimeout(0.2)
+    try:
+        result = _cancel_during("connect", server)
+        with pytest.raises(socket.timeout):
+            server.accept()
+    finally:
+        server.close()
+
+    assert isinstance(result.get("error"), OSError), result
 
 
 def test_a_stalled_tls_handshake_times_out():

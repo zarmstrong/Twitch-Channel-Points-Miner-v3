@@ -35,6 +35,10 @@ IRC_TLS_RETRY_MAX_SECONDS = 15 * 60
 # Bounds the TCP connect and the TLS handshake of a chat's IRC connection,
 # so a stalled path to Twitch IRC can't block the chat thread indefinitely.
 IRC_CONNECT_TIMEOUT_SECONDS = 15
+# Whether stopping a pending connect also needs its socket closed while the
+# connecting thread waits on it. Only kept for Windows: elsewhere shutdown()
+# ends the wait, and on macOS a close right after it can cancel that wake-up.
+_CLOSE_TO_INTERRUPT_CONNECT = os.name == "nt"
 
 DEFAULT_GIFT_SUB_MESSAGE = "Thanks for the sub!"
 # Twitch rejects chat messages longer than 500 characters.
@@ -99,8 +103,11 @@ class _StoppableConnectFactory:
     stalled. This factory gives the connect (and the handshake, which the TLS
     wrapper runs inside it) a timeout and keeps the pending socket, so
     cancel() can shut it down. Closing a socket alone doesn't wake a thread
-    blocked on it; shutting it down does. After cancel() no new connect
-    starts, including the bot's scheduled reconnects.
+    blocked on it; shutting it down does. The connecting thread then closes
+    the socket itself: macOS drops a closed socket from a poll() in progress,
+    so closing it here could leave that thread waiting for the full timeout.
+    After cancel() no new connect starts, including the bot's scheduled
+    reconnects.
     """
 
     def __init__(self, wrapper=None, timeout=IRC_CONNECT_TIMEOUT_SECONDS):
@@ -125,8 +132,15 @@ class _StoppableConnectFactory:
             self._pending = sock
         try:
             sock.connect(server_address)
-        except BaseException:
+        except BaseException as error:
             sock.close()
+            with self._lock:
+                cancelled = self._cancelled
+            # Shutting down an SSLSocket drops its TLS state, so a connect
+            # stopped just before its handshake fails with an AttributeError,
+            # which irc doesn't handle as a failed connect.
+            if cancelled and isinstance(error, Exception):
+                raise OSError("the chat was stopped while connecting") from error
             raise
         finally:
             with self._lock:
@@ -152,8 +166,12 @@ class _StoppableConnectFactory:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
-            pass
-        sock.close()
+            # Not connecting yet (e.g. still in the DNS lookup): closing the
+            # socket makes the connect fail once it starts.
+            sock.close()
+            return
+        if _CLOSE_TO_INTERRUPT_CONNECT:
+            sock.close()
 
 
 class IRCTLSUnavailable(Exception):
