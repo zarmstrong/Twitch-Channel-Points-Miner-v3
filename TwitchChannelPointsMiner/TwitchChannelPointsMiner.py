@@ -3137,6 +3137,11 @@ class TwitchChannelPointsMiner:
             self._record_daily_report_retirements(retained)
         except Exception as error:
             errors.append(error)
+            logger.warning(
+                f"Unable to record the retired badge Drop streamers for the "
+                f"daily report: {error}",
+                extra={"emoji": ":warning:", "category_log": True},
+            )
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
@@ -4277,6 +4282,11 @@ class TwitchChannelPointsMiner:
                 self._record_daily_report_retirements(retained)
             except Exception as error:
                 errors.append(error)
+                logger.warning(
+                    f"Unable to record the removed streamers for the daily "
+                    f"report: {error}",
+                    extra={"emoji": ":warning:"},
+                )
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
         if errors:
@@ -4360,6 +4370,11 @@ class TwitchChannelPointsMiner:
                 self._record_daily_report_retirements(retained)
             except Exception as error:
                 errors.append(error)
+                logger.warning(
+                    f"Unable to record the blacklisted streamers for the daily "
+                    f"report: {error}",
+                    extra={"emoji": ":warning:"},
+                )
             self.streamers[:] = retained
             self.original_streamers[:] = retained_baselines
         if removed:
@@ -4672,6 +4687,10 @@ class TwitchChannelPointsMiner:
             except Exception as error:
                 # The retry sets them again (#629).
                 errors.append(error)
+                logger.warning(
+                    f"Unable to apply the Followers watch streak setting: {error}",
+                    extra={"emoji": ":warning:"},
+                )
 
         if errors:
             # The watcher retries this saved configuration on its next poll.
@@ -4718,10 +4737,10 @@ class TwitchChannelPointsMiner:
 
         A channel leaves the lists even when a step of its retirement raises
         (History, its PubSub topics, its chat): the other steps and channels
-        still run, and each error is appended to `errors`, for the caller to
-        raise once the lock is released. A half-retired object is never kept,
-        so turning Followers on again builds it anew rather than adopting it
-        as it is (#604)."""
+        still run, and each error is logged and appended to `errors`: the
+        caller raises only the first, once the lock is released. A
+        half-retired object is never kept, so turning Followers on again
+        builds it anew rather than adopting it as it is (#604)."""
         retained = []
         retained_baselines = []
         removed = []
@@ -4747,6 +4766,11 @@ class TwitchChannelPointsMiner:
                 except Exception as error:
                     streamer.from_followers = False
                     errors.append(error)
+                    logger.warning(
+                        f"Unable to update the History of followed channel "
+                        f"{streamer.username}, kept for another source: {error}",
+                        extra={"emoji": ":warning:"},
+                    )
                 # refresh_followers sets its watch streak next.
                 retained.append(streamer)
                 retained_baselines.append(baseline)
@@ -4774,6 +4798,11 @@ class TwitchChannelPointsMiner:
             self._record_daily_report_retirements(retained)
         except Exception as error:
             errors.append(error)
+            logger.warning(
+                f"Unable to record the retired followed channels for the daily "
+                f"report: {error}",
+                extra={"emoji": ":warning:"},
+            )
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
