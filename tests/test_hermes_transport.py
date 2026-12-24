@@ -6,6 +6,8 @@ socket's own on_open/on_message callbacks (what comes in), so the pool, the
 socket and the message handling are the real ones.
 """
 
+import base64
+import hashlib
 import importlib
 import inspect
 import json
@@ -31,11 +33,13 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import _normalize_push_tr
 from tests.test_twitch_drop_claim import bare_twitch
 
 REAL_SEND = WebSocketApp.send
-REAL_CLOSE = WebSocketApp.close
 REAL_SEND_REQUESTS = TwitchHermesWebSocket._send_requests
 EMPTY = SimpleQueue()
 TOKEN = "hermes-oauth-token-0123456789"
 twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+hermes_module = importlib.import_module(
+    "TwitchChannelPointsMiner.classes.TwitchHermesWebSocket"
+)
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
 
 
@@ -714,47 +718,132 @@ def test_a_send_that_hangs_holds_up_nothing_and_ends_in_a_reconnect(sent, monkey
     assert pool.ws[0] is not websocket
 
 
-@pytest.mark.parametrize("close_frame_seen", [False, True])
-@pytest.mark.parametrize("how", ["shutdown", "retirement"])
-def test_closing_is_not_held_up_by_a_send_that_hangs(
-    sent, monkeypatch, how, close_frame_seen
-):
-    # Real socket, sending thread, send and close.
-    topic = _channel_topic()
-    pool, websocket = _connected(sent, monkeypatch, topic)
-    _answer(websocket, _frames(sent, "subscribe")[0])
-    near, far = socket.socketpair()
-    connection = WebSocket()
-    connection.sock, connection.connected = near, True
-    websocket.sock = connection
-    monkeypatch.setattr(WebSocketApp, "send", REAL_SEND)
-    monkeypatch.setattr(WebSocketApp, "close", REAL_CLOSE)
-    sender = threading.Thread(target=REAL_SEND_REQUESTS, args=(websocket,), daemon=True)
-    websocket.listen("7" * 8_000_000)
-    closing = threading.Thread(
-        target=(
-            pool.end
-            if how == "shutdown"
-            else lambda: pool.remove_streamer_topics(topic.streamer)
-        ),
-        daemon=True,
-    )
-    try:
-        sender.start()
+class _StalledHermes:
+    """A real WebSocket server on this machine: it accepts the login and then
+    reads nothing more, so that a large enough send blocks."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ws://127.0.0.1:{self.listener.getsockname()[1]}/v1"
+        self.client = None
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        self.client, _ = self.listener.accept()
+        stream = self.client.makefile("rb")
+        key = b""
+        while (line := stream.readline().strip()) != b"":
+            name, _, value = line.partition(b": ")
+            if name.lower() == b"sec-websocket-key":
+                key = value
+        magic = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        accept = base64.b64encode(hashlib.sha1(key + magic).digest())
+        self.client.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        self.send({"type": "welcome", "welcome": {}})
+        _, length = stream.read(2)
+        length &= 127
+        if length == 126:
+            length = int.from_bytes(stream.read(2), "big")
+        mask = stream.read(4)
+        data = bytes(b ^ mask[n % 4] for n, b in enumerate(stream.read(length)))
+        self.send(
+            {
+                "type": "authenticateResponse",
+                "parentId": json.loads(data)["id"],
+                "authenticateResponse": {"result": "ok"},
+            }
+        )
+
+    def send(self, frame):
+        payload = json.dumps(frame).encode()
+        self.client.sendall(b"\x81\x7e" + len(payload).to_bytes(2, "big") + payload)
+
+    def send_close(self):
+        self.client.sendall(b"\x88\x02\x03\xe8")
+
+    def stop(self):
+        self.listener.close()
+        if self.client is not None:
+            self.client.close()
+
+
+@pytest.fixture
+def blocked(monkeypatch):
+    """Nothing faked but the address: a pool whose only connection is stuck in
+    a send, with its sending and reading threads."""
+    server = _StalledHermes()
+    monkeypatch.setattr(hermes_module, "HERMES_WEBSOCKET", server.url)
+    monkeypatch.setattr(hermes_module, "ANSWER_SECONDS", 60)
+    pool = _pool()
+
+    def block(answer_seconds=60):
+        monkeypatch.setattr(hermes_module, "ANSWER_SECONDS", answer_seconds)
+        before = set(threading.enumerate())
+        # Its name is what the subscribe carries.
+        topic = _channel_topic("7" * 16_000_000)
+        pool.submit(topic)
+        websocket = pool.ws[0]
         _wait_until(lambda: websocket.sending_since is not None)
-        sender.join(0.3)
-        assert sender.is_alive()
-        if close_frame_seen:
-            # What websocket-client's reader does before it answers the frame.
-            connection.connected = False
-        closing.start()
-        closing.join(5)
-        assert not closing.is_alive()
-        sender.join(5)
-        assert not sender.is_alive()
-    finally:
-        near.close()
-        far.close()
+        threads = [
+            thread
+            for thread in set(threading.enumerate()) - before
+            if thread.name in ("WebSocket #0", "WebSocket #0 sender")
+        ]
+        assert len(threads) == 2
+        return SimpleNamespace(
+            pool=pool, server=server, topic=topic, websocket=websocket, threads=threads
+        )
+
+    yield block
+    pool.end()
+    server.stop()
+
+
+@pytest.mark.parametrize("reader", ["reading", "answering a close", "closing"])
+@pytest.mark.parametrize("how", ["shutdown", "retirement"])
+def test_closing_is_not_held_up_by_a_send_that_hangs(blocked, how, reader):
+    stuck = blocked()
+    time.sleep(0.3)
+    assert all(thread.is_alive() for thread in stuck.threads)
+    # Both of these wait for the hanging send, in states in which
+    # websocket-client's own close() and abort() do nothing.
+    connection = stuck.websocket.sock
+    if reader == "answering a close":
+        stuck.server.send_close()
+        _wait_until(lambda: connection.connected is False)
+    elif reader == "closing":
+        # close() on another thread got as far as this.
+        stuck.websocket.keep_running = False
+        stuck.server.send({"type": "keepalive"})
+        _wait_until(lambda: connection.connected is False)
+
+    if how == "shutdown":
+        closing = threading.Thread(target=stuck.pool.end, daemon=True)
+    else:
+        closing = threading.Thread(
+            target=stuck.pool.remove_streamer_topics,
+            args=(stuck.topic.streamer,),
+            daemon=True,
+        )
+    closing.start()
+
+    for thread in [closing, *stuck.threads]:
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def test_a_send_that_hangs_fails_by_itself(blocked):
+    stuck = blocked(answer_seconds=1)
+    sender = next(t for t in stuck.threads if t.name.endswith("sender"))
+
+    sender.join(10)
+
+    assert not sender.is_alive()
+    assert stuck.websocket.is_closed is True
 
 
 def test_the_sending_thread_keeps_the_order_and_ends_with_the_socket(sent, monkeypatch):

@@ -74,6 +74,9 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # The pool's handlers, called with what PubSub would have sent.
         self.pool_on_open = on_open
         self.pool_on_message = on_message
+        # The connected socket itself. websocket-client drops its own reference
+        # while threads can still be blocked in a send.
+        self.connection: socket.socket | None = None
         self.authenticate_id = None
         self.handshake_done = False
         # By topic name, under the lock: what Hermes was asked for, and the
@@ -95,12 +98,9 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # A hanging send holds the lock the close frame needs, which would hang
         # shutdowns and retirements too. Cutting the connection ends the send.
         self.keep_running = False
-        # Not WebSocket.abort(): once the reader has seen Hermes's close frame it
-        # does nothing, though the reader waits for the same lock to answer it.
-        connection = getattr(self.sock, "sock", None)
-        if connection is not None:
+        if self.connection is not None:
             try:
-                connection.shutdown(socket.SHUT_RDWR)
+                self.connection.shutdown(socket.SHUT_RDWR)
             except OSError as error:
                 logger.debug(f"#{self.index} - Cutting the connection: {error}")
         super().close(**kwargs)
@@ -224,6 +224,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     @staticmethod
     def _on_connected(ws):
+        if ws.sock is not None:
+            # No send may hang for good: past this it fails, and the socket
+            # counts as closed (TwitchWebSocket.send).
+            ws.sock.settimeout(ANSWER_SECONDS)
+            ws.connection = ws.sock.sock
         # The pool's on_open, which closes a socket that was told to close
         # before it connected, only runs after the handshake.
         if ws.forced_close is True:
