@@ -4720,7 +4720,10 @@ class TwitchChannelPointsMiner:
                     errors.append(error)
                 if not streamer.explicitly_configured:
                     # Startup builds discovered channels without streaks.
-                    _set_watch_streak(streamer, False)
+                    try:
+                        _set_watch_streak(streamer, False)
+                    except Exception as error:
+                        errors.append(error)
                 retained.append(streamer)
                 retained_baselines.append(baseline)
                 continue

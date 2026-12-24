@@ -27,6 +27,7 @@ from tests.test_wildcard_categories import FakeIrcChat
 from TwitchChannelPointsMiner import runner
 from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
 from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.history import journal
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
 
@@ -51,14 +52,17 @@ _ERRORS = {
     "topics": "offline injected websocket close failure",
     "chat": "chat failed",
     "report": "report failed",
+    "hand-over-start": "hand-over-start failed",
     "hand-over": "hand-over failed",
+    "streak": "streak failed",
 }
 
 
 def _record_steps(monkeypatch, step, target, kept):
     """Record each retirement step as (step, username) once it has run. The
     one named `step` then raises, the first time, for `target` (the hand-over
-    for `kept`; the daily report covers all the channels leaving)."""
+    and the streak for `kept`; the daily report covers all the channels
+    leaving). "hand-over-start" raises before the hand-over instead."""
     ran = []
     failing = {step}
 
@@ -71,6 +75,7 @@ def _record_steps(monkeypatch, step, target, kept):
     retire_history = journal.JOURNAL.retire
     eligibility_change = journal.JOURNAL.eligibility_change
     retire_chat = miner_module._retire_chat_after_unlock
+    set_watch_streak = miner_module._set_watch_streak
     record_report = TwitchChannelPointsMiner._record_daily_report_retirements
 
     def history(streamer):
@@ -79,13 +84,19 @@ def _record_steps(monkeypatch, step, target, kept):
 
     @contextlib.contextmanager
     def change(streamer):
-        done("hand-over", streamer, streamer is kept)
+        if "hand-over-start" in failing and streamer is kept:
+            done("hand-over-start", streamer, True)
         with eligibility_change(streamer):
             yield
+        done("hand-over", streamer, streamer is kept)
 
     def chat(miner, streamer):
         retire_chat(miner, streamer)
         done("chat", streamer, streamer is target)
+
+    def streak(streamer, watch_streak):
+        set_watch_streak(streamer, watch_streak)
+        done("streak", streamer, streamer is kept)
 
     def report(self, retained):
         leaving = [
@@ -100,6 +111,7 @@ def _record_steps(monkeypatch, step, target, kept):
     monkeypatch.setattr(journal.JOURNAL, "retire", history)
     monkeypatch.setattr(journal.JOURNAL, "eligibility_change", change)
     monkeypatch.setattr(miner_module, "_retire_chat_after_unlock", chat)
+    monkeypatch.setattr(miner_module, "_set_watch_streak", streak)
     monkeypatch.setattr(
         TwitchChannelPointsMiner, "_record_daily_report_retirements", report
     )
@@ -114,10 +126,13 @@ def _record_steps(monkeypatch, step, target, kept):
         ("followers", "topics"),
         ("followers", "chat"),
         ("followers", "report"),
+        ("followers", "hand-over-start"),
         ("followers", "hand-over"),
+        ("followers", "streak"),
         ("badges", "topics"),
         ("badges", "chat"),
         ("badges", "report"),
+        ("badges", "hand-over-start"),
         ("badges", "hand-over"),
     ],
 )
@@ -127,6 +142,8 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
     # The save turns the source off and one step raises, once. The file stays
     # as it is: the next poll retries it, and the polls after that don't.
     switch, flag, method = _SOURCES[source]
+    # Building a miner replaces it: put back after the test.
+    monkeypatch.setattr(Settings, "streamer_settings", Settings.streamer_settings)
     if source == "followers":
         miner = _miner(_followers_twitch(), followers=True)
         build = _followed
@@ -135,9 +152,12 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
         build = _badge
     gone = [build(name) for name in ("a", "b", "c")]
     target = gone[position]
-    # Also in STREAMERS, which keeps it.
+    # Also in STREAMERS, which keeps it. Only a channel a category keeps
+    # instead loses the Followers watch streak.
     kept = build("kept")
-    kept.explicitly_configured = True
+    listed = step != "streak"
+    kept.explicitly_configured = listed
+    kept.from_category = source == "badges" or not listed
     tracked = [gone[0], kept, gone[1], gone[2]]
     monkeypatch.setattr(journal, "JOURNAL", journal.Journal())
     streamers = miner.streamers = CopyOnWriteList(tracked)
@@ -162,7 +182,9 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
     )
 
     def config(on):
-        return _blacklist_config([], ("kept",), categories=["rust"], **{switch: on})
+        return _blacklist_config(
+            [], ("kept",) if listed else (), categories=["rust"], **{switch: on}
+        )
 
     initial = config(True)
 
@@ -185,13 +207,16 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
     ]
     assert getattr(miner, flag) is False
     assert initial.MINE_CONFIG[switch] is False
-    # Only the channel STREAMERS keeps is left, still working.
+    # Only the channel another source keeps is left, still working.
     assert miner.streamers is streamers
     assert miner.original_streamers is baselines
     assert list(streamers) == [kept]
     assert list(baselines) == [20]
     assert kept.from_followers is False
     assert kept.from_badge_campaign is False
+    assert kept.explicitly_configured is listed
+    assert kept.from_category is not listed
+    assert kept.settings.watch_streak is (source == "followers" and listed)
     assert kept.irc_chat.stopped is False
     assert [topic.streamer for topic in pool.topics] == [kept]
     # The others were retired whole, and nothing twice: the retry found
@@ -199,9 +224,12 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
     assert all(streamer.irc_chat.stopped for streamer in gone)
     assert not any(journal.JOURNAL.eligible(streamer) for streamer in gone)
     steps = ["chat", "report"] + (["History"] if source == "followers" else [])
+    handed_over = [step if step == "hand-over-start" else "hand-over"]
+    if not listed:
+        handed_over.append("streak")
     assert sorted(ran) == sorted(
         [(name, streamer.username) for name in steps for streamer in gone]
-        + [("hand-over", "kept")]
+        + [(name, "kept") for name in handed_over]
     )
     # The retry looks for the retired channels in the mined categories, once.
     assert rechecks == [["kept"]]
