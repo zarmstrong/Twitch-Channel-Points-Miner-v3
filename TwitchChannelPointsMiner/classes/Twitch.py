@@ -17614,24 +17614,23 @@ class Twitch(object):
 
     @staticmethod
     def __claimed_inventory_drops(inventory) -> set:
-        """(drop ID, instance ID) of each drop the inventory lists claimed. One
-        listed without an instance ID has None, unless another instance of
-        the drop is still to be claimed: that one is not known to be out."""
+        """(drop ID, instance ID or None when not listed) of each drop the
+        inventory lists claimed."""
         claimed = set()
-        unclaimed = set()
         for campaign in inventory.get("dropCampaignsInProgress", []) or []:
             if not isinstance(campaign, dict):
                 continue
             for drop in campaign.get("timeBasedDrops", []) or []:
                 drop_self = drop.get("self") if isinstance(drop, dict) else None
-                if not isinstance(drop_self, dict) or not drop.get("id"):
-                    continue
-                instance_id = drop_self.get("dropInstanceID") or None
-                if drop_self.get("isClaimed") is True:
-                    claimed.add((str(drop["id"]), instance_id))
-                elif instance_id:
-                    unclaimed.add((str(drop["id"]), None))
-        return claimed - unclaimed
+                if (
+                    isinstance(drop_self, dict)
+                    and drop.get("id")
+                    and drop_self.get("isClaimed") is True
+                ):
+                    claimed.add(
+                        (str(drop["id"]), drop_self.get("dropInstanceID") or None)
+                    )
+        return claimed
 
     def __note_delivered_drops(self, delivered):
         """Remember rewards that went out, as (drop ID, instance ID or None
@@ -17671,7 +17670,9 @@ class Twitch(object):
         delivered = getattr(self, "delivered_drop_instances", None) or frozenset()
         for instance_id, claim in refused.items():
             drop_id = claim.get("drop_id")
-            if not delivered & {(drop_id, instance_id), (drop_id, None)} and (
+            # One listed claimed without its instance ID is not known to be
+            # this one: __reconcile_unlinked_claims decides.
+            if (drop_id, instance_id) not in delivered and (
                 drop_id not in latest
                 or latest[drop_id][1] not in CLAIMED_GROUP_STATUSES
             ):
@@ -18917,8 +18918,11 @@ class Twitch(object):
         now = time.monotonic()
         pending_instance_ids = set()
         delivered_instance_ids = set()
-        # (campaign id, drop id): a claimed listing of the same drop id under
-        # another campaign is not this instance's delivery.
+        # (campaign id, drop id) of those listed claimed without an instance
+        # id: a claimed listing of the same drop id under another campaign is
+        # not this instance's delivery, nor is one that names another instance
+        # (a repeatable drop's earlier one). A drop listed claimed has kept
+        # the instance id it was claimed under in every answer looked at.
         delivered_campaign_drops = set()
         for campaign in campaigns_in_progress:
             if not isinstance(campaign, dict):
@@ -18932,7 +18936,7 @@ class Twitch(object):
                 if drop_self.get("isClaimed") is True:
                     if instance_id:
                         delivered_instance_ids.add(instance_id)
-                    if campaign_id and drop.get("id"):
+                    elif campaign_id and drop.get("id"):
                         delivered_campaign_drops.add((campaign_id, str(drop["id"])))
                 elif instance_id:
                     pending_instance_ids.add(instance_id)
@@ -19096,10 +19100,6 @@ class Twitch(object):
                     prune_at = getattr(self, "reward_group_prune_at", None)
                     if prune_at is None or due < prune_at:
                         self.reward_group_prune_at = due
-            # One that went out with no instance ID known was an earlier one.
-            self.delivered_drop_instances = frozenset(
-                getattr(self, "delivered_drop_instances", None) or ()
-            ) - {(str(getattr(drop, "id", None)), None)}
             self.unlinked_drop_claims = {
                 **alive,
                 instance_id: {

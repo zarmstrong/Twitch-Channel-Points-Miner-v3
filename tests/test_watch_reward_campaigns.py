@@ -13844,33 +13844,33 @@ def claim_answered(
     )
 
 
-def inventory_lists(twitch, *claimed, **campaign):
+def inventory_lists(twitch, *claimed, by_sync=True, **campaign):
     """An inventory read that lists an instance of drop-1 for each: claimed,
-    not claimed, or claimed with "no ID"."""
+    not claimed, or claimed with "no ID". A sync that made it reconciles the
+    refused claims with it; category discovery, say, doesn't."""
     [drop] = ordinary_campaign(minutes=100)["timeBasedDrops"]
-    twitch._Twitch__cache_drop_inventory_progress(
-        {
-            "dropCampaignsInProgress": [
-                ordinary_campaign()
-                | campaign
+    listed = (
+        ordinary_campaign()
+        | campaign
+        | {
+            "timeBasedDrops": [
+                drop
                 | {
-                    "timeBasedDrops": [
-                        drop
-                        | {
-                            "self": drop["self"]
-                            | {
-                                "isClaimed": is_claimed is not False,
-                                "dropInstanceID": (
-                                    None if is_claimed == "no ID" else f"i{number}"
-                                ),
-                            }
-                        }
-                        for number, is_claimed in enumerate(claimed)
-                    ]
+                    "self": drop["self"]
+                    | {
+                        "isClaimed": is_claimed is not False,
+                        "dropInstanceID": (
+                            None if is_claimed == "no ID" else f"i{number}"
+                        ),
+                    }
                 }
+                for number, is_claimed in enumerate(claimed)
             ]
         }
     )
+    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": [listed]})
+    if by_sync:
+        twitch._Twitch__reconcile_unlinked_claims([listed])
 
 
 @pytest.mark.parametrize("game", [CATEGORY, OTHER_CATEGORY], ids=["same", "other"])
@@ -13896,6 +13896,13 @@ def inventory_lists(twitch, *claimed, **campaign):
                 listed_as_waiting_for_a_link,
                 (claim_answered, False, "ELIGIBLE_FOR_ALL", "i0"),
                 (inventory_lists, True),
+            ],
+            CAPTURED,
+        ),
+        (
+            [
+                (claim_answered, False, "ELIGIBLE_FOR_ALL", "i0"),
+                (functools.partial(inventory_lists, by_sync=False), True),
             ],
             CAPTURED,
         ),
@@ -13979,6 +13986,7 @@ def inventory_lists(twitch, *claimed, **campaign):
         "listed, delivered",
         "listed, claimed before",
         "refused, then claimed on Twitch",
+        "refused, then claimed on Twitch, read by discovery",
         "listed, then claimed with no instance ID",
         "refused, then claimed with no instance ID",
         "refused, earlier instance with no ID",
