@@ -933,6 +933,7 @@ class WebSocketsPool:
             # this message is handled, so never index into it again below.
             streamer = get_streamer(ws.streamers, message.channel_id)
             if streamer is not None:
+                balance_era = getattr(streamer, "balance_era", None)
                 try:
                     if message.topic == "community-points-user-v1":
                         track_points_for_streamer = (
@@ -949,7 +950,9 @@ class WebSocketsPool:
                             # The balance already includes what was earned.
                             point_gain = message.data.get("point_gain") or {}
                             streamer.set_balance(
-                                balance, payout=point_gain.get("total_points", 0)
+                                balance,
+                                payout=point_gain.get("total_points", 0),
+                                era=balance_era,
                             )
                             # Analytics switch
                             if Settings.enable_analytics is True:

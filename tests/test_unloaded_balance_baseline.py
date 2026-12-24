@@ -570,6 +570,23 @@ def test_a_payout_that_brings_the_first_balance_counts_itself(monkeypatch):
     assert (streamer.channel_points, streamer.starting_balance) == (5020, 5000)
 
 
+def test_a_payout_from_an_earlier_tracking_sets_no_balance(monkeypatch):
+    streamer = _pubsub_streamer(monkeypatch)
+    streamer.channel_points = 4000
+
+    def added_again_meanwhile(_streamer):
+        # Another reload, after this message found its channel.
+        streamer.forget_balance()
+        return False
+
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", added_again_meanwhile)
+    WebSocketsPool.on_message(
+        _websocket([streamer]), _points_earned("WATCH", 10, balance=5010)
+    )
+
+    assert (streamer.channel_points, streamer.starting_balance) == (0, None)
+
+
 @pytest.mark.parametrize("amount", [float("inf"), float("nan"), "10", None])
 def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
     streamer = _pubsub_streamer(monkeypatch)
