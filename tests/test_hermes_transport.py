@@ -783,11 +783,20 @@ def blocked(monkeypatch):
     def block(answer_seconds=60):
         monkeypatch.setattr(hermes_module, "ANSWER_SECONDS", answer_seconds)
         before = set(threading.enumerate())
-        # Its name is what the subscribe carries.
-        topic = _channel_topic("7" * 16_000_000)
+        # The name is what a subscribe carries. More than one: Windows takes
+        # any single send whole, and blocks on the next.
+        topic = _channel_topic("7" * 8_000_000)
         pool.submit(topic)
         websocket = pool.ws[0]
-        _wait_until(lambda: websocket.sending_since is not None)
+        for digit in "123":
+            websocket.listen(digit * 8_000_000)
+
+        def hangs():
+            since = websocket.sending_since
+            time.sleep(0.3)
+            return since is not None and websocket.sending_since == since
+
+        _wait_until(hangs)
         threads = [
             thread
             for thread in set(threading.enumerate()) - before
@@ -807,7 +816,6 @@ def blocked(monkeypatch):
 @pytest.mark.parametrize("how", ["shutdown", "retirement"])
 def test_closing_is_not_held_up_by_a_send_that_hangs(blocked, how, reader):
     stuck = blocked()
-    time.sleep(0.3)
     assert all(thread.is_alive() for thread in stuck.threads)
     # Both of these wait for the hanging send, in states in which
     # websocket-client's own close() and abort() do nothing.
