@@ -473,47 +473,57 @@ def test_a_badge_channel_is_finished_while_the_badge_inventory_is_down():
     assert miner.ws_pool.held() == _topics("one")
 
 
-def test_turning_badges_off_finishes_a_channel_another_source_keeps(
-    monkeypatch, caplog
-):
-    # No badge check runs any more, and there is no category to refresh. The
-    # step still raises when the save is applied: the watcher's retry of the
-    # same file finishes the channel, and the polls after it do nothing.
-    from tests.test_runner import _blacklist_config
-
+def test_turning_badges_off_finishes_a_channel_another_source_keeps():
+    # No badge check runs any more, and there may be no category to refresh.
     miner, check = _discovering("badge", ["one", "two"])
     miner.ws_pool.failing = {"raid.id-one"}
     check()
     one = miner.streamers[0]
     one.explicitly_configured = True
-    caplog.clear()
-    applied = []
-    refresh = TwitchChannelPointsMiner.refresh_badge_drops
+    miner.ws_pool.failing = set()
 
-    def recorded(self, mine_config, check=False):
-        applied.append(mine_config["auto_mine_badge_drops"])
-        if len(applied) == 2:
-            self.ws_pool.failing = set()
-        refresh(self, mine_config, check=check)
+    miner.refresh_badge_drops({"auto_mine_badge_drops": False})
 
-    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_badge_drops", recorded)
-    saved = _blacklist_config([], ("one",), auto_mine_badge_drops=False)
+    assert list(miner.streamers) == [one]
+    assert one.from_badge_campaign is False
+    assert miner.ws_pool.held() == _topics("one")
+
+
+def test_an_unfinished_channel_does_not_block_the_save_that_retires_it(
+    monkeypatch, caplog
+):
+    # One save turns Badge campaigns and Categories off while a category
+    # channel's subscription keeps failing: both are applied. Badges come
+    # first, so an error raised there would keep Categories on.
+    from tests.test_runner import _blacklist_config
+
+    miner, check = _discovering("category", ["one"])
+    miner.auto_mine_badge_drops = True
+    failing = "raid.id-one"
+    miner.ws_pool.failing = {failing}
+    _run("category", check, f"no thread for {failing}")
+    on = {"categories": ["game"], "auto_mine_badge_drops": True}
+    off = {"categories": [], "auto_mine_badge_drops": False}
 
     with caplog.at_level("ERROR"):
         _drive_saves(
             monkeypatch,
             miner,
-            _blacklist_config([], ("one",), auto_mine_badge_drops=True),
-            [(b"saved", saved)] * 5,
+            _blacklist_config([], (), **on),
+            [(b"saved", _blacklist_config([], (), **off))] * 5,
         )
 
-    assert applied == [False, False]
-    assert list(miner.streamers) == [one]
-    assert one.from_badge_campaign is False
-    assert miner.ws_pool.held() == _topics("one")
-    assert [record.getMessage() for record in caplog.records] == [
-        "Unable to reload configuration: no thread for raid.id-one"
+    assert miner.auto_mine_badge_drops is False
+    assert _names(miner) == []
+    assert miner.ws_pool.held() == []
+    # The category refresh tried the channel once more before it retired it;
+    # the retry of the save had nothing left to try.
+    errors = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.ERROR
     ]
+    assert errors == [f"Unable to reload configuration: no thread for {failing}"]
 
 
 @category_paths
