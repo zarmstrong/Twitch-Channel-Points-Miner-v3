@@ -269,6 +269,7 @@ class RestrictedGameFailingTwitch(FakeTwitch):
 def _badge_streamer_in(username, game_slug):
     return Streamer(
         username,
+        settings=StreamerSettings(),
         from_category=True,
         from_badge_campaign=True,
         discovery_category_slugs={game_slug},

@@ -2852,11 +2852,7 @@ class TwitchChannelPointsMiner:
             # The current Drops pick stays among the results while it is live
             # in its game. A failed lookup returns nothing for its game, so
             # that game's channels are kept, unless the earned badges changed.
-            tracked_before = [
-                streamer
-                for streamer in self.streamers
-                if streamer.from_badge_campaign is True
-            ]
+            tracked_before = list(self.streamers)
             self.__reconcile_badge_campaign_streamers(
                 discovered_usernames,
                 earned_badge_changed=earned_badge_changed,
@@ -2865,7 +2861,7 @@ class TwitchChannelPointsMiner:
                 ),
             )
             # An error is logged there; the next check tries again.
-            self.__finish_discovered_streamers(tracked_before)
+            self.__finish_tracked_streamers(tracked_before)
             existing_streamers = {
                 streamer.username: streamer for streamer in self.streamers
             }
@@ -3521,7 +3517,7 @@ class TwitchChannelPointsMiner:
         A channel whose loading raises doesn't keep the others from being
         added: the error is logged and appended to `errors`, for the caller
         to raise. One tracked by then counts as added and is finished by the
-        next refresh (__finish_discovered_streamers); one that wasn't is
+        next refresh (__finish_tracked_streamers); one that wasn't is
         found and loaded again by it (#658).
 
         A tracked channel the other pass owns is left to it, unless `adopt`
@@ -3622,12 +3618,15 @@ class TwitchChannelPointsMiner:
                 )
         return added
 
-    def __finish_discovered_streamers(self, streamers):
-        """Finish loading category or badge Drop channels an earlier check
-        tracked: a step that raised then (a PubSub subscription) is done now,
-        and nothing is for a channel that is complete (#658). Also for a
-        channel this check didn't find but kept (its lookup failed, or the
-        wildcard pass stood down). One it retired is skipped.
+    def __finish_tracked_streamers(self, streamers):
+        """Finish loading the channels tracked before a category refresh or
+        badge check: a step that raised in an earlier one (a PubSub
+        subscription) is done now, and nothing is for a channel that is
+        complete (#658). `streamers` is every one of them, whatever source has
+        it now: discovery may not find an unfinished one again (its lookup
+        failed, or the wildcard pass stood down), and one that is configured
+        or followed too no longer counts as discovered once it leaves its
+        category. One this check retired is skipped.
 
         Each error is logged and returned; the other channels are still
         finished."""
@@ -3879,12 +3878,7 @@ class TwitchChannelPointsMiner:
         # retirement), already logged. Raised further down: the rest of the
         # refresh still runs (#628, #658).
         errors: list[Exception] = []
-        tracked_before = [
-            streamer
-            for streamer in self.streamers
-            if {StreamerSource.CATEGORIES, StreamerSource.WILDCARD_CATEGORIES}
-            & discovery_sources(streamer)
-        ]
+        tracked_before = list(self.streamers)
         added = self.__add_discovered_category_streamers(
             discovered_usernames,
             blacklist,
@@ -4045,20 +4039,19 @@ class TwitchChannelPointsMiner:
         if not wildcard_narrowed or wildcard_reconciled_cleanly:
             self.wildcard_discovery_scope = wildcard_scope
 
-        errors += self.__finish_discovered_streamers(tracked_before)
+        errors += self.__finish_tracked_streamers(tracked_before)
 
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both
         # callers hold config_reload_lock, under which shutdown sets
-        # workers_stopping, so no worker starts once shutdown began. A channel
-        # tracked before that claims Drops has no worker only when an earlier
-        # refresh couldn't start it.
+        # workers_stopping, so no worker starts once shutdown began. Startup
+        # starts it when a channel claims Drops, so one that does without a
+        # worker means an earlier refresh couldn't start it.
         if (
             (
                 added > 0
-                or any(
-                    streamer.settings.claim_drops is True and streamer in self.streamers
-                    for streamer in tracked_before
+                or at_least_one_value_in_settings_is(
+                    self.streamers, "claim_drops", True
                 )
                 or self.__restored_drops_need_claim_worker(
                     drops_enabled, categories, wildcard_pass_on

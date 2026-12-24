@@ -393,6 +393,33 @@ def test_a_channel_kept_through_a_failed_lookup_is_finished(path):
 
 
 @every_path
+@pytest.mark.parametrize("keeper", ["explicitly_configured", "from_followers"])
+def test_a_channel_handed_to_another_source_unfinished_is_still_finished(path, keeper):
+    # Another source has the channel too, so it stays when it leaves its
+    # category, and no longer counts as discovered. The step still raises in
+    # that check: the one after it tries again.
+    live = ["one", "two"]
+    miner, check = _discovering(path, live, worker=False)
+    message = "no thread for raid.id-one"
+    miner.ws_pool.failing = {"raid.id-one"}
+    _run(path, check, message)
+    one = miner.streamers[0]
+    setattr(one, keeper, True)
+
+    live.remove("one")
+    _run(path, check, message)
+    assert _names(miner) == ["one", "two"]
+    assert one.from_category is False
+
+    miner.ws_pool.failing = set()
+    check()
+
+    assert list(miner.streamers)[0] is one
+    assert miner.ws_pool.held() == _topics("one", "two")
+    assert sorted(miner.ws_pool.listened) == _topics("one", "two")
+
+
+@every_path
 def test_an_unfinished_channel_the_check_retires_is_not_subscribed(path):
     live = ["one", "two"]
     miner, check = _discovering(path, live)
