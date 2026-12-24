@@ -325,7 +325,8 @@ class Streamer(object):
         "online_at",
         "online_history",
         "offline_at",
-        "channel_points",
+        "_channel_points",
+        "_first_balance",
         "community_goals",
         "minute_watched_requests",
         "viewer_is_mod",
@@ -374,7 +375,11 @@ class Streamer(object):
         # Twitch sent a late message.
         self.online_history: tuple[tuple[str | None, float], ...] = ()
         self.offline_at: float = 0
-        self.channel_points = 0
+        self._channel_points: int | None = None
+        # Holds (starting_balance, the balance that came with it) once known.
+        # A dict, for its atomic setdefault: no lock, which end() could wait
+        # for as a signal handler.
+        self._first_balance: dict[str, tuple[int, int]] = {}
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -391,6 +396,46 @@ class Streamer(object):
         self.streamer_url = f"{URL}/{self.username}"
 
         self.mutex = Lock()
+
+    @property
+    def channel_points(self) -> int:
+        points = self._channel_points
+        if points is None:
+            first = self._first_balance.get("first")
+            points = 0 if first is None else first[1]
+        return points
+
+    @channel_points.setter
+    def channel_points(self, balance: int) -> None:
+        self.set_balance(balance)
+
+    @property
+    def starting_balance(self) -> int | None:
+        """The first balance known for this channel, None while none is (its
+        load failed, say): channel_points reads 0 until then, which isn't a
+        balance to count gains from."""
+        first = self._first_balance.get("first")
+        return None if first is None else first[0]
+
+    def set_balance(self, balance: int, payout: int = 0) -> None:
+        """Set the channel's balance. `payout` is what the balance already
+        includes that was just earned: a first balance starts from before it."""
+        # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
+        # only whole ones are counted with, else the last balance stays.
+        if type(balance) is not int:
+            logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
+            return
+        if not self._first_balance:
+            start = balance - payout if type(payout) is int else balance
+            # Both in one step, before the balance below: of two threads
+            # bringing the first one, one sets it, and a thread that sees a
+            # starting balance never sees the 0 from before it.
+            first = (start, balance)
+            if self._first_balance.setdefault("first", first) is first:
+                # channel_points reads it from there. Storing it again could
+                # undo a newer balance another thread has set since.
+                return
+        self._channel_points = balance
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
