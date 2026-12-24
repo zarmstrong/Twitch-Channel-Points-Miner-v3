@@ -592,6 +592,7 @@ class Twitch(object):
         "finished_drop_repeat_state",
         "finished_drops_listener",
         "accepted_drop_ids",
+        "delivered_drop_instances",
         "reward_group_finished_ids",
         "reward_group_link_warned",
         "reward_group_claim_warned_ends",
@@ -824,6 +825,11 @@ class Twitch(object):
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
+        # (drop ID, instance ID or None) of the rewards that went out: Twitch
+        # accepted the claim without holding it for a game account link, or
+        # the inventory lists the instance claimed (see
+        # __link_waiting_rewards).
+        self.delivered_drop_instances = frozenset()
         # Drop IDs a channel's campaign progress listing reports finished
         # (see __remember_finished_reward_groups), the newest such listing's
         # (request order, status, game account link to ask for, when it was
@@ -1721,6 +1727,7 @@ class Twitch(object):
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
             self.drop_inventory_progress_updated_at = time.time()
+            self.__note_delivered_drops(self.__claimed_inventory_drops(inventory))
             self.__record_finished_drops(finished_drops)
 
     def __watch_reward_progress_rows(self, campaigns) -> Tuple[dict, set]:
@@ -17592,6 +17599,102 @@ class Twitch(object):
                 )
             raise
 
+    @staticmethod
+    def __claimed_inventory_drops(inventory) -> set:
+        """(drop ID, instance ID or None when not listed) of each drop the
+        inventory lists claimed."""
+        claimed = set()
+        for campaign in inventory.get("dropCampaignsInProgress", []) or []:
+            if not isinstance(campaign, dict):
+                continue
+            for drop in campaign.get("timeBasedDrops", []) or []:
+                drop_self = drop.get("self") if isinstance(drop, dict) else None
+                if (
+                    isinstance(drop_self, dict)
+                    and drop.get("id")
+                    and drop_self.get("isClaimed") is True
+                ):
+                    claimed.add(
+                        (str(drop["id"]), drop_self.get("dropInstanceID") or None)
+                    )
+        return claimed
+
+    def __note_delivered_drops(self, delivered):
+        """Remember rewards that went out, as (drop ID, instance ID or None
+        when not known), for __link_waiting_rewards. One that did never waits
+        again: a repeatable drop's next reward is another instance."""
+        with self.__drop_state_lock("reward_group_finished_lock"):
+            self.delivered_drop_instances = frozenset(
+                getattr(self, "delivered_drop_instances", None) or ()
+            ) | frozenset(delivered)
+
+    def __quest_reward_claimable(self, campaign_id, drop_id) -> bool:
+        """Whether the quest's stored record has this drop as earned and still
+        to be claimed: neither claimed nor expired. One of a group the last
+        listing left out is kept aside (earlier_drops); a repeat that is over
+        is in neither."""
+        stored = (getattr(self, "watch_reward_campaigns", None) or {}).get(
+            campaign_id
+        ) or {}
+        aside = (stored.get("_watch_reward") or {}).get("earlier_drops") or {}
+        return any(
+            str(drop.get("id")) == drop_id
+            and drop["_reward_group"].get("claimable") is True
+            for drop in [*(stored.get("timeBasedDrops") or []), *aside.values()]
+        )
+
+    def __link_waiting_rewards(self):
+        """(campaign ID or None, drop ID) of the rewards Twitch holds until a
+        game account is linked, as far as is known: one whose claim Twitch
+        refused for it (see __record_unlinked_claim and, for a quest,
+        __hold_unlinked_quest_claim), and one the newest channel listing of
+        it reports claimable with an account to link.
+
+        Neither is taken back at once when the reward goes out: the refused
+        claim is forgotten by a later claim pass, and no listing may come
+        after the claim. So the rewards known to be delivered are left out.
+        accepted_drop_ids doesn't say so: it has the refused claims too."""
+        refused = self.__unlinked_drop_claims_alive(time.monotonic())
+        latest = getattr(self, "reward_group_latest_status", None) or {}
+        # The inventory never lists a quest: its record says when the reward
+        # was claimed on Twitch, which does not end the hold.
+        held = {
+            (campaign_id, drop_id)
+            for campaign_id, drop_id in getattr(
+                self, "watch_reward_unlinked_warned", None
+            )
+            or ()
+            if self.__quest_reward_claimable(campaign_id, drop_id)
+        }
+        # Read last: a claim on another thread can deliver one meanwhile,
+        # which ends a quest's hold.
+        delivered = getattr(self, "delivered_drop_instances", None) or frozenset()
+        waiting = held & frozenset(
+            getattr(self, "watch_reward_unlinked_warned", None) or ()
+        )
+        for instance_id, claim in refused.items():
+            drop_id = claim.get("drop_id")
+            # By instance alone. A claimed drop listed without one could be a
+            # repeatable drop's earlier one, and is left to
+            # __reconcile_unlinked_claims. None was seen: all of the 17,381
+            # claimed drops in four days of inventory answers had theirs.
+            if (drop_id, instance_id) not in delivered and (
+                drop_id not in latest
+                or latest[drop_id][1] not in CLAIMED_GROUP_STATUSES
+            ):
+                waiting.add((claim["campaign_id"], drop_id))
+        # Listings name no instance. They leave repeatable drops out (see
+        # campaign_from_channel_progress), so any that went out is the one.
+        delivered_ids = {drop_id for drop_id, _ in delivered}
+        for drop_id, entry in latest.items():
+            if (
+                entry[1] == CLAIMABLE_GROUP_STATUS
+                and entry[2]
+                and drop_id not in delivered_ids
+            ):
+                waiting.add((entry[4] or None, drop_id))
+        return waiting
+
     def __mark_drop_accepted(self, drop, defer_report=False):
         # Twitch accepted the claim (even one it will not deliver until the
         # game account is linked), so the drop has nothing left to watch
@@ -18821,8 +18924,11 @@ class Twitch(object):
         now = time.monotonic()
         pending_instance_ids = set()
         delivered_instance_ids = set()
-        # (campaign id, drop id): a claimed listing of the same drop id under
-        # another campaign is not this instance's delivery.
+        # (campaign id, drop id) of those listed claimed without an instance
+        # id: a claimed listing of the same drop id under another campaign is
+        # not this instance's delivery, nor is one that names another instance
+        # (a repeatable drop's earlier one). A drop listed claimed has kept
+        # the instance id it was claimed under in every answer looked at.
         delivered_campaign_drops = set()
         for campaign in campaigns_in_progress:
             if not isinstance(campaign, dict):
@@ -18836,7 +18942,7 @@ class Twitch(object):
                 if drop_self.get("isClaimed") is True:
                     if instance_id:
                         delivered_instance_ids.add(instance_id)
-                    if campaign_id and drop.get("id"):
+                    elif campaign_id and drop.get("id"):
                         delivered_campaign_drops.add((campaign_id, str(drop["id"])))
                 elif instance_id:
                     pending_instance_ids.add(instance_id)
@@ -19413,6 +19519,8 @@ class Twitch(object):
                     },
                     drop.drop_instance_id: str(drop.id),
                 }
+                if getattr(drop, "id", None):
+                    self.__note_delivered_drops({(str(drop.id), instance_id)})
                 self.__mark_drop_accepted(drop, defer_report=defer_report)
                 if accepted_at is not None:
                     return True
@@ -20521,33 +20629,32 @@ class Twitch(object):
             kept_campaigns.append(campaign)
         return kept_campaigns
 
-    def __stopped_watching_reason(self, listed_campaigns, previous_campaigns=()):
-        """Why a channel watched for Drops has none left to watch, for the
-        status line. `listed_campaigns` are its campaigns before
-        __without_unclaimable_finished_drops: a drop that filter took out
-        while a channel listing says it waits for a game account link was
-        not captured, and the DROP_LINK_REQUIRED warning says so.
-        `previous_campaigns` are those the channel was watched for: a quest
-        drop among them on a lane no longer selected was not captured either
-        (see __campaign_for_stream)."""
+    def __stopped_watching_reason(self, captured_campaigns):
+        """Why a channel watched for Drops has none left to watch in
+        `captured_campaigns`, those of the campaigns it was watched for with
+        nothing left to earn, for the status line.
+
+        A drop that waits for a game account link was not captured, and the
+        DROP_LINK_REQUIRED warning says so, whether or not the channel still
+        has its campaign. It is matched by campaign: the drop itself can be
+        gone from it, taken out by __without_unclaimable_finished_drops or
+        once its own dates are over. Nor was a quest drop captured on a lane
+        no longer selected (see __campaign_for_stream)."""
         selections = getattr(self, "reward_track_selections", None)
         if any(
             campaign.without_unselected_lanes(selections).drops != campaign.drops
-            for campaign in previous_campaigns
+            for campaign in captured_campaigns
             if getattr(campaign, "reward_categories", None)
             and callable(getattr(campaign, "without_unselected_lanes", None))
         ):
             return "the lane it was watched for is no longer the one selected on Twitch"
-        latest = getattr(self, "reward_group_latest_status", None) or {}
-        waiting = {
-            drop_id
-            for drop_id, entry in list(latest.items())
-            if entry[1] == CLAIMABLE_GROUP_STATUS and entry[2]
+        campaign_ids = {str(campaign.id) for campaign in captured_campaigns}
+        drop_ids = {
+            str(drop.id) for campaign in captured_campaigns for drop in campaign.drops
         }
-        if waiting and any(
-            str(drop.id) in waiting
-            for campaign in listed_campaigns or []
-            for drop in campaign.drops
+        if any(
+            drop_id in drop_ids if campaign_id is None else campaign_id in campaign_ids
+            for campaign_id, drop_id in self.__link_waiting_rewards()
         ):
             return "no drops are left to watch (some wait for a game account link)"
         return "all drops were captured"
@@ -21110,7 +21217,6 @@ class Twitch(object):
                             )
                             if campaign is not None and campaign.drops != []
                         ]
-                        listed_campaigns = current_campaigns
                         current_campaigns = self.__without_unclaimable_finished_drops(
                             current_campaigns
                         )
@@ -21190,7 +21296,7 @@ class Twitch(object):
                                     # Captured, or (master's #474) waiting
                                     # for a game account link.
                                     reason = self.__stopped_watching_reason(
-                                        listed_campaigns, captured_campaigns
+                                        captured_campaigns
                                     )
                                     reasons.append(
                                         f"{reason} for {self.__describe_campaigns(captured_campaigns)}"
