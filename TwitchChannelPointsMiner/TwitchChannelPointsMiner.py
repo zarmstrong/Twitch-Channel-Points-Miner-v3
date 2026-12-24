@@ -4146,8 +4146,10 @@ class TwitchChannelPointsMiner:
                 # retire a channel added after it.
                 return
             tracked_before = {id(streamer) for streamer in self.streamers}
+            loaded = False
             try:
                 self._add_streamers(streamers)
+                loaded = True
             finally:
                 # As startup does when a loaded channel claims Drops: with
                 # every source off at startup no worker was started, and
@@ -4162,7 +4164,19 @@ class TwitchChannelPointsMiner:
                     and streamer.settings.claim_drops is True
                     for streamer in self.streamers
                 ):
-                    self.__start_campaign_sync_worker()
+                    try:
+                        self.__start_campaign_sync_worker()
+                    except Exception as error:
+                        if loaded:
+                            raise
+                        # Logged, not raised: it would replace the loading
+                        # error, which says what kept a channel from
+                        # loading (#630).
+                        logger.warning(
+                            "Unable to start the Drops campaign sync for added "
+                            f"channels: {type(error).__name__}: {error}",
+                            extra={"emoji": ":warning:"},
+                        )
 
     def finish_loading(self, usernames):
         """Finish loading the tracked channels named, whose STREAMERS
