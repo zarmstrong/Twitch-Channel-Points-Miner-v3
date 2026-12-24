@@ -54,6 +54,7 @@ def _pool(transport="hermes", streamers=()):
         ),
         claim_bonus=lambda streamer, claim_id: claims.append((streamer, claim_id)),
         claims=claims,
+        cookies_file="/miner/cookies/me-android.pkl",
     )
     return WebSocketsPool(
         twitch=twitch, streamers=list(streamers), events_predictions={}
@@ -211,6 +212,9 @@ def test_topics_are_asked_for_only_once_authenticated(sent, monkeypatch):
     assert request["subscribe"]["type"] == "pubsub"
     assert request["subscribe"]["pubsub"] == {"topic": "community-points-user-v1.1"}
     assert TOKEN not in json.dumps(request)
+    # Nor before Hermes has accepted the topic.
+    assert pool.claims_push_available() is False
+    _answer(websocket, request)
     assert pool.claims_push_available() is True
 
 
@@ -229,7 +233,11 @@ def test_a_refused_login_still_gets_the_channel_topics(sent, monkeypatch, caplog
 
     assert "Hermes refused the login: AUTH002 bad token" in caplog.text
     assert "SUB007 unauthorized (community-points-user-v1.1)" in caplog.text
-    assert "Received the SUB007 error, most likely you have an outdated" in caplog.text
+    # The Android login's own cookie file, not the TV login's.
+    assert (
+        "Received the SUB007 error, most likely you have an outdated cookie file "
+        '"cookies\\me-android.pkl"'
+    ) in caplog.text
     # Hermes's own code: PubSub's never came.
     assert "ERR_BADAUTH" not in caplog.text
     assert websocket.refused_topics == {"community-points-user-v1.1"}
@@ -299,7 +307,7 @@ def test_a_handshake_that_never_ends_is_reconnected_by_the_main_loop(
         )
 
     assert reconnected.wait(5)
-    assert "The Hermes connection hasn't been usable" in caplog.text
+    assert "The Hermes connection hasn't worked properly" in caplog.text
     assert "PING" not in caplog.text
 
 
@@ -597,13 +605,40 @@ def test_topics_refused_while_cancelled_ones_filled_the_connection_are_retried(
     assert held == {s.id for s in websocket.subscriptions.values()}
 
 
-def test_a_topic_is_retried_a_few_times_per_connection(sent, monkeypatch):
+def test_a_refused_topic_is_retried_for_good_but_ever_less_often(sent, monkeypatch):
     _, websocket = _connected(sent, monkeypatch, _channel_topic())
-    for _ in range(6):
-        _answer(websocket, _frames(sent, "subscribe")[-1], "error", "SUB006", "full")
+    asked_at = []
+    for ping in range(1, 95):
+        requests = _frames(sent, "subscribe")
+        if len(requests) > len(asked_at):
+            asked_at.append(ping - 1)
+            _answer(websocket, requests[-1], "error", "SUB006", "full")
         websocket.ping()
 
-    assert len(_frames(sent, "subscribe")) == 1 + 3
+    # In pings: 1, 2, 4, 8, 16 and then 20 after the refusal before.
+    assert asked_at == [0, 1, 3, 7, 15, 31, 51, 71, 91]
+
+
+def test_an_unanswered_subscribe_ends_in_a_reconnect(sent, monkeypatch):
+    # Keepalives go on, so nothing else shows that the topic is missing.
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), _channel_topic())
+    user, channel = _frames(sent, "subscribe")
+    _answer(websocket, channel)
+    websocket.last_ping = 0
+    websocket.ping()
+    assert websocket.last_ping > 0
+
+    websocket.subscriptions["community-points-user-v1.1"].asked_at -= 61
+    websocket.last_ping = 0
+    websocket.ping()
+    # The main loop reconnects a socket whose last_ping gets old.
+    assert websocket.last_ping == 0
+    assert pool.claims_push_available() is False
+
+    _answer(websocket, user)
+    websocket.ping()
+    assert websocket.last_ping > 0
+    assert pool.claims_push_available() is True
 
 
 def test_a_removed_topic_is_not_retried(sent, monkeypatch):
@@ -635,7 +670,7 @@ def test_a_revoked_claims_topic_counts_as_down_until_it_is_back(
     assert pool.claims_push_available() is False
     assert (
         "Hermes ended the subscription to community-points-user-v1.1; "
-        "asking for it again within a minute"
+        "the miner will ask for it again"
     ) in caplog.text
 
     websocket.ping()

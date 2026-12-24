@@ -2,11 +2,10 @@ import functools
 import json
 import logging
 import math
+import os
 import random
 import time
 from datetime import timezone
-
-# import os
 from threading import Lock, RLock, Thread, Timer
 
 from dateutil import parser
@@ -329,8 +328,8 @@ class WebSocketsPool:
     def claims_push_available(self):
         """Whether PubSub can deliver bonus claims now: a socket holding the
         community-points-user-v1 topic is open, not reconnecting, and Twitch
-        didn't refuse the topic. True while no socket holds it (nothing is
-        expected from PubSub yet)."""
+        didn't refuse the topic (on Hermes: accepted it). True while no socket
+        holds it (nothing is expected from PubSub yet)."""
         with self.topic_lock:
             sockets = list(self.ws)
         held = False
@@ -343,7 +342,7 @@ class WebSocketsPool:
                     websocket.is_opened is True
                     and websocket.is_closed is False
                     and websocket.is_reconnecting is False
-                    and str(topic) not in getattr(websocket, "refused_topics", ())
+                    and websocket.can_deliver(topic)
                 ):
                     return True
         return not held
@@ -1252,8 +1251,12 @@ class WebSocketsPool:
             if bad_auth is not None:
                 # Inform the user about the potential outdated cookie file
                 username = ws.twitch.twitch_login.username
+                # The Android login has its own file.
+                cookie_name = os.path.basename(
+                    getattr(ws.twitch, "cookies_file", f"{username}.pkl")
+                )
                 logger.error(
-                    f'Received the {bad_auth} error, most likely you have an outdated cookie file "cookies\\{username}.pkl". Delete this file and try again.'
+                    f'Received the {bad_auth} error, most likely you have an outdated cookie file "cookies\\{cookie_name}". Delete this file and try again.'
                 )
                 # Attempt to delete the outdated cookie file
                 # try:

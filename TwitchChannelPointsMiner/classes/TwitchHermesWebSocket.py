@@ -14,15 +14,19 @@ from TwitchChannelPointsMiner.constants import (
 
 logger = logging.getLogger(__name__)
 
-# How often one connection asks again for a topic Hermes refused or stopped
-# sending; after that the topic waits for the next reconnect.
-MAX_TOPIC_RETRIES = 3
+# A topic Hermes refused or stopped sending is asked for again at the next
+# ping() (every 25 to 30 seconds), then after 2, 4, ... more, up to this many
+# (about 10 minutes), for as long as it is wanted.
+MAX_PINGS_BETWEEN_RETRIES = 20
+# How long Hermes may take to answer a subscribe before the connection no
+# longer counts as healthy.
+SUBSCRIBE_ANSWER_SECONDS = 60
 
 
 class _Subscription:
     """One topic's subscription on a Hermes connection."""
 
-    __slots__ = ["topic", "id", "confirmed", "wanted"]
+    __slots__ = ["topic", "id", "confirmed", "wanted", "asked_at"]
 
     def __init__(self, topic):
         self.topic = topic
@@ -30,6 +34,7 @@ class _Subscription:
         # Whether Hermes accepted it, and whether the pool still wants it.
         self.confirmed = False
         self.wanted = True
+        self.asked_at = time.monotonic()
 
 
 class TwitchHermesWebSocket(TwitchWebSocket):
@@ -49,7 +54,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
     server_name = "Hermes"
     heartbeat_name = "keepalive"
     stalled_message = (
-        "The Hermes connection hasn't been usable for more than 10 minutes"
+        "The Hermes connection hasn't worked properly for more than 10 minutes"
     )
 
     def __init__(self, index, parent_pool, *args, on_open=None, on_message=None, **kw):
@@ -72,10 +77,10 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # subscribe and an unsubscribe go out in the order they were decided.
         self.subscriptions = {}
         self.subscriptions_lock = RLock()
-        # Topics to ask for again at the next ping(), and how many times each
-        # one was, both by name and under the lock.
-        self.topics_to_retry = set()
-        self.topic_retries = {}
+        # By topic name, under the lock: at which coming ping() to ask for it
+        # again (1 is the next one), and the wait to use after that.
+        self.topics_to_retry = {}
+        self.retry_waits = {}
 
     def run_forever(self, *args, **kwargs):
         # Hermes is the web client's socket, so connect from its origin.
@@ -90,7 +95,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def _subscribe(self, name):
         with self.subscriptions_lock:
-            self.topics_to_retry.discard(name)
+            self.topics_to_retry.pop(name, None)
             subscription = self.subscriptions.get(name)
             if subscription is not None:
                 # Hermes refuses a second subscription to a topic. One that
@@ -112,7 +117,8 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def unlisten(self, topic, auth_token=None):
         with self.subscriptions_lock:
-            self.topics_to_retry.discard(str(topic))
+            self.topics_to_retry.pop(str(topic), None)
+            self.retry_waits.pop(str(topic), None)
             subscription = self.subscriptions.get(str(topic))
             if subscription is None:
                 return
@@ -123,16 +129,29 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                 # and would refuse the unsubscribe: sent with the answer.
                 subscription.wanted = False
 
+    def can_deliver(self, topic):
+        with self.subscriptions_lock:
+            subscription = self.subscriptions.get(str(topic))
+            return subscription is not None and subscription.confirmed
+
     def ping(self):
         # Hermes has no client PING: it sends keepalives by itself. Only a
-        # usable socket counts, so the main loop's "no PING for 10 minutes"
-        # check reconnects one whose sends keep failing.
-        if self.is_closed is False:
-            self.last_ping = time.time()
-            # The pool calls this every 25 to 30 seconds. By then the
-            # cancelled subscriptions that filled the connection are gone.
-            with self.subscriptions_lock:
-                for name in list(self.topics_to_retry):
+        # working connection counts, so the main loop's "no PING for 10
+        # minutes" check reconnects one whose sends keep failing, or that
+        # leaves a subscribe unanswered.
+        if self.is_closed is not False:
+            return
+        with self.subscriptions_lock:
+            answer_due = time.monotonic() - SUBSCRIBE_ANSWER_SECONDS
+            if all(
+                subscription.confirmed or subscription.asked_at > answer_due
+                for subscription in self.subscriptions.values()
+            ):
+                self.last_ping = time.time()
+            for name, pings in list(self.topics_to_retry.items()):
+                if pings > 1:
+                    self.topics_to_retry[name] = pings - 1
+                else:
                     self._subscribe(name)
 
     @staticmethod
@@ -159,15 +178,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         self.send(self._request("unsubscribe", {"id": subscription.id}))
 
     def _retry_later(self, name):
-        """Ask for a topic again at the next ping(), unless this connection
-        has already done so MAX_TOPIC_RETRIES times. Under
-        subscriptions_lock."""
-        retries = self.topic_retries.get(name, 0)
-        if retries >= MAX_TOPIC_RETRIES:
-            return False
-        self.topic_retries[name] = retries + 1
-        self.topics_to_retry.add(name)
-        return True
+        """Ask for a topic again at a coming ping(), each time after a longer
+        wait. Under subscriptions_lock."""
+        wait = self.retry_waits.get(name, 1)
+        self.topics_to_retry[name] = wait
+        self.retry_waits[name] = min(wait * 2, MAX_PINGS_BETWEEN_RETRIES)
 
     def _subscription_of(self, body):
         """The subscription a frame's body names, or None. Under
@@ -285,11 +300,10 @@ class TwitchHermesWebSocket(TwitchWebSocket):
             # Until it is accepted again, as with a refused topic: the bonus
             # claim fallback sees it.
             self.refused_topics.add(subscription.topic)
-            retrying = self._retry_later(subscription.topic)
+            self._retry_later(subscription.topic)
         logger.warning(
             f"#{self.index} - Hermes ended the subscription to "
-            f"{subscription.topic}; asking for it again "
-            + ("within a minute" if retrying else "at the next reconnect")
+            f"{subscription.topic}; the miner will ask for it again"
         )
 
     def _handle_notification(self, body):

@@ -78,6 +78,11 @@ class TwitchWebSocket(WebSocketApp):
             }
         )
 
+    def can_deliver(self, topic):
+        """Whether Twitch sends this socket's topic, as far as is known."""
+        # PubSub: unless it refused the topic. Defensive getattr: see listen().
+        return str(topic) not in getattr(self, "refused_topics", ())
+
     def ping(self):
         # Only a PING that went out counts, so the main loop's "no PING for
         # 10 minutes" check reconnects a socket whose sends keep failing.
