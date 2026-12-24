@@ -26,8 +26,10 @@ from TwitchChannelPointsMiner.classes.TwitchHermesWebSocket import (
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import _normalize_push_transport
+from tests.test_twitch_drop_claim import bare_twitch
 
 TOKEN = "hermes-oauth-token-0123456789"
+twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
 
 
@@ -403,6 +405,51 @@ def test_a_reconnect_frame_reconnects(sent, monkeypatch):
     _receive(websocket, "reconnect", {"url": "wss://elsewhere"})
 
     assert reconnected == [websocket]
+
+
+@pytest.mark.parametrize(
+    "transport, server_name", [("pubsub", "PubSub"), ("hermes", "Hermes")]
+)
+def test_drop_claim_lines_name_the_server_the_event_came_from(
+    monkeypatch, caplog, transport, server_name
+):
+    twitch = bare_twitch(monkeypatch)
+    twitch.push_transport = transport
+    twitch.prompt_claim_pass_lock = threading.Lock()
+    started = []
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__start_drop_claim_thread",
+        lambda self, target, name: started.append((target, name)),
+    )
+    monkeypatch.setattr(Twitch, "_Twitch__pause_claims", lambda self, seconds: False)
+    monkeypatch.setattr(Twitch, "_Twitch__claims_stopping", lambda self: False)
+
+    def failing(self):
+        raise RuntimeError("inventory")
+
+    monkeypatch.setattr(Twitch, "claim_all_drops_from_inventory", failing)
+
+    with caplog.at_level(logging.DEBUG):
+        twitch.claim_drops_from_event({"drop_instance_id": "i-1"})
+        ((worker, name),) = started
+        worker()
+        # A claim pass that never ends.
+        monkeypatch.setattr(twitch_module, "DROP_CLAIM_LOCK_WAIT_SECONDS", 0)
+        monkeypatch.setattr(twitch_module, "DROP_CLAIM_LOCK_POLL_SECONDS", 0.01)
+        with twitch.prompt_claim_pass_lock:
+            worker()
+
+    assert name == f"Drop claim ({server_name})"
+    assert f"{server_name} drop-claim received: " in caplog.text
+    assert (
+        f"Claim after {server_name} drop-claim event failed; "
+        "the sync cycle will retry"
+    ) in caplog.text
+    assert (
+        f"Drop claim after {server_name} event timed out waiting for a running "
+        "claim pass"
+    ) in caplog.text
 
 
 # --- subscribing and unsubscribing -----------------------------------------

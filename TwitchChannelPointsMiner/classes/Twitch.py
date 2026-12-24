@@ -544,6 +544,12 @@ BONUS_POLL_AFTER_SECONDS = 3 * 60
 BONUS_POLL_SECONDS = 60
 
 
+def _push_server_name(twitch):
+    """The server live events come from (push_transport), for log lines."""
+    transport = getattr(twitch, "push_transport", PUSH_TRANSPORT_DEFAULT)
+    return "Hermes" if transport == "hermes" else "PubSub"
+
+
 class Twitch(object):
     __slots__ = [
         "cookies_file",
@@ -10489,8 +10495,7 @@ class Twitch(object):
         """
         if claims_push_available is None:
             return
-        transport = getattr(self, "push_transport", PUSH_TRANSPORT_DEFAULT)
-        server_name = "Hermes" if transport == "hermes" else "PubSub"
+        server_name = _push_server_name(self)
         now = time.monotonic()
         if claims_push_available():
             if state.bonus_polling:
@@ -19692,11 +19697,12 @@ class Twitch(object):
         Runs the sweep on a background thread; the websocket thread never blocks."""
         if not isinstance(data, dict):
             return
-        logger.debug(f"PubSub drop-claim received: {data}")
+        server_name = _push_server_name(self)
+        logger.debug(f"{server_name} drop-claim received: {data}")
         if not data.get("drop_instance_id"):
             return
         self.__start_drop_claim_thread(
-            self.__claim_drops_from_event_worker, "Drop claim (PubSub)"
+            self.__claim_drops_from_event_worker, f"Drop claim ({server_name})"
         )
 
     def __claim_drops_from_event_worker(self):
@@ -19715,7 +19721,8 @@ class Twitch(object):
                 return
             if time.monotonic() >= deadline:
                 logger.warning(
-                    "Drop claim after PubSub event timed out waiting for a running "
+                    f"Drop claim after {_push_server_name(self)} event timed out "
+                    "waiting for a running "
                     "claim pass"
                 )
                 return
@@ -19725,7 +19732,8 @@ class Twitch(object):
             self.claim_all_drops_from_inventory()
         except Exception:
             logger.error(
-                "Claim after PubSub drop-claim event failed; the sync cycle will retry",
+                f"Claim after {_push_server_name(self)} drop-claim event failed; "
+                "the sync cycle will retry",
                 exc_info=True,
             )
         finally:
