@@ -6,6 +6,7 @@ the first balance known since is the baseline. The production loader runs
 here, with only Twitch's answers replaced.
 """
 
+import json
 import threading
 from datetime import date, datetime
 from importlib import import_module
@@ -121,6 +122,14 @@ def _session_gains(miner):
         logger.info.side_effect = info
         miner._TwitchChannelPointsMiner__print_report()
     return [line.rsplit(": ", 1)[1] for line in lines]
+
+
+def _mined_before(username, balance):
+    """A Streamer object from STREAMERS that was loaded and mined earlier."""
+    streamer = Streamer(username, settings=StreamerSettings(chat=ChatPresence.NEVER))
+    streamer.channel_id = "2"
+    streamer.channel_points = balance
+    return streamer
 
 
 def _add_configured(miner):
@@ -242,30 +251,18 @@ def test_a_loading_retry_counts_the_payout_that_brought_the_balance(monkeypatch)
 
 @pytest.mark.parametrize("loads", [True, False])
 def test_a_re_added_channel_counts_from_its_balance_then(loads):
-    # The balance it had is from before it was removed: a report since then
-    # already counted what it earned.
+    # The object has the balance from before it was removed: a report since
+    # then already counted what it earned.
     twitch = _followers_twitch(("alpha",))
     _load_balances(twitch, {"alpha": [5300 if loads else FAILED]})
-    alpha = Streamer("alpha")
-    alpha.channel_points = 5000
+    earlier = _mined_before("alpha", 5000)
     miner = _miner(twitch)
     _with_daily_report(miner)
 
-    # The main loop's save lands as the channel is tracked, before its
-    # daily-report baseline is recorded.
-    record = miner._record_daily_report_streamers
-
-    def save_first(streamers):
-        with patch(f"{MODULE}._save_daily_report_state", return_value=True):
-            miner._save_daily_report_state_if_changed()
-        record(streamers)
-
-    with patch.object(
-        TwitchChannelPointsMiner,
-        "_record_daily_report_streamers",
-        side_effect=save_first,
-    ):
-        miner.add_streamers([alpha])
+    miner.add_streamers([earlier])
+    (alpha,) = miner.streamers
+    assert alpha.settings.chat == ChatPresence.NEVER
+    assert alpha.explicitly_configured is True
     alpha.channel_points = 5300
     alpha.update_history("WATCH", 10)
     alpha.channel_points = 5310
@@ -309,97 +306,58 @@ def test_a_balance_that_never_loads_reports_no_gain():
     assert miner.daily_report_streamers == {}
 
 
-@pytest.mark.parametrize("late_read", ["refresh", "bonus poll"])
-def test_a_read_from_an_earlier_tracking_sets_no_balance(monkeypatch, late_read):
-    # A slow request sent while the channel was tracked before answers once
-    # it is being added back.
+def test_what_arrives_from_an_earlier_tracking_sets_no_balance(monkeypatch):
+    # A refresh and a payout from while the channel was tracked before are
+    # handled as it is added back.
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
     twitch = _followers_twitch(("alpha",))
-    _load_balances(twitch, {})
-    alpha = Streamer("alpha")
-    alpha.settings = StreamerSettings(chat=ChatPresence.NEVER)
-    alpha.channel_points = 5000
-    miner = _miner(twitch, [alpha])
+    _load_balances(twitch, {"alpha": [5000, 5300]})
+    load = twitch.load_channel_points_context
+    earlier = _mined_before("alpha", 4990)
+    miner = _miner(twitch)
     _with_daily_report(miner)
-    client = Twitch.__new__(Twitch)
-    client.running = True
-    asked, answer = threading.Event(), threading.Event()
-    claims = []
 
-    def late_answer(_username, **_retries):
-        asked.set()
-        assert answer.wait(5)
-        reply = _answer(5000)
-        points = reply.community.channel.edge.community_points
-        points.available_claim = SimpleNamespace(id="old-claim")
-        return reply
+    def load_after_the_old_answers(streamer, claim=True):
+        load(earlier)
+        WebSocketsPool.on_message(
+            _websocket([earlier]),
+            _pubsub(
+                "community-points-user-v1",
+                earlier.channel_id,
+                json.loads(json.loads(_points_earned("WATCH", 10))["data"]["message"]),
+            ),
+        )
+        load(streamer)
 
-    client.gql = SimpleNamespace(get_channel_points_context=late_answer)
-    monkeypatch.setattr(
-        Twitch,
-        "claim_bonus",
-        lambda _self, _streamer, claim_id, **_retries: claims.append(claim_id),
-    )
-    read = threading.Thread(
-        target=(
-            client.load_channel_points_context
-            if late_read == "refresh"
-            else client._Twitch__claim_bonus_without_push
-        ),
-        args=(alpha,) if late_read == "refresh" else (alpha, [alpha]),
-        daemon=True,
-    )
-    read.start()
-    assert asked.wait(5)
-
-    def load_as_the_old_answer_lands(streamer, claim=True):
-        answer.set()
-        read.join(5)
-        assert not read.is_alive()
-        streamer.set_balance(5300)
-
-    twitch.load_channel_points_context = load_as_the_old_answer_lands
-    miner.streamers[:] = []
-    miner.original_streamers[:] = []
-    miner.add_streamers([alpha])
+    twitch.load_channel_points_context = load_after_the_old_answers
+    miner.add_streamers([earlier])
+    (alpha,) = miner.streamers
     alpha.update_history("WATCH", 10)
     alpha.channel_points = 5310
 
     assert _session_gains(miner) == ["10"]
     assert "alpha: +10 channel points" in _daily_report(miner)
-    # Loading it again claims whatever waits there.
-    assert claims == []
 
 
-@pytest.mark.parametrize("loads_first", [True, False])
-def test_a_contribution_from_an_earlier_tracking_is_not_taken_off(loads_first):
+def test_a_new_object_given_in_streamers_is_the_one_mined():
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [5300]})
+    miner = _miner(twitch)
+    _with_daily_report(miner)
     alpha = Streamer("alpha")
-    alpha.channel_points = 5000
-    client = Twitch.__new__(Twitch)
 
-    def contribute(*_args):
-        # The channel is removed and added back while the request is out.
-        alpha.forget_balance()
-        if loads_first:
-            alpha.channel_points = 4900
-        return SimpleNamespace(error=None)
+    miner.add_streamers([alpha])
 
-    client.gql = SimpleNamespace(contribute_to_community_goal=contribute)
-    client._contribute_to_community_goal(alpha, "goal", "Goal", 100)
-
-    if not loads_first:
-        assert alpha.starting_balance is None
-        alpha.channel_points = 4900
-    assert (alpha.channel_points, alpha.starting_balance) == (4900, 4900)
+    assert miner.streamers[0] is alpha
 
 
 def test_no_goal_contribution_from_the_balance_of_an_earlier_tracking():
     twitch = _followers_twitch(("alpha",))
     _load_balances(twitch, {"alpha": [FAILED]})
-    alpha = Streamer("alpha")
-    alpha.channel_points = 5000
     miner = _miner(twitch)
     _with_daily_report(miner)
-    miner.add_streamers([alpha])
+    miner.add_streamers([_mined_before("alpha", 5000)])
+    (alpha,) = miner.streamers
 
     # As a community goal PubSub event does, before any balance loaded.
     alpha.community_goals = {
@@ -472,9 +430,7 @@ def test_startup_takes_no_baseline_from_a_balance_that_did_not_load(
     )
     streamers = ["alpha", "beta"]
     if mined_before:
-        streamers = [Streamer(username) for username in streamers]
-        for streamer in streamers:
-            streamer.channel_points = 30
+        streamers = [_mined_before(username, 30) for username in streamers]
     with (
         patch(f"{MODULE}._save_daily_report_state", return_value=True),
         pytest.raises(_Loaded),
@@ -515,47 +471,6 @@ def test_the_last_known_balance_is_kept_while_none_loads():
 
     alpha.channel_points = 5130
     assert "alpha: +30 channel points" in _daily_report(miner, day=22)
-
-
-def test_a_report_during_a_re_add_does_not_take_its_reset_for_a_balance(monkeypatch):
-    alpha = Streamer("alpha")
-    alpha.channel_points = 5100
-    miner = _miner(_followers_twitch(()), [alpha])
-    _load_balances(miner.twitch, {})
-    # Retired, its final balance saved; the report still has it in its copy
-    # of the list when a reload adds the object again.
-    _with_daily_report(miner, baselines={"alpha": 5000}, retired={"alpha": 5100})
-    name = "_TwitchChannelPointsMiner__settle_daily_report_baseline"
-    settle = getattr(TwitchChannelPointsMiner, name)
-
-    def added_again_meanwhile(self, streamer):
-        streamer.forget_balance()
-        settle(self, streamer)
-
-    monkeypatch.setattr(TwitchChannelPointsMiner, name, added_again_meanwhile)
-    assert "alpha: +100 channel points" in _daily_report(miner)
-    assert miner.daily_report_streamers == {"alpha": 5100}
-
-
-def test_an_exit_that_interrupts_a_balance_update_still_records_balances():
-    # end() runs as a signal handler, possibly on a thread inside
-    # set_balance: waiting for its lock there would hang the exit.
-    miner = _miner(_followers_twitch(()), [Streamer("alpha")])
-    _load_balances(miner.twitch, {})
-    _with_daily_report(miner, baselines={"alpha": 5000})
-    (alpha,) = miner.streamers
-    alpha.channel_points = 5100
-
-    def interrupted():
-        with alpha._balance_lock:
-            miner._record_daily_report_retired_streamers([alpha])
-
-    thread = threading.Thread(target=interrupted, daemon=True)
-    thread.start()
-    thread.join(5)
-
-    assert not thread.is_alive()
-    assert miner.daily_report_retired_streamers == {"alpha": 5100}
 
 
 def test_a_late_baseline_is_saved_and_outlives_the_channel():
@@ -611,39 +526,6 @@ def test_a_payout_that_brings_the_first_balance_counts_itself(monkeypatch):
     assert (streamer.channel_points, streamer.starting_balance) == (5020, 5000)
 
 
-def test_a_payout_from_an_earlier_tracking_sets_no_balance(monkeypatch):
-    streamer = _pubsub_streamer(monkeypatch)
-    streamer.channel_points = 4000
-
-    def added_again_meanwhile(_streamer):
-        # Another reload, after this message found its channel.
-        streamer.forget_balance()
-        return False
-
-    charted = []
-    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", True)
-    monkeypatch.setattr(Streamer, "persistent_annotations", lambda *_args: None)
-    monkeypatch.setattr(
-        f"{POOL_MODULE}._save_points_series",
-        lambda charting, _reason: charted.append(charting.channel_points),
-    )
-    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", added_again_meanwhile)
-    websocket = _websocket([streamer])
-    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10, balance=5010))
-
-    assert (streamer.channel_points, streamer.starting_balance) == (0, None)
-    # The 0 isn't a balance to chart, and the payout was still earned.
-    assert charted == []
-    assert streamer.history["WATCH"] == {"counter": 1, "amount": 10}
-
-    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda _streamer: False)
-    WebSocketsPool.on_message(
-        websocket,
-        _points_earned("WATCH", 10, "2026-12-14T19:05:00.123456Z", balance=5020),
-    )
-    assert charted == [5020]
-
-
 @pytest.mark.parametrize("amount", [float("inf"), float("nan"), "10", None])
 def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
     streamer = _pubsub_streamer(monkeypatch)
@@ -655,48 +537,20 @@ def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
     assert (streamer.channel_points, streamer.starting_balance) == (5010, 5010)
 
 
-@pytest.mark.parametrize("payout_first", [True, False])
-def test_two_threads_bringing_the_first_balance_set_one_baseline(payout_first):
-    # A payout (5000 before it) and a load that read 4990 earlier: the first
-    # one in sets the baseline, whole, and the other leaves it alone.
+def test_two_threads_bringing_the_first_balance_set_one_baseline():
+    # A load finds no first balance, and a payout brings one (5000 before
+    # it) before the load stores its own.
     streamer = Streamer("alpha")
-    inside, release = threading.Event(), threading.Event()
 
-    class HeldLock:
-        def __init__(self):
-            self.lock = threading.Lock()
+    class PaidMeanwhile(dict):
+        def setdefault(self, key, value):
+            super().setdefault(key, 5000)
+            return super().setdefault(key, value)
 
-        def __enter__(self):
-            self.lock.acquire()
-            if not inside.is_set():
-                inside.set()
-                assert release.wait(5)
+    streamer._first_balance = PaidMeanwhile()
+    streamer.channel_points = 4990
 
-        def __exit__(self, *_exc):
-            self.lock.release()
-
-    streamer._balance_lock = HeldLock()
-
-    def pay():
-        streamer.set_balance(5010, payout=10)
-
-    def load():
-        streamer.channel_points = 4990
-
-    calls = [pay, load] if payout_first else [load, pay]
-    first = threading.Thread(target=calls[0], daemon=True)
-    first.start()
-    assert inside.wait(5)
-    # Nothing is published before the baseline is final.
-    assert (streamer.channel_points, streamer.starting_balance) == (0, None)
-    second = threading.Thread(target=calls[1], daemon=True)
-    second.start()
-    release.set()
-    first.join(5)
-    second.join(5)
-
-    assert streamer.starting_balance == (5000 if payout_first else 4990)
-    assert streamer.channel_points == (4990 if payout_first else 5010)
+    assert streamer.starting_balance == 5000
 
 
 def test_a_spend_that_brings_the_first_balance_is_the_baseline(monkeypatch):

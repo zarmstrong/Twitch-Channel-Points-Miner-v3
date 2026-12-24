@@ -933,7 +933,6 @@ class WebSocketsPool:
             # this message is handled, so never index into it again below.
             streamer = get_streamer(ws.streamers, message.channel_id)
             if streamer is not None:
-                balance_era = getattr(streamer, "balance_era", None)
                 try:
                     if message.topic == "community-points-user-v1":
                         track_points_for_streamer = (
@@ -949,15 +948,11 @@ class WebSocketsPool:
                             balance = message.data["balance"]["balance"]
                             # The balance already includes what was earned.
                             point_gain = message.data.get("point_gain") or {}
-                            stored = streamer.set_balance(
-                                balance,
-                                payout=point_gain.get("total_points", 0),
-                                era=balance_era,
+                            streamer.set_balance(
+                                balance, payout=point_gain.get("total_points", 0)
                             )
-                            # Analytics switch. A balance from before the
-                            # channel was added again wasn't stored: there is
-                            # none to chart.
-                            if Settings.enable_analytics is True and stored:
+                            # Analytics switch
+                            if Settings.enable_analytics is True:
                                 _save_points_series(
                                     streamer,
                                     (

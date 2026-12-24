@@ -392,14 +392,24 @@ def _known_balance(streamer):
     """The streamer's balance, None while none is known. Until one is (its
     load failed, or Twitch answered without one), channel_points is only the
     default 0 (#632)."""
-    read = getattr(streamer, "known_balance", None)
-    return streamer.channel_points if read is None else read()
+    known = getattr(streamer, "starting_balance", 0) is not None
+    return streamer.channel_points if known else None
+
+
+def _streamer_to_mine(streamer):
+    """The Streamer object given in STREAMERS, or a new one like it when that
+    was loaded before (it has its channel ID). Requests and PubSub messages
+    from then may still update the old object, and its balance and stream are
+    from then too."""
+    if not streamer.channel_id:
+        return streamer
+    return Streamer(streamer.username, settings=streamer.settings)
 
 
 def _session_baseline(streamer):
-    """The balance a channel's gains count from: the first one known since it
-    was added, so a payout or a spend right after it counts. None while none
-    is; the session report then looks again."""
+    """The balance a channel's gains count from: the first one known, so a
+    payout or a spend right after it counts. None while none is; the session
+    report then looks again."""
     return getattr(streamer, "starting_balance", streamer.channel_points)
 
 
@@ -1716,7 +1726,7 @@ class TwitchChannelPointsMiner:
                     and is_follower_streamer is False
                 ) or is_wildcard_category_streamer
                 streamer = (
-                    streamers_dict[username]
+                    _streamer_to_mine(streamers_dict[username])
                     if isinstance(streamers_dict[username], Streamer) is True
                     else Streamer(
                         username,
@@ -1747,8 +1757,6 @@ class TwitchChannelPointsMiner:
                     username in explicitly_configured_usernames
                 )
                 streamer.watch_streak_cache = self.watch_streak_cache
-                # One passed in may have been mined before.
-                streamer.forget_balance()
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings
@@ -4486,7 +4494,7 @@ class TwitchChannelPointsMiner:
                 continue
             try:
                 streamer = (
-                    configured
+                    _streamer_to_mine(configured)
                     if isinstance(configured, Streamer)
                     else Streamer(username)
                 )
@@ -4497,8 +4505,6 @@ class TwitchChannelPointsMiner:
                 history_journal.JOURNAL.reinstate(streamer)
                 # Same durable streak state as streamers built at startup.
                 streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
-                # An object added back counts from the balance it has now.
-                streamer.forget_balance()
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings

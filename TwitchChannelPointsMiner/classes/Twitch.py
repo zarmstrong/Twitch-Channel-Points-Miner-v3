@@ -10553,7 +10553,6 @@ class Twitch(object):
                 should_stop=stopping,
             )
 
-        era = getattr(streamer, "balance_era", None)
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
@@ -10584,14 +10583,8 @@ class Twitch(object):
                 "not claiming"
             )
             return
-        if community_points.balance is not None and not streamer.set_balance(
-            community_points.balance, era=era
-        ):
-            logger.debug(
-                f"{streamer.username} was removed and added again during its "
-                "bonus check; not claiming"
-            )
-            return
+        if community_points.balance is not None:
+            streamer.channel_points = community_points.balance
         available_claim = community_points.available_claim
         # Both checked again as late as possible, right before the claim is
         # sent: a stop or a retirement during the read sends nothing more.
@@ -11217,7 +11210,6 @@ class Twitch(object):
         `claim`, also claim a bonus waiting there and contribute to its
         goals; without, the channel may not be mined (a config reload that
         builds it before it is tracked)."""
-        era = getattr(streamer, "balance_era", None)
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
@@ -11250,12 +11242,7 @@ class Twitch(object):
                 "keeping the current point state"
             )
             return
-        if not streamer.set_balance(community_points.balance, era=era):
-            logger.debug(
-                f"{streamer.username} was removed and added again while its "
-                "channel points loaded; not using that answer"
-            )
-            return
+        streamer.channel_points = community_points.balance
         streamer.activeMultipliers = [
             {"factor": multiplier.factor}
             for multiplier in community_points.active_multipliers
@@ -21330,7 +21317,6 @@ class Twitch(object):
             self._contribute_to_community_goal(streamer, goal_id, title, amount)
 
     def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
-        era = streamer.balance_era
         try:
             response = self.gql.contribute_to_community_goal(
                 streamer.channel_id, goal_id, amount
@@ -21348,7 +21334,7 @@ class Twitch(object):
             logger.info(
                 f"Contributed {amount} channel points to community goal '{title}'"
             )
-            streamer.spend_balance(amount, era)
+            streamer.channel_points -= amount
             history_journal.JOURNAL.record_spend(
                 streamer,
                 "goal",

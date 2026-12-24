@@ -10,7 +10,6 @@ import pytest
 import requests
 
 from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
-from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
     StreamerDoesNotExistException,
@@ -986,8 +985,13 @@ def test_load_channel_points_context_adapts_typed_response(monkeypatch):
         "contribute_to_community_goals",
         lambda self, streamer: contributed.append(streamer),
     )
-    streamer = Streamer("example")
-    streamer.settings = SimpleNamespace(community_goals=True)
+    streamer = SimpleNamespace(
+        username="example",
+        channel_points=0,
+        activeMultipliers=None,
+        community_goals={},
+        settings=SimpleNamespace(community_goals=True),
+    )
 
     twitch.load_channel_points_context(streamer)
 

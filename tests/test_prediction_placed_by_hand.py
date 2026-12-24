@@ -34,9 +34,8 @@ class RecordingStreamer:
         self.annotations = []
         self.explicitly_configured = True
 
-    def set_balance(self, balance, payout=0, era=None):
+    def set_balance(self, balance, payout=0):
         self.channel_points = balance
-        return True
 
     def persistent_series(self, event_type="Watch"):
         pass
