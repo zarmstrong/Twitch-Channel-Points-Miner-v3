@@ -31,6 +31,7 @@ from TwitchChannelPointsMiner.durable_files import (
     fsync_directory,
     log_set_aside,
     remove_temporary,
+    require_shape,
     set_aside_unreadable,
 )
 from TwitchChannelPointsMiner.history import journal as history_journal
@@ -67,15 +68,20 @@ def _read_drops_report_file(analytics_file):
     report file's lock held.
 
     A file that can't be read (empty, cut short or not UTF-8, as an unclean
-    shutdown can leave it, #608) is moved aside, under ``DROPS_FILE_MUTEX``
-    like every other move of the file, and the caller writes the file again
-    from ``{}``. An ``OSError`` propagates."""
+    shutdown can leave it, #608; or JSON that isn't an object whose
+    ``drops``, when present, is a list, #645) is moved aside, under
+    ``DROPS_FILE_MUTEX`` like every other move of the file, and the caller
+    goes on from ``{}``. An ``OSError`` propagates. An item of ``drops`` that
+    isn't an object doesn't make the file unreadable: the callers skip it and
+    write it back, so the rows beside it are kept."""
     if not os.path.isfile(analytics_file):
         return {}
     with open(analytics_file, "rb") as current:
         raw = current.read()
     try:
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        require_shape(data, ("drops",))
+        return data
     except UNREADABLE_ERRORS as error:
         with DROPS_FILE_MUTEX:
             aside = set_aside_unreadable(analytics_file)
@@ -451,28 +457,21 @@ class DropReport:
                 data["drops"] = []
             data["version"] = ANALYTICS_DATA_VERSION
 
-            compacted: dict[str, Any] = {}
-            for item in data["drops"]:
+            # One row per drop, each where the drop's first row was.
+            compacted: dict[Any, Any] = {}
+            for index, item in enumerate(data["drops"]):
+                if not isinstance(item, dict):
+                    # Not a row: kept as it is, under a key of its own.
+                    compacted[("item", index)] = item
+                    continue
                 identity_key = self.drop_report_identity_key(item)
                 previous = compacted.get(identity_key)
                 if previous is None or (item.get("x") or 0) >= (previous.get("x") or 0):
                     compacted[identity_key] = item
 
+            # In the place of the drop's saved row, or last when it has none.
+            compacted[report_key] = row
             data["drops"] = list(compacted.values())
-
-            identity_index = next(
-                (
-                    i
-                    for i, item in enumerate(data["drops"])
-                    if self.drop_report_identity_key(item) == report_key
-                ),
-                None,
-            )
-
-            if identity_index is None:
-                data["drops"].append(row)
-            else:
-                data["drops"][identity_index] = row
 
             try:
                 with open(temp_file, "w", encoding="utf-8") as temp_handle:
