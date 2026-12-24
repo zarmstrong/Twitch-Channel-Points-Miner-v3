@@ -388,6 +388,31 @@ def _ws_pool(miner: "TwitchChannelPointsMiner") -> WebSocketsPool:
     return cast(WebSocketsPool, miner.ws_pool)
 
 
+def _known_balance(streamer):
+    """The streamer's balance, None while none is known. Until one is (its
+    load failed, or Twitch answered without one), channel_points is only the
+    default 0 (#632)."""
+    known = getattr(streamer, "starting_balance", 0) is not None
+    return streamer.channel_points if known else None
+
+
+def _streamer_to_mine(streamer):
+    """The Streamer object given in STREAMERS, or a new one like it when that
+    was loaded before (it has its channel ID): its balance and stream are from
+    then, and so is what a request still out for it brings. (A PubSub message
+    goes to the object tracked when it is handled.)"""
+    if not streamer.channel_id:
+        return streamer
+    return Streamer(streamer.username, settings=streamer.settings)
+
+
+def _session_baseline(streamer):
+    """The balance a channel's gains count from: the first one known, so a
+    payout or a spend right after it counts. None while none is; the session
+    report then looks again."""
+    return getattr(streamer, "starting_balance", streamer.channel_points)
+
+
 def _finish_loading_streamer(miner, streamer):
     """The loading steps of a STREAMERS channel once it is tracked: its
     daily-report baseline and PubSub subscriptions. Each is a no-op where
@@ -1701,7 +1726,7 @@ class TwitchChannelPointsMiner:
                     and is_follower_streamer is False
                 ) or is_wildcard_category_streamer
                 streamer = (
-                    streamers_dict[username]
+                    _streamer_to_mine(streamers_dict[username])
                     if isinstance(streamers_dict[username], Streamer) is True
                     else Streamer(
                         username,
@@ -1826,14 +1851,15 @@ class TwitchChannelPointsMiner:
                 ]
 
             self.original_streamers[:] = [
-                streamer.channel_points for streamer in self.streamers
+                _session_baseline(streamer) for streamer in self.streamers
             ]
             # History may now import these streamers' analytics JSON.
             self.history_streamers_loaded = True
             if Settings.logger.daily_report is True and self.daily_report_date is None:
                 self.daily_report_streamers = {
-                    streamer.username: streamer.channel_points
+                    streamer.username: baseline
                     for streamer in self.streamers
+                    if (baseline := _session_baseline(streamer)) is not None
                 }
                 self.daily_report_drop_progress = self.twitch.drop_report_snapshot()
                 self.daily_report_drop_progress_latest = self.daily_report_drop_progress
@@ -2337,10 +2363,16 @@ class TwitchChannelPointsMiner:
     def __send_daily_report(self, now):
         # One read of the balances serves both the report and the next
         # baseline, so points earned in between are not skipped.
-        current_points = {
-            streamer.username: streamer.channel_points
-            for streamer in list(self.streamers)
-        }
+        # A channel with no known balance yet is left out.
+        current_points = {}
+        unknown = []
+        for streamer in list(self.streamers):
+            points = _known_balance(streamer)
+            if points is not None:
+                self.__settle_daily_report_baseline(streamer)
+                current_points[streamer.username] = points
+            else:
+                unknown.append(streamer.username)
         # Channels retired since the last report keep their final balance here.
         report_points = {
             **current_points,
@@ -2415,7 +2447,22 @@ class TwitchChannelPointsMiner:
                 extra={"emoji": ":bar_chart:", "event": Events.DAILY_REPORT},
             )
         self.daily_report_date = now.date()
-        self.daily_report_streamers = current_points
+        # A channel still without a balance keeps the last one it is known to
+        # have had, so the report after it loads counts from there.
+        last_known = {
+            username: report_points.get(
+                username, self.daily_report_streamers.get(username)
+            )
+            for username in unknown
+        }
+        self.daily_report_streamers = {
+            **{
+                username: points
+                for username, points in last_known.items()
+                if points is not None
+            },
+            **current_points,
+        }
         self.daily_report_retired_streamers = {}
         self.daily_report_drop_progress = drop_progress
         self.daily_report_drop_progress_latest = drop_progress
@@ -2457,6 +2504,8 @@ class TwitchChannelPointsMiner:
         if not self._daily_report_enabled():
             return
         with self.daily_report_lock:
+            for streamer in list(self.streamers):
+                self.__settle_daily_report_baseline(streamer)
             # Inside the lock, so a slower caller cannot replace a newer
             # snapshot saved meanwhile with its older one.
             drop_progress = self.twitch.drop_report_snapshot()
@@ -2475,12 +2524,26 @@ class TwitchChannelPointsMiner:
             return
         with self.daily_report_lock:
             for streamer in streamers:
+                # Its baseline follows once a balance is known (see
+                # __settle_daily_report_baseline).
+                baseline = _session_baseline(streamer)
+                if baseline is None:
+                    continue
                 # Live again: its current balance supersedes the retired one,
                 # and an earlier baseline from today still applies.
                 self.daily_report_retired_streamers.pop(streamer.username, None)
-                self.daily_report_streamers.setdefault(
-                    streamer.username, streamer.channel_points
-                )
+                self.daily_report_streamers.setdefault(streamer.username, baseline)
+            self.daily_report_state_dirty = True
+
+    def __settle_daily_report_baseline(self, streamer):
+        """Give a channel whose balance hadn't loaded when it was added the
+        first one known since as its baseline (under daily_report_lock)."""
+        starting_balance = getattr(streamer, "starting_balance", None)
+        if (
+            starting_balance is not None
+            and streamer.username not in self.daily_report_streamers
+        ):
+            self.daily_report_streamers[streamer.username] = starting_balance
             self.daily_report_state_dirty = True
 
     def _record_daily_report_retirements(self, retained):
@@ -2503,10 +2566,13 @@ class TwitchChannelPointsMiner:
             return
         with self.daily_report_lock:
             for streamer in streamers:
+                # Not a final balance: the last known one, if any, stays.
+                points = _known_balance(streamer)
+                if points is None:
+                    continue
+                self.__settle_daily_report_baseline(streamer)
                 if streamer.username in self.daily_report_streamers:
-                    self.daily_report_retired_streamers[streamer.username] = (
-                        streamer.channel_points
-                    )
+                    self.daily_report_retired_streamers[streamer.username] = points
             self.daily_report_state_dirty = True
 
     def __drop_badge_catalog_loop(self, refresh_seconds):
@@ -2910,7 +2976,7 @@ class TwitchChannelPointsMiner:
                     self.twitch.load_channel_points_context(streamer)
                     self.twitch.check_streamer_online(streamer)
                     self.streamers.append(streamer)
-                    self.original_streamers.append(streamer.channel_points)
+                    self.original_streamers.append(_session_baseline(streamer))
                     self._record_daily_report_streamers([streamer])
                     existing_streamers[username] = streamer
                     added += 1
@@ -3065,7 +3131,7 @@ class TwitchChannelPointsMiner:
             baseline = (
                 self.original_streamers[index]
                 if index < len(self.original_streamers)
-                else streamer.channel_points
+                else _session_baseline(streamer)
             )
             if (
                 streamer.from_badge_campaign is not True
@@ -3226,7 +3292,7 @@ class TwitchChannelPointsMiner:
             baseline = (
                 self.original_streamers[index]
                 if index < len(self.original_streamers)
-                else streamer.channel_points
+                else _session_baseline(streamer)
             )
             # Badge-campaign streamers also carry from_category=True but belong
             # to the badge refresh, not to either category discovery pass.
@@ -3311,7 +3377,7 @@ class TwitchChannelPointsMiner:
         """Match category streamer priority to the latest discovery order."""
         if len(self.original_streamers) < len(self.streamers):
             self.original_streamers.extend(
-                streamer.channel_points
+                _session_baseline(streamer)
                 for streamer in self.streamers[len(self.original_streamers) :]
             )
         priority = {
@@ -3603,7 +3669,7 @@ class TwitchChannelPointsMiner:
                 self.twitch.load_channel_points_context(streamer)
                 self.twitch.check_streamer_online(streamer)
                 self.streamers.append(streamer)
-                self.original_streamers.append(streamer.channel_points)
+                self.original_streamers.append(_session_baseline(streamer))
                 self._record_daily_report_streamers([streamer])
                 existing_streamers[username] = streamer
                 added += 1
@@ -4200,7 +4266,7 @@ class TwitchChannelPointsMiner:
                 baseline = (
                     self.original_streamers[index]
                     if index < len(self.original_streamers)
-                    else streamer.channel_points
+                    else _session_baseline(streamer)
                 )
                 if streamer.username not in requested:
                     retained.append(streamer)
@@ -4330,7 +4396,7 @@ class TwitchChannelPointsMiner:
                 baseline = (
                     self.original_streamers[index]
                     if index < len(self.original_streamers)
-                    else streamer.channel_points
+                    else _session_baseline(streamer)
                 )
                 if streamer.username not in blocked:
                     retained.append(streamer)
@@ -4428,7 +4494,7 @@ class TwitchChannelPointsMiner:
                 continue
             try:
                 streamer = (
-                    configured
+                    _streamer_to_mine(configured)
                     if isinstance(configured, Streamer)
                     else Streamer(username)
                 )
@@ -4458,7 +4524,7 @@ class TwitchChannelPointsMiner:
                 # removed, with no transition for the check to record.
                 history_journal.JOURNAL.record_live(streamer)
                 self.streamers.append(streamer)
-                self.original_streamers.append(streamer.channel_points)
+                self.original_streamers.append(_session_baseline(streamer))
                 # Tracked, before its subscriptions, so no PubSub message for
                 # it is dropped as one for an untracked channel. An error
                 # from here on leaves it tracked, and the watcher has
@@ -4667,7 +4733,11 @@ class TwitchChannelPointsMiner:
                 # Also for channels an earlier reload tracked, if the worker
                 # didn't start then, whatever this one's follow list did.
                 self.__start_followed_drops_worker(load_errors)
-            self.__apply_followed_watch_streaks()
+            try:
+                self.__apply_followed_watch_streaks()
+            except Exception as error:
+                # The retry sets them again (#629).
+                errors.append(error)
 
         if errors:
             # The watcher retries this saved configuration on its next poll.
@@ -4690,14 +4760,17 @@ class TwitchChannelPointsMiner:
 
     def __apply_followed_watch_streaks(self):
         """Give the followed channels not in STREAMERS the Followers watch
-        streak (under the lock)."""
+        streak, and the other discovered ones none, as startup builds them:
+        one Followers had also loaded still has its streak when Followers is
+        turned off (under the lock)."""
         watch_streak = _followed_watch_streak(self)
         for streamer in self.streamers:
-            if (
-                streamer.from_followers is True
-                and streamer.explicitly_configured is not True
-            ):
+            if streamer.explicitly_configured is True:
+                continue
+            if streamer.from_followers is True:
                 _set_watch_streak(streamer, watch_streak)
+            elif streamer.from_category or streamer.from_badge_campaign:
+                _set_watch_streak(streamer, False)
 
     def __followers_load_current(self, generation):
         """Whether Followers is still on from the reload of `generation`."""
@@ -4722,7 +4795,7 @@ class TwitchChannelPointsMiner:
             baseline = (
                 self.original_streamers[index]
                 if index < len(self.original_streamers)
-                else streamer.channel_points
+                else _session_baseline(streamer)
             )
             if streamer.from_followers is not True:
                 retained.append(streamer)
@@ -4740,9 +4813,7 @@ class TwitchChannelPointsMiner:
                 except Exception as error:
                     streamer.from_followers = False
                     errors.append(error)
-                if not streamer.explicitly_configured:
-                    # Startup builds discovered channels without streaks.
-                    _set_watch_streak(streamer, False)
+                # refresh_followers sets its watch streak next.
                 retained.append(streamer)
                 retained_baselines.append(baseline)
                 continue
@@ -4966,7 +5037,7 @@ class TwitchChannelPointsMiner:
         object would be adopted as it is by a retry, without its topics
         (#604)."""
         self.streamers.append(streamer)
-        self.original_streamers.append(streamer.channel_points)
+        self.original_streamers.append(_session_baseline(streamer))
         try:
             self._record_daily_report_streamers([streamer])
             history_journal.JOURNAL.record_live(streamer)
@@ -4988,7 +5059,7 @@ class TwitchChannelPointsMiner:
             retained_baselines.append(
                 self.original_streamers[index]
                 if index < len(self.original_streamers)
-                else tracked.channel_points
+                else _session_baseline(tracked)
             )
         for step, retire in (
             ("History", history_journal.JOURNAL.retire),
@@ -5470,7 +5541,16 @@ class TwitchChannelPointsMiner:
             streamer_baselines = list(zip(self.streamers, self.original_streamers))
         for streamer, original_points in streamer_baselines:
             if streamer.history != {}:
-                gained = streamer.channel_points - original_points
+                if original_points is None:
+                    # Its balance hadn't loaded when it was added: count from
+                    # the first one known since, if there is one.
+                    original_points = _session_baseline(streamer)
+                points = _known_balance(streamer)
+                gained = (
+                    points - original_points
+                    if points is not None and original_points is not None
+                    else 0
+                )
 
                 from colorama import Fore
 
