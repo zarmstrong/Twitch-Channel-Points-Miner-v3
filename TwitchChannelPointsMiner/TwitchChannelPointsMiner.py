@@ -414,11 +414,12 @@ def _session_baseline(streamer):
 
 
 def _finish_loading_streamer(miner, streamer):
-    """The loading steps of a STREAMERS channel once it is tracked: its
-    daily-report baseline and PubSub subscriptions. Each is a no-op where
-    already done (submit() is idempotent per topic, the baseline is kept
-    once set), so a retry runs them again (#607). Module-level, so the
-    tests that call _add_streamers on a SimpleNamespace miner reach it."""
+    """The loading steps of a STREAMERS, category or badge Drop channel once
+    it is tracked: its daily-report baseline and PubSub subscriptions. Each
+    is a no-op where already done (submit() is idempotent per topic, the
+    baseline is kept once set), so a retry runs them again (#607, #658).
+    Module-level, so the tests that call _add_streamers on a SimpleNamespace
+    miner reach it."""
     miner._record_daily_report_streamers([streamer])
     _ws_pool(miner).submit(PubsubTopic("video-playback-by-id", streamer=streamer))
     if streamer.settings.follow_raid is True:
@@ -2725,6 +2726,12 @@ class TwitchChannelPointsMiner:
         if self.drop_badge_catalog is None or self.ws_pool is None:
             return
 
+        # First, so a lookup that fails below can't keep it from running. An
+        # error is logged there; the next check tries again.
+        with _config_reload_locked(self):
+            if not self._stopping():
+                self.__finish_tracked_streamers()
+
         previous_owned_badges = getattr(self.twitch, "available_badge_names", None)
         category_log_level = getattr(self.twitch, "category_log_level", logging.INFO)
         try:
@@ -2975,34 +2982,15 @@ class TwitchChannelPointsMiner:
 
                     self.twitch.load_channel_points_context(streamer)
                     self.twitch.check_streamer_online(streamer)
+                    existing_streamers[username] = streamer
+                    added += 1
                     self.streamers.append(streamer)
                     self.original_streamers.append(_session_baseline(streamer))
                     self._record_daily_report_streamers([streamer])
-                    existing_streamers[username] = streamer
-                    added += 1
-
-                    self.ws_pool.submit(
-                        PubsubTopic("video-playback-by-id", streamer=streamer)
-                    )
-                    if streamer.settings.follow_raid is True:
-                        self.ws_pool.submit(PubsubTopic("raid", streamer=streamer))
-                    if streamer.settings.make_predictions is True:
-                        self.ws_pool.submit(
-                            PubsubTopic("predictions-channel-v1", streamer=streamer)
-                        )
-                    if streamer.settings.claim_moments is True:
-                        self.ws_pool.submit(
-                            PubsubTopic(
-                                "community-moments-channel-v1", streamer=streamer
-                            )
-                        )
-                    if streamer.settings.community_goals is True:
-                        self.ws_pool.submit(
-                            PubsubTopic(
-                                "community-points-channel-v1", streamer=streamer
-                            )
-                        )
-                    self.__subscribe_user_drop_events()
+                    # Tracked before its subscriptions, so no PubSub message
+                    # for it is dropped as one for an untracked channel. If
+                    # one raises, the next check finishes it (#658).
+                    _finish_loading_streamer(self, streamer)
                 except StreamerDoesNotExistException:
                     logger.info(
                         f"Streamer {username} does not exist",
@@ -3595,8 +3583,17 @@ class TwitchChannelPointsMiner:
         wildcard=False,
         category_slugs_by_username=None,
         adopt=False,
+        errors=None,
     ):
-        """Track the discovered channels that aren't tracked yet.
+        """Track the discovered channels that aren't tracked yet, and return
+        how many it tracked.
+
+        A channel that is tracked when a step of its loading raises counts as
+        added and doesn't keep the others from being added: the error is
+        logged and appended to `errors`, for the caller to raise, and the
+        next refresh finishes the channel (__finish_tracked_streamers, #658).
+        An error before that is raised at once, which ends the refresh: the
+        channels it would retire next stay while a replacement didn't load.
 
         A tracked channel the other pass owns is left to it, unless `adopt`
         says that pass's reconcile in this refresh would retire it (its
@@ -3673,36 +3670,73 @@ class TwitchChannelPointsMiner:
 
                 self.twitch.load_channel_points_context(streamer)
                 self.twitch.check_streamer_online(streamer)
+                existing_streamers[username] = streamer
+                added += 1
                 self.streamers.append(streamer)
                 self.original_streamers.append(_session_baseline(streamer))
                 self._record_daily_report_streamers([streamer])
-                existing_streamers[username] = streamer
-                added += 1
-
-                _ws_pool(self).submit(
-                    PubsubTopic("video-playback-by-id", streamer=streamer)
-                )
-                if streamer.settings.follow_raid is True:
-                    _ws_pool(self).submit(PubsubTopic("raid", streamer=streamer))
-                if streamer.settings.make_predictions is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("predictions-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.claim_moments is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-moments-channel-v1", streamer=streamer)
-                    )
-                if streamer.settings.community_goals is True:
-                    _ws_pool(self).submit(
-                        PubsubTopic("community-points-channel-v1", streamer=streamer)
-                    )
-                self.__subscribe_user_drop_events()
+                # Tracked before its subscriptions, so no PubSub message for
+                # it is dropped as one for an untracked channel.
+                _finish_loading_streamer(self, streamer)
             except StreamerDoesNotExistException:
                 logger.info(
                     f"Streamer {username} does not exist",
                     extra={"emoji": ":cry:"},
                 )
+            except Exception as error:
+                if username not in existing_streamers:
+                    raise
+                if errors is not None:
+                    errors.append(error)
+                logger.warning(
+                    f"Unable to finish loading category streamer {username}: "
+                    f"{type(error).__name__}: {error}",
+                    extra={"emoji": ":warning:", "category_log": True},
+                )
         return added
+
+    def __finish_tracked_streamers(self):
+        """Finish loading the tracked channels: a step that raised in an
+        earlier category refresh or badge check (a PubSub subscription) is
+        done now, and nothing is for a channel that is complete (#658).
+
+        Every tracked channel, whatever source has it now: discovery may not
+        find an unfinished one again (its lookup failed, or the wildcard pass
+        stood down), and one that is configured or followed too no longer
+        counts as discovered once it leaves its category. The campaign sync
+        worker, too: startup starts it when a channel claims Drops, so one
+        that does without a worker means an earlier start failed or was never
+        reached. Callers hold config_reload_lock. A check runs this before
+        anything else that can fail; with periodic checks off (an interval of
+        0), only a config reload does.
+
+        Each error is logged and returned; the other steps still run."""
+        errors: list[Exception] = []
+        for streamer in list(self.streamers):
+            try:
+                _finish_loading_streamer(self, streamer)
+            except Exception as error:
+                errors.append(error)
+                logger.warning(
+                    f"Unable to finish loading {streamer.username}: "
+                    f"{type(error).__name__}: {error}",
+                    extra={"emoji": ":warning:", "category_log": True},
+                )
+        if (
+            self.sync_campaigns_thread is None
+            and not self._stopping()
+            and at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
+        ):
+            try:
+                self.__start_campaign_sync_worker()
+            except Exception as error:
+                errors.append(error)
+                logger.warning(
+                    "Unable to start the Drops campaign sync: "
+                    f"{type(error).__name__}: {error}",
+                    extra={"emoji": ":warning:", "category_log": True},
+                )
+        return errors
 
     def __restored_drops_need_claim_worker(
         self, drops_enabled, categories, wildcard_categories
@@ -3859,6 +3893,11 @@ class TwitchChannelPointsMiner:
             },
         )
 
+        # The errors of steps that raised for one channel (its loading, its
+        # retirement), already logged. Raised further down: the rest of the
+        # refresh still runs (#628, #658).
+        errors = self.__finish_tracked_streamers()
+
         # Force live campaign discovery to run again instead of reusing startup data.
         self.twitch.discovered_open_drop_campaigns = None
         # Fetch the drops inventory once and share it between the preferred
@@ -3943,6 +3982,7 @@ class TwitchChannelPointsMiner:
             # the wildcard reconcile below retires every wildcard channel,
             # also one this pass found.
             adopt=not wildcard_pass_on or wildcard_narrowed,
+            errors=errors,
         )
 
         # Wildcard discovery only runs once the preferred pass leaves
@@ -4057,27 +4097,22 @@ class TwitchChannelPointsMiner:
             # retires every preferred channel, also one this pass found
             # (Categories turned off, or the channel left its categories).
             adopt=True,
+            errors=errors,
         )
-
-        # The errors of retirement steps that raised, already logged. Raised
-        # further down: the rest of the refresh still runs, above all the
-        # start of the worker for the channels added above, which a retry
-        # (nothing left to add) wouldn't make up for (#628).
-        retirement_errors: list[Exception] = []
 
         # Keep the previous category set available while replacement channels
         # are initialized so the minute watcher cannot observe a partial refresh.
         # Disabled `categories` still reconciles against the empty list, so
         # turning the setting off retires its streamers even mid-outage.
         if not (categories and discovery_unavailable):
-            retirement_errors += self.__reconcile_category_streamers(
+            errors += self.__reconcile_category_streamers(
                 discovered_usernames,
                 wildcard=False,
                 unevaluated_category_slugs=unevaluated_category_slugs,
             )
             self.__order_category_streamers(discovered_usernames, wildcard=False)
         if not wildcard_standing_down:
-            retirement_errors += self.__reconcile_category_streamers(
+            errors += self.__reconcile_category_streamers(
                 wildcard_discovered_usernames,
                 wildcard=True,
                 unevaluated_category_slugs=unevaluated_wildcard_slugs,
@@ -4113,12 +4148,13 @@ class TwitchChannelPointsMiner:
         ):
             self.__start_campaign_sync_worker()
 
-        if retirement_errors:
+        if errors:
             # Before the summaries below, which would read as a success. The
             # watcher tries the saved configuration again on its next poll; a
-            # scheduled refresh waits for its next slot. The channels are out
-            # of the lists, so neither retires them twice.
-            raise retirement_errors[0]
+            # scheduled refresh waits for its next slot. That refresh finishes
+            # the channels whose loading raised; the retired ones are out of
+            # the lists, so it doesn't retire them twice.
+            raise errors[0]
 
         if discovery_unavailable:
             # Replaces the summary below, which would read "0 active
@@ -5136,13 +5172,22 @@ class TwitchChannelPointsMiner:
         stays on: another source retired channels, and badge discovery skips
         a channel another source has loaded without noting it, so startup
         would load one of them as a badge channel.
+
+        Turned off, no later badge check finishes a channel whose loading
+        raised and which another source keeps, so that is tried here, on
+        every call (#658). The errors of steps that raise again are logged
+        and returned, not raised: the watcher first applies the rest of the
+        saved configuration, then calls this again on its next poll.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         enabled = mine_config.get("auto_mine_badge_drops", False) is True
+        errors: list[Exception] = []
         with _config_reload_locked(self):
             was_enabled = self.auto_mine_badge_drops is True
             self.auto_mine_badge_drops = enabled
+            if not enabled and not self._stopping():
+                errors = self.__finish_tracked_streamers()
             if was_enabled and not enabled:
                 self.__reconcile_badge_campaign_streamers(
                     [],
@@ -5151,6 +5196,7 @@ class TwitchChannelPointsMiner:
                 )
         if enabled and (check or not was_enabled):
             self.__start_badge_check()
+        return errors
 
     def end(self, signum, frame):
         if not self.running:

@@ -1382,8 +1382,8 @@ def test_a_reverted_blacklist_comes_back_after_a_failed_apply(monkeypatch):
 
 
 class _TopicPool:
-    """A pool that keeps each topic with the object it was submitted for.
-    Removing a streamer's topics raises once for each name in `fail_for`,
+    """A pool that keeps each topic with the object it was submitted for,
+    once, as the real one does (a topic a socket holds is skipped). Removing a streamer's topics raises once for each name in `fail_for`,
     after the topics are gone, as a websocket close that fails does."""
 
     def __init__(self, fail_for=()):
@@ -1391,7 +1391,8 @@ class _TopicPool:
         self.fail_for = set(fail_for)
 
     def submit(self, topic):
-        self.topics.append(topic)
+        if topic not in self.topics:
+            self.topics.append(topic)
 
     def remove_streamer_topics(self, streamer):
         self.topics = [topic for topic in self.topics if topic.streamer is not streamer]
@@ -1527,7 +1528,8 @@ class _RealRemovalPool(WebSocketsPool):
     """The production WebSocketsPool.remove_streamer_topics over fake,
     unopened sockets (one per topic, so removals pop and close trailing
     ones). A socket whose streamer is in `fail_for` raises on close, after
-    the pool already dropped its topics. submit only files the topic."""
+    the pool already dropped its topics. submit only files the topic, once,
+    as the production one does."""
 
     def __init__(self, fail_for=()):
         super().__init__(
@@ -1542,6 +1544,8 @@ class _RealRemovalPool(WebSocketsPool):
         self.fail_for = set(fail_for)
 
     def submit(self, topic):
+        if topic in self.topics:
+            return
         name = getattr(topic.streamer, "username", None)
 
         def close():
