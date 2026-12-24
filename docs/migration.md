@@ -85,10 +85,15 @@ isn't a JSON object, does not stop the miner. It is moved to
 files, and the file is recreated by its next write. Nothing is deleted, so the
 set-aside copy is there to inspect or restore by hand. A per-streamer file whose
 `series` or `annotations` isn't a list is moved aside the same way, by that
-streamer's next write rather than at startup. `now_watching.json` and `dashboard_prefs.json` hold no history (the
-first is rewritten every watch cycle, the second on every dashboard preference
-change): an unreadable one is read as empty and replaced by its next write,
-without a copy.
+streamer's next write rather than at startup, and so is a
+`drops_by_category.json` whose `drops` isn't a list, the next time the miner
+updates it. Until then the dashboard's Drops tab shows it as empty. An entry of
+`drops` that isn't a JSON object is ignored and left in the file.
+
+`now_watching.json` and `dashboard_prefs.json` hold no history (the first is
+rewritten every watch cycle, the second on every dashboard preference change):
+an unreadable one is read as empty and replaced by its next write, without a
+copy.
 
 The runner no longer runs a legacy `run.py` unchanged. Earlier releases fell
 back to it; now the container stops with a `CONFIGURATION UPDATE REQUIRED`
