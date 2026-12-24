@@ -1668,6 +1668,54 @@ def test_streamer_file_of_the_wrong_shape_reads_as_empty(
     assert get_streamer_summary("broken") == {"points": 0, "last_activity": 0}
 
 
+def _get_drops_by_category(monkeypatch, tmp_path, content):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    (tmp_path / "drops_by_category.json").write_text(content, encoding="utf-8")
+    client = AnalyticsServer(password=None).app.test_client()
+    response = client.get("/drops_by_category")
+    assert response.status_code == 200
+    return json.loads(response.get_data(as_text=True))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "[]",
+        "null",
+        "5",
+        '"text"',
+        "{}",
+        '{"drops": null}',
+        '{"drops": {"a": 1}}',
+        '{"drops": [1, null, "text", []]}',
+    ],
+)
+def test_drops_file_without_readable_rows_reads_as_empty(
+    monkeypatch, tmp_path, content
+):
+    # Until the miner's next write sets a file of the wrong shape aside
+    # (#645), the Drops tab shows it like a file it can't decode.
+    data = _get_drops_by_category(monkeypatch, tmp_path, content)
+
+    assert data == {"categories": {}, "drops": []}
+    # The dashboard only reads the file: moving it is left to the miner.
+    assert os.listdir(tmp_path) == ["drops_by_category.json"]
+    assert (tmp_path / "drops_by_category.json").read_text(encoding="utf-8") == content
+
+
+def test_drops_endpoint_shows_the_rows_beside_items_that_are_not_rows(
+    monkeypatch, tmp_path
+):
+    foo = {"drop_id": "a", "category": "Foo"}
+    bar = {"drop_id": "b", "category": "Bar"}
+    content = json.dumps({"version": 1, "drops": [1, foo, None, "text", [foo], bar]})
+
+    data = _get_drops_by_category(monkeypatch, tmp_path, content)
+
+    assert data == {"categories": {"Foo": [foo], "Bar": [bar]}, "drops": [foo, bar]}
+
+
 def test_non_ascii_dashboard_credentials_authenticate():
     server = AnalyticsServer(username="user", password="pässwörd")
     client = server.app.test_client()

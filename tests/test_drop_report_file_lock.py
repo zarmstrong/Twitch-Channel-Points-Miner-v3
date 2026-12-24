@@ -806,9 +806,30 @@ def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
     assert read_rows(tmp_path)["e"]["status"] == "captured"
 
 
-# What an unclean shutdown can leave of the file (#608).
+# What an unclean shutdown can leave of the file (#608), and valid JSON that
+# isn't shaped like the report (#645).
 UNREADABLE_REPORTS = pytest.mark.parametrize(
-    "content", [b"", b"\xff\xfe{"], ids=["empty", "invalid-utf8"]
+    "content",
+    [
+        b"",
+        b"\xff\xfe{",
+        b"[]",
+        b"null",
+        b"5",
+        b'"drops"',
+        b'{"drops": null}',
+        b'{"version": 1, "drops": {"a": {"drop_id": "a"}}}',
+    ],
+    ids=[
+        "empty",
+        "invalid-utf8",
+        "list",
+        "null",
+        "number",
+        "text",
+        "drops-null",
+        "drops-object",
+    ],
 )
 
 
@@ -887,3 +908,63 @@ def test_earned_rows_are_finished_in_memory_although_the_report_was_unreadable(
     # The drop's next write recreates the file with memory's row.
     save_progress(twitch, drop("d", minutes=60))
     assert read_rows(tmp_path)["d"]["status"] == "captured"
+
+
+# Items of the report's "drops" that aren't rows (#645).
+NOT_ROWS = [1, None, "text", [{"drop_id": "nested"}]]
+
+
+def write_report_with_items_that_are_not_rows(tmp_path, twitch):
+    """The rows of "d" and "e" with NOT_ROWS around them, "d" saved twice."""
+    save_progress(twitch, drop("d", minutes=10))
+    save_progress(twitch, drop("e", minutes=10))
+    path = tmp_path / "drops_by_category.json"
+    data = json.loads(path.read_text())
+    d, e = data["drops"]
+    older = {**d, "x": d["x"] - 1, "streamer": "older"}
+    data["drops"] = [NOT_ROWS[0], older, NOT_ROWS[1], NOT_ROWS[2], d, e, NOT_ROWS[3]]
+    path.write_text(json.dumps(data))
+    return d, e
+
+
+def read_items(tmp_path):
+    data = json.loads((tmp_path / "drops_by_category.json").read_text())
+    return data["drops"]
+
+
+def test_row_write_keeps_the_items_that_are_not_rows(tmp_path, twitch, caplog):
+    _, e = write_report_with_items_that_are_not_rows(tmp_path, twitch)
+
+    with caplog.at_level("WARNING"):
+        save_progress(twitch, drop("d", minutes=20))
+        save_progress(twitch, drop("f", minutes=5))
+
+    items = read_items(tmp_path)
+    # "d" is one row again, where its first one was; the new drop comes last.
+    assert items == [
+        NOT_ROWS[0],
+        memory_row(twitch, "d"),
+        *NOT_ROWS[1:3],
+        e,
+        NOT_ROWS[3],
+        memory_row(twitch, "f"),
+    ]
+    assert items[1]["current_minutes_watched"] == 20
+    assert set_aside_reports(tmp_path) == []
+    assert caplog.records == []
+
+
+def test_reconcile_and_finish_keep_the_items_that_are_not_rows(tmp_path, twitch):
+    write_report_with_items_that_are_not_rows(tmp_path, twitch)
+
+    # Both saved rows of "d".
+    assert twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 2
+    twitch.watch_reward_earned_rows = frozenset({("e", True)})
+    twitch._Twitch__finish_earned_reward_rows({}, {})
+
+    items = read_items(tmp_path)
+    assert [item for item in items if not isinstance(item, dict)] == NOT_ROWS
+    assert [
+        (item["drop_id"], item["status"]) for item in items if isinstance(item, dict)
+    ] == [("d", "captured"), ("d", "captured"), ("e", "captured")]
+    assert set_aside_reports(tmp_path) == []
