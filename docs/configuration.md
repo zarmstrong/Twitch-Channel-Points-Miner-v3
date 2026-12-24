@@ -279,7 +279,14 @@ mark, still stops, because that change is saved first.
   still run, and a removed channel listed in `STREAMERS` again is loaded
   anew.
 - Changes to `MINE_CONFIG["categories"]` trigger discovery after the watcher
-  detects the edit. Previously discovered channels remain loaded until restart.
+  detects the edit. A category channel that discovery no longer finds is
+  removed, unless another source still loads it or the lookup of its category
+  failed (a lookup that keeps failing over several scheduled refreshes no
+  longer keeps it). It is removed even if part of that fails (its PubSub
+  topics or chat, for example): the error is logged and the watcher applies
+  the same file again on its next poll. A scheduled category refresh removes
+  channels the same way, but after such an error the next one runs at its
+  usual time.
 - `streamers_enabled`, `categories_enabled`, `wildcard_categories` and
   `wildcard_quests` are applied without a restart. Turning
   `streamers_enabled` off works like
