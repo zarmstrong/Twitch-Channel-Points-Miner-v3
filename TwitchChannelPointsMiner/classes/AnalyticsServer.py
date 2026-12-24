@@ -31,7 +31,11 @@ from TwitchChannelPointsMiner.config_editor import (
     update_managed_web_config,
 )
 from TwitchChannelPointsMiner.constants import GITHUB_REPOSITORY_URL
-from TwitchChannelPointsMiner.durable_files import flush_to_disk
+from TwitchChannelPointsMiner.durable_files import (
+    UNREADABLE_ERRORS,
+    flush_to_disk,
+    require_shape,
+)
 
 cli.show_server_banner = lambda *_: None
 logger = logging.getLogger(__name__)
@@ -609,7 +613,8 @@ def drops_by_category():
             with open(drops_file, "rb") as file:
                 raw = file.read()
         data = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
+        require_shape(data, ("drops",))
+    except (*UNREADABLE_ERRORS, OSError) as error:
         logger.error("Unable to read analytics Drops file '%s': %s", drops_file, error)
         return Response(
             json.dumps({"categories": {}, "drops": []}),
@@ -617,7 +622,8 @@ def drops_by_category():
             mimetype="application/json",
         )
 
-    drops = data.get("drops", [])
+    # An item that isn't an object is no row to show; the others are.
+    drops = [drop for drop in data.get("drops", []) if isinstance(drop, dict)]
     grouped: dict[str, list[Any]] = {}
     for drop in drops:
         category = drop.get("category", "Unknown")
