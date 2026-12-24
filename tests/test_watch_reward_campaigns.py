@@ -14189,7 +14189,12 @@ def test_sync_knows_a_waiting_drop_whose_own_dates_are_over(monkeypatch, caplog)
 
 @pytest.mark.parametrize(
     "then, reason",
-    [(None, LINK_WAIT), ("accepted", CAPTURED), ("claimed on Twitch", CAPTURED)],
+    [
+        (None, LINK_WAIT),
+        ("accepted", CAPTURED),
+        ("accepted meanwhile", CAPTURED),
+        ("claimed on Twitch", CAPTURED),
+    ],
 )
 def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
     monkeypatch, caplog, then, reason
@@ -14202,14 +14207,40 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
     list_on_a_channel(twitch)
     loop = CampaignSyncLoop(monkeypatch, twitch)
 
+    def accept():
+        answer["connected"] = True
+        loop.now += timedelta(days=1)
+        twitch._Twitch__store_listed_watch_rewards([copy.deepcopy(claimable)])
+        assert not twitch.watch_reward_unlinked_warned
+
+    waiting_rewards = getattr(Twitch, "_Twitch__link_waiting_rewards", None)
+    stored_drop = Twitch._Twitch__stored_watch_reward_drop
+    accepted = []
+
+    def accepted_while_read(self, drop_id):
+        # As the claim thread can, once the sync has looked the reward up.
+        found = copy.deepcopy(stored_drop(self, drop_id))
+        if not accepted:
+            accepted.append(drop_id)
+            accept()
+        return found
+
+    def read_what_waits(self):
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                Twitch, "_Twitch__stored_watch_reward_drop", accepted_while_read
+            )
+            return waiting_rewards(self)
+
     def finished():
         twitch._Twitch__store_listed_watch_rewards([copy.deepcopy(claimable)])
         assert twitch.watch_reward_unlinked_holds
         if then == "accepted":
-            answer["connected"] = True
-            loop.now += timedelta(days=1)
-            twitch._Twitch__store_listed_watch_rewards([copy.deepcopy(claimable)])
-            assert not twitch.watch_reward_unlinked_warned
+            accept()
+        elif then == "accepted meanwhile":
+            monkeypatch.setattr(
+                Twitch, "_Twitch__link_waiting_rewards", read_what_waits
+            )
         elif then == "claimed on Twitch":
             twitch._Twitch__store_listed_watch_rewards(
                 [convert(watch_group(progress("CLAIMED", 60, 1), times=1))]
@@ -14222,6 +14253,7 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
     with caplog.at_level(logging.INFO):
         loop.run(2)
 
+    assert bool(accepted) == (then == "accepted meanwhile")
     assert drop_ids(loop.stream_campaigns[0]) == [["group-watch"]]
     assert loop.stream_campaigns[1] == []
     assert f"because {reason} for " in stopped_line(caplog)

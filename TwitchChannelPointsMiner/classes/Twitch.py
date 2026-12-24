@@ -17657,7 +17657,7 @@ class Twitch(object):
         # The inventory never lists a quest: its record says when the reward
         # was claimed on Twitch, which does not end the hold, and no longer
         # has a repeat that is over.
-        waiting = {
+        held = {
             (campaign_id, drop_id)
             for campaign_id, drop_id in getattr(
                 self, "watch_reward_unlinked_warned", None
@@ -17666,12 +17666,17 @@ class Twitch(object):
             if (stored := self.__stored_watch_reward_drop(drop_id)) is not None
             and (stored.get("self") or {}).get("isClaimed") is not True
         }
-        # Read last: a claim on another thread can deliver one meanwhile.
+        # Read last: a claim on another thread can deliver one meanwhile,
+        # which ends a quest's hold.
         delivered = getattr(self, "delivered_drop_instances", None) or frozenset()
+        waiting = held & frozenset(
+            getattr(self, "watch_reward_unlinked_warned", None) or ()
+        )
         for instance_id, claim in refused.items():
             drop_id = claim.get("drop_id")
-            # One listed claimed without its instance ID is not known to be
-            # this one: __reconcile_unlinked_claims decides.
+            # By instance alone. The inventory has named the instance of every
+            # claimed drop looked at; one without could be a repeatable
+            # drop's earlier one, and __reconcile_unlinked_claims decides.
             if (drop_id, instance_id) not in delivered and (
                 drop_id not in latest
                 or latest[drop_id][1] not in CLAIMED_GROUP_STATUSES
