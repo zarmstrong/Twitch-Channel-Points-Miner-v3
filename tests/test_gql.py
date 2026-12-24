@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
     StreamerDoesNotExistException,
@@ -985,13 +986,7 @@ def test_load_channel_points_context_adapts_typed_response(monkeypatch):
         "contribute_to_community_goals",
         lambda self, streamer: contributed.append(streamer),
     )
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=0,
-        activeMultipliers=None,
-        community_goals={},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
 
     twitch.load_channel_points_context(streamer)
 
@@ -1410,13 +1405,10 @@ def test_load_channel_points_keeps_state_when_points_are_unavailable():
         )
     )
     twitch = twitch_with_gql(gql)
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=55,
-        activeMultipliers=[{"factor": 2}],
-        community_goals={"existing": object()},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
+    streamer.channel_points = 55
+    streamer.activeMultipliers = [{"factor": 2}]
+    streamer.community_goals = {"existing": object()}
 
     twitch.load_channel_points_context(streamer)
 
@@ -1439,13 +1431,9 @@ def test_partial_channel_points_without_balance_preserves_state():
         client_session(), post_request=lambda *args, **kwargs: FakeResponse(payload)
     )
     twitch = twitch_with_gql(gql)
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=55,
-        activeMultipliers=[{"factor": 2}],
-        community_goals={},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
+    streamer.channel_points = 55
+    streamer.activeMultipliers = [{"factor": 2}]
 
     twitch.load_channel_points_context(streamer)
 
