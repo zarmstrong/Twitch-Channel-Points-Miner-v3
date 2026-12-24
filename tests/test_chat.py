@@ -1000,7 +1000,9 @@ def test_stopping_a_chat_interrupts_a_stalled_tls_handshake(monkeypatch):
 
         started = time.monotonic()
         chat.stop()
-        chat.join(timeout=3)
+        # Generous for a loaded machine, but well under the connect timeout
+        # that ends the handshake when stop() doesn't.
+        chat.join(timeout=10)
         stopped_promptly = not chat.is_alive()
         elapsed = time.monotonic() - started
     finally:
@@ -1026,18 +1028,25 @@ def _run_in_thread(target):
     return thread, result
 
 
-def _wait_for_pending(factory):
-    deadline = time.monotonic() + 5
-    while factory._pending is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert factory._pending is not None
+def _signal_waiting(factory):
+    """An event set once the factory waits on a pending connect."""
+    waiting = threading.Event()
+    wait = factory._wait
+
+    def signal(*args):
+        waiting.set()
+        return wait(*args)
+
+    factory._wait = signal
+    return waiting
 
 
 @pytest.mark.skipif(
     not sys.platform.startswith("linux"),
     reason="relies on Linux dropping SYNs when the accept queue is full",
 )
-def test_cancel_interrupts_a_stalled_tcp_connect():
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "timed-out"])
+def test_a_stalled_tcp_connect_ends(cancel):
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.bind(("127.0.0.1", 0))
     server.listen(0)
@@ -1052,14 +1061,14 @@ def test_cancel_interrupts_a_stalled_tcp_connect():
         except BlockingIOError:
             pass
         fillers.append(filler)
-    factory = Chat._StoppableConnectFactory(timeout=30)
+    factory = Chat._StoppableConnectFactory(timeout=30 if cancel else 0.5)
+    waiting = _signal_waiting(factory)
     try:
         thread, result = _run_in_thread(lambda: factory(address))
-        _wait_for_pending(factory)
-        started = time.monotonic()
-        factory.cancel()
-        thread.join(timeout=3)
-        elapsed = time.monotonic() - started
+        assert waiting.wait(timeout=5)
+        if cancel:
+            factory.cancel()
+        thread.join(timeout=10)
     finally:
         for filler in fillers:
             filler.close()
@@ -1067,7 +1076,171 @@ def test_cancel_interrupts_a_stalled_tcp_connect():
 
     assert not thread.is_alive()
     assert isinstance(result.get("error"), OSError)
-    assert elapsed < 3
+    assert isinstance(result["error"], TimeoutError) is not cancel
+
+
+def _connect_and_cancel(server, **overrides):
+    """Connects over TLS to `server`, with `overrides` as methods of the TLS
+    socket, and cancels once the connecting thread sets `reached`."""
+    reached = overrides.pop("reached")
+    context = Chat._irc_tls_context()
+    context.sslsocket_class = type("TestSSLSocket", (ssl.SSLSocket,), overrides)
+    factory = Chat._StoppableConnectFactory(
+        wrapper=functools.partial(context.wrap_socket, server_hostname="localhost"),
+        timeout=30,
+    )
+    thread, result = _run_in_thread(lambda: factory(server.getsockname()))
+    assert reached.wait(timeout=5)
+    factory.cancel()
+    return thread, result
+
+
+def test_cancel_leaves_the_socket_to_the_connecting_thread():
+    # On macOS, a socket closed while another thread polls it can leave that
+    # thread waiting for the full timeout, even if it was shut down first.
+    reached = threading.Event()
+    touched_by = []
+
+    def do_handshake(self, *args):
+        reached.set()
+        return ssl.SSLSocket.do_handshake(self, *args)
+
+    def shutdown(self, how):
+        touched_by.append(threading.current_thread())
+        return ssl.SSLSocket.shutdown(self, how)
+
+    def close(self):
+        touched_by.append(threading.current_thread())
+        return ssl.SSLSocket.close(self)
+
+    server = _silent_listener()
+    try:
+        thread, result = _connect_and_cancel(
+            server,
+            reached=reached,
+            do_handshake=do_handshake,
+            shutdown=shutdown,
+            close=close,
+        )
+        thread.join(timeout=10)
+    finally:
+        server.close()
+
+    assert not thread.is_alive()
+    assert isinstance(result.get("error"), OSError)
+    assert set(touched_by) == {thread}
+
+
+def test_cancel_between_the_connect_and_the_handshake_fails_the_connect():
+    # irc only treats an OSError as a failed connect; anything else ended the
+    # chat thread with a traceback. Shutting down an SSLSocket drops its TLS
+    # state, so a handshake starting right after that raised AttributeError.
+    reached = threading.Event()
+    resume = threading.Event()
+    finished = threading.Event()
+
+    def do_handshake(self, *args):
+        reached.set()
+        assert resume.wait(timeout=10)
+        try:
+            return ssl.SSLSocket.do_handshake(self, *args)
+        finally:
+            finished.set()
+
+    def shutdown(self, how):
+        ssl.SSLSocket.shutdown(self, how)
+        resume.set()
+        assert finished.wait(timeout=10)
+
+    server = _silent_listener()
+    try:
+        thread, result = _connect_and_cancel(
+            server, reached=reached, do_handshake=do_handshake, shutdown=shutdown
+        )
+        resume.set()
+        thread.join(timeout=10)
+    finally:
+        server.close()
+
+    assert not thread.is_alive()
+    assert isinstance(result.get("error"), OSError), result
+
+
+def test_cancel_during_the_lookup_prevents_the_connect(monkeypatch):
+    in_lookup = threading.Event()
+    release_lookup = threading.Event()
+    server = _silent_listener()
+    server.settimeout(0.2)
+
+    def slow_lookup(*args):
+        in_lookup.set()
+        assert release_lookup.wait(timeout=10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", server.getsockname())]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_lookup)
+    factory = Chat._StoppableConnectFactory(timeout=30)
+    try:
+        thread, result = _run_in_thread(lambda: factory(("irc.example", 6697)))
+        assert in_lookup.wait(timeout=5)
+        factory.cancel()
+        release_lookup.set()
+        thread.join(timeout=10)
+        with pytest.raises(socket.timeout):
+            server.accept()
+    finally:
+        server.close()
+
+    assert not thread.is_alive()
+    assert "stopped before" in str(result.get("error"))
+
+
+def test_a_refused_connect_raises_the_error():
+    # Closed again, so nothing listens there. (macOS drops a connect to a
+    # port that is bound but not listening instead of refusing it.)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused:
+        unused.bind(("127.0.0.1", 0))
+        address = unused.getsockname()
+    with pytest.raises(ConnectionRefusedError):
+        Chat._StoppableConnectFactory(timeout=10)(address)
+
+
+def test_a_completed_tls_connect_returns_a_usable_socket():
+    # Anonymous ciphers, so the test needs no certificate.
+    contexts = [
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+    ]
+    for context in contexts:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers("AECDH-AES256-SHA:@SECLEVEL=0")
+    server_context, client_context = contexts
+    server = _silent_listener()
+
+    def serve():
+        with server.accept()[0] as raw:
+            raw.settimeout(10)
+            # Late enough that the client has to wait for the handshake.
+            time.sleep(0.4)
+            with server_context.wrap_socket(raw, server_side=True) as connection:
+                connection.sendall(connection.recv(5).upper())
+
+    try:
+        thread, served = _run_in_thread(serve)
+        factory = Chat._StoppableConnectFactory(
+            wrapper=client_context.wrap_socket, timeout=10
+        )
+        with factory(server.getsockname()) as sock:
+            assert sock.gettimeout() == socket.getdefaulttimeout()
+            sock.settimeout(10)
+            sock.sendall(b"hello")
+            assert sock.recv(5) == b"HELLO"
+        thread.join(timeout=10)
+    finally:
+        server.close()
+
+    assert "error" not in served
 
 
 def test_a_stalled_tls_handshake_times_out():
@@ -1081,7 +1254,6 @@ def test_a_stalled_tls_handshake_times_out():
 
     assert not thread.is_alive()
     assert isinstance(result.get("error"), OSError)
-    assert factory._pending is None
 
 
 def test_a_connected_socket_gets_the_default_timeout_back():
@@ -1091,20 +1263,21 @@ def test_a_connected_socket_gets_the_default_timeout_back():
         sock = factory(server.getsockname())
         try:
             assert sock.gettimeout() == socket.getdefaulttimeout()
-            assert factory._pending is None
         finally:
             sock.close()
     finally:
         server.close()
 
 
-def test_a_cancelled_factory_does_not_connect():
+def test_a_cancelled_factory_does_not_connect(monkeypatch):
     server = _silent_listener()
     server.settimeout(0.2)
     factory = Chat._StoppableConnectFactory(timeout=3)
     factory.cancel()
+    lookup = MagicMock(side_effect=AssertionError("looked up"))
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
     try:
-        with pytest.raises(OSError, match="stopped before connecting"):
+        with pytest.raises(OSError, match="stopped before"):
             factory(server.getsockname())
         with pytest.raises(socket.timeout):
             server.accept()
