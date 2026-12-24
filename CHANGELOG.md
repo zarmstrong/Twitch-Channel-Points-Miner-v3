@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.30.6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.5...3.30.6) (2026-12-24)
+
+
+### Bug Fixes
+
+* **config:** finish turning Followers off when a kept channel's watch streak fails ([#656](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/656)) ([0a70d72](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0a70d72b140a941d43fe9c324d94a69c0de954a7))
+* **drops:** keep the badge catalog thread running when a badge check fails ([#655](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/655)) ([657916d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/657916d26565c85d9bbbf6d4ea313bc8921819d7))
+* **streamers:** keep the loading error when the campaign sync start also fails ([#654](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/654)) ([41e2556](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/41e25564a9aa8efcf7b7f2a2b3f9da6576e74cea))
+
 ## [3.30.5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.4...3.30.5) (2026-12-24)
 
 
