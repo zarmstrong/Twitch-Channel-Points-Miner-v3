@@ -39,6 +39,9 @@ IRC_CONNECT_TIMEOUT_SECONDS = 15
 # connecting thread waits on it. Only kept for Windows: elsewhere shutdown()
 # ends the wait, and on macOS a close right after it can cancel that wake-up.
 _CLOSE_TO_INTERRUPT_CONNECT = os.name == "nt"
+# How long stopping a connect keeps trying to shut its socket down while the
+# connecting thread hasn't got as far as connecting it.
+_CANCEL_CONNECT_RETRY_SECONDS = 1
 
 DEFAULT_GIFT_SUB_MESSAGE = "Thanks for the sub!"
 # Twitch rejects chat messages longer than 500 characters.
@@ -118,6 +121,13 @@ class _StoppableConnectFactory:
         self._cancelled = False
 
     def __call__(self, server_address):
+        # Looked up before there is a pending socket, as a lookup can't be
+        # interrupted: cancel() returns at once and the check below stops the
+        # connect. The first IPv4 address is what connect() would use.
+        host, port = server_address
+        server_address = socket.getaddrinfo(
+            host, port, socket.AF_INET, socket.SOCK_STREAM
+        )[0][4]
         raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         raw.settimeout(self.timeout)
         try:
@@ -163,15 +173,30 @@ class _StoppableConnectFactory:
             sock = self._pending
         if sock is None:
             return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            # Not connecting yet (e.g. still in the DNS lookup): closing the
-            # socket makes the connect fail once it starts.
+        if _CLOSE_TO_INTERRUPT_CONNECT:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             sock.close()
             return
-        if _CLOSE_TO_INTERRUPT_CONNECT:
-            sock.close()
+        # Shutting down fails while the socket isn't connecting yet, so try
+        # again, and once the server has dropped the connection, which ends
+        # the wait by itself. The two look the same from here, and in the
+        # second a close could cancel the wake-up.
+        deadline = time.monotonic() + _CANCEL_CONNECT_RETRY_SECONDS
+        while True:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+                return
+            except OSError:
+                pass
+            with self._lock:
+                if self._pending is not sock:
+                    return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
 
 
 class IRCTLSUnavailable(Exception):

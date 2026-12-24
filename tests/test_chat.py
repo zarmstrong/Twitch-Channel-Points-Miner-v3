@@ -1,3 +1,4 @@
+import errno
 import functools
 import logging
 import socket
@@ -1075,10 +1076,12 @@ def test_cancel_interrupts_a_stalled_tcp_connect():
 class _PollLikeMacOS:
     """A socket whose connect waits the way poll() does on macOS: shutdown()
     makes it ready, but if the socket is closed before the waiting thread gets
-    to run, the wake-up is lost and the wait goes on."""
+    to run, the wake-up is lost and the wait goes on. With dropped_by_server
+    the socket is ready before shutdown(), which then fails."""
 
-    def __init__(self, raw):
+    def __init__(self, raw, dropped_by_server):
         self.raw = raw
+        self.dropped_by_server = dropped_by_server
         self.closed_by = []
         self.waiting = threading.Event()
         self.shut_down = threading.Event()
@@ -1086,11 +1089,14 @@ class _PollLikeMacOS:
 
     def connect(self, address):
         self.waiting.set()
-        self.shut_down.wait(timeout=10)
+        if not self.dropped_by_server:
+            self.shut_down.wait(timeout=10)
         self.scheduled.wait(timeout=10)
         raise OSError("lost wake-up" if self.closed_by else "shut down")
 
     def shutdown(self, how):
+        if self.dropped_by_server:
+            raise OSError(errno.ENOTCONN, "not connected")
         self.shut_down.set()
 
     def close(self):
@@ -1098,17 +1104,19 @@ class _PollLikeMacOS:
         self.raw.close()
 
 
+@pytest.mark.parametrize("dropped_by_server", [False, True])
 @pytest.mark.parametrize("close_to_interrupt", [False, True])
 def test_cancel_closes_a_waiting_socket_only_where_that_is_needed(
-    monkeypatch, close_to_interrupt
+    monkeypatch, close_to_interrupt, dropped_by_server
 ):
+    monkeypatch.setattr(Chat, "_CANCEL_CONNECT_RETRY_SECONDS", 0.05, raising=False)
     monkeypatch.setattr(
         Chat, "_CLOSE_TO_INTERRUPT_CONNECT", close_to_interrupt, raising=False
     )
     socks = []
 
     def wrapper(raw):
-        socks.append(_PollLikeMacOS(raw))
+        socks.append(_PollLikeMacOS(raw, dropped_by_server))
         return socks[0]
 
     factory = Chat._StoppableConnectFactory(wrapper=wrapper, timeout=30)
@@ -1130,11 +1138,11 @@ def test_cancel_closes_a_waiting_socket_only_where_that_is_needed(
     assert socks[0].closed_by[-1] is thread
 
 
-def _cancel_during(method_name, server, resume_in_shutdown=False):
+def _cancel_during(method_name, server):
     """Connects over TLS to `server` and cancels just before the connecting
-    thread enters the socket's `method_name`. That thread goes on once
-    cancel() has returned or, with resume_in_shutdown, runs to its end right
-    after cancel() has shut the socket down."""
+    thread enters the socket's `method_name`. That thread goes on after
+    cancel()'s first shutdown of the socket: while cancel() goes on or, if the
+    shutdown worked, to its end before cancel() does."""
     reached = threading.Event()
     resume = threading.Event()
     finished = threading.Event()
@@ -1145,10 +1153,11 @@ def _cancel_during(method_name, server, resume_in_shutdown=False):
         return getattr(ssl.SSLSocket, method_name)(self, *args, **kwargs)
 
     def shutdown(self, how):
-        ssl.SSLSocket.shutdown(self, how)
-        if resume_in_shutdown:
+        try:
+            ssl.SSLSocket.shutdown(self, how)
+        finally:
             resume.set()
-            assert finished.wait(timeout=10)
+        assert finished.wait(timeout=10)
 
     def connect():
         try:
@@ -1169,7 +1178,6 @@ def _cancel_during(method_name, server, resume_in_shutdown=False):
     thread, result = _run_in_thread(connect)
     assert reached.wait(timeout=5)
     factory.cancel()
-    resume.set()
     thread.join(timeout=10)
     assert not thread.is_alive()
     assert factory._pending is None
@@ -1181,24 +1189,58 @@ def test_cancel_between_the_connect_and_the_handshake_fails_the_connect():
     # chat thread with a traceback.
     server = _silent_listener()
     try:
-        result = _cancel_during("do_handshake", server, resume_in_shutdown=True)
+        result = _cancel_during("do_handshake", server)
     finally:
         server.close()
 
     assert isinstance(result.get("error"), OSError), result
 
 
-def test_cancel_before_the_connect_starts_prevents_it():
+def test_cancel_just_before_the_connect_starts_still_interrupts_it():
+    # The first shutdown fails, as the socket isn't connecting yet. The
+    # connect that then starts must not be left waiting on a silent server.
     server = _silent_listener()
-    server.settimeout(0.2)
     try:
         result = _cancel_during("connect", server)
-        with pytest.raises(socket.timeout):
-            server.accept()
     finally:
         server.close()
 
     assert isinstance(result.get("error"), OSError), result
+
+
+def test_cancel_during_the_lookup_returns_at_once_and_prevents_the_connect(
+    monkeypatch,
+):
+    in_lookup = threading.Event()
+    release_lookup = threading.Event()
+    connects = []
+
+    def slow_lookup(host, port, *args):
+        in_lookup.set()
+        assert release_lookup.wait(timeout=10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    class RecordingSocket(socket.socket):
+        def connect(self, address):
+            connects.append(address)
+            raise OSError("refused")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_lookup)
+    factory = Chat._StoppableConnectFactory(
+        wrapper=lambda raw: RecordingSocket(fileno=raw.detach()), timeout=30
+    )
+    thread, result = _run_in_thread(lambda: factory(("irc.example", 6697)))
+    assert in_lookup.wait(timeout=5)
+
+    factory.cancel()
+    still_looking_up = thread.is_alive()
+    release_lookup.set()
+    thread.join(timeout=5)
+
+    assert still_looking_up
+    assert not thread.is_alive()
+    assert connects == []
+    assert "stopped before connecting" in str(result.get("error"))
 
 
 def test_a_stalled_tls_handshake_times_out():
