@@ -2837,6 +2837,8 @@ class TwitchChannelPointsMiner:
                 # adding the ones found would bring them back. (Unset only
                 # on stand-ins that run the check directly.)
                 return
+            # An error is logged there; the next check tries again.
+            self.__finish_tracked_streamers()
             # Bounded like the category lookups: a game whose lookup never
             # recovers must not keep its stale channels forever.
             unevaluated_game_slugs = self.__expire_unevaluated_slugs(
@@ -2852,7 +2854,6 @@ class TwitchChannelPointsMiner:
             # The current Drops pick stays among the results while it is live
             # in its game. A failed lookup returns nothing for its game, so
             # that game's channels are kept, unless the earned badges changed.
-            tracked_before = list(self.streamers)
             self.__reconcile_badge_campaign_streamers(
                 discovered_usernames,
                 earned_badge_changed=earned_badge_changed,
@@ -2860,8 +2861,6 @@ class TwitchChannelPointsMiner:
                     () if earned_badge_changed else unevaluated_game_slugs
                 ),
             )
-            # An error is logged there; the next check tries again.
-            self.__finish_tracked_streamers(tracked_before)
             existing_streamers = {
                 streamer.username: streamer for streamer in self.streamers
             }
@@ -3514,11 +3513,12 @@ class TwitchChannelPointsMiner:
         """Track the discovered channels that aren't tracked yet, and return
         how many it tracked.
 
-        A channel whose loading raises doesn't keep the others from being
-        added: the error is logged and appended to `errors`, for the caller
-        to raise. One tracked by then counts as added and is finished by the
-        next refresh (__finish_tracked_streamers); one that wasn't is
-        found and loaded again by it (#658).
+        A channel that is tracked when a step of its loading raises counts as
+        added and doesn't keep the others from being added: the error is
+        logged and appended to `errors`, for the caller to raise, and the
+        next refresh finishes the channel (__finish_tracked_streamers, #658).
+        An error before that is raised at once, which ends the refresh: the
+        channels it would retire next stay while a replacement didn't load.
 
         A tracked channel the other pass owns is left to it, unless `adopt`
         says that pass's reconcile in this refresh would retire it (its
@@ -3609,31 +3609,33 @@ class TwitchChannelPointsMiner:
                     extra={"emoji": ":cry:"},
                 )
             except Exception as error:
+                if username not in existing_streamers:
+                    raise
                 if errors is not None:
                     errors.append(error)
                 logger.warning(
-                    f"Unable to load category streamer {username}: "
+                    f"Unable to finish loading category streamer {username}: "
                     f"{type(error).__name__}: {error}",
                     extra={"emoji": ":warning:", "category_log": True},
                 )
         return added
 
-    def __finish_tracked_streamers(self, streamers):
-        """Finish loading the channels tracked before a category refresh or
-        badge check: a step that raised in an earlier one (a PubSub
-        subscription) is done now, and nothing is for a channel that is
-        complete (#658). `streamers` is every one of them, whatever source has
-        it now: discovery may not find an unfinished one again (its lookup
-        failed, or the wildcard pass stood down), and one that is configured
-        or followed too no longer counts as discovered once it leaves its
-        category. One this check retired is skipped.
+    def __finish_tracked_streamers(self):
+        """Finish loading the tracked channels: a step that raised in an
+        earlier category refresh or badge check (a PubSub subscription) is
+        done now, and nothing is for a channel that is complete (#658).
+
+        Every tracked channel, whatever source has it now: discovery may not
+        find an unfinished one again (its lookup failed, or the wildcard pass
+        stood down), and one that is configured or followed too no longer
+        counts as discovered once it leaves its category. Callers run it
+        before they add or retire channels, so an error there can't keep it
+        from running.
 
         Each error is logged and returned; the other channels are still
         finished."""
         errors: list[Exception] = []
-        for streamer in streamers:
-            if streamer not in self.streamers:
-                continue
+        for streamer in list(self.streamers):
             try:
                 _finish_loading_streamer(self, streamer)
             except Exception as error:
@@ -3877,8 +3879,7 @@ class TwitchChannelPointsMiner:
         # The errors of steps that raised for one channel (its loading, its
         # retirement), already logged. Raised further down: the rest of the
         # refresh still runs (#628, #658).
-        errors: list[Exception] = []
-        tracked_before = list(self.streamers)
+        errors = self.__finish_tracked_streamers()
         added = self.__add_discovered_category_streamers(
             discovered_usernames,
             blacklist,
@@ -4039,8 +4040,6 @@ class TwitchChannelPointsMiner:
         if not wildcard_narrowed or wildcard_reconciled_cleanly:
             self.wildcard_discovery_scope = wildcard_scope
 
-        errors += self.__finish_tracked_streamers(tracked_before)
-
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both
         # callers hold config_reload_lock, under which shutdown sets
@@ -4066,8 +4065,8 @@ class TwitchChannelPointsMiner:
             # Before the summaries below, which would read as a success. The
             # watcher tries the saved configuration again on its next poll; a
             # scheduled refresh waits for its next slot. That refresh finishes
-            # or loads the channels whose loading raised; the retired ones are
-            # out of the lists, so it doesn't retire them twice.
+            # the channels whose loading raised; the retired ones are out of
+            # the lists, so it doesn't retire them twice.
             raise errors[0]
 
         if discovery_unavailable:

@@ -254,41 +254,67 @@ def test_a_check_keeps_the_daily_report_baseline(path):
 
 @category_paths
 def test_one_failing_channel_does_not_abandon_the_refresh(path, caplog):
-    # "one" fails after it was tracked, "three" before. The other channels
-    # are added, the stale one is retired, the worker starts, and only then
-    # is the first error raised.
-    miner, check = _discovering(path, ["one", "two", "three", "four"], worker=False)
+    # "one" and "three" fail once they are tracked. The other channels are
+    # added, the stale one is retired, the worker starts, and only then is
+    # the first error raised.
+    names = ["one", "two", "three", "four"]
+    miner, check = _discovering(path, names, worker=False)
     stale = _category("stale")
+    stale.channel_id = "id-stale"
     stale.from_wildcard_category = path == "wildcard"
     miner.streamers.append(stale)
     miner.original_streamers.append(5)
-    miner.ws_pool.failing = {"raid.id-one"}
-    get_channel_id = miner.twitch.get_channel_id
-
-    def failing_channel_id(username):
-        if username == "three":
-            raise RuntimeError("no ID for three")
-        return get_channel_id(username)
-
-    miner.twitch.get_channel_id = failing_channel_id
+    miner.ws_pool.failing = {"raid.id-one", "video-playback-by-id.id-three"}
 
     _run(path, check, "no thread for raid.id-one")
 
-    assert _names(miner) == ["one", "two", "four"]
-    assert len(miner.original_streamers) == 3
+    assert _names(miner) == names
+    assert len(miner.original_streamers) == 4
     _join_worker(miner)
     first, second = _warnings(caplog)
     assert "one" in first and "no thread for raid.id-one" in first
-    assert "three" in second and "no ID for three" in second
+    assert "three" in second and "video-playback-by-id.id-three" in second
 
-    # The next refresh finishes the one and loads the other.
     miner.ws_pool.failing = set()
+    check()
+
+    assert _names(miner) == names
+    assert miner.ws_pool.held() == _topics(*names)
+    listened = [topic for topic in miner.ws_pool.listened if "stale" not in topic]
+    assert sorted(listened) == _topics(*names)
+
+
+@category_paths
+def test_a_channel_that_does_not_load_keeps_the_ones_it_would_replace(path):
+    # An error before the channel is tracked ends the refresh at once, so
+    # nothing is retired for a replacement that isn't there. The next refresh
+    # loads it, retires the channel it replaces and starts the worker for the
+    # one the first refresh had already added.
+    miner, check = _discovering(path, ["one", "two"], worker=False)
+    old = _category("old")
+    old.from_wildcard_category = path == "wildcard"
+    old.settings.claim_drops = False
+    miner.streamers.append(old)
+    miner.original_streamers.append(5)
+    get_channel_id = miner.twitch.get_channel_id
+
+    def failing_channel_id(username):
+        if username == "two":
+            raise RuntimeError("no ID for two")
+        return get_channel_id(username)
+
+    miner.twitch.get_channel_id = failing_channel_id
+    _run(path, check, "no ID for two")
+
+    assert _names(miner) == ["old", "one"]
+    assert miner.streamers[0] is old
+
     miner.twitch.get_channel_id = get_channel_id
     check()
 
-    assert _names(miner) == ["one", "two", "three", "four"]
-    assert miner.ws_pool.held() == _topics("one", "two", "three", "four")
-    assert sorted(miner.ws_pool.listened) == _topics("one", "two", "three", "four")
+    assert _names(miner) == ["one", "two"]
+    assert miner.ws_pool.held() == _topics("one", "two")
+    _join_worker(miner)
 
 
 @category_paths
@@ -420,19 +446,39 @@ def test_a_channel_handed_to_another_source_unfinished_is_still_finished(path, k
 
 
 @every_path
-def test_an_unfinished_channel_the_check_retires_is_not_subscribed(path):
+def test_an_unfinished_channel_the_check_retires_keeps_no_topic(path):
     live = ["one", "two"]
     miner, check = _discovering(path, live)
     miner.ws_pool.failing = {"raid.id-one"}
     _run(path, check, "no thread for raid.id-one")
 
     live.remove("one")
-    # Still failing, but there is nothing left to try it for.
+    miner.ws_pool.failing = set()
     check()
 
     assert _names(miner) == ["two"]
     assert miner.ws_pool.held() == _topics("two")
-    assert miner.ws_pool.refused == ["raid.id-one"]
+
+
+@category_paths
+def test_a_channel_is_finished_while_another_one_never_loads(path):
+    # An error before a channel is tracked ends each refresh early.
+    live = ["one"]
+    miner, check = _discovering(path, live)
+    miner.ws_pool.failing = {"raid.id-one"}
+    _run(path, check, "no thread for raid.id-one")
+    miner.ws_pool.failing = set()
+
+    live.append("two")
+
+    def no_channel_id(username):
+        raise RuntimeError(f"no ID for {username}")
+
+    miner.twitch.get_channel_id = no_channel_id
+    _run(path, check, "no ID for two")
+
+    assert _names(miner) == ["one"]
+    assert miner.ws_pool.held() == _topics("one")
 
 
 @category_paths
