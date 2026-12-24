@@ -473,6 +473,49 @@ def test_a_badge_channel_is_finished_while_the_badge_inventory_is_down():
     assert miner.ws_pool.held() == _topics("one")
 
 
+def test_turning_badges_off_finishes_a_channel_another_source_keeps(
+    monkeypatch, caplog
+):
+    # No badge check runs any more, and there is no category to refresh. The
+    # step still raises when the save is applied: the watcher's retry of the
+    # same file finishes the channel, and the polls after it do nothing.
+    from tests.test_runner import _blacklist_config
+
+    miner, check = _discovering("badge", ["one", "two"])
+    miner.ws_pool.failing = {"raid.id-one"}
+    check()
+    one = miner.streamers[0]
+    one.explicitly_configured = True
+    caplog.clear()
+    applied = []
+    refresh = TwitchChannelPointsMiner.refresh_badge_drops
+
+    def recorded(self, mine_config, check=False):
+        applied.append(mine_config["auto_mine_badge_drops"])
+        if len(applied) == 2:
+            self.ws_pool.failing = set()
+        refresh(self, mine_config, check=check)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_badge_drops", recorded)
+    saved = _blacklist_config([], ("one",), auto_mine_badge_drops=False)
+
+    with caplog.at_level("ERROR"):
+        _drive_saves(
+            monkeypatch,
+            miner,
+            _blacklist_config([], ("one",), auto_mine_badge_drops=True),
+            [(b"saved", saved)] * 5,
+        )
+
+    assert applied == [False, False]
+    assert list(miner.streamers) == [one]
+    assert one.from_badge_campaign is False
+    assert miner.ws_pool.held() == _topics("one")
+    assert [record.getMessage() for record in caplog.records] == [
+        "Unable to reload configuration: no thread for raid.id-one"
+    ]
+
+
 @category_paths
 def test_the_worker_starts_while_another_channel_never_loads(path):
     # Each refresh ends at "two", also the one that tracked "one".

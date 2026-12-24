@@ -3635,8 +3635,9 @@ class TwitchChannelPointsMiner:
         counts as discovered once it leaves its category. The campaign sync
         worker, too: startup starts it when a channel claims Drops, so one
         that does without a worker means an earlier start failed or was never
-        reached. Callers hold config_reload_lock and run this before anything
-        else that can fail.
+        reached. Callers hold config_reload_lock. A check runs this before
+        anything else that can fail; with periodic checks off (an interval of
+        0), only a config reload does.
 
         Each error is logged and returned; the other steps still run."""
         errors: list[Exception] = []
@@ -5076,10 +5077,16 @@ class TwitchChannelPointsMiner:
         stays on: another source retired channels, and badge discovery skips
         a channel another source has loaded without noting it, so startup
         would load one of them as a badge channel.
+
+        Turned off, no later check finishes a channel whose loading raised
+        and which another source keeps, so it is finished here (#658). If a
+        step raises again, the error is raised once the badge channels are
+        retired, and the watcher's retry of the save tries it again.
         """
         if not self.running or self.ws_pool is None:
             raise RuntimeError("The miner is not ready for live configuration changes")
         enabled = mine_config.get("auto_mine_badge_drops", False) is True
+        errors: list[Exception] = []
         with _config_reload_locked(self):
             was_enabled = self.auto_mine_badge_drops is True
             self.auto_mine_badge_drops = enabled
@@ -5089,6 +5096,10 @@ class TwitchChannelPointsMiner:
                     earned_badge_changed=False,
                     reason="Badge campaigns turned off",
                 )
+            if not enabled and not self._stopping():
+                errors = self.__finish_tracked_streamers()
+        if errors:
+            raise errors[0]
         if enabled and (check or not was_enabled):
             self.__start_badge_check()
 
