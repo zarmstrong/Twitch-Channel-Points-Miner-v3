@@ -674,6 +674,111 @@ def test_a_retry_starts_the_drops_worker_an_earlier_addition_could_not(
     assert miner.sync_campaigns_thread is started[1]
 
 
+def _failing_worker_thread(monkeypatch, failures):
+    """Threads whose start raises for the first `failures` started. Returns
+    the threads started, those that raised included."""
+    from tests.test_source_switch_reload import miner_module
+
+    started = []
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, **_kwargs):
+            self.name = name
+
+        def start(self):
+            started.append(self)
+            if len(started) <= failures:
+                raise RuntimeError("can't start new thread")
+
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(miner_module.threading, "Thread", FakeThread)
+    return started
+
+
+def _worker_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "Unable to start the Drops campaign sync" in record.getMessage()
+    ]
+
+
+def test_a_failed_worker_start_does_not_replace_the_loading_error(monkeypatch, caplog):
+    # "good" claims Drops and is tracked, "bad" then fails to load, and the
+    # campaign sync worker "good" needs fails to start: the loading error is
+    # the one raised, and the worker's is logged (#630).
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch)
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    _fail_online_check(miner)
+    started = _failing_worker_thread(monkeypatch, failures=1)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="Twitch is down"):
+            miner.add_streamers([Streamer("good"), Streamer("bad")])
+
+    assert [thread.name for thread in started] == ["Sync campaigns/inventory"]
+    assert _names(miner) == ["good"]
+    assert miner.sync_campaigns_thread is None
+    assert _worker_warnings(caplog) == [
+        "Unable to start the Drops campaign sync for added channels: "
+        "RuntimeError: can't start new thread"
+    ]
+
+
+def test_a_failed_worker_start_alone_is_raised(monkeypatch, caplog):
+    # Every channel loaded: the worker's error is the only one, and the
+    # watcher needs it raised to try again.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch)
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    started = _failing_worker_thread(monkeypatch, failures=1)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            miner.add_streamers([Streamer("good")])
+
+    assert len(started) == 1
+    assert _names(miner) == ["good"]
+    assert miner.sync_campaigns_thread is None
+    assert _worker_warnings(caplog) == []
+
+
+def test_the_watcher_reports_the_loading_error_and_retries_the_worker(
+    monkeypatch, caplog
+):
+    # Both fail on the first poll: the reload error names what kept "bad"
+    # from loading. The next poll starts the worker although "bad" still
+    # fails.
+    from TwitchChannelPointsMiner.classes.Settings import Settings
+
+    miner = _real_miner(monkeypatch)
+    miner.sync_campaigns_thread = None
+    monkeypatch.setattr(Settings.streamer_settings, "claim_drops", True)
+    _fail_online_check(miner)
+    started = _failing_worker_thread(monkeypatch, failures=1)
+
+    with caplog.at_level(logging.WARNING):
+        # The third poll finds the miner stopped, which refuses the addition.
+        _watch(monkeypatch, miner, [], [(b"d1", ["good", "bad"])] * 3)
+
+    assert _reload_errors(caplog)[:2] == [
+        "Unable to reload configuration: Twitch is down",
+        "Unable to reload configuration: Twitch is down",
+    ]
+    assert len(_worker_warnings(caplog)) == 1
+    assert _names(miner) == ["good"]
+    assert len(started) == 2
+    assert miner.sync_campaigns_thread is started[1]
+
+
 def test_saves_after_an_addition_report_no_settings_change(monkeypatch, caplog):
     # Loading "good" fills in its settings' defaults. Neither the retry of a
     # failed addition nor a later save that leaves "good" as it is reports a
