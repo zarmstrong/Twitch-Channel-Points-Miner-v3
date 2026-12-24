@@ -25,7 +25,10 @@ from test_websockets_pool_on_message import (
 from test_wildcard_categories import _bare_miner
 
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
-from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
+from TwitchChannelPointsMiner.classes.entities.Streamer import (
+    Streamer,
+    StreamerSettings,
+)
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
@@ -304,6 +307,89 @@ def test_a_balance_that_never_loads_reports_no_gain():
     assert _session_gains(miner) == ["0"]
     assert _daily_report(miner) == ""
     assert miner.daily_report_streamers == {}
+
+
+@pytest.mark.parametrize("late_read", ["refresh", "bonus poll"])
+def test_a_read_from_an_earlier_tracking_sets_no_balance(monkeypatch, late_read):
+    # A slow request sent while the channel was tracked before answers once
+    # it is being added back.
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {})
+    alpha = Streamer("alpha")
+    alpha.settings = StreamerSettings(chat=ChatPresence.NEVER)
+    alpha.channel_points = 5000
+    miner = _miner(twitch, [alpha])
+    _with_daily_report(miner)
+    client = Twitch.__new__(Twitch)
+    client.running = True
+    asked, answer = threading.Event(), threading.Event()
+    claims = []
+
+    def late_answer(_username, **_retries):
+        asked.set()
+        assert answer.wait(5)
+        reply = _answer(5000)
+        points = reply.community.channel.edge.community_points
+        points.available_claim = SimpleNamespace(id="old-claim")
+        return reply
+
+    client.gql = SimpleNamespace(get_channel_points_context=late_answer)
+    monkeypatch.setattr(
+        Twitch,
+        "claim_bonus",
+        lambda _self, _streamer, claim_id, **_retries: claims.append(claim_id),
+    )
+    read = threading.Thread(
+        target=(
+            client.load_channel_points_context
+            if late_read == "refresh"
+            else client._Twitch__claim_bonus_without_push
+        ),
+        args=(alpha,) if late_read == "refresh" else (alpha, [alpha]),
+        daemon=True,
+    )
+    read.start()
+    assert asked.wait(5)
+
+    def load_as_the_old_answer_lands(streamer, claim=True):
+        answer.set()
+        read.join(5)
+        assert not read.is_alive()
+        streamer.set_balance(5300)
+
+    twitch.load_channel_points_context = load_as_the_old_answer_lands
+    miner.streamers[:] = []
+    miner.original_streamers[:] = []
+    miner.add_streamers([alpha])
+    alpha.update_history("WATCH", 10)
+    alpha.channel_points = 5310
+
+    assert _session_gains(miner) == ["10"]
+    assert "alpha: +10 channel points" in _daily_report(miner)
+    # Loading it again claims whatever waits there.
+    assert claims == []
+
+
+@pytest.mark.parametrize("loads_first", [True, False])
+def test_a_contribution_from_an_earlier_tracking_is_not_taken_off(loads_first):
+    alpha = Streamer("alpha")
+    alpha.channel_points = 5000
+    client = Twitch.__new__(Twitch)
+
+    def contribute(*_args):
+        # The channel is removed and added back while the request is out.
+        alpha.forget_balance()
+        if loads_first:
+            alpha.channel_points = 4900
+        return SimpleNamespace(error=None)
+
+    client.gql = SimpleNamespace(contribute_to_community_goal=contribute)
+    client._contribute_to_community_goal(alpha, "goal", "Goal", 100)
+
+    if not loads_first:
+        assert alpha.starting_balance is None
+        alpha.channel_points = 4900
+    assert (alpha.channel_points, alpha.starting_balance) == (4900, 4900)
 
 
 def test_no_goal_contribution_from_the_balance_of_an_earlier_tracking():

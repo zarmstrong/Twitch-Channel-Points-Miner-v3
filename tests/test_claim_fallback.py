@@ -18,6 +18,12 @@ twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch
 Twitch = twitch_module.Twitch
 
 
+class _BalanceNamespace(SimpleNamespace):
+    def set_balance(self, balance, era=None):
+        self.channel_points = balance
+        return True
+
+
 def _pool():
     # A refusal's ERR_BADAUTH log names the account.
     twitch = SimpleNamespace(twitch_login=SimpleNamespace(username="me"))
@@ -311,7 +317,7 @@ def _real_gql_fallback(monkeypatch, post):
     )
     # The miner shares a CopyOnWriteList, which retirement shrinks in place.
     streamers = CopyOnWriteList(
-        SimpleNamespace(
+        _BalanceNamespace(
             username=name,
             channel_id=f"id-{name}",
             is_watching=True,
@@ -595,6 +601,10 @@ class _RetiredOnBalanceUpdate:
         self._points = value
         if self in self._streamers:
             self._streamers.remove(self)
+
+    def set_balance(self, balance, era=None):
+        self.channel_points = balance
+        return True
 
 
 def test_a_channel_retired_after_the_read_check_is_still_not_claimed(monkeypatch):

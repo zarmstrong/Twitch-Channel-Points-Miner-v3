@@ -327,6 +327,7 @@ class Streamer(object):
         "offline_at",
         "_channel_points",
         "starting_balance",
+        "balance_era",
         "_balance_lock",
         "community_goals",
         "minute_watched_requests",
@@ -381,6 +382,9 @@ class Streamer(object):
         # none is (its load failed, say): channel_points reads 0 until then,
         # which isn't a balance to count gains from.
         self.starting_balance: int | None = None
+        # Counts the forget_balance calls: a request's reply from before one
+        # says what the channel had when it was tracked earlier.
+        self.balance_era = 0
         # A leaf lock: nothing else is taken, or waited for, under it.
         self._balance_lock = Lock()
         self.community_goals = {}
@@ -408,13 +412,19 @@ class Streamer(object):
     def channel_points(self, balance: int) -> None:
         self.set_balance(balance)
 
-    def set_balance(self, balance: int, payout: int = 0) -> None:
+    def set_balance(
+        self, balance: int, payout: int = 0, era: int | None = None
+    ) -> bool:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it.
+        `era` is balance_era when the balance was requested: False, with
+        nothing set, when forget_balance was called since.
 
         starting_balance is set once, under the lock, so a balance loaded on
         another thread meanwhile neither replaces it nor is replaced."""
         with self._balance_lock:
+            if era is not None and era != self.balance_era:
+                return False
             # In this order: readers take no lock, and one that sees a
             # starting balance must not see the 0 from before it.
             self._channel_points = balance
@@ -423,12 +433,21 @@ class Streamer(object):
                 # infinity): only whole ones are counted with.
                 whole = type(balance) is int and type(payout) is int
                 self.starting_balance = balance - payout if whole else balance
+            return True
+
+    def spend_balance(self, amount: int, era: int) -> None:
+        """Take what was just spent off the balance, unless forget_balance
+        was called since `era`, balance_era when the spend was requested."""
+        with self._balance_lock:
+            if era == self.balance_era and self.starting_balance is not None:
+                self._channel_points -= amount
 
     def forget_balance(self) -> None:
         """Back to no known balance, before a channel is loaded to be added:
         the object may be one mined earlier, with a balance from then."""
         with self._balance_lock:
             # In this order, for the readers without the lock (see above).
+            self.balance_era += 1
             self.starting_balance = None
             self._channel_points = 0
 
