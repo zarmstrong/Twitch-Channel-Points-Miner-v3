@@ -90,6 +90,18 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         kwargs.setdefault("origin", URL)
         return super().run_forever(*args, **kwargs)
 
+    def close(self, **kwargs):
+        # A hanging send holds the lock the close frame needs, which would hang
+        # shutdowns and retirements too. Cutting the connection ends the send.
+        self.keep_running = False
+        connection = self.sock
+        if connection is not None:
+            try:
+                connection.abort()
+            except OSError as error:
+                logger.debug(f"#{self.index} - Cutting the connection: {error}")
+        super().close(**kwargs)
+
     # --- What the pool asks of a socket ------------------------------------
 
     def listen(self, topic, auth_token=None):
@@ -151,6 +163,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
             return not self.lost_topics and all(
                 subscription.confirmed or subscription.asked_at > overdue
                 for subscription in self.subscriptions.values()
+                if subscription.wanted
             )
 
     @staticmethod
@@ -184,6 +197,9 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def _unsubscribe(self, subscription):
         """Under subscriptions_lock."""
+        # Forgotten at once: Hermes takes a new subscription to the topic sent
+        # right after this (500 of 500 in a live test, #565). Should it refuse
+        # one, the topic counts as lost.
         del self.subscriptions[subscription.topic]
         self.requests.put(self._request("unsubscribe", {"id": subscription.id}))
 

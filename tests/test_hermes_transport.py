@@ -31,6 +31,7 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import _normalize_push_tr
 from tests.test_twitch_drop_claim import bare_twitch
 
 REAL_SEND = WebSocketApp.send
+REAL_CLOSE = WebSocketApp.close
 REAL_SEND_REQUESTS = TwitchHermesWebSocket._send_requests
 EMPTY = SimpleQueue()
 TOKEN = "hermes-oauth-token-0123456789"
@@ -624,11 +625,10 @@ def test_a_missing_topic_makes_the_connection_unhealthy(
     assert websocket.can_deliver(channel) is False
     assert pool.claims_push_available() is True
 
-    if trouble != "unanswered":
-        # A topic nobody wants any more is no reason to reconnect.
-        pool.remove_streamer_topics(channel.streamer)
-        websocket.ping()
-        assert websocket.last_ping > 0
+    # A topic nobody wants any more is no reason to reconnect.
+    pool.remove_streamer_topics(channel.streamer)
+    websocket.ping()
+    assert websocket.last_ping > 0
 
 
 def test_a_revoked_claims_topic_counts_as_down(sent, monkeypatch):
@@ -692,6 +692,43 @@ def test_a_send_that_hangs_holds_up_nothing_and_ends_in_a_reconnect(sent, monkey
         near.close()
         far.close()
     assert pool.ws[0] is not websocket
+
+
+@pytest.mark.parametrize("how", ["shutdown", "retirement"])
+def test_closing_is_not_held_up_by_a_send_that_hangs(sent, monkeypatch, how):
+    # Real socket, sending thread, send and close.
+    topic = _channel_topic()
+    pool, websocket = _connected(sent, monkeypatch, topic)
+    _answer(websocket, _frames(sent, "subscribe")[0])
+    near, far = socket.socketpair()
+    connection = WebSocket()
+    connection.sock, connection.connected = near, True
+    websocket.sock = connection
+    monkeypatch.setattr(WebSocketApp, "send", REAL_SEND)
+    monkeypatch.setattr(WebSocketApp, "close", REAL_CLOSE)
+    sender = threading.Thread(target=REAL_SEND_REQUESTS, args=(websocket,), daemon=True)
+    websocket.listen("7" * 8_000_000)
+    closing = threading.Thread(
+        target=(
+            pool.end
+            if how == "shutdown"
+            else lambda: pool.remove_streamer_topics(topic.streamer)
+        ),
+        daemon=True,
+    )
+    try:
+        sender.start()
+        _wait_until(lambda: websocket.sending_since is not None)
+        sender.join(0.3)
+        assert sender.is_alive()
+        closing.start()
+        closing.join(5)
+        assert not closing.is_alive()
+        sender.join(5)
+        assert not sender.is_alive()
+    finally:
+        near.close()
+        far.close()
 
 
 def test_the_sending_thread_keeps_the_order_and_ends_with_the_socket(sent, monkeypatch):
