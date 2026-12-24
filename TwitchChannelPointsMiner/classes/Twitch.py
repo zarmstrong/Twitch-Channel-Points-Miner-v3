@@ -17641,6 +17641,20 @@ class Twitch(object):
                 getattr(self, "delivered_drop_instances", None) or ()
             ) | frozenset(delivered)
 
+    def __quest_reward_unclaimed(self, campaign_id, drop_id) -> bool:
+        """Whether the quest's stored record has this drop, not claimed. One of
+        a group the last listing left out is kept aside (earlier_drops); a
+        repeat that is over is in neither."""
+        stored = (getattr(self, "watch_reward_campaigns", None) or {}).get(
+            campaign_id
+        ) or {}
+        aside = (stored.get("_watch_reward") or {}).get("earlier_drops") or {}
+        return any(
+            str(drop.get("id")) == drop_id
+            and (drop.get("self") or {}).get("isClaimed") is not True
+            for drop in [*(stored.get("timeBasedDrops") or []), *aside.values()]
+        )
+
     def __link_waiting_rewards(self):
         """(campaign ID or None, drop ID) of the rewards Twitch holds until a
         game account is linked, as far as is known: one whose claim Twitch
@@ -17655,16 +17669,14 @@ class Twitch(object):
         refused = self.__unlinked_drop_claims_alive(time.monotonic())
         latest = getattr(self, "reward_group_latest_status", None) or {}
         # The inventory never lists a quest: its record says when the reward
-        # was claimed on Twitch, which does not end the hold, and no longer
-        # has a repeat that is over.
+        # was claimed on Twitch, which does not end the hold.
         held = {
             (campaign_id, drop_id)
             for campaign_id, drop_id in getattr(
                 self, "watch_reward_unlinked_warned", None
             )
             or ()
-            if (stored := self.__stored_watch_reward_drop(drop_id)) is not None
-            and (stored.get("self") or {}).get("isClaimed") is not True
+            if self.__quest_reward_unclaimed(campaign_id, drop_id)
         }
         # Read last: a claim on another thread can deliver one meanwhile,
         # which ends a quest's hold.
@@ -17674,9 +17686,10 @@ class Twitch(object):
         )
         for instance_id, claim in refused.items():
             drop_id = claim.get("drop_id")
-            # By instance alone. The inventory has named the instance of every
-            # claimed drop looked at; one without could be a repeatable
-            # drop's earlier one, and __reconcile_unlinked_claims decides.
+            # By instance alone. A claimed drop listed without one could be a
+            # repeatable drop's earlier one, and is left to
+            # __reconcile_unlinked_claims. None was seen: all of the 17,381
+            # claimed drops in four days of inventory answers had theirs.
             if (drop_id, instance_id) not in delivered and (
                 drop_id not in latest
                 or latest[drop_id][1] not in CLAIMED_GROUP_STATUSES

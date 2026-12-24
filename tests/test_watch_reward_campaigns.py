@@ -14194,6 +14194,7 @@ def test_sync_knows_a_waiting_drop_whose_own_dates_are_over(monkeypatch, caplog)
         ("accepted", CAPTURED),
         ("accepted meanwhile", CAPTURED),
         ("claimed on Twitch", CAPTURED),
+        ("left out of the listing", LINK_WAIT),
     ],
 )
 def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
@@ -14214,12 +14215,12 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
         assert not twitch.watch_reward_unlinked_warned
 
     waiting_rewards = getattr(Twitch, "_Twitch__link_waiting_rewards", None)
-    stored_drop = Twitch._Twitch__stored_watch_reward_drop
+    unclaimed = getattr(Twitch, "_Twitch__quest_reward_unclaimed", None)
     accepted = []
 
-    def accepted_while_read(self, drop_id):
+    def accepted_while_read(self, campaign_id, drop_id):
         # As the claim thread can, once the sync has looked the reward up.
-        found = copy.deepcopy(stored_drop(self, drop_id))
+        found = unclaimed(self, campaign_id, drop_id)
         if not accepted:
             accepted.append(drop_id)
             accept()
@@ -14228,13 +14229,15 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
     def read_what_waits(self):
         with monkeypatch.context() as patched:
             patched.setattr(
-                Twitch, "_Twitch__stored_watch_reward_drop", accepted_while_read
+                Twitch, "_Twitch__quest_reward_unclaimed", accepted_while_read
             )
             return waiting_rewards(self)
 
     def finished():
         twitch._Twitch__store_listed_watch_rewards([copy.deepcopy(claimable)])
         assert twitch.watch_reward_unlinked_holds
+
+    def left():
         if then == "accepted":
             accept()
         elif then == "accepted meanwhile":
@@ -14245,17 +14248,25 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
             twitch._Twitch__store_listed_watch_rewards(
                 [convert(watch_group(progress("CLAIMED", 60, 1), times=1))]
             )
+        elif then == "left out of the listing":
+            other = watch_group(progress("CLAIMED", 60, 1), times=1)
+            twitch._Twitch__store_listed_watch_rewards(
+                [convert(other | {"id": "group-other"})]
+            )
+            [stored] = twitch.watch_reward_campaigns.values()
+            assert drop_ids([Campaign(stored)]) == [["group-other"]]
         loop.streamer.stream.game = OTHER_CATEGORY
         loop.streamer.stream.campaigns_ids = ["other-campaign"]
 
     loop.before_pass[1] = finished
+    loop.before_pass[2] = left
 
     with caplog.at_level(logging.INFO):
-        loop.run(2)
+        loop.run(3)
 
     assert bool(accepted) == (then == "accepted meanwhile")
-    assert drop_ids(loop.stream_campaigns[0]) == [["group-watch"]]
-    assert loop.stream_campaigns[1] == []
+    assert drop_ids(loop.stream_campaigns[1]) == [["group-watch"]]
+    assert loop.stream_campaigns[2] == []
     assert f"because {reason} for " in stopped_line(caplog)
 
 
