@@ -25,8 +25,9 @@ HERMES_DUPLICATE = "SUB004"
 # Hermes's refusal of a subscription the connection has no room for.
 HERMES_FULL = "SUB006"
 # How long Hermes may take to answer a subscribe before the connection no
-# longer counts as healthy.
+# longer counts as healthy, and a send before the connection is cut.
 SUBSCRIBE_ANSWER_SECONDS = 60
+SEND_SECONDS = 60
 
 
 class _Subscription:
@@ -88,6 +89,8 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # time (see _send_requests).
         self.requests: deque[dict] = deque()
         self.sending = Lock()
+        # When the send now running started, or None.
+        self.send_started = None
         # By topic name, under the lock: at which coming ping() to ask for it
         # again (1 is the next one), and the wait to use after that.
         self.topics_to_retry = {}
@@ -160,6 +163,15 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # only the topics the pool wants.
         if self.is_closed is not False:
             return
+        started = self.send_started
+        if started is not None and time.monotonic() - started > SEND_SECONDS:
+            # The thread stuck in it may be the main loop, or hold a lock it
+            # needs. Cutting the socket ends that send and the reader, which
+            # reconnects.
+            logger.warning(f"#{self.index} - A send to Hermes hangs; reconnecting")
+            if self.sock is not None:
+                self.sock.abort()
+            return
         with self.subscriptions_lock:
             answer_due = time.monotonic() - SUBSCRIBE_ANSWER_SECONDS
             if not self.topics_without_room and all(
@@ -198,8 +210,10 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         while self.requests and self.sending.acquire(blocking=False):
             try:
                 while self.requests:
+                    self.send_started = time.monotonic()
                     self.send(self.requests.popleft())
             finally:
+                self.send_started = None
                 self.sending.release()
 
     def _unsubscribe(self, subscription):
@@ -315,6 +329,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                 else:
                     subscription.confirmed = True
                     self.topics_without_room.discard(subscription.topic)
+                    self.retry_waits.pop(subscription.topic, None)
                     if not subscription.wanted:
                         self._unsubscribe(subscription)
         self._send_requests()

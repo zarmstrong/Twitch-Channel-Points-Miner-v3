@@ -10,12 +10,13 @@ import importlib
 import inspect
 import json
 import logging
+import socket
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
-from websocket import WebSocketApp, WebSocketConnectionClosedException
+from websocket import WebSocket, WebSocketApp, WebSocketConnectionClosedException
 
 from TwitchChannelPointsMiner import TwitchChannelPointsMiner
 from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
@@ -28,6 +29,7 @@ from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import _normalize_push_transport
 from tests.test_twitch_drop_claim import bare_twitch
 
+REAL_SEND = WebSocketApp.send
 TOKEN = "hermes-oauth-token-0123456789"
 twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
 POOL_MODULE = "TwitchChannelPointsMiner.classes.WebSocketsPool"
@@ -702,6 +704,22 @@ def test_a_refused_topic_is_retried_for_good_but_ever_less_often(sent, monkeypat
     assert asked_at == [0, 1, 3, 7, 15, 31, 51, 71, 91]
 
 
+def test_each_revocation_after_a_recovery_is_retried_at_the_next_ping(
+    sent, monkeypatch
+):
+    _, websocket = _connected(sent, monkeypatch, _channel_topic())
+    for round_number in range(1, 5):
+        requests = _frames(sent, "subscribe")
+        assert len(requests) == round_number
+        _answer(websocket, requests[-1])
+        _receive(
+            websocket,
+            "subscriptionRevocation",
+            {"subscription": {"id": requests[-1]["subscribe"]["id"]}},
+        )
+        websocket.ping()
+
+
 def test_an_unanswered_subscribe_ends_in_a_reconnect(sent, monkeypatch):
     # Keepalives go on, so nothing else shows that the topic is missing.
     pool, websocket = _connected(sent, monkeypatch, _user_topic(), _channel_topic())
@@ -830,6 +848,48 @@ def test_a_hanging_send_holds_up_no_other_thread(sent, monkeypatch):
     # What was decided meanwhile goes out after it, in order.
     assert [frame["type"] for _, frame in sent] == ["subscribe", "unsubscribe"]
     assert list(websocket.requests) == []
+
+
+def test_a_send_that_hangs_too_long_is_cut_off(sent, monkeypatch, caplog):
+    # A real socket whose other end reads nothing: the unsubscribe blocks in
+    # it, on the thread that retires the channel.
+    topic = _channel_topic()
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), topic)
+    for request in _frames(sent, "subscribe"):
+        _answer(websocket, request)
+    near, far = socket.socketpair()
+    connection = WebSocket()
+    connection.sock, connection.connected = near, True
+    websocket.sock = connection
+    # The id is what an unsubscribe carries.
+    websocket.subscriptions[str(topic)].id = "7" * 8_000_000
+    monkeypatch.setattr(WebSocketApp, "send", REAL_SEND)
+    retiring = threading.Thread(
+        target=pool.remove_streamer_topics, args=(topic.streamer,), daemon=True
+    )
+    try:
+        retiring.start()
+        _wait_until(lambda: websocket.send_started is not None)
+        retiring.join(0.3)
+        assert retiring.is_alive()
+
+        websocket.ping()
+        retiring.join(0.3)
+        # Not while it may still get through.
+        assert retiring.is_alive()
+
+        websocket.send_started -= 61
+        with caplog.at_level(logging.WARNING):
+            websocket.ping()
+        retiring.join(5)
+        assert not retiring.is_alive()
+    finally:
+        near.close()
+        far.close()
+
+    assert websocket.is_closed is True
+    assert websocket.send_started is None
+    assert "A send to Hermes hangs; reconnecting" in caplog.text
 
 
 def test_a_reconnect_opens_hermes_again_and_asks_for_every_topic(
