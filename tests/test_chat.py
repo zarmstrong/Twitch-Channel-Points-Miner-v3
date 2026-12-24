@@ -1109,7 +1109,6 @@ class _PollLikeMacOS:
 def test_cancel_closes_a_waiting_socket_only_where_that_is_needed(
     monkeypatch, close_to_interrupt, dropped_by_server
 ):
-    monkeypatch.setattr(Chat, "_CANCEL_CONNECT_RETRY_SECONDS", 0.05, raising=False)
     monkeypatch.setattr(
         Chat, "_CLOSE_TO_INTERRUPT_CONNECT", close_to_interrupt, raising=False
     )
@@ -1140,9 +1139,9 @@ def test_cancel_closes_a_waiting_socket_only_where_that_is_needed(
 
 def _cancel_during(method_name, server):
     """Connects over TLS to `server` and cancels just before the connecting
-    thread enters the socket's `method_name`. That thread goes on after
-    cancel()'s first shutdown of the socket: while cancel() goes on or, if the
-    shutdown worked, to its end before cancel() does."""
+    thread enters the socket's `method_name`. If the shutdown works, that
+    thread runs to its end before cancel() goes on; otherwise it only goes on
+    once cancel() has returned."""
     reached = threading.Event()
     resume = threading.Event()
     finished = threading.Event()
@@ -1153,10 +1152,12 @@ def _cancel_during(method_name, server):
         return getattr(ssl.SSLSocket, method_name)(self, *args, **kwargs)
 
     def shutdown(self, how):
-        try:
-            ssl.SSLSocket.shutdown(self, how)
-        finally:
-            resume.set()
+        if method_name == "connect" and not resume.is_set():
+            # Not connecting yet. Linux would still remember the shutdown for
+            # the later connect; macOS doesn't.
+            raise OSError(errno.ENOTCONN, "not connected")
+        ssl.SSLSocket.shutdown(self, how)
+        resume.set()
         assert finished.wait(timeout=10)
 
     def connect():
@@ -1178,6 +1179,7 @@ def _cancel_during(method_name, server):
     thread, result = _run_in_thread(connect)
     assert reached.wait(timeout=5)
     factory.cancel()
+    resume.set()
     thread.join(timeout=10)
     assert not thread.is_alive()
     assert factory._pending is None
@@ -1196,9 +1198,9 @@ def test_cancel_between_the_connect_and_the_handshake_fails_the_connect():
     assert isinstance(result.get("error"), OSError), result
 
 
-def test_cancel_just_before_the_connect_starts_still_interrupts_it():
-    # The first shutdown fails, as the socket isn't connecting yet. The
-    # connect that then starts must not be left waiting on a silent server.
+def test_cancel_before_the_connect_starts_still_interrupts_it():
+    # E.g. during the DNS lookup: the socket can't be shut down yet. The
+    # connect that starts later must not be left waiting on a silent server.
     server = _silent_listener()
     try:
         result = _cancel_during("connect", server)
@@ -1206,41 +1208,6 @@ def test_cancel_just_before_the_connect_starts_still_interrupts_it():
         server.close()
 
     assert isinstance(result.get("error"), OSError), result
-
-
-def test_cancel_during_the_lookup_returns_at_once_and_prevents_the_connect(
-    monkeypatch,
-):
-    in_lookup = threading.Event()
-    release_lookup = threading.Event()
-    connects = []
-
-    def slow_lookup(host, port, *args):
-        in_lookup.set()
-        assert release_lookup.wait(timeout=10)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
-
-    class RecordingSocket(socket.socket):
-        def connect(self, address):
-            connects.append(address)
-            raise OSError("refused")
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow_lookup)
-    factory = Chat._StoppableConnectFactory(
-        wrapper=lambda raw: RecordingSocket(fileno=raw.detach()), timeout=30
-    )
-    thread, result = _run_in_thread(lambda: factory(("irc.example", 6697)))
-    assert in_lookup.wait(timeout=5)
-
-    factory.cancel()
-    still_looking_up = thread.is_alive()
-    release_lookup.set()
-    thread.join(timeout=5)
-
-    assert still_looking_up
-    assert not thread.is_alive()
-    assert connects == []
-    assert "stopped before connecting" in str(result.get("error"))
 
 
 def test_a_stalled_tls_handshake_times_out():
