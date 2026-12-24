@@ -429,14 +429,17 @@ class Streamer(object):
         return None if first is None else first[0]
 
     def start_balance_read(self) -> _Balance:
-        """Call right before a request for the balance goes out, and give
-        what it returns to set_balance with the answer.
+        """Call right before a request for the balance goes out (each send,
+        when it is retried), and give what it returns to set_balance with the
+        answer.
 
         It is the place the balance is in now. A balance that arrives while
         the request is out (a PubSub message, a goal contribution) puts a new
         place in, so an answer from before it ends up in one nobody reads any
         more (#661). That takes no lock, which end() could wait for as a
-        signal handler, and no check another thread could get in after."""
+        signal handler, and no check another thread could get in after. A
+        balance that arrives between this call and the send is kept as well,
+        though the answer may be newer: the next read brings that one."""
         first = self._first_balance.get("first")
         return self._first_read if first is None else self._balance or first[1]
 

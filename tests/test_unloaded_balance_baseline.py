@@ -59,7 +59,8 @@ def _load_balances(twitch, balances):
     """Have the production loader answer each channel's requests from its
     list in `balances`, the last one repeating."""
 
-    def get_channel_points_context(username):
+    def get_channel_points_context(username, before_send=lambda: None):
+        before_send()
         answers = balances[username]
         balance = answers.pop(0) if len(answers) > 1 else answers[0]
         if balance is FAILED:

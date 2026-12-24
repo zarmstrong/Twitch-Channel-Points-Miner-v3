@@ -66,7 +66,7 @@ def test_channel_points_context_limits_parallel_requests():
     active_requests = 0
     max_active_requests = 0
 
-    def get_channel_points_context(_username):
+    def get_channel_points_context(_username, before_send):
         nonlocal active_requests, max_active_requests
         with state_lock:
             active_requests += 1

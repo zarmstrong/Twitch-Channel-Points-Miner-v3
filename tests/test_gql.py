@@ -968,11 +968,12 @@ def test_load_channel_points_context_adapts_typed_response(monkeypatch):
         edge=SimpleNamespace(community_points=points),
         community_points_settings=SimpleNamespace(goals=[goal]),
     )
-    gql = SimpleNamespace(
-        get_channel_points_context=lambda username: SimpleNamespace(
-            community=SimpleNamespace(channel=channel)
-        )
-    )
+
+    def get_channel_points_context(username, before_send):
+        before_send()
+        return SimpleNamespace(community=SimpleNamespace(channel=channel))
+
+    gql = SimpleNamespace(get_channel_points_context=get_channel_points_context)
     twitch = twitch_with_gql(gql)
     claimed = []
     contributed = []
@@ -1395,7 +1396,7 @@ def test_channel_points_context_accepts_unavailable_community_points():
 
 def test_load_channel_points_keeps_state_when_points_are_unavailable():
     gql = SimpleNamespace(
-        get_channel_points_context=lambda username: SimpleNamespace(
+        get_channel_points_context=lambda username, before_send: SimpleNamespace(
             community=SimpleNamespace(
                 channel=SimpleNamespace(
                     edge=SimpleNamespace(community_points=None),

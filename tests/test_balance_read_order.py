@@ -12,6 +12,8 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import requests
+from test_gql import FakeResponse, client_session
 from test_websockets_pool_on_message import (
     POOL_MODULE,
     _points_earned,
@@ -23,8 +25,10 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
     StreamerSettings,
 )
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+from TwitchChannelPointsMiner.utils import AttemptStrategy
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +62,8 @@ def _twitch(balance, while_out=lambda: None, claim=None, goals=()):
     """A Twitch whose channel points request is answered with `balance`,
     after `while_out` ran."""
 
-    def get_channel_points_context(_username, **_retries):
+    def get_channel_points_context(_username, before_send=lambda: None, **_retries):
+        before_send()
         while_out()
         points = SimpleNamespace(
             balance=balance,
@@ -173,6 +178,71 @@ def test_a_push_while_the_read_waits_for_its_turn_does_not_outdate_it(read):
     read(twitch, streamer)
 
     assert streamer.channel_points == 5030
+
+
+def _real_client(*sends):
+    """A Twitch with the production GraphQL client, whose HTTP requests are
+    answered by `sends` in turn."""
+    sends = iter(sends)
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=0),
+        post_request=lambda *_args, **_kwargs: next(sends)(),
+    )
+    return twitch
+
+
+def _balance_payload(balance):
+    points = {"balance": balance, "activeMultipliers": [], "availableClaim": None}
+    channel = {
+        "self": {"communityPoints": points},
+        "communityPointsSettings": {"goals": []},
+    }
+    return FakeResponse(
+        {
+            "data": {"community": {"channel": channel}},
+            "extensions": {"operationName": "ChannelPointsContext"},
+        }
+    )
+
+
+@both_reads
+def test_a_payout_during_a_request_of_the_real_client_wins(read):
+    streamer = _streamer(4990)
+
+    def answer():
+        _payout(streamer)
+        return _balance_payload(4990)
+
+    read(_real_client(answer), streamer)
+
+    assert streamer.channel_points == 5010
+
+
+@pytest.mark.parametrize("paid_during, kept", [("first", 60), ("second", 5010)])
+def test_an_answer_is_as_new_as_the_send_it_answers(paid_during, kept):
+    # The first request times out, so the client sends it again.
+    streamer = _streamer(4990)
+    sent = []
+
+    def first():
+        sent.append("first")
+        if paid_during == "first":
+            _payout(streamer)
+        raise requests.Timeout("read timed out")
+
+    def second():
+        sent.append("second")
+        if paid_during == "second":
+            _payout(streamer)
+        return _balance_payload(60)
+
+    _refresh(_real_client(first, second), streamer)
+
+    assert sent == ["first", "second"]
+    assert streamer.channel_points == kept
 
 
 @both_reads
