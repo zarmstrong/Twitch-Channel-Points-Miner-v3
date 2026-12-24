@@ -403,6 +403,26 @@ def streamers_available():
     return available
 
 
+def _in_balance_order(entries):
+    """Chart ``entries`` (each with a numeric ``x``) by time, so that the last
+    one holds the current balance.
+
+    ``x`` has second resolution, and two payouts of the same second can be
+    recorded in reverse, so neither the first nor the last recorded entry of
+    a second is always the current one. Only a "Spent" entry lowers the
+    balance: between spends, a second's entries are ordered by balance."""
+
+    # Per second: the file needn't be in time order.
+    spends: dict[float, int] = {}
+    keyed = []
+    for entry in entries:
+        x = entry["x"]
+        spends[x] = spends.get(x, 0) + (entry.get("z") == "Spent")
+        keyed.append(((x, spends[x], _number_or_zero(entry.get("y"))), entry))
+    keyed.sort(key=lambda item: item[0])
+    return [entry for _, entry in keyed]
+
+
 def filter_datas(start_date, end_date, datas):
     # Note: https://stackoverflow.com/questions/4676195/why-do-i-need-to-multiply-unix-timestamps-by-1000-in-javascript
     if not isinstance(datas, dict):
@@ -425,15 +445,12 @@ def filter_datas(start_date, end_date, datas):
         datas["annotations"] = []
 
     if original_series:
-        datas["series"] = sorted(
-            (
-                entry
-                for entry in original_series
-                if isinstance(entry, dict)
-                and _is_number(entry.get("x"))
-                and start_date <= entry.get("x", -1) <= end_date
-            ),
-            key=lambda entry: (entry["x"], _number_or_zero(entry.get("y"))),
+        datas["series"] = _in_balance_order(
+            entry
+            for entry in original_series
+            if isinstance(entry, dict)
+            and _is_number(entry.get("x"))
+            and start_date <= entry.get("x", -1) <= end_date
         )
     else:
         datas["series"] = []
@@ -459,11 +476,7 @@ def filter_datas(start_date, end_date, datas):
             datas["series"] = []
             datas["annotations"] = []
             return datas
-        last_balance = max(
-            earlier_entries,
-            key=lambda entry: (entry["x"], _number_or_zero(entry.get("y"))),
-        )
-        last_balance = _number_or_zero(last_balance.get("y"))
+        last_balance = _number_or_zero(_in_balance_order(earlier_entries)[-1].get("y"))
 
         datas["series"] = [
             {"x": start_date, "y": last_balance, "z": "No Stream"},
@@ -549,17 +562,14 @@ def get_streamer_summary(streamer):
     if not isinstance(series, list):
         series = []
 
-    latest = max(
-        (
-            entry
-            for entry in series
-            if isinstance(entry, dict) and _is_number(entry.get("x"))
-        ),
-        key=lambda entry: entry["x"],
-        default=None,
+    ordered = _in_balance_order(
+        entry
+        for entry in series
+        if isinstance(entry, dict) and _is_number(entry.get("x"))
     )
-    if latest is None:
+    if not ordered:
         return {"points": 0, "last_activity": 0}
+    latest = ordered[-1]
     return {
         "points": _number_or_zero(latest.get("y")),
         "last_activity": latest["x"],
