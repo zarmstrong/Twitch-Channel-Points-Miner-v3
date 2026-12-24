@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.30.5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.4...3.30.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* **analytics:** keep a channel named like a report file apart from it ([#649](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/649)) ([6caeb75](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6caeb75a2f2f1de99b98209ec655762cbf63cd26))
+* **analytics:** set aside a streamer analytics file with JSON of the wrong shape ([#646](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/646)) ([a8e23c8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a8e23c88af3ba2c26b8e0cb611265d5881c20c89))
+* **categories:** retire a channel whole when a step of it fails ([#652](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/652)) ([853cd91](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/853cd91ab31117fd2ca7e930f3fc702d74716352))
+* **config:** keep the config watcher running when config.py calls exit() ([#644](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/644)) ([b0558f3](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/b0558f317c34fdb64ebcff39e7c6d54261d80649)), refs [#617](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/617)
+* **drops:** say when a category channel is left with no campaigns ([#650](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/650)) ([17b9dbc](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/17b9dbc56582f75f83de35d90e91287918da6615))
+
 ## [3.30.4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.3...3.30.4) (2026-12-23)
 
 
