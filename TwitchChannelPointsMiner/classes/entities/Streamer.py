@@ -386,7 +386,9 @@ class Streamer(object):
         # says what the channel had when it was tracked earlier.
         self.balance_era = 0
         # A leaf lock: nothing else is taken, or waited for, under it.
-        self._balance_lock = Lock()
+        # Reentrant: end() reads the balances as a signal handler, on a
+        # thread that may hold it.
+        self._balance_lock = RLock()
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -412,6 +414,12 @@ class Streamer(object):
     def channel_points(self, balance: int) -> None:
         self.set_balance(balance)
 
+    def known_balance(self) -> int | None:
+        """The balance, or None while none is known: one read of both, so a
+        forget_balance in between can't pass its 0 off as a balance."""
+        with self._balance_lock:
+            return self._channel_points if self.starting_balance is not None else None
+
     def set_balance(
         self, balance: int, payout: int = 0, era: int | None = None
     ) -> bool:
@@ -425,8 +433,8 @@ class Streamer(object):
         with self._balance_lock:
             if era is not None and era != self.balance_era:
                 return False
-            # In this order: readers take no lock, and one that sees a
-            # starting balance must not see the 0 from before it.
+            # In this order: known_balance on this same thread (a signal
+            # handler) must not see a starting balance with the 0 from before.
             self._channel_points = balance
             if self.starting_balance is None:
                 # Twitch's numbers, unchecked so far (json reads 1e309 as
@@ -446,7 +454,7 @@ class Streamer(object):
         """Back to no known balance, before a channel is loaded to be added:
         the object may be one mined earlier, with a balance from then."""
         with self._balance_lock:
-            # In this order, for the readers without the lock (see above).
+            # In this order, for the same reason.
             self.balance_era += 1
             self.starting_balance = None
             self._channel_points = 0

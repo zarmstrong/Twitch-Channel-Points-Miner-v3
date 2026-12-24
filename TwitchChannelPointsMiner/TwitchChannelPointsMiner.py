@@ -388,11 +388,12 @@ def _ws_pool(miner: "TwitchChannelPointsMiner") -> WebSocketsPool:
     return cast(WebSocketsPool, miner.ws_pool)
 
 
-def _balance_known(streamer):
-    """Whether a balance was ever read for the streamer. Until one is (its
+def _known_balance(streamer):
+    """The streamer's balance, None while none is known. Until one is (its
     load failed, or Twitch answered without one), channel_points is only the
     default 0 (#632)."""
-    return getattr(streamer, "starting_balance", 0) is not None
+    read = getattr(streamer, "known_balance", None)
+    return streamer.channel_points if read is None else read()
 
 
 def _session_baseline(streamer):
@@ -1848,9 +1849,9 @@ class TwitchChannelPointsMiner:
             self.history_streamers_loaded = True
             if Settings.logger.daily_report is True and self.daily_report_date is None:
                 self.daily_report_streamers = {
-                    streamer.username: _session_baseline(streamer)
+                    streamer.username: baseline
                     for streamer in self.streamers
-                    if _balance_known(streamer)
+                    if (baseline := _session_baseline(streamer)) is not None
                 }
                 self.daily_report_drop_progress = self.twitch.drop_report_snapshot()
                 self.daily_report_drop_progress_latest = self.daily_report_drop_progress
@@ -2358,9 +2359,10 @@ class TwitchChannelPointsMiner:
         current_points = {}
         unknown = []
         for streamer in list(self.streamers):
-            if _balance_known(streamer):
+            points = _known_balance(streamer)
+            if points is not None:
                 self.__settle_daily_report_baseline(streamer)
-                current_points[streamer.username] = streamer.channel_points
+                current_points[streamer.username] = points
             else:
                 unknown.append(streamer.username)
         # Channels retired since the last report keep their final balance here.
@@ -2516,14 +2518,13 @@ class TwitchChannelPointsMiner:
             for streamer in streamers:
                 # Its baseline follows once a balance is known (see
                 # __settle_daily_report_baseline).
-                if not _balance_known(streamer):
+                baseline = _session_baseline(streamer)
+                if baseline is None:
                     continue
                 # Live again: its current balance supersedes the retired one,
                 # and an earlier baseline from today still applies.
                 self.daily_report_retired_streamers.pop(streamer.username, None)
-                self.daily_report_streamers.setdefault(
-                    streamer.username, _session_baseline(streamer)
-                )
+                self.daily_report_streamers.setdefault(streamer.username, baseline)
             self.daily_report_state_dirty = True
 
     def __settle_daily_report_baseline(self, streamer):
@@ -2558,13 +2559,12 @@ class TwitchChannelPointsMiner:
         with self.daily_report_lock:
             for streamer in streamers:
                 # Not a final balance: the last known one, if any, stays.
-                if not _balance_known(streamer):
+                points = _known_balance(streamer)
+                if points is None:
                     continue
                 self.__settle_daily_report_baseline(streamer)
                 if streamer.username in self.daily_report_streamers:
-                    self.daily_report_retired_streamers[streamer.username] = (
-                        streamer.channel_points
-                    )
+                    self.daily_report_retired_streamers[streamer.username] = points
             self.daily_report_state_dirty = True
 
     def __drop_badge_catalog_loop(self, refresh_seconds):
@@ -5533,10 +5533,11 @@ class TwitchChannelPointsMiner:
                 if original_points is None:
                     # Its balance hadn't loaded when it was added: count from
                     # the first one known since, if there is one.
-                    original_points = streamer.starting_balance
+                    original_points = _session_baseline(streamer)
+                points = _known_balance(streamer)
                 gained = (
-                    streamer.channel_points - original_points
-                    if original_points is not None
+                    points - original_points
+                    if points is not None and original_points is not None
                     else 0
                 )
 

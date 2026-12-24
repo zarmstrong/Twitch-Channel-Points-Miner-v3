@@ -517,6 +517,47 @@ def test_the_last_known_balance_is_kept_while_none_loads():
     assert "alpha: +30 channel points" in _daily_report(miner, day=22)
 
 
+def test_a_report_during_a_re_add_does_not_take_its_reset_for_a_balance(monkeypatch):
+    alpha = Streamer("alpha")
+    alpha.channel_points = 5100
+    miner = _miner(_followers_twitch(()), [alpha])
+    _load_balances(miner.twitch, {})
+    # Retired, its final balance saved; the report still has it in its copy
+    # of the list when a reload adds the object again.
+    _with_daily_report(miner, baselines={"alpha": 5000}, retired={"alpha": 5100})
+    name = "_TwitchChannelPointsMiner__settle_daily_report_baseline"
+    settle = getattr(TwitchChannelPointsMiner, name)
+
+    def added_again_meanwhile(self, streamer):
+        streamer.forget_balance()
+        settle(self, streamer)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, name, added_again_meanwhile)
+    assert "alpha: +100 channel points" in _daily_report(miner)
+    assert miner.daily_report_streamers == {"alpha": 5100}
+
+
+def test_an_exit_that_interrupts_a_balance_update_still_records_balances():
+    # end() runs as a signal handler, possibly on a thread inside
+    # set_balance: waiting for its lock there would hang the exit.
+    miner = _miner(_followers_twitch(()), [Streamer("alpha")])
+    _load_balances(miner.twitch, {})
+    _with_daily_report(miner, baselines={"alpha": 5000})
+    (alpha,) = miner.streamers
+    alpha.channel_points = 5100
+
+    def interrupted():
+        with alpha._balance_lock:
+            miner._record_daily_report_retired_streamers([alpha])
+
+    thread = threading.Thread(target=interrupted, daemon=True)
+    thread.start()
+    thread.join(5)
+
+    assert not thread.is_alive()
+    assert miner.daily_report_retired_streamers == {"alpha": 5100}
+
+
 def test_a_late_baseline_is_saved_and_outlives_the_channel():
     miner = _miner(_followers_twitch(()), [Streamer("alpha")])
     _load_balances(miner.twitch, {})
