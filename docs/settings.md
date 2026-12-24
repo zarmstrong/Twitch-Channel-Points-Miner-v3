@@ -98,6 +98,34 @@ To opt back into spade, set `MINE_CONFIG["watch_event_transport"]` to `"spade"`.
 Other values are logged as an error and `"gql"` is used. A change applies after
 a restart.
 
+## Push transport
+
+Twitch pushes live events to the miner: points earned, bonus claims, raids,
+predictions, moments, claimable Drops, community goals, and streams starting
+and ending. `MINE_CONFIG["push_transport"]` chooses the socket they arrive on:
+
+- `"pubsub"` (default): the PubSub socket (`pubsub-edge.twitch.tv`), as in
+  earlier releases. Twitch shut PubSub down for third-party apps in April 2025.
+  It still answers the miner, but could stop without notice.
+- `"hermes"`: the socket Twitch's web client uses (`hermes.twitch.tv`). It
+  carries the same topics and messages. The miner puts up to 100 topics on one
+  Hermes connection, and up to 50 on a PubSub one.
+
+The miner doesn't switch between them by itself. With either one, it falls back
+to [checking for bonuses itself](logs.md#bonus-claims-without-pubsub) when the
+socket can't deliver bonus claims.
+
+`"hermes"` is opt-in because it has been tested less. In
+[side-by-side runs on December 24, 2026](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/565#issuecomment-8040324126),
+with both the TV and the Android login, every compared message arrived on both
+sockets with the same text: points earned, bonus claims, raids, channel
+predictions, community points channel updates, view counts, ads and stream-down.
+Hermes also accepted the topics for claimable Drops, the account's own
+predictions and moments, but no such event happened during those runs.
+
+Other values are logged as an error and `"pubsub"` is used. A change applies
+after a restart.
+
 ## Android login
 
 By default the miner logs in as Twitch's TV app. Twitch withholds some Drops

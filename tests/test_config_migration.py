@@ -810,7 +810,7 @@ ANALYTICS_CONFIG = None
 
     assert namespace["MINE_CONFIG"]["watch_event_transport"] == "gql"
     assert old_version == version
-    assert new_version == CONFIG_VERSION == 17
+    assert new_version == CONFIG_VERSION == 18
     assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
     assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
@@ -2955,3 +2955,41 @@ def test_package_has_no_f_string_reusing_its_own_quote_inside_an_expression():
                 if token.string.endswith(stack[-1]):
                     offenders.append(f"{path.name}:{token.start[0]}")
     assert not offenders
+
+
+@pytest.mark.parametrize("version", [0, 16, 17])
+def test_migration_adds_push_transport_with_todays_socket(version):
+    source = f"""\
+CONFIG_VERSION = {version}
+MINER_CONFIG = {{"username": "alice"}}
+STREAMERS = []
+MINE_CONFIG = {{"watch_event_transport": "spade"}}
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, _, new_version = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert namespace["MINE_CONFIG"]["push_transport"] == "pubsub"
+    assert namespace["MINE_CONFIG"]["watch_event_transport"] == "spade"
+    assert new_version == CONFIG_VERSION
+    assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
+
+
+@pytest.mark.parametrize("version", [0, 17, CONFIG_VERSION])
+def test_migration_keeps_an_existing_push_transport(version):
+    source = f"""\
+CONFIG_VERSION = {version}
+MINER_CONFIG = {{"username": "alice"}}
+STREAMERS = []
+MINE_CONFIG = {{"push_transport": "hermes"}}  # My explicit choice.
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, _, _ = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert namespace["MINE_CONFIG"]["push_transport"] == "hermes"
+    assert "# My explicit choice." in migrated

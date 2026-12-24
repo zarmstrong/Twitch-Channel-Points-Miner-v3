@@ -8,6 +8,7 @@ IRC = "irc.chat.twitch.tv"
 IRC_PORT = 6667
 IRC_TLS_PORT = 6697
 WEBSOCKET = "wss://pubsub-edge.twitch.tv/v1"
+HERMES_WEBSOCKET = "wss://hermes.twitch.tv/v1"
 CLIENT_ID = "ue6666qo983tsx6so1t0vnawi233wa"  # TV
 # CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"      # Browser
 # CLIENT_ID = "r8s4dac0uhzifbpu9sjdiwzctle17ff"     # Mobile Browser
@@ -48,6 +49,15 @@ WATCH_STREAK_MAX_MINUTES_MAX = 60
 # sendSpadeEvents GQL mutation Twitch's web client uses.
 WATCH_EVENT_TRANSPORTS = ("spade", "gql")
 WATCH_EVENT_TRANSPORT_DEFAULT = "gql"
+# push_transport: the socket Twitch's live events (bonus claims, raids,
+# predictions, stream up and down) arrive on. "pubsub" is the classic PubSub
+# socket, "hermes" the one Twitch's web client uses.
+PUSH_TRANSPORTS = ("pubsub", "hermes")
+PUSH_TRANSPORT_DEFAULT = "pubsub"
+# Topics per connection. PubSub allows 50. Hermes refused the 151st
+# subscription on a connection (#565); the margin is for ones being cancelled.
+PUBSUB_TOPICS_PER_SOCKET = 50
+HERMES_TOPICS_PER_SOCKET = 100
 
 USER_AGENTS = {
     "Windows": {

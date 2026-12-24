@@ -55,10 +55,13 @@ from TwitchChannelPointsMiner.classes.Twitch import (
     FINISHED_DROP_EVIDENCE_SYNC_WAIT_SECONDS,
     Twitch,
 )
+from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.classes.WatchPauseSchedule import WatchPauseSchedule
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.constants import (
     GITHUB_REPOSITORY_URL,
+    PUSH_TRANSPORT_DEFAULT,
+    PUSH_TRANSPORTS,
     WATCH_EVENT_TRANSPORT_DEFAULT,
     WATCH_EVENT_TRANSPORTS,
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
@@ -247,6 +250,19 @@ def _normalize_watch_event_transport(transport):
         + f'; using the default value "{WATCH_EVENT_TRANSPORT_DEFAULT}"'
     )
     return WATCH_EVENT_TRANSPORT_DEFAULT
+
+
+def _normalize_push_transport(transport):
+    if isinstance(transport, str):
+        normalized = transport.strip().lower()
+        if normalized in PUSH_TRANSPORTS:
+            return normalized
+    logger.error(
+        "push_transport must be "
+        + " or ".join(f'"{name}"' for name in PUSH_TRANSPORTS)
+        + f'; using the default value "{PUSH_TRANSPORT_DEFAULT}"'
+    )
+    return PUSH_TRANSPORT_DEFAULT
 
 
 def _normalize_wildcard_category_positive_int(value, name, default):
@@ -1249,6 +1265,7 @@ class TwitchChannelPointsMiner:
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
         watch_pause_schedule: dict | None = None,
+        push_transport: str = PUSH_TRANSPORT_DEFAULT,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1291,6 +1308,7 @@ class TwitchChannelPointsMiner:
                 wildcard_quests=wildcard_quests,
                 watch_event_transport=watch_event_transport,
                 watch_pause_schedule=watch_pause_schedule,
+                push_transport=push_transport,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1388,6 +1406,7 @@ class TwitchChannelPointsMiner:
         wildcard_quests: bool = False,
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
         watch_pause_schedule: dict | None = None,
+        push_transport: str = PUSH_TRANSPORT_DEFAULT,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1434,6 +1453,8 @@ class TwitchChannelPointsMiner:
             # Before the streamers load: with "gql" their spade URLs aren't
             # scraped.
             self.twitch.watch_event_transport = watch_event_transport
+            # Before the pool is made: it opens the sockets this names.
+            self.twitch.push_transport = _normalize_push_transport(push_transport)
             Settings.track_category_streamer_points = track_category_streamer_points
             self.twitch.category_drops_override_streamers = (
                 category_drops_override_streamers is True
@@ -2264,7 +2285,7 @@ class TwitchChannelPointsMiner:
                 and internet_connection_available() is True
             ):
                 logger.info(
-                    f"#{websocket.index} - The last PING was sent more than 10 minutes ago. Reconnecting to the WebSocket..."
+                    f"#{websocket.index} - {getattr(websocket, 'stalled_message', TwitchWebSocket.stalled_message)}. Reconnecting to the WebSocket..."
                 )
                 # Reconnecting waits at least 30 seconds, and longer while
                 # offline; on this thread it would hold up the daily report,

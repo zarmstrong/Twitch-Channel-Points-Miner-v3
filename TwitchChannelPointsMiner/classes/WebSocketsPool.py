@@ -22,8 +22,14 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     run_under_state_lock,
 )
 from TwitchChannelPointsMiner.classes.Settings import Events, Settings
+from TwitchChannelPointsMiner.classes.TwitchHermesWebSocket import TwitchHermesWebSocket
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
-from TwitchChannelPointsMiner.constants import WEBSOCKET
+from TwitchChannelPointsMiner.constants import (
+    HERMES_TOPICS_PER_SOCKET,
+    PUBSUB_TOPICS_PER_SOCKET,
+    PUSH_TRANSPORT_DEFAULT,
+    WEBSOCKET,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.utils import get_streamer, internet_connection_available
 
@@ -313,6 +319,12 @@ class WebSocketsPool:
     The two limits above are likely to be relaxed for approved third-party applications, as we start to better understand third-party requirements.
     """
 
+    def __uses_hermes(self):
+        """Whether MINE_CONFIG["push_transport"] is "hermes" (set on Twitch
+        by run(), before the pool is made)."""
+        transport = getattr(self.twitch, "push_transport", PUSH_TRANSPORT_DEFAULT)
+        return transport == "hermes"
+
     def claims_push_available(self):
         """Whether PubSub can deliver bonus claims now: a socket holding the
         community-points-user-v1 topic is open, not reconnecting, and Twitch
@@ -341,6 +353,11 @@ class WebSocketsPool:
         A held topic whose LISTEN couldn't be sent isn't sent again here: the
         failed send marked the socket closed (TwitchWebSocket.send), and the
         reconnect that follows replays its topics."""
+        topic_limit = (
+            HERMES_TOPICS_PER_SOCKET
+            if self.__uses_hermes()
+            else PUBSUB_TOPICS_PER_SOCKET
+        )
         with self.topic_lock:
             index = None
             for current_index, websocket in enumerate(self.ws):
@@ -350,7 +367,7 @@ class WebSocketsPool:
                     # connection has its topics replayed. Pending there as
                     # well, the topic would be listened to twice (#658).
                     return
-                if index is None and len(websocket.topics) < 50:
+                if index is None and len(websocket.topics) < topic_limit:
                     index = current_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
@@ -437,6 +454,15 @@ class WebSocketsPool:
             websocket.unlisten(topic, auth_token)
 
     def __new(self, index):
+        if self.__uses_hermes():
+            return TwitchHermesWebSocket(
+                index=index,
+                parent_pool=self,
+                on_message=WebSocketsPool.on_message,
+                on_open=WebSocketsPool.on_open,
+                on_error=WebSocketsPool.on_error,
+                on_close=WebSocketsPool.on_close,
+            )
         return TwitchWebSocket(
             index=index,
             parent_pool=self,
@@ -699,7 +725,7 @@ class WebSocketsPool:
 
                     if ws.elapsed_last_pong() > 5:
                         logger.info(
-                            f"#{ws.index} - The last PONG was received more than 5 minutes ago"
+                            f"#{ws.index} - The last {getattr(ws, 'heartbeat_name', 'PONG')} was received more than 5 minutes ago"
                         )
                         WebSocketsPool.handle_reconnection(ws)
 
@@ -768,7 +794,7 @@ class WebSocketsPool:
 
         if ws.forced_close is False:
             logger.info(
-                f"#{ws.index} - Reconnecting to Twitch PubSub server in ~60 seconds"
+                f"#{ws.index} - Reconnecting to Twitch {getattr(ws, 'server_name', 'PubSub')} server in ~60 seconds"
             )
             time.sleep(30)
 

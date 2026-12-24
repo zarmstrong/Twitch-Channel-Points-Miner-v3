@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 class TwitchWebSocket(WebSocketApp):
+    # For the log lines of the code that handles both transports.
+    server_name = "PubSub"
+    heartbeat_name = "PONG"
+    stalled_message = "The last PING was sent more than 10 minutes ago"
+
     def __init__(self, index, parent_pool, *args, **kw):
         super().__init__(*args, **kw)
         self.index = index

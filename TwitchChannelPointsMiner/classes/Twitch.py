@@ -156,6 +156,7 @@ from TwitchChannelPointsMiner.constants import (
     CLIENT_ID,
     CLIENT_VERSION,
     DROP_ID,
+    PUSH_TRANSPORT_DEFAULT,
     URL,
     USER_AGENTS,
     WATCH_EVENT_TRANSPORT_DEFAULT,
@@ -601,6 +602,7 @@ class Twitch(object):
         "reward_group_prune_at",
         "drop_watch_health",
         "watch_event_transport",
+        "push_transport",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
         "log_drop_checks",
@@ -852,6 +854,9 @@ class Twitch(object):
         # How minute-watched events are sent (run() sets it): with "gql" the
         # spade URL is never used, so it isn't scraped either.
         self.watch_event_transport = WATCH_EVENT_TRANSPORT_DEFAULT
+        # The socket live events arrive on (run() sets it); WebSocketsPool
+        # reads it for each connection it makes.
+        self.push_transport = PUSH_TRANSPORT_DEFAULT
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
         self.log_drop_checks = False
@@ -10465,7 +10470,8 @@ class Twitch(object):
                 )
 
     def _poll_bonus_claims_without_push(self, streamers, state, claims_push_available):
-        """Claim the watched channels' bonuses without PubSub (#565).
+        """Claim the watched channels' bonuses without PubSub, or without
+        Hermes when that is the push_transport (#565).
 
         PubSub announces a bonus on community-points-user-v1. Once that
         topic has had no open socket, or been refused, for
@@ -10483,11 +10489,13 @@ class Twitch(object):
         """
         if claims_push_available is None:
             return
+        transport = getattr(self, "push_transport", PUSH_TRANSPORT_DEFAULT)
+        server_name = "Hermes" if transport == "hermes" else "PubSub"
         now = time.monotonic()
         if claims_push_available():
             if state.bonus_polling:
                 logger.info(
-                    "PubSub delivers bonus claims again; no longer checking "
+                    f"{server_name} delivers bonus claims again; no longer checking "
                     "the watched channels for a bonus",
                     extra={"emoji": ":gift:"},
                 )
@@ -10502,7 +10510,7 @@ class Twitch(object):
         if not state.bonus_polling:
             state.bonus_polling = True
             logger.warning(
-                "PubSub hasn't been able to deliver bonus claims for "
+                f"{server_name} hasn't been able to deliver bonus claims for "
                 f"{BONUS_POLL_AFTER_SECONDS // 60} minutes; checking the "
                 "watched channels for a bonus every minute until it can",
                 extra={"emoji": ":warning:"},
