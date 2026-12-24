@@ -579,12 +579,28 @@ def test_a_payout_from_an_earlier_tracking_sets_no_balance(monkeypatch):
         streamer.forget_balance()
         return False
 
-    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", added_again_meanwhile)
-    WebSocketsPool.on_message(
-        _websocket([streamer]), _points_earned("WATCH", 10, balance=5010)
+    charted = []
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", True)
+    monkeypatch.setattr(Streamer, "persistent_annotations", lambda *_args: None)
+    monkeypatch.setattr(
+        f"{POOL_MODULE}._save_points_series",
+        lambda charting, _reason: charted.append(charting.channel_points),
     )
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", added_again_meanwhile)
+    websocket = _websocket([streamer])
+    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10, balance=5010))
 
     assert (streamer.channel_points, streamer.starting_balance) == (0, None)
+    # The 0 isn't a balance to chart, and the payout was still earned.
+    assert charted == []
+    assert streamer.history["WATCH"] == {"counter": 1, "amount": 10}
+
+    monkeypatch.setattr(f"{POOL_MODULE}.is_drop_discovered", lambda _streamer: False)
+    WebSocketsPool.on_message(
+        websocket,
+        _points_earned("WATCH", 10, "2026-12-14T19:05:00.123456Z", balance=5020),
+    )
+    assert charted == [5020]
 
 
 @pytest.mark.parametrize("amount", [float("inf"), float("nan"), "10", None])

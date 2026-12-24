@@ -34,6 +34,7 @@ class FakeStreamer:
 
     def set_balance(self, balance, payout=0, era=None):
         self.channel_points = balance
+        return True
 
     def stream_up_elapsed(self):
         return True

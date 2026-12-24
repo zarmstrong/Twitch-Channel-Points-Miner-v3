@@ -949,13 +949,15 @@ class WebSocketsPool:
                             balance = message.data["balance"]["balance"]
                             # The balance already includes what was earned.
                             point_gain = message.data.get("point_gain") or {}
-                            streamer.set_balance(
+                            stored = streamer.set_balance(
                                 balance,
                                 payout=point_gain.get("total_points", 0),
                                 era=balance_era,
                             )
-                            # Analytics switch
-                            if Settings.enable_analytics is True:
+                            # Analytics switch. A balance from before the
+                            # channel was added again wasn't stored: there is
+                            # none to chart.
+                            if Settings.enable_analytics is True and stored:
                                 _save_points_series(
                                     streamer,
                                     (

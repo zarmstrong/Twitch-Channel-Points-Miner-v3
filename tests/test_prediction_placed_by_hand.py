@@ -36,6 +36,7 @@ class RecordingStreamer:
 
     def set_balance(self, balance, payout=0, era=None):
         self.channel_points = balance
+        return True
 
     def persistent_series(self, event_type="Watch"):
         pass
