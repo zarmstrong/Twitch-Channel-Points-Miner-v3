@@ -59,7 +59,8 @@ def _load_balances(twitch, balances):
     """Have the production loader answer each channel's requests from its
     list in `balances`, the last one repeating."""
 
-    def get_channel_points_context(username):
+    def get_channel_points_context(username, before_send=lambda: None):
+        before_send()
         answers = balances[username]
         balance = answers.pop(0) if len(answers) > 1 else answers[0]
         if balance is FAILED:
@@ -554,7 +555,20 @@ def test_a_malformed_balance_is_no_baseline(monkeypatch, balance):
     assert (streamer.channel_points, streamer.starting_balance) == (5010, 5000)
 
 
-def test_another_thread_sees_the_first_balance_and_its_baseline_together():
+@pytest.mark.parametrize(
+    "bring, start",
+    [
+        (lambda streamer: streamer.set_balance(5010, payout=10), 5000),
+        (
+            lambda streamer: streamer.set_balance(
+                5010, read=streamer.start_balance_read()
+            ),
+            5010,
+        ),
+    ],
+    ids=["payout", "read"],
+)
+def test_another_thread_sees_the_first_balance_and_its_baseline_together(bring, start):
     # Read at every line of the update, where another thread can come in: a
     # refresh that finds a balance with no baseline would set its own, without
     # the payout, and a report that finds a baseline with the 0 from before
@@ -571,53 +585,66 @@ def test_another_thread_sees_the_first_balance_and_its_baseline_together():
     previous = sys.gettrace()
     sys.settrace(look)
     try:
-        streamer.set_balance(5010, payout=10)
+        bring(streamer)
     finally:
         sys.settrace(previous)
 
-    assert seen == {(0, None), (5010, 5000)}
+    assert seen == {(0, None), (5010, start)}
 
     # A refresh from then on leaves the baseline alone.
     streamer.channel_points = 5010
-    assert streamer.starting_balance == 5000
+    assert streamer.starting_balance == start
 
 
-def test_a_first_balance_does_not_undo_a_newer_one():
-    # A payout is handled as soon as the refresh's first balance is there.
+@pytest.mark.parametrize(
+    "arrived",
+    [
+        lambda streamer: streamer.starting_balance is not None,
+        lambda streamer: streamer.channel_points == 5010,
+    ],
+    ids=["baseline", "balance"],
+)
+def test_a_first_balance_does_not_undo_a_newer_one(arrived):
+    # A second payout is handled as soon as the first one's balance is there,
+    # or its baseline: both count.
     streamer = Streamer("alpha")
     paid = []
 
     def pay(_frame, _event, _arg):
-        if not paid and streamer.starting_balance is not None:
+        if not paid and arrived(streamer):
             paid.append(True)
             sys.settrace(None)
-            streamer.set_balance(5010, payout=10)
+            streamer.set_balance(5020, payout=10)
             sys.settrace(pay)
         return pay
 
     previous = sys.gettrace()
     sys.settrace(pay)
     try:
-        streamer.channel_points = 5000
+        streamer.set_balance(5010, payout=10)
     finally:
         sys.settrace(previous)
 
     assert paid
-    assert (streamer.channel_points, streamer.starting_balance) == (5010, 5000)
+    assert (streamer.channel_points, streamer.starting_balance) == (5020, 5000)
 
 
 def test_two_threads_bringing_the_first_balance_set_one_baseline():
     streamer = Streamer("alpha")
+    raced = []
 
     class SetMeanwhile(dict):
         def setdefault(self, key, value):
-            # The refresh's thread gets there first.
-            super().setdefault(key, (4990, 4990))
+            if not raced:
+                # The refresh's thread gets there first.
+                raced.append(True)
+                streamer.set_balance(4990, read=streamer.start_balance_read())
             return super().setdefault(key, value)
 
     streamer._first_balance = SetMeanwhile()
     streamer.set_balance(5010, payout=10)
 
+    assert raced
     assert (streamer.channel_points, streamer.starting_balance) == (5010, 4990)
 
 

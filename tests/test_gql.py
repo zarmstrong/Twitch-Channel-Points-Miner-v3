@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Exceptions import (
     CategoryLookupFailedException,
     StreamerDoesNotExistException,
@@ -967,11 +968,12 @@ def test_load_channel_points_context_adapts_typed_response(monkeypatch):
         edge=SimpleNamespace(community_points=points),
         community_points_settings=SimpleNamespace(goals=[goal]),
     )
-    gql = SimpleNamespace(
-        get_channel_points_context=lambda username: SimpleNamespace(
-            community=SimpleNamespace(channel=channel)
-        )
-    )
+
+    def get_channel_points_context(username, before_send):
+        before_send()
+        return SimpleNamespace(community=SimpleNamespace(channel=channel))
+
+    gql = SimpleNamespace(get_channel_points_context=get_channel_points_context)
     twitch = twitch_with_gql(gql)
     claimed = []
     contributed = []
@@ -985,13 +987,7 @@ def test_load_channel_points_context_adapts_typed_response(monkeypatch):
         "contribute_to_community_goals",
         lambda self, streamer: contributed.append(streamer),
     )
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=0,
-        activeMultipliers=None,
-        community_goals={},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
 
     twitch.load_channel_points_context(streamer)
 
@@ -1400,7 +1396,7 @@ def test_channel_points_context_accepts_unavailable_community_points():
 
 def test_load_channel_points_keeps_state_when_points_are_unavailable():
     gql = SimpleNamespace(
-        get_channel_points_context=lambda username: SimpleNamespace(
+        get_channel_points_context=lambda username, before_send: SimpleNamespace(
             community=SimpleNamespace(
                 channel=SimpleNamespace(
                     edge=SimpleNamespace(community_points=None),
@@ -1410,13 +1406,10 @@ def test_load_channel_points_keeps_state_when_points_are_unavailable():
         )
     )
     twitch = twitch_with_gql(gql)
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=55,
-        activeMultipliers=[{"factor": 2}],
-        community_goals={"existing": object()},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
+    streamer.channel_points = 55
+    streamer.activeMultipliers = [{"factor": 2}]
+    streamer.community_goals = {"existing": object()}
 
     twitch.load_channel_points_context(streamer)
 
@@ -1439,13 +1432,9 @@ def test_partial_channel_points_without_balance_preserves_state():
         client_session(), post_request=lambda *args, **kwargs: FakeResponse(payload)
     )
     twitch = twitch_with_gql(gql)
-    streamer = SimpleNamespace(
-        username="example",
-        channel_points=55,
-        activeMultipliers=[{"factor": 2}],
-        community_goals={},
-        settings=SimpleNamespace(community_goals=True),
-    )
+    streamer = Streamer("example", settings=SimpleNamespace(community_goals=True))
+    streamer.channel_points = 55
+    streamer.activeMultipliers = [{"factor": 2}]
 
     twitch.load_channel_points_context(streamer)
 

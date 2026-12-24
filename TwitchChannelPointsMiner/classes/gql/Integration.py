@@ -723,12 +723,14 @@ class GQL:
         username: str,
         attempt_strategy: AttemptStrategy | None = None,
         should_stop: Callable[[], bool] | None = None,
+        before_send: Callable[[], object] | None = None,
     ) -> ChannelPointsContextResponse:
         """
         Gets the channel points context for the streamer with the given username.
         :param username: The username of the streamer.
         :param attempt_strategy: Overrides the shared strategy for this call only.
         :param should_stop: Checked before each retry; True makes no further attempt.
+        :param before_send: Called right before each send (see post_gql_request_single).
         :return: The channel points context.
         :raises RetryError: If one or more errors occurred while attempting the request.
         """
@@ -740,6 +742,7 @@ class GQL:
             self.parser.parse_channel_points_context_response,
             attempt_strategy=attempt_strategy,
             should_stop=should_stop,
+            before_send=before_send,
         )
 
     def make_prediction(

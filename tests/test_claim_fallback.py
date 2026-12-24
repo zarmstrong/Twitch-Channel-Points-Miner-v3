@@ -10,6 +10,7 @@ import pytest
 
 from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
 from TwitchChannelPointsMiner.classes.entities.PubsubTopic import PubsubTopic
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from tests.test_twitch_drop_claim import bare_twitch
@@ -286,6 +287,17 @@ def _context_payload(available_claim):
     }
 
 
+def _watched_streamer(kind, name):
+    streamer = kind(
+        name,
+        settings=SimpleNamespace(community_goals=True),
+        explicitly_configured=True,
+    )
+    streamer.channel_id = f"id-{name}"
+    streamer.is_watching = streamer.is_online = True
+    return streamer
+
+
 def _real_gql_fallback(monkeypatch, post):
     from TwitchChannelPointsMiner.classes.gql.Integration import GQL
     from tests.test_gql import client_session
@@ -311,21 +323,7 @@ def _real_gql_fallback(monkeypatch, post):
     )
     # The miner shares a CopyOnWriteList, which retirement shrinks in place.
     streamers = CopyOnWriteList(
-        SimpleNamespace(
-            username=name,
-            channel_id=f"id-{name}",
-            is_watching=True,
-            is_online=True,
-            channel_points=0,
-            settings=SimpleNamespace(community_goals=True),
-            explicitly_configured=True,
-            from_followers=False,
-            from_category=False,
-            from_badge_campaign=False,
-            mark_chat_retired=lambda: None,
-            retire_chat=lambda: None,
-        )
-        for name in ("first", "second")
+        _watched_streamer(Streamer, name) for name in ("first", "second")
     )
     state = Twitch._MinuteWatchedLoopState()
 
@@ -577,24 +575,16 @@ def test_a_channel_retired_while_waiting_for_a_read_slot_is_not_read(monkeypatch
     assert claims == [("second", "claim-second")]
 
 
-class _RetiredOnBalanceUpdate:
+class _RetiredOnBalanceUpdate(Streamer):
     """A channel retired by another thread just as its balance is stored:
     after the post-read check, before the claim."""
 
-    def __init__(self, streamers, **fields):
-        self.__dict__.update(fields)
-        self._streamers = streamers
-        self._points = 0
+    streamers = ()
 
-    @property
-    def channel_points(self):
-        return self._points
-
-    @channel_points.setter
-    def channel_points(self, value):
-        self._points = value
-        if self in self._streamers:
-            self._streamers.remove(self)
+    def set_balance(self, *args, **kwargs):
+        super().set_balance(*args, **kwargs)
+        if self in self.streamers:
+            self.streamers.remove(self)
 
 
 def test_a_channel_retired_after_the_read_check_is_still_not_claimed(monkeypatch):
@@ -609,15 +599,8 @@ def test_a_channel_retired_after_the_read_check_is_still_not_claimed(monkeypatch
     _twitch, streamers, claims, _contributions, poll = _real_gql_fallback(
         monkeypatch, post
     )
-    template = streamers[0]
-    first = _RetiredOnBalanceUpdate(
-        streamers,
-        username="first",
-        channel_id="id-first",
-        is_watching=True,
-        is_online=True,
-        settings=template.settings,
-    )
+    first = _watched_streamer(_RetiredOnBalanceUpdate, "first")
+    first.streamers = streamers
     streamers[:] = [first, streamers[1]]
 
     poll()
