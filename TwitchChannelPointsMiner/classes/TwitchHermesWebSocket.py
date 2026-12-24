@@ -22,6 +22,8 @@ MAX_PINGS_BETWEEN_RETRIES = 20
 # Hermes's refusal of a second subscription to a topic. Its answer has a field
 # of that name with the id of the first.
 HERMES_DUPLICATE = "SUB004"
+# Hermes's refusal of a subscription the connection has no room for.
+HERMES_FULL = "SUB006"
 # How long Hermes may take to answer a subscribe before the connection no
 # longer counts as healthy.
 SUBSCRIBE_ANSWER_SECONDS = 60
@@ -90,6 +92,10 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # again (1 is the next one), and the wait to use after that.
         self.topics_to_retry = {}
         self.retry_waits = {}
+        # Topics last refused because the connection is full, under the lock.
+        # The pool puts fewer on it than Hermes takes, so it is filled by
+        # cancelled ones: gone in a moment, or left behind for good.
+        self.topics_without_room = set()
 
     def run_forever(self, *args, **kwargs):
         # Hermes is the web client's socket, so connect from its origin.
@@ -130,6 +136,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         with self.subscriptions_lock:
             self.topics_to_retry.pop(str(topic), None)
             self.retry_waits.pop(str(topic), None)
+            self.topics_without_room.discard(str(topic))
             subscription = self.subscriptions.get(str(topic))
             if subscription is None:
                 return
@@ -148,13 +155,14 @@ class TwitchHermesWebSocket(TwitchWebSocket):
     def ping(self):
         # Hermes has no client PING: it sends keepalives by itself. Only a
         # working connection counts, so the main loop's "no PING for 10
-        # minutes" check reconnects one whose sends keep failing, or that
-        # leaves a subscribe unanswered.
+        # minutes" check reconnects one whose sends keep failing, that leaves
+        # a subscribe unanswered, or that stays full. The new connection holds
+        # only the topics the pool wants.
         if self.is_closed is not False:
             return
         with self.subscriptions_lock:
             answer_due = time.monotonic() - SUBSCRIBE_ANSWER_SECONDS
-            if all(
+            if not self.topics_without_room and all(
                 subscription.confirmed or subscription.asked_at > answer_due
                 for subscription in self.subscriptions.values()
             ):
@@ -302,8 +310,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                     # connection.
                     if subscription.wanted and code != HERMES_UNAUTHORIZED:
                         self._retry_later(subscription.topic)
+                        if code == HERMES_FULL:
+                            self.topics_without_room.add(subscription.topic)
                 else:
                     subscription.confirmed = True
+                    self.topics_without_room.discard(subscription.topic)
                     if not subscription.wanted:
                         self._unsubscribe(subscription)
         self._send_requests()

@@ -652,6 +652,42 @@ def test_topics_refused_while_cancelled_ones_filled_the_connection_are_retried(
     assert held == {s.id for s in websocket.subscriptions.values()}
 
 
+def test_a_connection_that_stays_full_is_replaced(sent, monkeypatch):
+    # Hermes didn't carry out the unsubscribes: the subscriptions it keeps
+    # fill the connection, and asking again can't change that.
+    kept, late = _channel_topic("1"), _channel_topic("2")
+    _, websocket = _connected(sent, monkeypatch, kept, late)
+    first, _ = _frames(sent, "subscribe")
+    _answer(websocket, first)
+    for _ in range(3):
+        request = _frames(sent, "subscribe")[-1]
+        _answer(websocket, request, "error", "SUB006", "too many subscriptions")
+        websocket.last_ping = 0
+        for _ in range(4):
+            websocket.ping()
+        # The main loop reconnects a socket whose last_ping gets old.
+        assert websocket.last_ping == 0
+
+    # Room again in time: healthy.
+    _answer(websocket, _frames(sent, "subscribe")[-1])
+    websocket.ping()
+    assert websocket.last_ping > 0
+
+
+def test_a_removed_topic_no_longer_makes_a_full_connection_unhealthy(sent, monkeypatch):
+    topic = _channel_topic()
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), topic)
+    user, channel = _frames(sent, "subscribe")
+    _answer(websocket, user)
+    _answer(websocket, channel, "error", "SUB006", "too many subscriptions")
+    pool.remove_streamer_topics(topic.streamer)
+    websocket.last_ping = 0
+
+    websocket.ping()
+
+    assert websocket.last_ping > 0
+
+
 def test_a_refused_topic_is_retried_for_good_but_ever_less_often(sent, monkeypatch):
     _, websocket = _connected(sent, monkeypatch, _channel_topic())
     asked_at = []
