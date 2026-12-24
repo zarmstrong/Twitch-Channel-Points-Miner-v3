@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import socket
 import time
 import uuid
@@ -101,6 +102,9 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         if self.connection is not None:
             try:
                 self.connection.shutdown(socket.SHUT_RDWR)
+                if os.name == "nt":
+                    # A shutdown doesn't wake a waiting send on Windows.
+                    self.connection.close()
             except OSError as error:
                 logger.debug(f"#{self.index} - Cutting the connection: {error}")
         super().close(**kwargs)
