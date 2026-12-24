@@ -420,11 +420,13 @@ class Streamer(object):
     def set_balance(self, balance: int, payout: int = 0) -> None:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it."""
-        if balance is not None and not self._first_balance:
-            # Twitch's numbers, unchecked so far (json reads 1e309 as
-            # infinity): only whole ones are counted with.
-            whole = type(balance) is int and type(payout) is int
-            start = balance - payout if whole else balance
+        # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
+        # only whole ones are counted with, else the last balance stays.
+        if type(balance) is not int:
+            logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
+            return
+        if not self._first_balance:
+            start = balance - payout if type(payout) is int else balance
             # Both in one step, before the balance below: of two threads
             # bringing the first one, one sets it, and a thread that sees a
             # starting balance never sees the 0 from before it.

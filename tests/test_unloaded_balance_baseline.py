@@ -529,6 +529,31 @@ def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
     assert (streamer.channel_points, streamer.starting_balance) == (5010, 5010)
 
 
+@pytest.mark.parametrize("balance", [float("inf"), float("nan"), "5010", None])
+def test_a_malformed_balance_is_no_baseline(monkeypatch, balance):
+    streamer = _pubsub_streamer(monkeypatch)
+    websocket = _websocket([streamer])
+
+    WebSocketsPool.on_message(
+        websocket,
+        _pubsub(
+            "community-points-user-v1",
+            "2",
+            {
+                "type": "points-spent",
+                "data": {
+                    "timestamp": "2026-12-14T19:00:00.123456Z",
+                    "balance": {"balance": balance, "channel_id": "2"},
+                },
+            },
+        ),
+    )
+    assert (streamer.channel_points, streamer.starting_balance) == (0, None)
+
+    WebSocketsPool.on_message(websocket, _points_earned("WATCH", 10, balance=5010))
+    assert (streamer.channel_points, streamer.starting_balance) == (5010, 5000)
+
+
 def test_another_thread_sees_the_first_balance_and_its_baseline_together():
     # Read at every line of the update, where another thread can come in: a
     # refresh that finds a balance with no baseline would set its own, without
