@@ -526,6 +526,53 @@ def test_an_unsubscribe_waits_for_the_subscriptions_answer(sent, monkeypatch):
     assert delivered == []
 
 
+@pytest.mark.parametrize("wanted", [True, False])
+def test_a_topic_hermes_still_sends_is_taken_over(sent, monkeypatch, caplog, wanted):
+    # An unsubscribe Hermes didn't carry out, and the channel added again: it
+    # refuses the new subscription and names the old one.
+    topic = _channel_topic()
+    _, websocket = _connected(sent, monkeypatch, topic)
+    (first,) = _frames(sent, "subscribe")
+    old_id = first["subscribe"]["id"]
+    _answer(websocket, first)
+    websocket.unlisten(topic, TOKEN)
+    websocket.listen(topic, TOKEN)
+    _, second = _frames(sent, "subscribe")
+    if not wanted:
+        websocket.unlisten(topic, TOKEN)
+    sent.clear()
+    delivered = []
+    websocket.pool_on_message = lambda ws, message: delivered.append(
+        json.loads(message)
+    )
+
+    _receive(
+        websocket,
+        "subscribeResponse",
+        {
+            "subscription": {"id": second["subscribe"]["id"]},
+            "SUB004": {"existingSubscriptionId": old_id},
+            "result": "error",
+            "error": "duplicate subscription",
+            "errorCode": "SUB004",
+        },
+        parentId=second["id"],
+    )
+    _notify(websocket, old_id, {"type": "viewcount"})
+
+    if wanted:
+        assert websocket.can_deliver(topic) is True
+        assert [frame["type"] for frame in delivered] == ["RESPONSE", "MESSAGE"]
+        assert delivered[0]["error"] == ""
+        assert sent == []
+    else:
+        assert delivered == []
+        (unsubscribe,) = _frames(sent, "unsubscribe")
+        assert unsubscribe["unsubscribe"] == {"id": old_id}
+    websocket.ping()
+    assert _frames(sent, "subscribe") == []
+
+
 def test_a_topic_wanted_again_before_the_answer_keeps_its_subscription(
     sent, monkeypatch
 ):
@@ -698,6 +745,55 @@ def test_a_failed_send_stops_the_ping_clock(sent, monkeypatch):
 
     assert websocket.is_closed is True
     assert websocket.last_ping == 0
+
+
+def test_a_hanging_send_holds_up_no_other_thread(sent, monkeypatch):
+    # A send on a dead connection can hang until the socket is aborted. The
+    # minute watcher asks about claims, the reader thread gets messages and
+    # a reload retires channels meanwhile.
+    gone = _channel_topic("2")
+    pool, websocket = _connected(sent, monkeypatch, _user_topic(), gone)
+    user, channel = _frames(sent, "subscribe")
+    _answer(websocket, user)
+    _answer(websocket, channel)
+    delivered = []
+    websocket.pool_on_message = lambda ws, message: delivered.append(message)
+    hanging, release = threading.Event(), threading.Event()
+    record = WebSocketApp.send
+
+    def hang(self, data):
+        if not hanging.is_set():
+            hanging.set()
+            assert release.wait(20)
+        record(self, data)
+
+    monkeypatch.setattr(WebSocketApp, "send", hang)
+    sent.clear()
+    sender = threading.Thread(target=websocket.listen, args=(_channel_topic("3"),))
+    sender.start()
+    assert hanging.wait(5)
+    results = []
+
+    def others():
+        results.append(pool.claims_push_available())
+        _notify(websocket, user["subscribe"]["id"], {"type": "points-earned"})
+        pool.remove_streamer_topics(gone.streamer)
+        websocket.ping()
+        results.append("done")
+
+    other = threading.Thread(target=others, daemon=True)
+    other.start()
+    other.join(5)
+    finished = list(results)
+    release.set()
+    sender.join(5)
+    other.join(5)
+
+    assert finished == [True, "done"]
+    assert len(delivered) == 1
+    # What was decided meanwhile goes out after it, in order.
+    assert [frame["type"] for _, frame in sent] == ["subscribe", "unsubscribe"]
+    assert list(websocket.requests) == []
 
 
 def test_a_reconnect_opens_hermes_again_and_asks_for_every_topic(

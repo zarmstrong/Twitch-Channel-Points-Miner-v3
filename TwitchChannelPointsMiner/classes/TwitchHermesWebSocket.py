@@ -2,8 +2,9 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
-from threading import RLock
+from threading import Lock, RLock
 
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.constants import (
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 # ping() (every 25 to 30 seconds), then after 2, 4, ... more, up to this many
 # (about 10 minutes), for as long as it is wanted.
 MAX_PINGS_BETWEEN_RETRIES = 20
+# Hermes's refusal of a second subscription to a topic. Its answer has a field
+# of that name with the id of the first.
+HERMES_DUPLICATE = "SUB004"
 # How long Hermes may take to answer a subscribe before the connection no
 # longer counts as healthy.
 SUBSCRIBE_ANSWER_SECONDS = 60
@@ -73,10 +77,15 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         self.pool_on_message = on_message
         self.authenticate_id = None
         self.handshake_done = False
-        # By topic name. Held while a request about one is sent, so that a
-        # subscribe and an unsubscribe go out in the order they were decided.
+        # By topic name. The lock is never held while sending: a send can hang
+        # on a dead connection, and the minute watcher, the reader thread and
+        # retirements would hang with it.
         self.subscriptions = {}
         self.subscriptions_lock = RLock()
+        # Requests in the order they were decided, sent by one thread at a
+        # time (see _send_requests).
+        self.requests: deque[dict] = deque()
+        self.sending = Lock()
         # By topic name, under the lock: at which coming ping() to ask for it
         # again (1 is the next one), and the wait to use after that.
         self.topics_to_retry = {}
@@ -91,29 +100,31 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def listen(self, topic, auth_token=None):
         # The connection is authenticated as a whole: no token per topic.
-        self._subscribe(str(topic))
+        with self.subscriptions_lock:
+            self._subscribe(str(topic))
+        self._send_requests()
 
     def _subscribe(self, name):
-        with self.subscriptions_lock:
-            self.topics_to_retry.pop(name, None)
-            subscription = self.subscriptions.get(name)
-            if subscription is not None:
-                # Hermes refuses a second subscription to a topic. One that
-                # was cancelled before its answer came is wanted again.
-                subscription.wanted = True
-                return
-            subscription = _Subscription(name)
-            self.subscriptions[name] = subscription
-            request = self._request(
-                "subscribe",
-                {
-                    "id": subscription.id,
-                    "type": "pubsub",
-                    "pubsub": {"topic": name},
-                },
-            )
-            self.listen_nonces[request["id"]] = name
-            self.send(request)
+        """Under subscriptions_lock; _send_requests() has to follow."""
+        self.topics_to_retry.pop(name, None)
+        subscription = self.subscriptions.get(name)
+        if subscription is not None:
+            # Hermes refuses a second subscription to a topic. One that
+            # was cancelled before its answer came is wanted again.
+            subscription.wanted = True
+            return
+        subscription = _Subscription(name)
+        self.subscriptions[name] = subscription
+        request = self._request(
+            "subscribe",
+            {
+                "id": subscription.id,
+                "type": "pubsub",
+                "pubsub": {"topic": name},
+            },
+        )
+        self.listen_nonces[request["id"]] = name
+        self.requests.append(request)
 
     def unlisten(self, topic, auth_token=None):
         with self.subscriptions_lock:
@@ -128,11 +139,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                 # Hermes doesn't know the subscription until it has answered,
                 # and would refuse the unsubscribe: sent with the answer.
                 subscription.wanted = False
+        self._send_requests()
 
     def can_deliver(self, topic):
-        with self.subscriptions_lock:
-            subscription = self.subscriptions.get(str(topic))
-            return subscription is not None and subscription.confirmed
+        subscription = self.subscriptions.get(str(topic))
+        return subscription is not None and subscription.confirmed
 
     def ping(self):
         # Hermes has no client PING: it sends keepalives by itself. Only a
@@ -153,6 +164,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                     self.topics_to_retry[name] = pings - 1
                 else:
                     self._subscribe(name)
+        self._send_requests()
 
     @staticmethod
     def loggable_request(request):
@@ -172,10 +184,20 @@ class TwitchHermesWebSocket(TwitchWebSocket):
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
 
+    def _send_requests(self):
+        """Send what is queued, unless another thread is already doing so:
+        that one sends it too, and this one never waits for its send."""
+        while self.requests and self.sending.acquire(blocking=False):
+            try:
+                while self.requests:
+                    self.send(self.requests.popleft())
+            finally:
+                self.sending.release()
+
     def _unsubscribe(self, subscription):
-        """Under subscriptions_lock."""
+        """Under subscriptions_lock; _send_requests() has to follow."""
         del self.subscriptions[subscription.topic]
-        self.send(self._request("unsubscribe", {"id": subscription.id}))
+        self.requests.append(self._request("unsubscribe", {"id": subscription.id}))
 
     def _retry_later(self, name):
         """Ask for a topic again at a coming ping(), each time after a longer
@@ -264,6 +286,14 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         code = body.get("errorCode")
         with self.subscriptions_lock:
             subscription = self._subscription_of(body)
+            existing = body.get(HERMES_DUPLICATE)
+            if subscription is not None and isinstance(existing, dict):
+                existing_id = existing.get("existingSubscriptionId")
+                if not accepted and isinstance(existing_id, str):
+                    # Hermes still sends the topic, under an earlier id (an
+                    # unsubscribe it didn't carry out): use that one.
+                    subscription.id = existing_id
+                    accepted = True
             if subscription is not None:
                 if not accepted:
                     del self.subscriptions[subscription.topic]
@@ -276,6 +306,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                     subscription.confirmed = True
                     if not subscription.wanted:
                         self._unsubscribe(subscription)
+        self._send_requests()
         if subscription is not None and not subscription.wanted:
             # Nobody waits for this answer any more.
             self.listen_nonces.pop(frame.get("parentId"), None)
