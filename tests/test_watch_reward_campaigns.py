@@ -13837,7 +13837,8 @@ def claim_answered(twitch, connected, status="ELIGIBLE_FOR_ALL", instance="one")
 
 
 def inventory_lists(twitch, *claimed):
-    """An inventory read that lists an instance of drop-1 for each."""
+    """An inventory read that lists an instance of drop-1 for each: claimed,
+    not claimed, or claimed with "no ID"."""
     [drop] = ordinary_campaign(minutes=100)["timeBasedDrops"]
     twitch._Twitch__cache_drop_inventory_progress(
         {
@@ -13848,7 +13849,12 @@ def inventory_lists(twitch, *claimed):
                         drop
                         | {
                             "self": drop["self"]
-                            | {"isClaimed": is_claimed, "dropInstanceID": f"i{number}"}
+                            | {
+                                "isClaimed": is_claimed is not False,
+                                "dropInstanceID": (
+                                    None if is_claimed == "no ID" else f"i{number}"
+                                ),
+                            }
                         }
                         for number, is_claimed in enumerate(claimed)
                     ]
@@ -13884,6 +13890,7 @@ def inventory_lists(twitch, *claimed):
             ],
             CAPTURED,
         ),
+        ([listed_as_waiting_for_a_link, (inventory_lists, "no ID")], CAPTURED),
         # Listed, not claimed.
         ([listed_as_waiting_for_a_link, (inventory_lists, False)], LINK_WAIT),
         # A repeatable drop: the earlier instance is not the one that waits,
@@ -13937,6 +13944,7 @@ def inventory_lists(twitch, *claimed):
         "listed, delivered",
         "listed, claimed before",
         "refused, then claimed on Twitch",
+        "listed, then claimed with no instance ID",
         "listed, in the inventory",
         "refused, earlier instance claimed",
         "refused, only the earlier instance listed",

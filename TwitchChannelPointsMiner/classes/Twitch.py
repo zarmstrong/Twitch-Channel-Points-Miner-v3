@@ -827,7 +827,7 @@ class Twitch(object):
         # Drop IDs whose claim Twitch accepted. Kept across inventory syncs,
         # which may never confirm the claim (see __finished_drop_ids).
         self.accepted_drop_ids = frozenset()
-        # (drop ID, instance ID) of the rewards that went out: Twitch accepted
+        # (drop ID, instance ID or None) of the rewards that went out: Twitch accepted
         # the claim without holding it for a game account link, or the
         # inventory lists the instance claimed (see __link_waiting_drop_ids).
         self.delivered_drop_instances = frozenset()
@@ -1668,12 +1668,8 @@ class Twitch(object):
                     if newer_minutes is not None and newer_minutes > current_minutes:
                         current_minutes = newer_minutes
                     instance_id = drop_self.get("dropInstanceID")
-                    if (
-                        drop.get("id")
-                        and instance_id
-                        and drop_self.get("isClaimed") is True
-                    ):
-                        delivered.add((str(drop["id"]), instance_id))
+                    if drop.get("id") and drop_self.get("isClaimed") is True:
+                        delivered.add((str(drop["id"]), instance_id or None))
                     # An accepted claim counts as claimed; the inventory is lagging.
                     claimed = (
                         drop_self.get("isClaimed") is True
@@ -17619,9 +17615,9 @@ class Twitch(object):
             raise
 
     def __note_delivered_drops(self, delivered):
-        """Remember rewards that went out, as (drop ID, instance ID), for
-        __link_waiting_drop_ids. One that did never waits again: a repeatable
-        drop's next reward is another instance."""
+        """Remember rewards that went out, as (drop ID, instance ID or None
+        when not known), for __link_waiting_drop_ids. One that did never waits
+        again: a repeatable drop's next reward is another instance."""
         with self.__drop_state_lock("reward_group_finished_lock"):
             self.delivered_drop_instances = frozenset(
                 getattr(self, "delivered_drop_instances", None) or ()
