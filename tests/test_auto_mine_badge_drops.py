@@ -911,9 +911,15 @@ def test_category_refresh_reorders_existing_streamers_to_latest_priority():
     miner = TwitchChannelPointsMiner.__new__(TwitchChannelPointsMiner)
 
     miner.category_lookup_failure_streaks = {}
-    lower_priority = Streamer("blacklisted", from_category=True)
-    explicit = Streamer("explicit", explicitly_configured=True)
-    higher_priority = Streamer("allchannel", from_category=True)
+    lower_priority = Streamer(
+        "blacklisted", settings=StreamerSettings(), from_category=True
+    )
+    explicit = Streamer(
+        "explicit", settings=StreamerSettings(), explicitly_configured=True
+    )
+    higher_priority = Streamer(
+        "allchannel", settings=StreamerSettings(), from_category=True
+    )
     miner.username = "testuser"
     miner.twitch = FakeTwitch()
     miner.streamers = [lower_priority, explicit, higher_priority]

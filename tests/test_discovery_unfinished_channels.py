@@ -1,0 +1,445 @@
+"""A discovered channel whose loading raised is finished by the next check (#658).
+
+Category, wildcard and badge discovery track a channel first, then record its
+daily-report baseline and subscribe to its PubSub topics. When one of those
+steps raises, the channel stays tracked, and the next check, which finds it
+already tracked, must do what is missing instead of leaving it without (for
+example) its stream-up and stream-down messages.
+"""
+
+import logging
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from tests.test_source_switch_reload import (
+    _badge_miner,
+    _category,
+    _drive_saves,
+    _miner,
+    _names,
+    _switching_twitch,
+)
+from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+from TwitchChannelPointsMiner.classes.Exceptions import CategoryLookupFailedException
+from TwitchChannelPointsMiner.classes.Settings import Settings
+from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
+from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
+
+CONFIGS = {
+    "category": {"categories": ["game"], "wildcard_categories": False},
+    "wildcard": {"categories": [], "wildcard_categories": True},
+}
+CHANNEL_TOPICS = (
+    "video-playback-by-id",
+    "raid",
+    "predictions-channel-v1",
+    "community-moments-channel-v1",
+    "community-points-channel-v1",
+)
+USER_TOPIC = "user-drop-events.viewer-1"
+
+every_path = pytest.mark.parametrize("path", ["category", "wildcard", "badge"])
+category_paths = pytest.mark.parametrize("path", ["category", "wildcard"])
+
+
+class _Pool(WebSocketsPool):
+    """The production pool over sockets that never connect: `listened` has
+    every LISTEN sent. A submit raises, before it reaches the pool, while
+    `failing` has the topic's name."""
+
+    def __init__(self, twitch, streamers):
+        super().__init__(twitch, streamers, {})
+        self.failing = set()
+        self.listened = []
+        self.refused = []
+
+    def submit(self, topic):
+        if str(topic) in self.failing:
+            self.refused.append(str(topic))
+            raise RuntimeError(f"no thread for {topic}")
+        super().submit(topic)
+
+    def held(self):
+        return sorted(str(topic) for websocket in self.ws for topic in websocket.topics)
+
+
+@pytest.fixture(autouse=True)
+def offline_sockets(monkeypatch):
+    def start(pool, index):
+        pool.ws[index].is_opened = True
+
+    monkeypatch.setattr(WebSocketsPool, "_WebSocketsPool__start", start)
+    monkeypatch.setattr(
+        TwitchWebSocket,
+        "listen",
+        lambda self, topic, auth_token=None: self.parent_pool.listened.append(
+            str(topic)
+        ),
+    )
+
+
+def _discovering(path, live, worker=True):
+    """A miner whose `path` discovery finds the channels in `live`, with every
+    subscription switched on, and a function that runs one check."""
+    if path == "badge":
+        miner = _badge_miner(True)
+        twitch = miner.twitch
+        twitch.get_live_streamers_for_category = lambda selector, **kwargs: (
+            [] if kwargs.get("restricted_campaigns") else list(live)
+        )
+        check = miner._TwitchChannelPointsMiner__auto_mine_badge_campaigns
+    else:
+        twitch = _switching_twitch()
+        twitch.get_live_streamers_for_category = lambda *args, **kwargs: list(live)
+        miner = _miner(twitch)
+
+        def check():
+            miner.refresh_categories(CONFIGS[path])
+
+    twitch.sync_campaigns = lambda streamers: None
+    miner.streamers = CopyOnWriteList()
+    miner.original_streamers = CopyOnWriteList()
+    miner.ws_pool = _Pool(twitch, miner.streamers)
+    if not worker:
+        miner.sync_campaigns_thread = None
+    for name in (
+        "follow_raid",
+        "make_predictions",
+        "claim_moments",
+        "community_goals",
+        "claim_drops",
+    ):
+        setattr(Settings.streamer_settings, name, True)
+    return miner, check
+
+
+def _topics(*usernames):
+    return sorted(
+        [f"{topic}.id-{name}" for name in usernames for topic in CHANNEL_TOPICS]
+        + [USER_TOPIC]
+    )
+
+
+def _run(path, check, message=None):
+    """One check. A category refresh raises the first error (`message`); a
+    badge check logs it."""
+    if message is None or path == "badge":
+        check()
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            check()
+        assert str(raised.value) == message
+
+
+def _join_worker(miner):
+    worker = miner.sync_campaigns_thread
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+
+
+def _warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+
+
+@every_path
+@pytest.mark.parametrize(
+    "failing", [f"{topic}.id-one" for topic in CHANNEL_TOPICS] + [USER_TOPIC]
+)
+def test_the_next_check_finishes_a_channel_whose_subscription_raised(path, failing):
+    miner, check = _discovering(path, ["one"])
+    miner.ws_pool.failing = {failing}
+
+    _run(path, check, f"no thread for {failing}")
+
+    (one,) = miner.streamers
+    assert failing not in miner.ws_pool.held()
+
+    miner.ws_pool.failing = set()
+    check()
+
+    assert list(miner.streamers) == [one]
+    assert len(miner.original_streamers) == 1
+    assert miner.ws_pool.held() == _topics("one")
+    assert sorted(miner.ws_pool.listened) == _topics("one")
+
+
+@every_path
+def test_a_complete_channel_is_not_subscribed_again(path):
+    miner, check = _discovering(path, ["one", "two"])
+    check()
+    streamers = list(miner.streamers)
+    listened = list(miner.ws_pool.listened)
+    assert sorted(listened) == _topics("one", "two")
+
+    check()
+    check()
+
+    assert list(miner.streamers) == streamers
+    assert miner.ws_pool.listened == listened
+
+
+@every_path
+def test_a_check_keeps_the_daily_report_baseline(path):
+    miner, check = _discovering(path, ["one"])
+    Settings.logger.daily_report = True
+    miner.daily_report_lock = threading.Lock()
+    miner.daily_report_streamers = {}
+    miner.daily_report_retired_streamers = {}
+    miner.daily_report_state_dirty = False
+    miner.twitch.load_channel_points_context = lambda streamer: setattr(
+        streamer, "channel_points", 100
+    )
+    check()
+    assert miner.daily_report_streamers == {"one": 100}
+
+    miner.streamers[0].channel_points = 150
+    check()
+
+    assert miner.daily_report_streamers == {"one": 100}
+    assert miner.daily_report_retired_streamers == {}
+
+
+@category_paths
+def test_one_failing_channel_does_not_abandon_the_refresh(path, caplog):
+    # "one" fails after it was tracked, "three" before. The other channels
+    # are added, the stale one is retired, the worker starts, and only then
+    # is the first error raised.
+    miner, check = _discovering(path, ["one", "two", "three", "four"], worker=False)
+    stale = _category("stale")
+    stale.from_wildcard_category = path == "wildcard"
+    miner.streamers.append(stale)
+    miner.original_streamers.append(5)
+    miner.ws_pool.failing = {"raid.id-one"}
+    get_channel_id = miner.twitch.get_channel_id
+
+    def failing_channel_id(username):
+        if username == "three":
+            raise RuntimeError("no ID for three")
+        return get_channel_id(username)
+
+    miner.twitch.get_channel_id = failing_channel_id
+
+    _run(path, check, "no thread for raid.id-one")
+
+    assert _names(miner) == ["one", "two", "four"]
+    assert len(miner.original_streamers) == 3
+    _join_worker(miner)
+    first, second = _warnings(caplog)
+    assert "one" in first and "no thread for raid.id-one" in first
+    assert "three" in second and "no ID for three" in second
+
+    # The next refresh finishes the one and loads the other.
+    miner.ws_pool.failing = set()
+    miner.twitch.get_channel_id = get_channel_id
+    check()
+
+    assert _names(miner) == ["one", "two", "three", "four"]
+    assert miner.ws_pool.held() == _topics("one", "two", "three", "four")
+    assert sorted(miner.ws_pool.listened) == _topics("one", "two", "three", "four")
+
+
+@category_paths
+def test_the_worker_starts_for_a_channel_whose_report_step_raised(path, monkeypatch):
+    # The step right after the channel is tracked: it counts as added, or no
+    # later refresh would find one to add and start the worker.
+    miner, check = _discovering(path, ["one"], worker=False)
+    calls = []
+
+    def record(self, streamers):
+        calls.append([streamer.username for streamer in streamers])
+        if len(calls) == 1:
+            raise RuntimeError("report failed")
+
+    monkeypatch.setattr(
+        TwitchChannelPointsMiner, "_record_daily_report_streamers", record
+    )
+
+    _run(path, check, "report failed")
+
+    assert _names(miner) == ["one"]
+    _join_worker(miner)
+    check()
+    assert miner.ws_pool.held() == _topics("one")
+    assert ["one"] in calls[1:]
+
+
+@category_paths
+def test_the_next_refresh_starts_a_worker_that_failed_to_start(path, monkeypatch):
+    miner, check = _discovering(path, ["one"], worker=False)
+    name = "_TwitchChannelPointsMiner__start_campaign_sync_worker"
+    start = getattr(TwitchChannelPointsMiner, name)
+
+    def failing_start(self):
+        raise RuntimeError("no thread left")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(TwitchChannelPointsMiner, name, failing_start)
+        _run(path, check, "no thread left")
+    assert getattr(TwitchChannelPointsMiner, name) is start
+    assert miner.sync_campaigns_thread is None
+
+    check()
+
+    _join_worker(miner)
+
+
+@every_path
+def test_a_channel_that_keeps_failing_does_not_stop_the_others(path, caplog):
+    live = ["one", "two"]
+    miner, check = _discovering(path, live)
+    failing = "video-playback-by-id.id-one"
+    miner.ws_pool.failing = {failing}
+    _run(path, check, f"no thread for {failing}")
+
+    live.append("three")
+    _run(path, check, f"no thread for {failing}")
+    _run(path, check, f"no thread for {failing}")
+
+    assert _names(miner) == ["one", "two", "three"]
+    held = miner.ws_pool.held()
+    assert [topic for topic in held if topic.endswith("id-one")] == []
+    assert held == _topics("two", "three")
+    # Tried once per check, and logged each time.
+    assert miner.ws_pool.refused == [failing] * 3
+    warnings = _warnings(caplog)
+    assert len(warnings) == 3
+    assert all("one" in line and failing in line for line in warnings)
+
+
+def test_a_wildcard_channel_is_finished_while_the_wildcard_pass_stands_down():
+    # The preferred pass finds a channel, so the wildcard pass doesn't look
+    # and its channel is kept without being found again.
+    miner, check = _discovering("wildcard", ["wild"])
+    miner.ws_pool.failing = {"video-playback-by-id.id-wild"}
+    _run("wildcard", check, "no thread for video-playback-by-id.id-wild")
+    miner.ws_pool.failing = set()
+
+    miner.twitch.get_live_streamers_for_category = lambda *args, **kwargs: ["one"]
+    miner.refresh_categories({"categories": ["game"], "wildcard_categories": True})
+
+    assert len(miner.twitch.wildcard_calls) == 1
+    assert sorted(_names(miner)) == ["one", "wild"]
+    assert miner.ws_pool.held() == _topics("one", "wild")
+
+
+@pytest.mark.parametrize("path", ["category", "badge"])
+def test_a_channel_kept_through_a_failed_lookup_is_finished(path):
+    miner, check = _discovering(path, ["one"])
+    miner.ws_pool.failing = {"raid.id-one"}
+    _run(path, check, "no thread for raid.id-one")
+    miner.ws_pool.failing = set()
+
+    def failed_lookup(*args, **kwargs):
+        raise CategoryLookupFailedException("lookup failed")
+
+    miner.twitch.get_live_streamers_for_category = failed_lookup
+    check()
+
+    assert _names(miner) == ["one"]
+    assert miner.ws_pool.held() == _topics("one")
+
+
+@every_path
+def test_an_unfinished_channel_the_check_retires_is_not_subscribed(path):
+    live = ["one", "two"]
+    miner, check = _discovering(path, live)
+    miner.ws_pool.failing = {"raid.id-one"}
+    _run(path, check, "no thread for raid.id-one")
+
+    live.remove("one")
+    # Still failing, but there is nothing left to try it for.
+    check()
+
+    assert _names(miner) == ["two"]
+    assert miner.ws_pool.held() == _topics("two")
+    assert miner.ws_pool.refused == ["raid.id-one"]
+
+
+@category_paths
+def test_the_watcher_retries_the_save_until_the_channel_is_finished(
+    monkeypatch, caplog, path
+):
+    # The retry of the same file finishes the channel, and the polls after
+    # it refresh nothing.
+    from tests.test_runner import _blacklist_config
+
+    miner, _check = _discovering(path, ["one", "two"], worker=False)
+    miner.ws_pool.failing = {"raid.id-one"}
+    refreshes = []
+    refresh = TwitchChannelPointsMiner.refresh_categories
+
+    def recorded(self, mine_config):
+        refreshes.append(True)
+        if len(refreshes) == 3:
+            self.ws_pool.failing = set()
+        refresh(self, mine_config)
+
+    monkeypatch.setattr(TwitchChannelPointsMiner, "refresh_categories", recorded)
+    saved = (b"saved", _blacklist_config([], (), **CONFIGS[path]))
+
+    with caplog.at_level("ERROR"):
+        _drive_saves(
+            monkeypatch,
+            miner,
+            _blacklist_config([], (), categories=["rust"]),
+            [saved] * 6,
+        )
+
+    assert len(refreshes) == 3
+    assert _names(miner) == ["one", "two"]
+    assert miner.ws_pool.held() == _topics("one", "two")
+    assert sorted(miner.ws_pool.listened) == _topics("one", "two")
+    _join_worker(miner)
+    assert [record.getMessage() for record in caplog.records] == [
+        "Unable to reload configuration: no thread for raid.id-one"
+    ] * 2
+
+
+def test_the_real_pool_retries_a_socket_whose_thread_did_not_start(monkeypatch):
+    # The failure as it happens in production: the pool takes back the socket
+    # it couldn't start, so the next check opens one for the same topics.
+    miner, check = _discovering("category", ["one"])
+    started = []
+
+    def start(pool, index):
+        started.append(index)
+        if len(started) == 1:
+            raise RuntimeError("can't start new thread")
+        pool.ws[index].is_opened = True
+
+    monkeypatch.setattr(WebSocketsPool, "_WebSocketsPool__start", start)
+
+    _run("category", check, "can't start new thread")
+    assert miner.ws_pool.held() == []
+    check()
+
+    assert len(miner.ws_pool.ws) == 1
+    assert miner.ws_pool.held() == _topics("one")
+    assert sorted(miner.ws_pool.listened) == _topics("one")
+
+
+def test_errors_keep_their_order_and_the_first_is_raised(monkeypatch):
+    # An addition's error comes before a retirement's.
+    miner, check = _discovering("category", ["one"])
+    stale = _category("stale")
+    stale.irc_chat = SimpleNamespace()
+    miner.streamers.append(stale)
+    miner.original_streamers.append(5)
+    miner.ws_pool.failing = {"raid.id-one"}
+
+    def failing_removal(self, streamer):
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(_Pool, "remove_streamer_topics", failing_removal, raising=False)
+
+    _run("category", check, "no thread for raid.id-one")
+
+    assert _names(miner) == ["one"]
