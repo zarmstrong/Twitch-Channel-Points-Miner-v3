@@ -4645,7 +4645,11 @@ class TwitchChannelPointsMiner:
                 # Also for channels an earlier reload tracked, if the worker
                 # didn't start then, whatever this one's follow list did.
                 self.__start_followed_drops_worker(load_errors)
-            self.__apply_followed_watch_streaks()
+            try:
+                self.__apply_followed_watch_streaks()
+            except Exception as error:
+                # The retry sets them again (#629).
+                errors.append(error)
 
         if errors:
             # The watcher retries this saved configuration on its next poll.
@@ -4668,14 +4672,17 @@ class TwitchChannelPointsMiner:
 
     def __apply_followed_watch_streaks(self):
         """Give the followed channels not in STREAMERS the Followers watch
-        streak (under the lock)."""
+        streak, and the other discovered ones none, as startup builds them:
+        one Followers had also loaded still has its streak when Followers is
+        turned off (under the lock)."""
         watch_streak = _followed_watch_streak(self)
         for streamer in self.streamers:
-            if (
-                streamer.from_followers is True
-                and streamer.explicitly_configured is not True
-            ):
+            if streamer.explicitly_configured is True:
+                continue
+            if streamer.from_followers is True:
                 _set_watch_streak(streamer, watch_streak)
+            elif streamer.from_category or streamer.from_badge_campaign:
+                _set_watch_streak(streamer, False)
 
     def __followers_load_current(self, generation):
         """Whether Followers is still on from the reload of `generation`."""
@@ -4718,12 +4725,7 @@ class TwitchChannelPointsMiner:
                 except Exception as error:
                     streamer.from_followers = False
                     errors.append(error)
-                if not streamer.explicitly_configured:
-                    # Startup builds discovered channels without streaks.
-                    try:
-                        _set_watch_streak(streamer, False)
-                    except Exception as error:
-                        errors.append(error)
+                # refresh_followers sets its watch streak next.
                 retained.append(streamer)
                 retained_baselines.append(baseline)
                 continue

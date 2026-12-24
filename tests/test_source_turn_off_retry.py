@@ -62,7 +62,7 @@ def _record_steps(monkeypatch, step, target, kept):
     """Record each retirement step as (step, username) once it has run. The
     one named `step` then raises, the first time, for `target` (the hand-over
     and the streak for `kept`; the daily report covers all the channels
-    leaving). "hand-over-start" raises before the hand-over instead."""
+    leaving). "hand-over-start" and "streak" raise before the real step."""
     ran = []
     failing = {step}
 
@@ -95,8 +95,8 @@ def _record_steps(monkeypatch, step, target, kept):
         done("chat", streamer, streamer is target)
 
     def streak(streamer, watch_streak):
-        set_watch_streak(streamer, watch_streak)
         done("streak", streamer, streamer is kept)
+        set_watch_streak(streamer, watch_streak)
 
     def report(self, retained):
         leaving = [
@@ -220,13 +220,13 @@ def test_a_source_turned_off_is_retired_when_a_step_raised_and_the_file_is_retri
     assert kept.irc_chat.stopped is False
     assert [topic.streamer for topic in pool.topics] == [kept]
     # The others were retired whole, and nothing twice: the retry found
-    # nothing left to retire.
+    # nothing left to retire. It only sets the watch streak that failed.
     assert all(streamer.irc_chat.stopped for streamer in gone)
     assert not any(journal.JOURNAL.eligible(streamer) for streamer in gone)
     steps = ["chat", "report"] + (["History"] if source == "followers" else [])
     handed_over = [step if step == "hand-over-start" else "hand-over"]
     if not listed:
-        handed_over.append("streak")
+        handed_over += ["streak", "streak"]
     assert sorted(ran) == sorted(
         [(name, streamer.username) for name in steps for streamer in gone]
         + [(name, "kept") for name in handed_over]
