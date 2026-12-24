@@ -17641,17 +17641,18 @@ class Twitch(object):
                 getattr(self, "delivered_drop_instances", None) or ()
             ) | frozenset(delivered)
 
-    def __quest_reward_unclaimed(self, campaign_id, drop_id) -> bool:
-        """Whether the quest's stored record has this drop, not claimed. One of
-        a group the last listing left out is kept aside (earlier_drops); a
-        repeat that is over is in neither."""
+    def __quest_reward_claimable(self, campaign_id, drop_id) -> bool:
+        """Whether the quest's stored record has this drop as earned and still
+        to be claimed: neither claimed nor expired. One of a group the last
+        listing left out is kept aside (earlier_drops); a repeat that is over
+        is in neither."""
         stored = (getattr(self, "watch_reward_campaigns", None) or {}).get(
             campaign_id
         ) or {}
         aside = (stored.get("_watch_reward") or {}).get("earlier_drops") or {}
         return any(
             str(drop.get("id")) == drop_id
-            and (drop.get("self") or {}).get("isClaimed") is not True
+            and drop["_reward_group"].get("claimable") is True
             for drop in [*(stored.get("timeBasedDrops") or []), *aside.values()]
         )
 
@@ -17676,7 +17677,7 @@ class Twitch(object):
                 self, "watch_reward_unlinked_warned", None
             )
             or ()
-            if self.__quest_reward_unclaimed(campaign_id, drop_id)
+            if self.__quest_reward_claimable(campaign_id, drop_id)
         }
         # Read last: a claim on another thread can deliver one meanwhile,
         # which ends a quest's hold.

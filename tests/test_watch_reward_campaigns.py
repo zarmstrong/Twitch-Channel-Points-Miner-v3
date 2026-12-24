@@ -14194,6 +14194,7 @@ def test_sync_knows_a_waiting_drop_whose_own_dates_are_over(monkeypatch, caplog)
         ("accepted", CAPTURED),
         ("accepted meanwhile", CAPTURED),
         ("claimed on Twitch", CAPTURED),
+        ("expired", CAPTURED),
         ("left out of the listing", LINK_WAIT),
     ],
 )
@@ -14215,12 +14216,12 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
         assert not twitch.watch_reward_unlinked_warned
 
     waiting_rewards = getattr(Twitch, "_Twitch__link_waiting_rewards", None)
-    unclaimed = getattr(Twitch, "_Twitch__quest_reward_unclaimed", None)
+    claimable_now = getattr(Twitch, "_Twitch__quest_reward_claimable", None)
     accepted = []
 
     def accepted_while_read(self, campaign_id, drop_id):
         # As the claim thread can, once the sync has looked the reward up.
-        found = unclaimed(self, campaign_id, drop_id)
+        found = claimable_now(self, campaign_id, drop_id)
         if not accepted:
             accepted.append(drop_id)
             accept()
@@ -14229,7 +14230,7 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
     def read_what_waits(self):
         with monkeypatch.context() as patched:
             patched.setattr(
-                Twitch, "_Twitch__quest_reward_unclaimed", accepted_while_read
+                Twitch, "_Twitch__quest_reward_claimable", accepted_while_read
             )
             return waiting_rewards(self)
 
@@ -14247,6 +14248,10 @@ def test_sync_does_not_call_a_quest_reward_held_for_a_link_captured(
         elif then == "claimed on Twitch":
             twitch._Twitch__store_listed_watch_rewards(
                 [convert(watch_group(progress("CLAIMED", 60, 1), times=1))]
+            )
+        elif then == "expired":
+            twitch._Twitch__store_listed_watch_rewards(
+                [convert(watch_group(progress("EXPIRED", 60), times=1))]
             )
         elif then == "left out of the listing":
             other = watch_group(progress("CLAIMED", 60, 1), times=1)
