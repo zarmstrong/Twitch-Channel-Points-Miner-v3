@@ -1,5 +1,7 @@
+import errno
 import logging
 import os
+import selectors
 import socket
 import ssl
 import time
@@ -35,6 +37,8 @@ IRC_TLS_RETRY_MAX_SECONDS = 15 * 60
 # Bounds the TCP connect and the TLS handshake of a chat's IRC connection,
 # so a stalled path to Twitch IRC can't block the chat thread indefinitely.
 IRC_CONNECT_TIMEOUT_SECONDS = 15
+# How often a pending connect checks whether its chat was stopped.
+IRC_CONNECT_STOP_CHECK_SECONDS = 0.25
 
 DEFAULT_GIFT_SUB_MESSAGE = "Thanks for the sub!"
 # Twitch rejects chat messages longer than 500 characters.
@@ -96,64 +100,81 @@ class _StoppableConnectFactory:
     irc's own Factory connects a blocking socket without a timeout, and the
     connection only gets its socket once the connect returns, so stopping a
     chat had nothing to close while the TCP connect or the TLS handshake was
-    stalled. This factory gives the connect (and the handshake, which the TLS
-    wrapper runs inside it) a timeout and keeps the pending socket, so
-    cancel() can shut it down. Closing a socket alone doesn't wake a thread
-    blocked on it; shutting it down does. After cancel() no new connect
-    starts, including the bot's scheduled reconnects.
+    stalled. This factory gives each of the two a timeout and waits for them
+    in short steps, checking in between whether cancel() was called. cancel()
+    itself leaves the socket alone: shutting it down or closing it while this
+    thread waits on it doesn't end that wait reliably on every platform. After
+    cancel() no new connect starts, including the bot's scheduled reconnects.
     """
 
     def __init__(self, wrapper=None, timeout=IRC_CONNECT_TIMEOUT_SECONDS):
         self.wrapper = wrapper
         self.timeout = timeout
-        self._lock = Lock()
-        self._pending = None
         self._cancelled = False
 
     def __call__(self, server_address):
-        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw.settimeout(self.timeout)
+        self._check_not_cancelled()
+        # The first IPv4 address is what connect() would use. A lookup can't
+        # be interrupted, so cancel() takes effect once it has returned.
+        host, port = server_address
+        found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        address = found[0][4]
+        self._check_not_cancelled()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock = raw if self.wrapper is None else self.wrapper(raw)
-        except BaseException:
-            raw.close()
-            raise
-        with self._lock:
-            if self._cancelled:
-                sock.close()
-                raise OSError("the chat was stopped before connecting")
-            self._pending = sock
-        try:
-            sock.connect(server_address)
+            sock.setblocking(False)
+            self._connect(sock, address)
+            if self.wrapper is not None:
+                sock = self.wrapper(sock, do_handshake_on_connect=False)
+                self._handshake(sock)
+            self._check_not_cancelled()
+            # Connected: back to the process default (blocking unless
+            # something set one), as irc's own factory leaves it.
+            sock.settimeout(socket.getdefaulttimeout())
         except BaseException:
             sock.close()
             raise
-        finally:
-            with self._lock:
-                if self._pending is sock:
-                    self._pending = None
-        with self._lock:
-            cancelled = self._cancelled
-        if cancelled:
-            sock.close()
-            raise OSError("the chat was stopped while connecting")
-        # Connected: back to the process default (blocking unless something
-        # set one), as irc's own factory leaves it.
-        sock.settimeout(socket.getdefaulttimeout())
         return sock
+
+    def _connect(self, sock, address):
+        deadline = time.monotonic() + self.timeout
+        error = sock.connect_ex(address)
+        if error in (errno.EINPROGRESS, errno.EWOULDBLOCK):
+            self._wait(sock, selectors.EVENT_WRITE, deadline)
+            error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            raise OSError(error, os.strerror(error))
+
+    def _handshake(self, sock):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                sock.do_handshake()
+                return
+            except ssl.SSLWantReadError:
+                event = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                event = selectors.EVENT_WRITE
+            self._wait(sock, event, deadline)
+
+    def _wait(self, sock, event, deadline):
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, event)
+            while True:
+                self._check_not_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("the IRC connect timed out")
+                if selector.select(min(remaining, IRC_CONNECT_STOP_CHECK_SECONDS)):
+                    return
+
+    def _check_not_cancelled(self):
+        if self._cancelled:
+            raise OSError("the chat was stopped before it was connected")
 
     def cancel(self):
         """Stop the pending connect, if any, and refuse any later one."""
-        with self._lock:
-            self._cancelled = True
-            sock = self._pending
-        if sock is None:
-            return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        sock.close()
+        self._cancelled = True
 
 
 class IRCTLSUnavailable(Exception):
