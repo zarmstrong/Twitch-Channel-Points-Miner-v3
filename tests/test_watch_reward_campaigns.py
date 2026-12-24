@@ -13790,13 +13790,15 @@ LINK_WAIT = "no drops are left to watch (some wait for a game account link)"
 CAPTURED = "all drops were captured"
 
 
-def listed_as_waiting_for_a_link(twitch, drop_id="drop-1", status="CLAIMABLE"):
+def listed_as_waiting_for_a_link(
+    twitch, drop_id="drop-1", status="CLAIMABLE", campaign_id="campaign-1"
+):
     """What a channel's listing of a finished drop leaves behind: claimable,
     with a game account to link."""
     twitch._Twitch__remember_finished_reward_groups(
         [
             {
-                "id": "campaign-1",
+                "id": campaign_id,
                 "name": "Example Campaign",
                 "endAt": END_AT,
                 "timeBasedDrops": [
@@ -13818,7 +13820,13 @@ def listed_as_waiting_for_a_link(twitch, drop_id="drop-1", status="CLAIMABLE"):
     )
 
 
-def claim_answered(twitch, connected, status="ELIGIBLE_FOR_ALL", instance="one"):
+def claim_answered(
+    twitch,
+    connected,
+    status="ELIGIBLE_FOR_ALL",
+    instance="one",
+    campaign_id="campaign-1",
+):
     """The miner's claim of drop-1, answered so."""
     twitch.gql.claim_drop_rewards = lambda instance_id: SimpleNamespace(
         status=status, errors=[], is_user_account_connected=connected
@@ -13832,11 +13840,11 @@ def claim_answered(twitch, connected, status="ELIGIBLE_FOR_ALL", instance="one")
             end_at=None,
             has_code_reward=lambda: False,
         ),
-        campaign_link={"campaign_id": "campaign-1", "connected": connected},
+        campaign_link={"campaign_id": campaign_id, "connected": connected},
     )
 
 
-def inventory_lists(twitch, *claimed):
+def inventory_lists(twitch, *claimed, **campaign):
     """An inventory read that lists an instance of drop-1 for each: claimed,
     not claimed, or claimed with "no ID"."""
     [drop] = ordinary_campaign(minutes=100)["timeBasedDrops"]
@@ -13844,6 +13852,7 @@ def inventory_lists(twitch, *claimed):
         {
             "dropCampaignsInProgress": [
                 ordinary_campaign()
+                | campaign
                 | {
                     "timeBasedDrops": [
                         drop
@@ -13891,6 +13900,24 @@ def inventory_lists(twitch, *claimed):
             CAPTURED,
         ),
         ([listed_as_waiting_for_a_link, (inventory_lists, "no ID")], CAPTURED),
+        ([(claim_answered, False), (inventory_lists, "no ID")], CAPTURED),
+        (
+            [
+                (claim_answered, False, "ELIGIBLE_FOR_ALL", "i1"),
+                (inventory_lists, "no ID", False),
+            ],
+            LINK_WAIT,
+        ),
+        # Twitch can leave the campaign's game out.
+        (
+            [
+                listed_as_waiting_for_a_link,
+                (functools.partial(inventory_lists, game=None), True),
+            ],
+            CAPTURED,
+        ),
+        # A claim sent without its campaign's ID is known by its drop.
+        ([(claim_answered, False, "ELIGIBLE_FOR_ALL", "one", None)], LINK_WAIT),
         # Listed, not claimed.
         ([listed_as_waiting_for_a_link, (inventory_lists, False)], LINK_WAIT),
         # A repeatable drop: the earlier instance is not the one that waits,
@@ -13945,6 +13972,10 @@ def inventory_lists(twitch, *claimed):
         "listed, claimed before",
         "refused, then claimed on Twitch",
         "listed, then claimed with no instance ID",
+        "refused, then claimed with no instance ID",
+        "refused, earlier instance with no ID",
+        "listed, then claimed with no game",
+        "refused, campaign not known",
         "listed, in the inventory",
         "refused, earlier instance claimed",
         "refused, only the earlier instance listed",
@@ -14033,8 +14064,8 @@ def test_sync_names_the_link_only_for_the_campaign_whose_drop_waits(
 
     gql, _ = channel_listing()
     twitch = bare_twitch(gql)
-    listed_as_waiting_for_a_link(twitch, "drop-waiting")
     loop = drop_campaign_loop(monkeypatch, twitch)
+    listed_as_waiting_for_a_link(twitch, "drop-waiting", campaign_id=waits_in)
     second = with_waiting_drop(second_campaign())
     second["timeBasedDrops"] = second["timeBasedDrops"][-1:]
     loop.dashboard = [with_waiting_drop(ordinary_campaign()), second]
@@ -14069,6 +14100,37 @@ def test_sync_names_the_link_only_for_the_campaign_whose_drop_waits(
         f"because {reason} for Example Game drop campaign 'Example Campaign'"
         in stopped_line(caplog)
     )
+
+
+def test_sync_knows_a_waiting_drop_whose_own_dates_are_over(monkeypatch, caplog):
+    # A refresh takes it out of the sync's campaign as well, while the
+    # channel is watched for the other drop.
+    gql, _ = channel_listing()
+    twitch = bare_twitch(gql)
+    loop = drop_campaign_loop(monkeypatch, twitch)
+    listed_as_waiting_for_a_link(twitch, "drop-waiting")
+    campaign = ordinary_campaign()
+    campaign["timeBasedDrops"].append(
+        copy.deepcopy(campaign["timeBasedDrops"][0])
+        | {"id": "drop-waiting", "endAt": stamp(NOW + timedelta(minutes=10))}
+    )
+    loop.dashboard = [campaign]
+    loop.details = {"campaign-1": campaign}
+    loop.streamer.stream.campaigns_ids = ["campaign-1"]
+
+    def captured():
+        assert drop_ids(loop.synced) == [["drop-1"]]
+        loop.synced[0].drops[0].is_claimed = True
+        loop.streamer.stream.game = OTHER_CATEGORY
+        loop.streamer.stream.campaigns_ids = ["other-campaign"]
+
+    loop.before_pass[16] = captured
+
+    with caplog.at_level(logging.INFO):
+        loop.run(17)
+
+    assert drop_ids(loop.campaigns[0]) == [["drop-1", "drop-waiting"]]
+    assert f"because {LINK_WAIT} for Example Game drop campaign" in stopped_line(caplog)
 
 
 @pytest.mark.parametrize(
