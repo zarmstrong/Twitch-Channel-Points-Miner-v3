@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.30.7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.6...3.30.7) (2026-12-24)
+
+
+### Bug Fixes
+
+* **analytics:** set aside a drops_by_category.json with JSON of the wrong shape ([#662](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/662)) ([bee5c42](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/bee5c4270cf44c8b240932fc0e5d13cb087eadde))
+* **analytics:** show the current balance when points entries share a second ([#663](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/663)) ([f057a15](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f057a15f5d5acec23c6f62fded86a106e61e4d3d))
+* **config:** log every failed step when channels are retired ([#667](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/667)) ([ef2a918](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ef2a918b010620c0bf20b9bd4baaf7ea5df05171))
+* **drops:** don't call a drop waiting for an account link captured when its channel switches game ([#666](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/666)) ([1e98608](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/1e98608fa014c29773981b83d584d2b83618e52c))
+* **points:** count gains from the first known balance when a channel's balance load fails ([#659](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/659)) ([f947b57](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f947b577a8a36673986fbb7c32e0f2cadd5b05db))
+
+## [3.30.6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.5...3.30.6) (2026-12-24)
+
+
+### Bug Fixes
+
+* **config:** finish turning Followers off when a kept channel's watch streak fails ([#656](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/656)) ([0a70d72](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/0a70d72b140a941d43fe9c324d94a69c0de954a7))
+* **drops:** keep the badge catalog thread running when a badge check fails ([#655](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/655)) ([657916d](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/657916d26565c85d9bbbf6d4ea313bc8921819d7))
+* **streamers:** keep the loading error when the campaign sync start also fails ([#654](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/654)) ([41e2556](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/41e25564a9aa8efcf7b7f2a2b3f9da6576e74cea))
+
 ## [3.30.5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.4...3.30.5) (2026-12-24)
 
 

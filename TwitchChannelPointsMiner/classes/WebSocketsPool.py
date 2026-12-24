@@ -336,17 +336,22 @@ class WebSocketsPool:
         return not held
 
     def submit(self, topic):
+        """Subscribe to a topic; does nothing when a socket already holds it.
+
+        A held topic whose LISTEN couldn't be sent isn't sent again here: the
+        failed send marked the socket closed (TwitchWebSocket.send), and the
+        reconnect that follows replays its topics."""
         with self.topic_lock:
             index = None
-            available_index = None
             for current_index, websocket in enumerate(self.ws):
                 if topic in websocket.topics:
+                    # Also on a socket that isn't open yet: it listens to its
+                    # pending topics once it is, and one that replaced a lost
+                    # connection has its topics replayed. Pending there as
+                    # well, the topic would be listened to twice (#658).
+                    return
+                if index is None and len(websocket.topics) < 50:
                     index = current_index
-                    break
-                if available_index is None and len(websocket.topics) < 50:
-                    available_index = current_index
-            if index is None:
-                index = available_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
                 try:
@@ -946,7 +951,11 @@ class WebSocketsPool:
                                 return
 
                             balance = message.data["balance"]["balance"]
-                            streamer.channel_points = balance
+                            # The balance already includes what was earned.
+                            point_gain = message.data.get("point_gain") or {}
+                            streamer.set_balance(
+                                balance, payout=point_gain.get("total_points", 0)
+                            )
                             # Analytics switch
                             if Settings.enable_analytics is True:
                                 _save_points_series(
