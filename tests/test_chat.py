@@ -1195,11 +1195,13 @@ def test_cancel_during_the_lookup_prevents_the_connect(monkeypatch):
 
 
 def test_a_refused_connect_raises_the_error():
+    # Closed again, so nothing listens there. (macOS drops a connect to a
+    # port that is bound but not listening instead of refusing it.)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused:
         unused.bind(("127.0.0.1", 0))
-        # Bound but not listening, so the connect is refused.
-        with pytest.raises(ConnectionRefusedError):
-            Chat._StoppableConnectFactory(timeout=10)(unused.getsockname())
+        address = unused.getsockname()
+    with pytest.raises(ConnectionRefusedError):
+        Chat._StoppableConnectFactory(timeout=10)(address)
 
 
 def test_a_completed_tls_connect_returns_a_usable_socket():
