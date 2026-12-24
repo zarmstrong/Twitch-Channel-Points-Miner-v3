@@ -13,6 +13,8 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from test_auto_mine_badge_drops import FakeCatalog
+from test_auto_mine_badge_drops import FakeTwitch as BadgeTwitch
 from test_source_switch_reload import _followers_twitch, _miner
 from test_websockets_pool_on_message import (
     POOL_MODULE,
@@ -132,8 +134,29 @@ def _add_category(miner):
     )
 
 
+def _add_badge(miner):
+    miner.drop_badge_catalog = FakeCatalog()
+    miner.badge_inventory_state = None
+    miner.badge_drop_streamer_limit = 1
+    miner.badge_drop_category_chat = ChatPresence.NEVER
+    miner.badge_drop_category_sort = "VIEWERS_DESC"
+    miner.badge_drop_blacklist = {"allowedchannel"}
+    miner.sync_campaigns_thread = object()
+    badges = BadgeTwitch()
+    badges.get_live_streamers_for_category = lambda _selector, **_kwargs: ["alpha"]
+    badges.gql = miner.twitch.gql
+    badges.load_channel_points_context = MethodType(
+        Twitch.load_channel_points_context, badges
+    )
+    twitch, miner.twitch = miner.twitch, badges
+    miner._TwitchChannelPointsMiner__auto_mine_badge_campaigns()
+    miner.twitch = twitch
+
+
 @pytest.mark.parametrize(
-    "add", [_add_configured, _add_followed, _add_category], ids=lambda add: add.__name__
+    "add",
+    [_add_configured, _add_followed, _add_category, _add_badge],
+    ids=lambda add: add.__name__,
 )
 def test_a_channel_added_without_a_balance_counts_from_the_first_one(add):
     twitch = _followers_twitch(("alpha",))
@@ -184,6 +207,22 @@ def test_an_answer_without_a_balance_is_no_baseline_either():
     alpha.channel_points = 5000
 
     assert "alpha" not in _daily_report(miner)
+
+
+def test_a_balance_that_never_loads_reports_no_gain():
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [FAILED]})
+    miner = _miner(twitch)
+    _with_daily_report(miner)
+
+    _add_configured(miner)
+    (alpha,) = miner.streamers
+    alpha.update_history("WATCH", 10)
+
+    assert miner.original_streamers == [None]
+    assert _session_gains(miner) == ["0"]
+    assert _daily_report(miner) == ""
+    assert miner.daily_report_streamers == {}
 
 
 class _Loaded(Exception):
@@ -319,6 +358,61 @@ def test_a_payout_that_brings_the_first_balance_counts_itself(monkeypatch):
         _points_earned("WATCH", 10, "2026-12-14T19:05:00.123456Z", balance=5020),
     )
     assert (streamer.channel_points, streamer.starting_balance) == (5020, 5000)
+
+
+@pytest.mark.parametrize("amount", [float("inf"), float("nan"), "10", None])
+def test_a_malformed_payout_does_not_reach_the_baseline(monkeypatch, amount):
+    streamer = _pubsub_streamer(monkeypatch)
+
+    WebSocketsPool.on_message(
+        _websocket([streamer]), _points_earned("WATCH", amount, balance=5010)
+    )
+
+    assert (streamer.channel_points, streamer.starting_balance) == (5010, 5010)
+
+
+@pytest.mark.parametrize("payout_first", [True, False])
+def test_two_threads_bringing_the_first_balance_set_one_baseline(payout_first):
+    # A payout (5000 before it) and a load that read 4990 earlier: the first
+    # one in sets the baseline, whole, and the other leaves it alone.
+    streamer = Streamer("alpha")
+    inside, release = threading.Event(), threading.Event()
+
+    class HeldLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            self.lock.acquire()
+            if not inside.is_set():
+                inside.set()
+                assert release.wait(5)
+
+        def __exit__(self, *_exc):
+            self.lock.release()
+
+    streamer._balance_lock = HeldLock()
+
+    def pay():
+        streamer.set_balance(5010, payout=10)
+
+    def load():
+        streamer.channel_points = 4990
+
+    calls = [pay, load] if payout_first else [load, pay]
+    first = threading.Thread(target=calls[0], daemon=True)
+    first.start()
+    assert inside.wait(5)
+    # Nothing is published before the baseline is final.
+    assert (streamer.channel_points, streamer.starting_balance) == (0, None)
+    second = threading.Thread(target=calls[1], daemon=True)
+    second.start()
+    release.set()
+    first.join(5)
+    second.join(5)
+
+    assert streamer.starting_balance == (5000 if payout_first else 4990)
+    assert streamer.channel_points == (4990 if payout_first else 5010)
 
 
 def test_a_spend_that_brings_the_first_balance_is_the_baseline(monkeypatch):

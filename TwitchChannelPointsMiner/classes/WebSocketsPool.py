@@ -946,16 +946,11 @@ class WebSocketsPool:
                                 return
 
                             balance = message.data["balance"]["balance"]
-                            first_balance = (
-                                getattr(streamer, "starting_balance", balance) is None
+                            # The balance already includes what was earned.
+                            point_gain = message.data.get("point_gain") or {}
+                            streamer.set_balance(
+                                balance, payout=point_gain.get("total_points", 0)
                             )
-                            streamer.channel_points = balance
-                            if first_balance and message.type == "points-earned":
-                                # No balance had loaded yet, and this one
-                                # already includes the payout.
-                                streamer.starting_balance = (
-                                    balance - message.data["point_gain"]["total_points"]
-                                )
                             # Analytics switch
                             if Settings.enable_analytics is True:
                                 _save_points_series(

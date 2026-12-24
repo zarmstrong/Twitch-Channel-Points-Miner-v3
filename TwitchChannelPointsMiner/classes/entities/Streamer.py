@@ -327,6 +327,7 @@ class Streamer(object):
         "offline_at",
         "_channel_points",
         "starting_balance",
+        "_balance_lock",
         "community_goals",
         "minute_watched_requests",
         "viewer_is_mod",
@@ -380,6 +381,8 @@ class Streamer(object):
         # load failed, say): channel_points reads 0 until then, which isn't
         # a balance to count gains from.
         self.starting_balance: int | None = None
+        # A leaf lock: nothing else is taken, or waited for, under it.
+        self._balance_lock = Lock()
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -403,11 +406,23 @@ class Streamer(object):
 
     @channel_points.setter
     def channel_points(self, balance: int) -> None:
-        # In this order: a thread that sees a starting balance also sees a
-        # real balance, not the 0 from before it.
-        self._channel_points = balance
-        if self.starting_balance is None:
-            self.starting_balance = balance
+        self.set_balance(balance)
+
+    def set_balance(self, balance: int, payout: int = 0) -> None:
+        """Set the channel's balance. `payout` is what the balance already
+        includes that was just earned: a first balance starts from before it.
+
+        starting_balance is set once, under the lock, so a balance loaded on
+        another thread meanwhile neither replaces it nor is replaced."""
+        with self._balance_lock:
+            # In this order: readers take no lock, and one that sees a
+            # starting balance must not see the 0 from before it.
+            self._channel_points = balance
+            if self.starting_balance is None:
+                # Twitch's numbers, unchecked so far (json reads 1e309 as
+                # infinity): only whole ones are counted with.
+                whole = type(balance) is int and type(payout) is int
+                self.starting_balance = balance - payout if whole else balance
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
