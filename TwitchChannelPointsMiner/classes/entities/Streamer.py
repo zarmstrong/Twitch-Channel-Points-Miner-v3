@@ -325,7 +325,8 @@ class Streamer(object):
         "online_at",
         "online_history",
         "offline_at",
-        "channel_points",
+        "_channel_points",
+        "starting_balance",
         "community_goals",
         "minute_watched_requests",
         "viewer_is_mod",
@@ -374,7 +375,11 @@ class Streamer(object):
         # Twitch sent a late message.
         self.online_history: tuple[tuple[str | None, float], ...] = ()
         self.offline_at: float = 0
-        self.channel_points = 0
+        self._channel_points = 0
+        # The first balance known for this channel, None while none is (its
+        # load failed, say): channel_points reads 0 until then, which isn't
+        # a balance to count gains from.
+        self.starting_balance: int | None = None
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -391,6 +396,18 @@ class Streamer(object):
         self.streamer_url = f"{URL}/{self.username}"
 
         self.mutex = Lock()
+
+    @property
+    def channel_points(self) -> int:
+        return self._channel_points
+
+    @channel_points.setter
+    def channel_points(self, balance: int) -> None:
+        # In this order: a thread that sees a starting balance also sees a
+        # real balance, not the 0 from before it.
+        self._channel_points = balance
+        if self.starting_balance is None:
+            self.starting_balance = balance
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
