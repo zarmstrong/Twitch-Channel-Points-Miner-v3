@@ -2553,14 +2553,25 @@ class TwitchChannelPointsMiner:
         and the catalog thread's next check run one after the other, and a
         check that waited for the other one sees a switch turned off, or the
         miner stopped, since.
+
+        An error is logged, not raised: it would end the catalog thread, and
+        with it every later catalog refresh and badge check (#634).
         """
-        with self.__badge_check_lock():
-            if (
-                getattr(self, "running", False) is True
-                and not self._stopping()
-                and getattr(self, "auto_mine_badge_drops", False) is True
-            ):
-                self.__auto_mine_badge_campaigns()
+        try:
+            with self.__badge_check_lock():
+                if (
+                    getattr(self, "running", False) is True
+                    and not self._stopping()
+                    and getattr(self, "auto_mine_badge_drops", False) is True
+                ):
+                    self.__auto_mine_badge_campaigns()
+        except Exception as error:
+            logger.warning(
+                "Unable to check for badge Drop campaigns: "
+                f"{type(error).__name__}: {error}",
+                extra={"emoji": ":warning:", "category_log": True},
+                exc_info=True,
+            )
 
     def __start_badge_check(self):
         """Check for badge Drops now, on its own thread, after a reload
@@ -2569,16 +2580,9 @@ class TwitchChannelPointsMiner:
         if self.drop_badge_catalog is None or not self.running:
             return
 
-        def check():
-            try:
-                self.__run_badge_check()
-            except Exception as error:
-                logger.warning(
-                    f"Unable to check for badge Drop campaigns: {error}",
-                    extra={"emoji": ":warning:", "category_log": True},
-                )
-
-        thread = threading.Thread(target=check, name="Badge Drop check", daemon=True)
+        thread = threading.Thread(
+            target=self.__run_badge_check, name="Badge Drop check", daemon=True
+        )
         with self.__badge_check_threads_lock():
             # Every check still running, not only the latest: shutdown waits
             # for all of them (a check started earlier can still be waiting
@@ -2944,7 +2948,11 @@ class TwitchChannelPointsMiner:
                         extra={"emoji": ":warning:", "category_log": True},
                     )
 
-            if added > 0 and self.sync_campaigns_thread is None:
+            # Not only when this check added one: after a check whose worker
+            # start raised, its channels are tracked already.
+            if self.sync_campaigns_thread is None and any(
+                streamer.from_badge_campaign is True for streamer in self.streamers
+            ):
                 self.__start_campaign_sync_worker()
 
         badge_count = sum(len(record.get("eligible_drops", [])) for record in campaigns)
