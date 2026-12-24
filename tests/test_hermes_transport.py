@@ -570,6 +570,26 @@ def test_a_topic_wanted_again_before_the_answer_keeps_its_subscription(
     assert websocket.subscriptions[str(topic)].confirmed is True
 
 
+def test_cancelled_topics_take_room_until_hermes_has_answered(sent, monkeypatch):
+    # A reload that swaps channels before Hermes answered the first ones:
+    # their subscriptions are still made, up to 150 fit on a connection.
+    old = [_channel_topic(str(n)) for n in range(100)]
+    pool, websocket = _connected(sent, monkeypatch, *old)
+    requests = _frames(sent, "subscribe")
+    for topic in old[1:]:
+        pool.remove_streamer_topics(topic.streamer)
+
+    pool.submit(_channel_topic("1000"))
+    assert [len(ws.topics) for ws in pool.ws] == [1, 1]
+
+    for request in requests:
+        _answer(websocket, request)
+    for n in range(1001, 1100):
+        pool.submit(_channel_topic(str(n)))
+    assert [len(ws.topics) for ws in pool.ws] == [100, 1]
+    assert len(_frames(sent, "unsubscribe")) == 99
+
+
 def test_answers_may_come_in_any_order(sent, monkeypatch):
     topics = [_channel_topic("1"), _channel_topic("2"), _user_topic()]
     _, websocket = _connected(sent, monkeypatch, *topics)
@@ -694,8 +714,11 @@ def test_a_send_that_hangs_holds_up_nothing_and_ends_in_a_reconnect(sent, monkey
     assert pool.ws[0] is not websocket
 
 
+@pytest.mark.parametrize("close_frame_seen", [False, True])
 @pytest.mark.parametrize("how", ["shutdown", "retirement"])
-def test_closing_is_not_held_up_by_a_send_that_hangs(sent, monkeypatch, how):
+def test_closing_is_not_held_up_by_a_send_that_hangs(
+    sent, monkeypatch, how, close_frame_seen
+):
     # Real socket, sending thread, send and close.
     topic = _channel_topic()
     pool, websocket = _connected(sent, monkeypatch, topic)
@@ -721,6 +744,9 @@ def test_closing_is_not_held_up_by_a_send_that_hangs(sent, monkeypatch, how):
         _wait_until(lambda: websocket.sending_since is not None)
         sender.join(0.3)
         assert sender.is_alive()
+        if close_frame_seen:
+            # What websocket-client's reader does before it answers the frame.
+            connection.connected = False
         closing.start()
         closing.join(5)
         assert not closing.is_alive()

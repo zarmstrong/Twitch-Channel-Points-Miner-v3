@@ -1,5 +1,6 @@
 import json
 import logging
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
@@ -94,10 +95,12 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # A hanging send holds the lock the close frame needs, which would hang
         # shutdowns and retirements too. Cutting the connection ends the send.
         self.keep_running = False
-        connection = self.sock
+        # Not WebSocket.abort(): once the reader has seen Hermes's close frame it
+        # does nothing, though the reader waits for the same lock to answer it.
+        connection = getattr(self.sock, "sock", None)
         if connection is not None:
             try:
-                connection.abort()
+                connection.shutdown(socket.SHUT_RDWR)
             except OSError as error:
                 logger.debug(f"#{self.index} - Cutting the connection: {error}")
         super().close(**kwargs)
@@ -140,6 +143,12 @@ class TwitchHermesWebSocket(TwitchWebSocket):
                 # Hermes doesn't know the subscription until it has answered,
                 # and would refuse the unsubscribe: sent with the answer.
                 subscription.wanted = False
+
+    def cancelled_topics(self):
+        """How many topics the pool gave up still take room on Hermes: their
+        subscribe is unanswered, so the unsubscribe hasn't been sent."""
+        with self.subscriptions_lock:
+            return sum(not s.wanted for s in self.subscriptions.values())
 
     def can_deliver(self, topic):
         subscription = self.subscriptions.get(str(topic))

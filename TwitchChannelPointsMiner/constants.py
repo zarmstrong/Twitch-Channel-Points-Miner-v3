@@ -55,7 +55,7 @@ WATCH_EVENT_TRANSPORT_DEFAULT = "gql"
 PUSH_TRANSPORTS = ("pubsub", "hermes")
 PUSH_TRANSPORT_DEFAULT = "pubsub"
 # Topics per connection. PubSub allows 50. Hermes refused the 151st
-# subscription on a connection (#565); the margin is for ones being cancelled.
+# subscription on a connection (#565).
 PUBSUB_TOPICS_PER_SOCKET = 50
 HERMES_TOPICS_PER_SOCKET = 100
 # Hermes's answer to an account topic it won't give this login, where PubSub

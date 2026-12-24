@@ -347,17 +347,18 @@ class WebSocketsPool:
                     return True
         return not held
 
+    def __has_room(self, websocket):
+        if self.__uses_hermes():
+            used = len(websocket.topics) + websocket.cancelled_topics()
+            return used < HERMES_TOPICS_PER_SOCKET
+        return len(websocket.topics) < PUBSUB_TOPICS_PER_SOCKET
+
     def submit(self, topic):
         """Subscribe to a topic; does nothing when a socket already holds it.
 
         A held topic whose LISTEN couldn't be sent isn't sent again here: the
         failed send marked the socket closed (TwitchWebSocket.send), and the
         reconnect that follows replays its topics."""
-        topic_limit = (
-            HERMES_TOPICS_PER_SOCKET
-            if self.__uses_hermes()
-            else PUBSUB_TOPICS_PER_SOCKET
-        )
         with self.topic_lock:
             index = None
             for current_index, websocket in enumerate(self.ws):
@@ -367,7 +368,7 @@ class WebSocketsPool:
                     # connection has its topics replayed. Pending there as
                     # well, the topic would be listened to twice (#658).
                     return
-                if index is None and len(websocket.topics) < topic_limit:
+                if index is None and self.__has_room(websocket):
                     index = current_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
