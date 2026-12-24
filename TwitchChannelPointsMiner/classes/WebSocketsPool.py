@@ -951,7 +951,11 @@ class WebSocketsPool:
                                 return
 
                             balance = message.data["balance"]["balance"]
-                            streamer.channel_points = balance
+                            # The balance already includes what was earned.
+                            point_gain = message.data.get("point_gain") or {}
+                            streamer.set_balance(
+                                balance, payout=point_gain.get("total_points", 0)
+                            )
                             # Analytics switch
                             if Settings.enable_analytics is True:
                                 _save_points_series(
