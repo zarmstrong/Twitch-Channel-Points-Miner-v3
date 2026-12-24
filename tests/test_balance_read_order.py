@@ -1,0 +1,393 @@
+"""A balance read (a GraphQL request) against the balances that arrive while
+it is out (#661).
+
+The answer describes the channel as of the request. A payout, a spend or a
+goal contribution handled meanwhile is newer, so the answer may not put the
+older balance back. The production reads and the PubSub handler run here,
+with only Twitch's answers replaced.
+"""
+
+import sys
+import threading
+from types import SimpleNamespace
+
+import pytest
+import requests
+from test_gql import FakeResponse, client_session
+from test_websockets_pool_on_message import (
+    POOL_MODULE,
+    _points_earned,
+    _pubsub,
+    _websocket,
+)
+
+from TwitchChannelPointsMiner.classes.entities.Streamer import (
+    Streamer,
+    StreamerSettings,
+)
+from TwitchChannelPointsMiner.classes.gql.Integration import GQL
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
+from TwitchChannelPointsMiner.utils import AttemptStrategy
+
+
+@pytest.fixture(autouse=True)
+def _no_analytics(monkeypatch):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+
+
+def _refresh(twitch, streamer):
+    twitch.load_channel_points_context(streamer)
+
+
+def _bonus_check(twitch, streamer):
+    twitch._Twitch__claim_bonus_without_push(streamer, [streamer])
+
+
+both_reads = pytest.mark.parametrize(
+    "read", [_refresh, _bonus_check], ids=lambda read: read.__name__.strip("_")
+)
+
+
+def _streamer(balance=None, goals=False):
+    settings = StreamerSettings(community_goals=goals)
+    streamer = Streamer("alpha", settings=settings, explicitly_configured=True)
+    streamer.channel_id = "2"
+    if balance is not None:
+        streamer.channel_points = balance
+    return streamer
+
+
+def _twitch(balance, while_out=lambda: None, claim=None, goals=()):
+    """A Twitch whose channel points request is answered with `balance`,
+    after `while_out` ran."""
+
+    def get_channel_points_context(_username, before_send=lambda: None, **_retries):
+        before_send()
+        while_out()
+        points = SimpleNamespace(
+            balance=balance,
+            active_multipliers=[SimpleNamespace(factor=1.2)],
+            available_claim=claim,
+        )
+        return SimpleNamespace(
+            community=SimpleNamespace(
+                channel=SimpleNamespace(
+                    edge=SimpleNamespace(community_points=points),
+                    community_points_settings=SimpleNamespace(goals=list(goals)),
+                )
+            )
+        )
+
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = SimpleNamespace(
+        get_channel_points_context=get_channel_points_context,
+        contribute_to_community_goal=lambda *_args: SimpleNamespace(error=None),
+    )
+    return twitch
+
+
+def _payout(streamer, balance=5010, points=20):
+    WebSocketsPool.on_message(
+        _websocket([streamer]), _points_earned("WATCH", points, balance=balance)
+    )
+
+
+def _spend(streamer, balance=3990):
+    WebSocketsPool.on_message(
+        _websocket([streamer]),
+        _pubsub(
+            "community-points-user-v1",
+            "2",
+            {
+                "type": "points-spent",
+                "data": {
+                    "timestamp": "2026-12-14T19:00:00.123456Z",
+                    "balance": {"balance": balance, "channel_id": "2"},
+                },
+            },
+        ),
+    )
+
+
+@both_reads
+@pytest.mark.parametrize("push, pushed", [(_payout, 5010), (_spend, 3990)])
+def test_a_balance_pushed_while_a_read_is_out_wins(read, push, pushed):
+    streamer = _streamer(4990)
+
+    read(_twitch(4990, while_out=lambda: push(streamer)), streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (pushed, 4990)
+
+    # The next read is newer than the push.
+    read(_twitch(5030), streamer)
+    assert (streamer.channel_points, streamer.starting_balance) == (5030, 4990)
+
+
+@both_reads
+@pytest.mark.parametrize(
+    "push, pushed, start", [(_payout, 5010, 4990), (_spend, 3990, 3990)]
+)
+def test_a_first_balance_pushed_while_a_read_is_out_wins(read, push, pushed, start):
+    streamer = _streamer()
+
+    read(_twitch(4980, while_out=lambda: push(streamer)), streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (pushed, start)
+
+
+@both_reads
+@pytest.mark.parametrize("balance", [5030, 4500, 0])
+def test_a_read_with_no_push_meanwhile_updates_the_balance(read, balance):
+    streamer = _streamer()
+    _payout(streamer)
+
+    read(_twitch(balance), streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (balance, 4990)
+
+
+@both_reads
+def test_two_first_reads_with_no_push_meanwhile_both_count(read):
+    # Sent by two threads before a balance was known: the later answer stays.
+    streamer = _streamer()
+
+    def other_read():
+        read(_twitch(4990), streamer)
+
+    read(_twitch(5000, while_out=other_read), streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (5000, 4990)
+
+
+@both_reads
+def test_a_push_while_the_read_waits_for_its_turn_does_not_outdate_it(read):
+    # The request goes out after the push, so its answer is the newer one.
+    streamer = _streamer(4990)
+    twitch = _twitch(5030)
+
+    class SlotFreedAfterAPayout:
+        def __enter__(self):
+            _payout(streamer)
+
+        def __exit__(self, *_exc):
+            return False
+
+    twitch.channel_points_semaphore = SlotFreedAfterAPayout()
+    read(twitch, streamer)
+
+    assert streamer.channel_points == 5030
+
+
+def _real_client(*sends):
+    """A Twitch with the production GraphQL client, whose HTTP requests are
+    answered by `sends` in turn."""
+    sends = iter(sends)
+    twitch = Twitch.__new__(Twitch)
+    twitch.running = True
+    twitch.gql = GQL(
+        client_session(),
+        attempt_strategy=AttemptStrategy(attempts=2, attempt_interval_seconds=0),
+        post_request=lambda *_args, **_kwargs: next(sends)(),
+    )
+    return twitch
+
+
+def _balance_payload(balance):
+    points = {"balance": balance, "activeMultipliers": [], "availableClaim": None}
+    channel = {
+        "self": {"communityPoints": points},
+        "communityPointsSettings": {"goals": []},
+    }
+    return FakeResponse(
+        {
+            "data": {"community": {"channel": channel}},
+            "extensions": {"operationName": "ChannelPointsContext"},
+        }
+    )
+
+
+@both_reads
+def test_a_payout_during_a_request_of_the_real_client_wins(read):
+    streamer = _streamer(4990)
+
+    def answer():
+        _payout(streamer)
+        return _balance_payload(4990)
+
+    read(_real_client(answer), streamer)
+
+    assert streamer.channel_points == 5010
+
+
+@pytest.mark.parametrize("paid_during, kept", [("first", 60), ("second", 5010)])
+def test_an_answer_is_as_new_as_the_send_it_answers(paid_during, kept):
+    # The first request times out, so the client sends it again.
+    streamer = _streamer(4990)
+    sent = []
+
+    def first():
+        sent.append("first")
+        if paid_during == "first":
+            _payout(streamer)
+        raise requests.Timeout("read timed out")
+
+    def second():
+        sent.append("second")
+        if paid_during == "second":
+            _payout(streamer)
+        return _balance_payload(60)
+
+    _refresh(_real_client(first, second), streamer)
+
+    assert sent == ["first", "second"]
+    assert streamer.channel_points == kept
+
+
+@both_reads
+def test_a_goal_contribution_made_while_a_read_is_out_is_not_undone(read):
+    streamer = _streamer(5000)
+    contributor = _twitch(None)
+
+    def contribute():
+        contributor.contribute_to_community_goal(streamer, "goal", "Goal", 100)
+
+    read(_twitch(5000, while_out=contribute), streamer)
+
+    assert streamer.channel_points == 4900
+
+
+@both_reads
+@pytest.mark.parametrize("known", [None, 5000])
+@pytest.mark.parametrize("answer", [None, 4990.0, "4990", True, float("inf")])
+def test_a_read_without_a_usable_balance_changes_nothing(read, known, answer):
+    streamer = _streamer(known)
+
+    read(_twitch(answer), streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (known or 0, known)
+
+
+@both_reads
+def test_an_unusable_pushed_balance_does_not_outdate_a_read(read):
+    streamer = _streamer(4990)
+
+    read(_twitch(5030, while_out=lambda: _payout(streamer, float("inf"))), streamer)
+
+    assert streamer.channel_points == 5030
+
+
+def test_the_rest_of_an_answer_with_an_older_balance_still_counts():
+    # The multipliers, the goals and the bonus are used, and what goes to a
+    # goal is limited by the newer balance.
+    streamer = _streamer(5000, goals=True)
+    goal = SimpleNamespace(
+        id="goal",
+        title="Goal",
+        is_in_stock=True,
+        points_contributed=0,
+        amount_needed=100_000,
+        per_stream_user_maximum_contribution=100_000,
+        status="STARTED",
+    )
+    twitch = _twitch(
+        5000,
+        while_out=lambda: _spend(streamer, balance=60),
+        claim=SimpleNamespace(id="bonus"),
+        goals=[goal],
+    )
+    claimed, contributed = [], []
+    twitch.gql.claim_community_points = lambda *args, **_retries: claimed.append(args)
+    twitch.gql.get_user_points_contribution = lambda _username: SimpleNamespace(
+        goal_contributions=[
+            SimpleNamespace(id="goal", user_points_contributed_this_stream=0)
+        ]
+    )
+    twitch.gql.contribute_to_community_goal = lambda *args: (
+        contributed.append(args) or SimpleNamespace(error=None)
+    )
+
+    twitch.load_channel_points_context(streamer)
+
+    assert contributed == [("2", "goal", 60)]
+    assert streamer.channel_points == 0
+    assert claimed == [("2", "bonus")]
+    assert streamer.activeMultipliers == [{"factor": 1.2}]
+
+
+def _push_at_step(store, push, step):
+    """Run `store`, with `push` coming in at its `step`-th traced line, as
+    another thread can. False once `store` has fewer steps."""
+    steps = [0]
+
+    def trace(_frame, event, _arg):
+        if event == "line":
+            steps[0] += 1
+            if steps[0] == step:
+                sys.settrace(None)
+                push()
+                return None
+        return trace
+
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        store()
+    finally:
+        sys.settrace(previous)
+    return steps[0] >= step
+
+
+@pytest.mark.parametrize("known", [None, 4900])
+def test_a_push_at_any_step_of_storing_an_answer_wins(known):
+    # The answer is in and being stored as the payout is handled.
+    step = 0
+    while True:
+        step += 1
+        streamer = _streamer(known)
+        started = streamer.start_balance_read()
+        if not _push_at_step(
+            lambda: streamer.set_balance(4990, read=started),
+            lambda: streamer.set_balance(5010, payout=20),
+            step,
+        ):
+            break
+        assert streamer.channel_points == 5010, step
+        assert streamer.starting_balance == (known or 4990), step
+
+    # A step for each of the store's own lines, at least.
+    assert step > 4
+
+
+def test_storing_a_balance_waits_for_no_lock():
+    # end() reads balances as a signal handler, on a thread it may have
+    # stopped in the middle of a store.
+    streamer = _streamer(4990)
+    read = []
+    stopped, go_on = threading.Event(), threading.Event()
+
+    def store():
+        _push_at_step(
+            lambda: streamer.set_balance(5010, payout=20),
+            lambda: (stopped.set(), go_on.wait(5)),
+            3,
+        )
+
+    storing = threading.Thread(target=store, daemon=True)
+    storing.start()
+    assert stopped.wait(5)
+
+    def use():
+        streamer.set_balance(5030)
+        read.append((streamer.channel_points, streamer.starting_balance))
+
+    other = threading.Thread(target=use, daemon=True)
+    other.start()
+    other.join(2)
+    meanwhile = list(read)
+    go_on.set()
+    storing.join(5)
+    other.join(5)
+
+    assert meanwhile == [(5030, 4990)]

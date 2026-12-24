@@ -10559,6 +10559,7 @@ class Twitch(object):
         one claim through."""
         stopping = lambda: not self.running  # noqa: E731
         tracked = lambda: streamer in streamers  # noqa: E731
+        balance_reads = []
 
         def read():
             # Checked once the read slot is held: the wait for one can be
@@ -10569,6 +10570,7 @@ class Twitch(object):
                 streamer.username,
                 attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
                 should_stop=stopping,
+                before_send=lambda: balance_reads.append(streamer.start_balance_read()),
             )
 
         try:
@@ -10602,7 +10604,8 @@ class Twitch(object):
             )
             return
         if community_points.balance is not None:
-            streamer.channel_points = community_points.balance
+            # A balance pushed since the answer's request went out is newer.
+            streamer.set_balance(community_points.balance, read=balance_reads[-1])
         available_claim = community_points.available_claim
         # Both checked again as late as possible, right before the claim is
         # sent: a stop or a retirement during the read sends nothing more.
@@ -11228,13 +11231,22 @@ class Twitch(object):
         `claim`, also claim a bonus waiting there and contribute to its
         goals; without, the channel may not be mined (a config reload that
         builds it before it is tracked)."""
+        # One for each send, retries included: the last one's is answered.
+        balance_reads = []
+
+        def read():
+            return self.gql.get_channel_points_context(
+                streamer.username,
+                before_send=lambda: balance_reads.append(streamer.start_balance_read()),
+            )
+
         try:
             semaphore = getattr(self, "channel_points_semaphore", None)
             if semaphore is None:
-                response = self.gql.get_channel_points_context(streamer.username)
+                response = read()
             else:
                 with semaphore:
-                    response = self.gql.get_channel_points_context(streamer.username)
+                    response = read()
         except RetryError as error:
             logger.error(
                 f"Error loading channel points for {streamer.username}: {error}"
@@ -11260,7 +11272,8 @@ class Twitch(object):
                 "keeping the current point state"
             )
             return
-        streamer.channel_points = community_points.balance
+        # A balance pushed since the answer's request went out is newer (#661).
+        streamer.set_balance(community_points.balance, read=balance_reads[-1])
         streamer.activeMultipliers = [
             {"factor": multiplier.factor}
             for multiplier in community_points.active_multipliers

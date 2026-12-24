@@ -308,6 +308,15 @@ class StreamerSettings(object):
         return f"StreamerSettings(make_predictions={self.make_predictions}, follow_raid={self.follow_raid}, claim_drops={self.claim_drops}, claim_moments={self.claim_moments}, watch_streak={self.watch_streak}, streak_only={self.streak_only}, favorite={self.favorite}, points_limit={self.points_limit}, community_goals={self.community_goals}, bet={self.bet}, chat={self.chat}, gift_sub_thanks={self.gift_sub_thanks}, gift_sub_message={self.gift_sub_message!r})"
 
 
+class _Balance:
+    """A place for one balance. See Streamer.start_balance_read."""
+
+    __slots__ = ["points"]
+
+    def __init__(self, points: int = 0):
+        self.points = points
+
+
 class Streamer(object):
     __slots__ = [
         "username",
@@ -325,8 +334,9 @@ class Streamer(object):
         "online_at",
         "online_history",
         "offline_at",
-        "_channel_points",
+        "_balance",
         "_first_balance",
+        "_first_read",
         "community_goals",
         "minute_watched_requests",
         "viewer_is_mod",
@@ -375,11 +385,15 @@ class Streamer(object):
         # Twitch sent a late message.
         self.online_history: tuple[tuple[str | None, float], ...] = ()
         self.offline_at: float = 0
-        self._channel_points: int | None = None
-        # Holds (starting_balance, the balance that came with it) once known.
-        # A dict, for its atomic setdefault: no lock, which end() could wait
-        # for as a signal handler.
-        self._first_balance: dict[str, tuple[int, int]] = {}
+        # Where the balance is, None while it is still where the first one
+        # came. Replaced by each pushed balance (see start_balance_read).
+        self._balance: _Balance | None = None
+        # Holds (starting_balance, where the balance that came with it is)
+        # once known. A dict, for its atomic setdefault: no lock, which end()
+        # could wait for as a signal handler.
+        self._first_balance: dict[str, tuple[int, _Balance]] = {}
+        # Where the reads that go out before that put their answers.
+        self._first_read = _Balance()
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -399,11 +413,8 @@ class Streamer(object):
 
     @property
     def channel_points(self) -> int:
-        points = self._channel_points
-        if points is None:
-            first = self._first_balance.get("first")
-            points = 0 if first is None else first[1]
-        return points
+        first = self._first_balance.get("first")
+        return 0 if first is None else (self._balance or first[1]).points
 
     @channel_points.setter
     def channel_points(self, balance: int) -> None:
@@ -417,25 +428,47 @@ class Streamer(object):
         first = self._first_balance.get("first")
         return None if first is None else first[0]
 
-    def set_balance(self, balance: int, payout: int = 0) -> None:
+    def start_balance_read(self) -> _Balance:
+        """Call right before a request for the balance goes out (each send,
+        when it is retried), and give what it returns to set_balance with the
+        answer.
+
+        It is the place the balance is in now. A balance that arrives while
+        the request is out (a PubSub message, a goal contribution) puts a new
+        place in, so an answer from before it ends up in one nobody reads any
+        more (#661). That takes no lock, which end() could wait for as a
+        signal handler, and no check another thread could get in after. A
+        balance that arrives between this call and the send is kept as well,
+        though the answer may be newer: the next read brings that one."""
+        first = self._first_balance.get("first")
+        return self._first_read if first is None else self._balance or first[1]
+
+    def set_balance(
+        self, balance: int, payout: int = 0, read: _Balance | None = None
+    ) -> None:
         """Set the channel's balance. `payout` is what the balance already
-        includes that was just earned: a first balance starts from before it."""
+        includes that was just earned: a first balance starts from before it.
+        `read` is what start_balance_read returned for the request the balance
+        answers; without it, the balance is news and replaces what is there."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
             return
-        if not self._first_balance:
-            start = balance - payout if type(payout) is int else balance
-            # Both in one step, before the balance below: of two threads
-            # bringing the first one, one sets it, and a thread that sees a
-            # starting balance never sees the 0 from before it.
-            first = (start, balance)
-            if self._first_balance.setdefault("first", first) is first:
-                # channel_points reads it from there. Storing it again could
-                # undo a newer balance another thread has set since.
-                return
-        self._channel_points = balance
+        if read is None:
+            place = _Balance(balance)
+        else:
+            place = read
+            place.points = balance
+        start = balance - payout if type(payout) is int else balance
+        # Both in one step: of two threads bringing the first balance, one
+        # sets it, and a thread that sees a starting balance never sees the 0
+        # from before it.
+        first = self._first_balance.setdefault("first", (start, place))
+        if read is None and first[1] is not place:
+            # Not the first one, which is read from there: storing that again
+            # could undo a newer balance another thread has set since.
+            self._balance = place
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
