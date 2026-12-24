@@ -282,11 +282,12 @@ mark, still stops, because that change is saved first.
   detects the edit. A category channel that discovery no longer finds is
   removed, unless another source still loads it or the lookup of its category
   failed (a lookup that keeps failing over several scheduled refreshes no
-  longer keeps it). It is removed even if part of that fails (its PubSub
-  topics or chat, for example): the error is logged and the watcher applies
-  the same file again on its next poll. A scheduled category refresh removes
-  channels the same way, but after such an error the next one runs at its
-  usual time.
+  longer keeps it). It is removed even if part of that fails. When its PubSub
+  topics can't be removed, for example, the error is logged and the watcher
+  applies the same file again on its next poll. A scheduled category refresh
+  removes channels the same way, but after such an error the next one runs at
+  its usual time. Its chat is left once the refresh is done: a failure there
+  is only logged, and that chat is stopped again when the miner shuts down.
 - `streamers_enabled`, `categories_enabled`, `wildcard_categories` and
   `wildcard_quests` are applied without a restart. Turning
   `streamers_enabled` off works like

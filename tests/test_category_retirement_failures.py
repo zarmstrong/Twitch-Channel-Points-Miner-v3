@@ -170,6 +170,29 @@ def test_a_retirement_step_that_raises_still_retires_every_channel(
     assert "Category refresh complete" not in caplog.text
 
 
+@both_passes
+def test_a_chat_that_fails_to_stop_after_the_refresh_does_not_fail_it(
+    monkeypatch, caplog, wildcard
+):
+    # The refresh only marks and queues the chat; it is stopped once the
+    # lock is free. A failure then is logged, not raised (so the watcher has
+    # nothing to retry), and the chat stays queued for shutdown.
+    class StuckChat(FakeIrcChat):
+        def stop(self):
+            raise RuntimeError("socket gone")
+
+    gone = _discovered("gone", wildcard)
+    miner = _track(monkeypatch, _miner(_switching_twitch()), [gone], _TopicPool())
+    chat = gone.irc_chat = StuckChat()
+
+    miner.refresh_categories(WILDCARD_CONFIG if wildcard else CATEGORY_CONFIG)
+
+    assert _names(miner) == ["game-streamer"]
+    assert miner.chats_to_retire == [chat]
+    (warning,) = _warnings(caplog)
+    assert "Unable to leave the chat" in warning and "socket gone" in warning
+
+
 @pytest.mark.parametrize("when", ["entering", "leaving"])
 @pytest.mark.parametrize("source", ["category", "wildcard", "badge"])
 @pytest.mark.parametrize("keeper", ["explicitly_configured", "from_followers"])
