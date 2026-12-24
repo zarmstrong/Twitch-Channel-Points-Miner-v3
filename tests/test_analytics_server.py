@@ -930,6 +930,52 @@ def test_get_streamer_summary_uses_latest_timestamp(tmp_path, monkeypatch):
     }
 
 
+# Entries of one second as recorded, and the order that ends on the current
+# balance. Two payouts of the same second can be recorded in reverse.
+SAME_SECOND_ENTRIES = pytest.mark.parametrize(
+    "recorded, ordered",
+    [
+        (
+            [(100, "Watch"), (150, "Claim")],
+            [(100, "Watch"), (150, "Claim")],
+        ),
+        (
+            [(150, "Claim"), (100, "Watch")],
+            [(100, "Watch"), (150, "Claim")],
+        ),
+        (
+            [(150, "Watch"), (100, "Spent")],
+            [(150, "Watch"), (100, "Spent")],
+        ),
+        (
+            [(150, "Watch"), (100, "Spent"), (160, "Claim"), (110, "Watch")],
+            [(150, "Watch"), (100, "Spent"), (110, "Watch"), (160, "Claim")],
+        ),
+    ],
+    ids=["payouts", "payouts-reversed", "spend", "spend-then-reversed-payouts"],
+)
+
+
+def _entries_at(x, entries):
+    return [{"x": x, "y": y, "z": z} for y, z in entries]
+
+
+@SAME_SECOND_ENTRIES
+def test_get_streamer_summary_uses_current_balance_of_the_same_second(
+    tmp_path, monkeypatch, recorded, ordered
+):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    series = _entries_at(1000, [(900, "Watch")]) + _entries_at(2000, recorded)
+    (tmp_path / "example.json").write_text(
+        json.dumps({"series": series}), encoding="utf-8"
+    )
+
+    assert get_streamer_summary("example.json") == {
+        "points": ordered[-1][0],
+        "last_activity": 2000,
+    }
+
+
 def test_get_streamer_summary_handles_invalid_file(tmp_path, monkeypatch):
     monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
     (tmp_path / "broken.json").write_text("not json", encoding="utf-8")
@@ -982,6 +1028,39 @@ def test_filter_datas_filters_and_sorts_chart_records():
     assert [entry["x"] for entry in result["annotations"]] == [1500, 2500]
 
 
+@SAME_SECOND_ENTRIES
+def test_filter_datas_ends_the_same_second_on_the_current_balance(recorded, ordered):
+    # The older second is recorded last: time still comes first.
+    data = {"series": _entries_at(2000, recorded) + _entries_at(1000, [(900, "Watch")])}
+
+    result = filter_datas(None, None, data)
+
+    assert result["series"] == _entries_at(1000, [(900, "Watch")]) + _entries_at(
+        2000, ordered
+    )
+
+
+def test_a_spend_of_another_second_does_not_split_same_second_payouts(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(Settings, "analytics_path", str(tmp_path), raising=False)
+    second = FILTER_DAY_START_MS - 1000
+    series = (
+        _entries_at(second, [(150, "Claim")])
+        + _entries_at(second - 1000, [(50, "Spent")])
+        + _entries_at(second, [(100, "Watch")])
+    )
+    (tmp_path / "example.json").write_text(
+        json.dumps({"series": series}), encoding="utf-8"
+    )
+
+    assert get_streamer_summary("example.json")["points"] == 150
+    chart = filter_datas(None, None, {"series": list(series)})["series"]
+    assert [entry["y"] for entry in chart] == [50, 100, 150]
+    no_stream = filter_datas(FILTER_DAY, FILTER_DAY, {"series": list(series)})
+    assert [entry["y"] for entry in no_stream["series"]] == [150, 150]
+
+
 # filter_datas reads its dates as local time. A date near 1970 makes CPython
 # look up a time before the epoch east of UTC, which Windows refuses (#405).
 FILTER_DAY = "2020-01-02"
@@ -1005,6 +1084,20 @@ def test_filter_datas_builds_no_stream_line_from_prior_balance():
         FILTER_DAY_END_MS,
     ]
     assert all(entry["z"] == "No Stream" for entry in result["series"])
+
+
+@SAME_SECOND_ENTRIES
+def test_filter_datas_no_stream_line_uses_current_balance_of_the_same_second(
+    recorded, ordered
+):
+    data = {"series": _entries_at(FILTER_DAY_START_MS - 1000, recorded)}
+
+    result = filter_datas(FILTER_DAY, FILTER_DAY, data)
+
+    assert [(entry["y"], entry["z"]) for entry in result["series"]] == [
+        (ordered[-1][0], "No Stream"),
+        (ordered[-1][0], "No Stream"),
+    ]
 
 
 def test_filter_datas_handles_non_list_series_and_annotations():
