@@ -7,6 +7,7 @@ already tracked, must do what is missing instead of leaving it without (for
 example) its stream-up and stream-down messages.
 """
 
+import importlib
 import logging
 import threading
 from types import SimpleNamespace
@@ -27,6 +28,9 @@ from TwitchChannelPointsMiner.classes.Settings import Settings
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.classes.WebSocketsPool import WebSocketsPool
 from TwitchChannelPointsMiner.TwitchChannelPointsMiner import TwitchChannelPointsMiner
+
+# The package exports the class under the module's name.
+pool_module = importlib.import_module("TwitchChannelPointsMiner.classes.WebSocketsPool")
 
 CONFIGS = {
     "category": {"categories": ["game"], "wildcard_categories": False},
@@ -184,6 +188,47 @@ def test_a_complete_channel_is_not_subscribed_again(path):
 
     assert list(miner.streamers) == streamers
     assert miner.ws_pool.listened == listened
+
+
+@every_path
+def test_a_check_during_a_reconnect_subscribes_nothing_twice(path, monkeypatch):
+    # The connection is lost: its replacement holds the topics before it is
+    # open, and the reconnect replays them once it is. A check in between
+    # leaves them to that replay.
+    miner, check = _discovering(path, ["one", "two"])
+    check()
+    pool = miner.ws_pool
+    (lost,) = pool.ws
+    lost.close = lambda: None
+    pool.listened.clear()
+    monkeypatch.setattr(
+        WebSocketsPool, "_WebSocketsPool__start", lambda pool, index: None
+    )
+    sleeps = []
+
+    def sleep(_seconds):
+        sleeps.append(True)
+        if len(sleeps) != 2:
+            return
+        # Between the replacement and the replay.
+        (replacement,) = pool.ws
+        assert replacement is not lost and replacement.is_opened is False
+        check()
+        # What on_open does.
+        replacement.is_opened = True
+        pending = list(replacement.pending_topics)
+        replacement.pending_topics.clear()
+        for topic in pending:
+            pool._WebSocketsPool__listen(replacement, topic)
+
+    monkeypatch.setattr(pool_module, "time", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(pool_module, "internet_connection_available", lambda: True)
+
+    WebSocketsPool.handle_reconnection(lost)
+
+    assert len(sleeps) == 2
+    assert pool.held() == _topics("one", "two")
+    assert sorted(pool.listened) == _topics("one", "two")
 
 
 @every_path

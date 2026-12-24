@@ -336,17 +336,18 @@ class WebSocketsPool:
         return not held
 
     def submit(self, topic):
+        """Subscribe to a topic; does nothing when a socket already holds it."""
         with self.topic_lock:
             index = None
-            available_index = None
             for current_index, websocket in enumerate(self.ws):
                 if topic in websocket.topics:
+                    # Also on a socket that isn't open yet: it listens to its
+                    # pending topics once it is, and one that replaced a lost
+                    # connection has its topics replayed. Pending there as
+                    # well, the topic would be listened to twice (#658).
+                    return
+                if index is None and len(websocket.topics) < 50:
                     index = current_index
-                    break
-                if available_index is None and len(websocket.topics) < 50:
-                    available_index = current_index
-            if index is None:
-                index = available_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
                 try:
