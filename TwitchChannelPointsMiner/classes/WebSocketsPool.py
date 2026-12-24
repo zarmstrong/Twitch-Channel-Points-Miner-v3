@@ -26,6 +26,7 @@ from TwitchChannelPointsMiner.classes.TwitchHermesWebSocket import TwitchHermesW
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
 from TwitchChannelPointsMiner.constants import (
     HERMES_TOPICS_PER_SOCKET,
+    HERMES_UNAUTHORIZED,
     PUBSUB_TOPICS_PER_SOCKET,
     PUSH_TRANSPORT_DEFAULT,
     WEBSOCKET,
@@ -1242,12 +1243,17 @@ class WebSocketsPool:
             error_message = response.get("error", "")
             logger.error(f"Error while trying to listen for a topic: {error_message}")
 
-            # Check if the error message indicates an authentication issue (ERR_BADAUTH)
-            if "ERR_BADAUTH" in error_message:
+            # Check if the error message indicates an authentication issue
+            # (ERR_BADAUTH from PubSub, SUB007 from Hermes)
+            bad_auth = next(
+                (c for c in ("ERR_BADAUTH", HERMES_UNAUTHORIZED) if c in error_message),
+                None,
+            )
+            if bad_auth is not None:
                 # Inform the user about the potential outdated cookie file
                 username = ws.twitch.twitch_login.username
                 logger.error(
-                    f'Received the ERR_BADAUTH error, most likely you have an outdated cookie file "cookies\\{username}.pkl". Delete this file and try again.'
+                    f'Received the {bad_auth} error, most likely you have an outdated cookie file "cookies\\{username}.pkl". Delete this file and try again.'
                 )
                 # Attempt to delete the outdated cookie file
                 # try:

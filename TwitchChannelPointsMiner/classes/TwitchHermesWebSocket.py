@@ -6,13 +6,17 @@ from datetime import datetime, timezone
 from threading import RLock
 
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
-from TwitchChannelPointsMiner.constants import HERMES_WEBSOCKET, URL
+from TwitchChannelPointsMiner.constants import (
+    HERMES_UNAUTHORIZED,
+    HERMES_WEBSOCKET,
+    URL,
+)
 
 logger = logging.getLogger(__name__)
 
-# Hermes answers an account topic it won't give this login with this code,
-# where PubSub answers ERR_BADAUTH.
-HERMES_UNAUTHORIZED = "SUB007"
+# How often one connection asks again for a topic Hermes refused or stopped
+# sending; after that the topic waits for the next reconnect.
+MAX_TOPIC_RETRIES = 3
 
 
 class _Subscription:
@@ -68,6 +72,10 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # subscribe and an unsubscribe go out in the order they were decided.
         self.subscriptions = {}
         self.subscriptions_lock = RLock()
+        # Topics to ask for again at the next ping(), and how many times each
+        # one was, both by name and under the lock.
+        self.topics_to_retry = set()
+        self.topic_retries = {}
 
     def run_forever(self, *args, **kwargs):
         # Hermes is the web client's socket, so connect from its origin.
@@ -78,8 +86,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def listen(self, topic, auth_token=None):
         # The connection is authenticated as a whole: no token per topic.
-        name = str(topic)
+        self._subscribe(str(topic))
+
+    def _subscribe(self, name):
         with self.subscriptions_lock:
+            self.topics_to_retry.discard(name)
             subscription = self.subscriptions.get(name)
             if subscription is not None:
                 # Hermes refuses a second subscription to a topic. One that
@@ -101,6 +112,7 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def unlisten(self, topic, auth_token=None):
         with self.subscriptions_lock:
+            self.topics_to_retry.discard(str(topic))
             subscription = self.subscriptions.get(str(topic))
             if subscription is None:
                 return
@@ -117,6 +129,11 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         # check reconnects one whose sends keep failing.
         if self.is_closed is False:
             self.last_ping = time.time()
+            # The pool calls this every 25 to 30 seconds. By then the
+            # cancelled subscriptions that filled the connection are gone.
+            with self.subscriptions_lock:
+                for name in list(self.topics_to_retry):
+                    self._subscribe(name)
 
     @staticmethod
     def loggable_request(request):
@@ -140,6 +157,17 @@ class TwitchHermesWebSocket(TwitchWebSocket):
         """Under subscriptions_lock."""
         del self.subscriptions[subscription.topic]
         self.send(self._request("unsubscribe", {"id": subscription.id}))
+
+    def _retry_later(self, name):
+        """Ask for a topic again at the next ping(), unless this connection
+        has already done so MAX_TOPIC_RETRIES times. Under
+        subscriptions_lock."""
+        retries = self.topic_retries.get(name, 0)
+        if retries >= MAX_TOPIC_RETRIES:
+            return False
+        self.topic_retries[name] = retries + 1
+        self.topics_to_retry.add(name)
+        return True
 
     def _subscription_of(self, body):
         """The subscription a frame's body names, or None. Under
@@ -218,12 +246,17 @@ class TwitchHermesWebSocket(TwitchWebSocket):
 
     def _handle_subscribe_response(self, frame, body):
         accepted = body.get("result") == "ok"
+        code = body.get("errorCode")
         with self.subscriptions_lock:
             subscription = self._subscription_of(body)
             if subscription is not None:
                 if not accepted:
-                    # Forgotten, so the topic can be asked for again.
                     del self.subscriptions[subscription.topic]
+                    # Asking again doesn't help a login Hermes refuses. It
+                    # does when cancelled subscriptions still filled the
+                    # connection.
+                    if subscription.wanted and code != HERMES_UNAUTHORIZED:
+                        self._retry_later(subscription.topic)
                 else:
                     subscription.confirmed = True
                     if not subscription.wanted:
@@ -234,12 +267,9 @@ class TwitchHermesWebSocket(TwitchWebSocket):
             return
         error = ""
         if not accepted:
-            code = body.get("errorCode")
             error = f"{code} {body.get('error')}"
             if subscription is not None:
                 error += f" ({subscription.topic})"
-            if code == HERMES_UNAUTHORIZED:
-                error = f"ERR_BADAUTH: {error}"
         self._deliver(
             {"type": "RESPONSE", "nonce": frame.get("parentId"), "error": error}
         )
@@ -250,14 +280,17 @@ class TwitchHermesWebSocket(TwitchWebSocket):
             if subscription is None:
                 return
             del self.subscriptions[subscription.topic]
-        if subscription.wanted:
-            # As with a refused topic: the bonus claim fallback sees it, and
-            # the next reconnect asks for the topic again.
+            if not subscription.wanted:
+                return
+            # Until it is accepted again, as with a refused topic: the bonus
+            # claim fallback sees it.
             self.refused_topics.add(subscription.topic)
-            logger.warning(
-                f"#{self.index} - Hermes ended the subscription to "
-                f"{subscription.topic}; it is asked for again at the next reconnect"
-            )
+            retrying = self._retry_later(subscription.topic)
+        logger.warning(
+            f"#{self.index} - Hermes ended the subscription to "
+            f"{subscription.topic}; asking for it again "
+            + ("within a minute" if retrying else "at the next reconnect")
+        )
 
     def _handle_notification(self, body):
         with self.subscriptions_lock:

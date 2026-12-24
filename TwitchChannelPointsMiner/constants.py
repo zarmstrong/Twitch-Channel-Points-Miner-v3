@@ -58,6 +58,9 @@ PUSH_TRANSPORT_DEFAULT = "pubsub"
 # subscription on a connection (#565); the margin is for ones being cancelled.
 PUBSUB_TOPICS_PER_SOCKET = 50
 HERMES_TOPICS_PER_SOCKET = 100
+# Hermes's answer to an account topic it won't give this login, where PubSub
+# answers ERR_BADAUTH.
+HERMES_UNAUTHORIZED = "SUB007"
 
 USER_AGENTS = {
     "Windows": {
