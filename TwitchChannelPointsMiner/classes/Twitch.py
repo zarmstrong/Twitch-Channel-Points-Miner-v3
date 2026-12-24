@@ -51,6 +51,7 @@ from TwitchChannelPointsMiner.classes.DropReport import (
     DropReport,
     DropReportHooks,
     _drops_report_file_lock,
+    _read_drops_report_file,
 )
 from TwitchChannelPointsMiner.classes.entities.Campaign import (
     CAMPAIGN_CLAIMED_KEY,
@@ -162,12 +163,9 @@ from TwitchChannelPointsMiner.constants import (
     GQLOperations,
 )
 from TwitchChannelPointsMiner.durable_files import (
-    UNREADABLE_ERRORS,
     flush_to_disk,
     fsync_directory,
-    log_set_aside,
     remove_temporary,
-    set_aside_unreadable,
 )
 from TwitchChannelPointsMiner.FinishedDropsState import (
     EVIDENCE_FIELDS as FINISHED_DROP_EVIDENCE_FIELDS,
@@ -14006,21 +14004,10 @@ class Twitch(object):
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
             return
-        with open(analytics_file, "rb") as current:
-            raw = current.read()
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except UNREADABLE_ERRORS as error:
-            # Emptied or cut short by an unclean shutdown (#608): kept aside.
-            # It has no rows to finish; the report's next write recreates it.
-            with DROPS_FILE_MUTEX:
-                aside = set_aside_unreadable(analytics_file)
-            log_set_aside(logger, analytics_file, aside, error)
-            return
-        drops = data.get("drops") if isinstance(data, dict) else None
-        if not isinstance(drops, list):
-            return
-        if not [row for row in drops if finish(row)]:
+        # A file that can't be read is moved aside and has no rows to finish;
+        # the report's next write recreates it.
+        data = _read_drops_report_file(analytics_file)
+        if not [row for row in data.get("drops", []) if finish(row)]:
             return
         temp_file = analytics_file + ".temp"
         try:

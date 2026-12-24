@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
+from TwitchChannelPointsMiner.classes import DropReport as drop_report_module
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
 from TwitchChannelPointsMiner.classes.ClientSession import ClientSession
 from TwitchChannelPointsMiner.classes.entities import (
@@ -11049,7 +11050,9 @@ def test_finishing_earned_rows_reads_the_report_file_once_per_repeat(
         opened.append(str(path))
         return real_open(path, *args, **kwargs)
 
+    # The file is read in DropReport; an open of either module counts.
     monkeypatch.setattr(twitch_module, "open", counting_open, raising=False)
+    monkeypatch.setattr(drop_report_module, "open", counting_open, raising=False)
     for _ in range(3):
         twitch._Twitch__remember_watch_reward_campaign(
             convert(watch_group(progress(minutes=60, grants=1, window=open_window())))
