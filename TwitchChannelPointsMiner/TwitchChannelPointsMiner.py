@@ -2510,12 +2510,23 @@ class TwitchChannelPointsMiner:
         """Give streamers a baseline from now, so the next report counts their gains."""
         if not self._daily_report_enabled():
             return
+        # Tracked before their balance was known. It can have arrived since, on
+        # another thread or before a retry of the loading.
+        tracked_without_balance = [
+            tracked
+            for tracked, baseline in zip(
+                self.streamers, getattr(self, "original_streamers", ())
+            )
+            if baseline is None
+        ]
         with self.daily_report_lock:
             for streamer in streamers:
                 # Its baseline follows once a balance is known (see
                 # __settle_daily_report_baseline).
                 if not _balance_known(streamer):
                     continue
+                if any(tracked is streamer for tracked in tracked_without_balance):
+                    self.__settle_daily_report_baseline(streamer)
                 # Live again: its current balance supersedes the retired one,
                 # and an earlier baseline from today still applies.
                 self.daily_report_retired_streamers.pop(streamer.username, None)

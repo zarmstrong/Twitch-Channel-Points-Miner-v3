@@ -209,6 +209,51 @@ def test_an_answer_without_a_balance_is_no_baseline_either():
     assert "alpha" not in _daily_report(miner)
 
 
+def test_a_loading_retry_counts_the_payout_that_brought_the_balance(monkeypatch):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [FAILED]})
+    miner = _miner(twitch)
+    _with_daily_report(miner)
+    submit = miner.ws_pool.submit
+
+    def failing_submit(_topic):
+        raise RuntimeError("Twitch is down")
+
+    miner.ws_pool.submit = failing_submit
+    with pytest.raises(RuntimeError):
+        _add_configured(miner)
+    miner.ws_pool.submit = submit
+
+    # Tracked, its loading unfinished: a payout brings its first balance.
+    (alpha,) = miner.streamers
+    alpha.channel_id = "2"
+    WebSocketsPool.on_message(
+        _websocket(miner.streamers), _points_earned("WATCH", 10, balance=5010)
+    )
+    miner.finish_loading(["alpha"])
+
+    assert _session_gains(miner) == ["10"]
+    assert "alpha: +10 channel points" in _daily_report(miner)
+
+
+def test_a_re_added_channel_counts_from_its_balance_then():
+    # Its first balance is from before it was removed: a report since then
+    # already counted what it earned.
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [5300]})
+    alpha = Streamer("alpha")
+    alpha.channel_points = 5000
+    miner = _miner(twitch)
+    _with_daily_report(miner)
+
+    miner.add_streamers([alpha])
+    alpha.channel_points = 5310
+
+    assert miner.original_streamers == [5300]
+    assert "alpha: +10 channel points" in _daily_report(miner)
+
+
 def test_a_balance_that_never_loads_reports_no_gain():
     twitch = _followers_twitch(("alpha",))
     _load_balances(twitch, {"alpha": [FAILED]})
