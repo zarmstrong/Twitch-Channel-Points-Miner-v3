@@ -237,20 +237,56 @@ def test_a_loading_retry_counts_the_payout_that_brought_the_balance(monkeypatch)
     assert "alpha: +10 channel points" in _daily_report(miner)
 
 
-def test_a_re_added_channel_counts_from_its_balance_then():
-    # Its first balance is from before it was removed: a report since then
+@pytest.mark.parametrize("loads", [True, False])
+def test_a_re_added_channel_counts_from_its_balance_then(loads):
+    # The balance it had is from before it was removed: a report since then
     # already counted what it earned.
     twitch = _followers_twitch(("alpha",))
-    _load_balances(twitch, {"alpha": [5300]})
+    _load_balances(twitch, {"alpha": [5300 if loads else FAILED]})
     alpha = Streamer("alpha")
     alpha.channel_points = 5000
     miner = _miner(twitch)
     _with_daily_report(miner)
 
-    miner.add_streamers([alpha])
+    # The main loop's save lands as the channel is tracked, before its
+    # daily-report baseline is recorded.
+    record = miner._record_daily_report_streamers
+
+    def save_first(streamers):
+        with patch(f"{MODULE}._save_daily_report_state", return_value=True):
+            miner._save_daily_report_state_if_changed()
+        record(streamers)
+
+    with patch.object(
+        TwitchChannelPointsMiner,
+        "_record_daily_report_streamers",
+        side_effect=save_first,
+    ):
+        miner.add_streamers([alpha])
+    alpha.channel_points = 5300
+    alpha.update_history("WATCH", 10)
     alpha.channel_points = 5310
 
-    assert miner.original_streamers == [5300]
+    assert _session_gains(miner) == ["10"]
+    assert "alpha: +10 channel points" in _daily_report(miner)
+
+
+def test_a_payout_as_the_channel_is_tracked_counts():
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [5000]})
+    miner = _miner(twitch)
+    _with_daily_report(miner)
+
+    class PaidOnceTracked(list):
+        def append(self, streamer):
+            super().append(streamer)
+            streamer.update_history("WATCH", 10)
+            streamer.set_balance(5010, payout=10)
+
+    miner.streamers = PaidOnceTracked()
+    _add_configured(miner)
+
+    assert _session_gains(miner) == ["10"]
     assert "alpha: +10 channel points" in _daily_report(miner)
 
 

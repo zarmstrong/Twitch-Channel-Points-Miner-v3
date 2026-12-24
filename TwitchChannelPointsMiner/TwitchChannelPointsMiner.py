@@ -396,10 +396,10 @@ def _balance_known(streamer):
 
 
 def _session_baseline(streamer):
-    """The balance the session's gains count from, for original_streamers:
-    None while no balance is known, which the session report replaces with
-    the first one that was."""
-    return streamer.channel_points if _balance_known(streamer) else None
+    """The balance a channel's gains count from: the first one known since it
+    was added, so a payout or a spend right after it counts. None while none
+    is; the session report then looks again."""
+    return getattr(streamer, "starting_balance", streamer.channel_points)
 
 
 def _finish_loading_streamer(miner, streamer):
@@ -1846,7 +1846,7 @@ class TwitchChannelPointsMiner:
             self.history_streamers_loaded = True
             if Settings.logger.daily_report is True and self.daily_report_date is None:
                 self.daily_report_streamers = {
-                    streamer.username: streamer.channel_points
+                    streamer.username: _session_baseline(streamer)
                     for streamer in self.streamers
                     if _balance_known(streamer)
                 }
@@ -2510,28 +2510,17 @@ class TwitchChannelPointsMiner:
         """Give streamers a baseline from now, so the next report counts their gains."""
         if not self._daily_report_enabled():
             return
-        # Tracked before their balance was known. It can have arrived since, on
-        # another thread or before a retry of the loading.
-        tracked_without_balance = [
-            tracked
-            for tracked, baseline in zip(
-                self.streamers, getattr(self, "original_streamers", ())
-            )
-            if baseline is None
-        ]
         with self.daily_report_lock:
             for streamer in streamers:
                 # Its baseline follows once a balance is known (see
                 # __settle_daily_report_baseline).
                 if not _balance_known(streamer):
                     continue
-                if any(tracked is streamer for tracked in tracked_without_balance):
-                    self.__settle_daily_report_baseline(streamer)
                 # Live again: its current balance supersedes the retired one,
                 # and an earlier baseline from today still applies.
                 self.daily_report_retired_streamers.pop(streamer.username, None)
                 self.daily_report_streamers.setdefault(
-                    streamer.username, streamer.channel_points
+                    streamer.username, _session_baseline(streamer)
                 )
             self.daily_report_state_dirty = True
 
@@ -4484,6 +4473,8 @@ class TwitchChannelPointsMiner:
                 history_journal.JOURNAL.reinstate(streamer)
                 # Same durable streak state as streamers built at startup.
                 streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
+                # An object added back counts from the balance it has now.
+                streamer.starting_balance = None
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings

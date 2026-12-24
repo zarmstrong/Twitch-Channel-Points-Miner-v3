@@ -377,9 +377,9 @@ class Streamer(object):
         self.online_history: tuple[tuple[str | None, float], ...] = ()
         self.offline_at: float = 0
         self._channel_points = 0
-        # The first balance known for this channel, None while none is (its
-        # load failed, say): channel_points reads 0 until then, which isn't
-        # a balance to count gains from.
+        # The first balance known since this channel was added, None while
+        # none is (its load failed, say). channel_points isn't one to count
+        # gains from until then: 0, or what an object added back had before.
         self.starting_balance: int | None = None
         # A leaf lock: nothing else is taken, or waited for, under it.
         self._balance_lock = Lock()
