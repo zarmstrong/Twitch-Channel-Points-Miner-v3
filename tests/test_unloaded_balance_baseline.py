@@ -306,13 +306,51 @@ def test_a_balance_that_never_loads_reports_no_gain():
     assert miner.daily_report_streamers == {}
 
 
+def test_no_goal_contribution_from_the_balance_of_an_earlier_tracking():
+    twitch = _followers_twitch(("alpha",))
+    _load_balances(twitch, {"alpha": [FAILED]})
+    alpha = Streamer("alpha")
+    alpha.channel_points = 5000
+    miner = _miner(twitch)
+    _with_daily_report(miner)
+    miner.add_streamers([alpha])
+
+    # As a community goal PubSub event does, before any balance loaded.
+    alpha.community_goals = {
+        "goal": SimpleNamespace(
+            title="Goal",
+            status="STARTED",
+            is_in_stock=True,
+            per_stream_user_maximum_contribution=100,
+            points_contributed=0,
+            amount_left=lambda: 100,
+        )
+    }
+    client = Twitch.__new__(Twitch)
+    contributed = []
+    client.gql = SimpleNamespace(
+        get_user_points_contribution=lambda _username: SimpleNamespace(
+            goal_contributions=[
+                SimpleNamespace(id="goal", user_points_contributed_this_stream=0)
+            ]
+        ),
+        contribute_to_community_goal=lambda *args: contributed.append(args)
+        or SimpleNamespace(error=None),
+    )
+    client.contribute_to_community_goals(alpha)
+
+    assert contributed == []
+    assert alpha.starting_balance is None
+
+
 class _Loaded(Exception):
     """Raised once startup has recorded its baselines."""
 
 
+@pytest.mark.parametrize("mined_before", [False, True])
 @pytest.mark.parametrize("first_report", [True, False])
 def test_startup_takes_no_baseline_from_a_balance_that_did_not_load(
-    monkeypatch, first_report
+    monkeypatch, first_report, mined_before
 ):
     twitch = _followers_twitch(())
     _load_balances(twitch, {"alpha": [FAILED], "beta": [70]})
@@ -346,11 +384,16 @@ def test_startup_takes_no_baseline_from_a_balance_that_did_not_load(
     monkeypatch.setattr(
         import_module(MODULE), "at_least_one_value_in_settings_is", stop
     )
+    streamers = ["alpha", "beta"]
+    if mined_before:
+        streamers = [Streamer(username) for username in streamers]
+        for streamer in streamers:
+            streamer.channel_points = 30
     with (
         patch(f"{MODULE}._save_daily_report_state", return_value=True),
         pytest.raises(_Loaded),
     ):
-        miner.run(streamers=["alpha", "beta"], drop_badge_catalog=False)
+        miner.run(streamers=streamers, drop_badge_catalog=False)
 
     miner.daily_report_date = date(2026, 7, 20)
     alpha, beta = miner.streamers

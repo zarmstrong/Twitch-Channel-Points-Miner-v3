@@ -1746,6 +1746,8 @@ class TwitchChannelPointsMiner:
                     username in explicitly_configured_usernames
                 )
                 streamer.watch_streak_cache = self.watch_streak_cache
+                # One passed in may have been mined before.
+                streamer.forget_balance()
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings
@@ -4474,7 +4476,7 @@ class TwitchChannelPointsMiner:
                 # Same durable streak state as streamers built at startup.
                 streamer.watch_streak_cache = getattr(self, "watch_streak_cache", None)
                 # An object added back counts from the balance it has now.
-                streamer.starting_balance = None
+                streamer.forget_balance()
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings

@@ -378,8 +378,8 @@ class Streamer(object):
         self.offline_at: float = 0
         self._channel_points = 0
         # The first balance known since this channel was added, None while
-        # none is (its load failed, say). channel_points isn't one to count
-        # gains from until then: 0, or what an object added back had before.
+        # none is (its load failed, say): channel_points reads 0 until then,
+        # which isn't a balance to count gains from.
         self.starting_balance: int | None = None
         # A leaf lock: nothing else is taken, or waited for, under it.
         self._balance_lock = Lock()
@@ -423,6 +423,14 @@ class Streamer(object):
                 # infinity): only whole ones are counted with.
                 whole = type(balance) is int and type(payout) is int
                 self.starting_balance = balance - payout if whole else balance
+
+    def forget_balance(self) -> None:
+        """Back to no known balance, before a channel is loaded to be added:
+        the object may be one mined earlier, with a balance from then."""
+        with self._balance_lock:
+            # In this order, for the readers without the lock (see above).
+            self.starting_balance = None
+            self._channel_points = 0
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
