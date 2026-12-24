@@ -557,6 +557,30 @@ def test_another_thread_sees_the_first_balance_and_its_baseline_together():
     assert streamer.starting_balance == 5000
 
 
+def test_a_first_balance_does_not_undo_a_newer_one():
+    # A payout is handled as soon as the refresh's first balance is there.
+    streamer = Streamer("alpha")
+    paid = []
+
+    def pay(_frame, _event, _arg):
+        if not paid and streamer.starting_balance is not None:
+            paid.append(True)
+            sys.settrace(None)
+            streamer.set_balance(5010, payout=10)
+            sys.settrace(pay)
+        return pay
+
+    previous = sys.gettrace()
+    sys.settrace(pay)
+    try:
+        streamer.channel_points = 5000
+    finally:
+        sys.settrace(previous)
+
+    assert paid
+    assert (streamer.channel_points, streamer.starting_balance) == (5010, 5000)
+
+
 def test_two_threads_bringing_the_first_balance_set_one_baseline():
     streamer = Streamer("alpha")
 

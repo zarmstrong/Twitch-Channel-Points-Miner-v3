@@ -428,7 +428,11 @@ class Streamer(object):
             # Both in one step, before the balance below: of two threads
             # bringing the first one, one sets it, and a thread that sees a
             # starting balance never sees the 0 from before it.
-            self._first_balance.setdefault("first", (start, balance))
+            first = (start, balance)
+            if self._first_balance.setdefault("first", first) is first:
+                # channel_points reads it from there. Storing it again could
+                # undo a newer balance another thread has set since.
+                return
         self._channel_points = balance
 
     def __repr__(self):
