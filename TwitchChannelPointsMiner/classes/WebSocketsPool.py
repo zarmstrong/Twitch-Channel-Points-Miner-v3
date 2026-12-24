@@ -336,7 +336,11 @@ class WebSocketsPool:
         return not held
 
     def submit(self, topic):
-        """Subscribe to a topic; does nothing when a socket already holds it."""
+        """Subscribe to a topic; does nothing when a socket already holds it.
+
+        A held topic whose LISTEN couldn't be sent isn't sent again here: the
+        failed send marked the socket closed (TwitchWebSocket.send), and the
+        reconnect that follows replays its topics."""
         with self.topic_lock:
             index = None
             for current_index, websocket in enumerate(self.ws):

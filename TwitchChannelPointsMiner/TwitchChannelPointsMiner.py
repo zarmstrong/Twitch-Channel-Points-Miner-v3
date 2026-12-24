@@ -2660,6 +2660,12 @@ class TwitchChannelPointsMiner:
         if self.drop_badge_catalog is None or self.ws_pool is None:
             return
 
+        # First, so a lookup that fails below can't keep it from running. An
+        # error is logged there; the next check tries again.
+        with _config_reload_locked(self):
+            if not self._stopping():
+                self.__finish_tracked_streamers()
+
         previous_owned_badges = getattr(self.twitch, "available_badge_names", None)
         category_log_level = getattr(self.twitch, "category_log_level", logging.INFO)
         try:
@@ -2837,8 +2843,6 @@ class TwitchChannelPointsMiner:
                 # adding the ones found would bring them back. (Unset only
                 # on stand-ins that run the check directly.)
                 return
-            # An error is logged there; the next check tries again.
-            self.__finish_tracked_streamers()
             # Bounded like the category lookups: a game whose lookup never
             # recovers must not keep its stale channels forever.
             unevaluated_game_slugs = self.__expire_unevaluated_slugs(
@@ -3628,12 +3632,13 @@ class TwitchChannelPointsMiner:
         Every tracked channel, whatever source has it now: discovery may not
         find an unfinished one again (its lookup failed, or the wildcard pass
         stood down), and one that is configured or followed too no longer
-        counts as discovered once it leaves its category. Callers run it
-        before they add or retire channels, so an error there can't keep it
-        from running.
+        counts as discovered once it leaves its category. The campaign sync
+        worker, too: startup starts it when a channel claims Drops, so one
+        that does without a worker means an earlier start failed or was never
+        reached. Callers hold config_reload_lock and run this before anything
+        else that can fail.
 
-        Each error is logged and returned; the other channels are still
-        finished."""
+        Each error is logged and returned; the other steps still run."""
         errors: list[Exception] = []
         for streamer in list(self.streamers):
             try:
@@ -3642,6 +3647,20 @@ class TwitchChannelPointsMiner:
                 errors.append(error)
                 logger.warning(
                     f"Unable to finish loading {streamer.username}: "
+                    f"{type(error).__name__}: {error}",
+                    extra={"emoji": ":warning:", "category_log": True},
+                )
+        if (
+            self.sync_campaigns_thread is None
+            and not self._stopping()
+            and at_least_one_value_in_settings_is(self.streamers, "claim_drops", True)
+        ):
+            try:
+                self.__start_campaign_sync_worker()
+            except Exception as error:
+                errors.append(error)
+                logger.warning(
+                    "Unable to start the Drops campaign sync: "
                     f"{type(error).__name__}: {error}",
                     extra={"emoji": ":warning:", "category_log": True},
                 )
@@ -3802,6 +3821,11 @@ class TwitchChannelPointsMiner:
             },
         )
 
+        # The errors of steps that raised for one channel (its loading, its
+        # retirement), already logged. Raised further down: the rest of the
+        # refresh still runs (#628, #658).
+        errors = self.__finish_tracked_streamers()
+
         # Force live campaign discovery to run again instead of reusing startup data.
         self.twitch.discovered_open_drop_campaigns = None
         # Fetch the drops inventory once and share it between the preferred
@@ -3876,10 +3900,6 @@ class TwitchChannelPointsMiner:
                 "preferred", unevaluated_category_slugs, count=count_failures
             )
 
-        # The errors of steps that raised for one channel (its loading, its
-        # retirement), already logged. Raised further down: the rest of the
-        # refresh still runs (#628, #658).
-        errors = self.__finish_tracked_streamers()
         added = self.__add_discovered_category_streamers(
             discovered_usernames,
             blacklist,
@@ -4043,15 +4063,10 @@ class TwitchChannelPointsMiner:
         # Checked after the reconcile above: a channel an earlier pass added
         # and this one kept is still tracked, and one it retired is not. Both
         # callers hold config_reload_lock, under which shutdown sets
-        # workers_stopping, so no worker starts once shutdown began. Startup
-        # starts it when a channel claims Drops, so one that does without a
-        # worker means an earlier refresh couldn't start it.
+        # workers_stopping, so no worker starts once shutdown began.
         if (
             (
                 added > 0
-                or at_least_one_value_in_settings_is(
-                    self.streamers, "claim_drops", True
-                )
                 or self.__restored_drops_need_claim_worker(
                     drops_enabled, categories, wildcard_pass_on
                 )

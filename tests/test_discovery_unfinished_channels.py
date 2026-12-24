@@ -460,6 +460,39 @@ def test_an_unfinished_channel_the_check_retires_keeps_no_topic(path):
     assert miner.ws_pool.held() == _topics("two")
 
 
+def test_a_badge_channel_is_finished_while_the_badge_inventory_is_down():
+    # The check then returns before it looks for channels.
+    miner, check = _discovering("badge", ["one"])
+    miner.ws_pool.failing = {"raid.id-one"}
+    check()
+    miner.ws_pool.failing = set()
+
+    miner.twitch.get_earned_badge_names = lambda refresh=False: None
+    check()
+
+    assert miner.ws_pool.held() == _topics("one")
+
+
+@category_paths
+def test_the_worker_starts_while_another_channel_never_loads(path):
+    # Each refresh ends at "two", also the one that tracked "one".
+    miner, check = _discovering(path, ["one", "two"], worker=False)
+    get_channel_id = miner.twitch.get_channel_id
+
+    def failing_channel_id(username):
+        if username == "two":
+            raise RuntimeError("no ID for two")
+        return get_channel_id(username)
+
+    miner.twitch.get_channel_id = failing_channel_id
+    _run(path, check, "no ID for two")
+    assert _names(miner) == ["one"]
+
+    _run(path, check, "no ID for two")
+
+    _join_worker(miner)
+
+
 @category_paths
 def test_a_channel_is_finished_while_another_one_never_loads(path):
     # An error before a channel is tracked ends each refresh early.
