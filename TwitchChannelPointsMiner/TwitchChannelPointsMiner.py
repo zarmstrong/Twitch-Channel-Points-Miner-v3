@@ -3069,21 +3069,33 @@ class TwitchChannelPointsMiner:
                 continue
 
             if streamer.explicitly_configured or streamer.from_followers:
-                # A followed channel no longer discovered for Drops joins
-                # History.
-                with history_journal.JOURNAL.eligibility_change(streamer):
-                    streamer.from_badge_campaign = False
-                    # from_category was only ever True because this was a
-                    # badge campaign (see the badge-streamer construction site
-                    # above) - not because it was discovered via category
-                    # browsing. Reset it too, or a retained ex-badge streamer
-                    # permanently misclassifies as a real category-discovery
-                    # streamer in every from_category check from here on
-                    # (streamer_source(), eligibility, the shared
-                    # discovered-slot arbitration).
-                    streamer.from_category = False
+                # Kept whatever its hand-over to that source does.
                 retained.append(streamer)
                 retained_baselines.append(baseline)
+                # A followed channel no longer discovered for Drops joins
+                # History.
+                try:
+                    with history_journal.JOURNAL.eligibility_change(streamer):
+                        streamer.from_badge_campaign = False
+                        # from_category was only ever True because this was a
+                        # badge campaign (see the badge-streamer construction
+                        # site above) - not because it was discovered via
+                        # category browsing. Reset it too, or a retained
+                        # ex-badge streamer permanently misclassifies as a
+                        # real category-discovery streamer in every
+                        # from_category check from here on (streamer_source(),
+                        # eligibility, the shared discovered-slot
+                        # arbitration).
+                        streamer.from_category = False
+                except Exception as error:
+                    streamer.from_badge_campaign = False
+                    streamer.from_category = False
+                    errors.append(error)
+                    logger.warning(
+                        f"Unable to update the History of badge Drop streamer "
+                        f"{streamer.username}, kept for another source: {error}",
+                        extra={"emoji": ":warning:", "category_log": True},
+                    )
                 continue
 
             # Leave a retiring streamer's badge flags alone: it stays in
@@ -3186,15 +3198,22 @@ class TwitchChannelPointsMiner:
         Streamers in `unevaluated_category_slugs` are kept regardless: their
         category's live-channel lookup failed this cycle, so their absence
         from the discovery list says nothing about whether they are stale.
+
+        A retired channel leaves the lists even when a step of its
+        retirement raises (its PubSub topics, its chat): the other steps and
+        channels still run. Each such error is logged and returned, in order,
+        for the refresh to raise once it is done (#628).
         """
         discovered = {
             str(username).lower().strip()
             for username in discovered_usernames
             if str(username).strip()
         }
+        kind = "wildcard" if wildcard else "category"
         retained = []
         retained_baselines = []
         removed = []
+        errors: list[Exception] = []
         for index, streamer in enumerate(self.streamers):
             baseline = (
                 self.original_streamers[index]
@@ -3218,23 +3237,58 @@ class TwitchChannelPointsMiner:
                 continue
 
             if streamer.explicitly_configured or streamer.from_followers:
-                with history_journal.JOURNAL.eligibility_change(streamer):
-                    streamer.from_category = False
-                    streamer.from_wildcard_category = False
+                # Kept whatever its hand-over to that source does.
                 retained.append(streamer)
                 retained_baselines.append(baseline)
+                try:
+                    with history_journal.JOURNAL.eligibility_change(streamer):
+                        streamer.from_category = False
+                        streamer.from_wildcard_category = False
+                except Exception as error:
+                    streamer.from_category = False
+                    streamer.from_wildcard_category = False
+                    errors.append(error)
+                    logger.warning(
+                        f"Unable to update the History of {kind} streamer "
+                        f"{streamer.username}, kept for another source: {error}",
+                        extra={"emoji": ":warning:", "category_log": True},
+                    )
                 continue
 
             # Leave a retiring streamer's category flags alone: it stays in
             # self.streamers until this loop finishes, and the watch thread
             # would classify a flagless category-only streamer as a configured
-            # one and could watch it.
-            _ws_pool(self).remove_streamer_topics(streamer)
-            # Stopping its chat can take seconds: done once the lock is free.
-            _retire_chat_after_unlock(self, streamer)
+            # one and could watch it. Each step is tried on its own and the
+            # streamer leaves the lists whatever fails: a half torn-down one
+            # left tracked (topics gone, chat stopped) would be skipped by
+            # discovery as already tracked once it is found again (#628).
+            for step, retire in (
+                ("PubSub topics", _ws_pool(self).remove_streamer_topics),
+                # Stopping its chat can take seconds: done once the lock is
+                # free.
+                ("chat", lambda target: _retire_chat_after_unlock(self, target)),
+            ):
+                try:
+                    retire(streamer)
+                except Exception as error:
+                    errors.append(error)
+                    logger.warning(
+                        f"Unable to retire the {step} of {kind} streamer "
+                        f"{streamer.username}: {error}",
+                        extra={"emoji": ":warning:", "category_log": True},
+                    )
             removed.append(streamer.username)
 
-        self._record_daily_report_retirements(retained)
+        try:
+            # Reads the lists before they are replaced.
+            self._record_daily_report_retirements(retained)
+        except Exception as error:
+            errors.append(error)
+            logger.warning(
+                f"Unable to record the retired {kind} streamers for the daily "
+                f"report: {error}",
+                extra={"emoji": ":warning:", "category_log": True},
+            )
         self.streamers[:] = retained
         self.original_streamers[:] = retained_baselines
         if removed:
@@ -3243,6 +3297,7 @@ class TwitchChannelPointsMiner:
                 f"{label} refresh retired stale Drop streamers: " + ", ".join(removed),
                 extra={"emoji": ":next_track_button:", "category_log": True},
             )
+        return errors
 
     def __order_category_streamers(self, discovered_usernames, wildcard=False):
         """Match category streamer priority to the latest discovery order."""
@@ -3925,19 +3980,25 @@ class TwitchChannelPointsMiner:
             adopt=True,
         )
 
+        # The errors of retirement steps that raised, already logged. Raised
+        # further down: the rest of the refresh still runs, above all the
+        # start of the worker for the channels added above, which a retry
+        # (nothing left to add) wouldn't make up for (#628).
+        retirement_errors: list[Exception] = []
+
         # Keep the previous category set available while replacement channels
         # are initialized so the minute watcher cannot observe a partial refresh.
         # Disabled `categories` still reconciles against the empty list, so
         # turning the setting off retires its streamers even mid-outage.
         if not (categories and discovery_unavailable):
-            self.__reconcile_category_streamers(
+            retirement_errors += self.__reconcile_category_streamers(
                 discovered_usernames,
                 wildcard=False,
                 unevaluated_category_slugs=unevaluated_category_slugs,
             )
             self.__order_category_streamers(discovered_usernames, wildcard=False)
         if not wildcard_standing_down:
-            self.__reconcile_category_streamers(
+            retirement_errors += self.__reconcile_category_streamers(
                 wildcard_discovered_usernames,
                 wildcard=True,
                 unevaluated_category_slugs=unevaluated_wildcard_slugs,
@@ -3972,6 +4033,13 @@ class TwitchChannelPointsMiner:
             and not self._stopping()
         ):
             self.__start_campaign_sync_worker()
+
+        if retirement_errors:
+            # Before the summaries below, which would read as a success. The
+            # watcher tries the saved configuration again on its next poll; a
+            # scheduled refresh waits for its next slot. The channels are out
+            # of the lists, so neither retires them twice.
+            raise retirement_errors[0]
 
         if discovery_unavailable:
             # Replaces the summary below, which would read "0 active
