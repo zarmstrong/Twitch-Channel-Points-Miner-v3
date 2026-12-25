@@ -30,6 +30,11 @@ class TwitchWebSocket(WebSocketApp):
         # Custom attribute
         self.topics = []
         self.pending_topics = []
+        # The names of the topics this socket sent a LISTEN for and no
+        # UNLISTEN since, and the lock held while deciding on and sending
+        # either (see WebSocketsPool.__listen).
+        self.listened_topics = set()
+        self.listen_lock = Lock()
         # The topic each LISTEN still waiting for its RESPONSE asked for, by
         # nonce, and the topics Twitch refused (see
         # WebSocketsPool.claims_push_available).
