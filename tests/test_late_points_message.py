@@ -120,17 +120,32 @@ def test_messages_in_order_each_set_the_balance(last):
     )
 
 
-@pytest.mark.parametrize("later", [1, 1.0000001])
 @pytest.mark.parametrize("message", [_payout, _spend])
-def test_a_message_sent_at_the_same_moment_sets_the_balance(message, later):
-    # Send times are compared to the microsecond. Within one, nothing says
-    # which message is older, so the one handled last counts, as before: here
-    # points went to a goal in between.
+def test_a_message_sent_at_the_same_moment_sets_the_balance(message):
+    # Nothing says which one is older, so the one handled last counts, as
+    # before: here points went to a goal in between.
     streamer = _streamer(100)
 
-    _handle(streamer, _payout(110, 1), message(70, later))
+    _handle(streamer, _payout(110, 1), message(70, 1))
 
     assert streamer.channel_points == 70
+
+
+@pytest.mark.parametrize("newer_first", [False, True])
+@pytest.mark.parametrize("newer", ["25.601846985", "25.6018461", "26"])
+def test_send_times_are_compared_to_the_nanosecond(newer, newer_first):
+    # Twitch leaves out zeros at the end of a timestamp.
+    streamer = _streamer(90)
+    messages = [
+        _points_earned("WATCH", 10, f"2026-12-18T07:01:{second}Z", balance)
+        for second, balance in [("25.601846001", 100), (newer, 110)]
+    ]
+    if newer_first:
+        messages.reverse()
+
+    _handle(streamer, *messages)
+
+    assert streamer.channel_points == 110
 
 
 @pytest.mark.parametrize(
@@ -225,8 +240,8 @@ def test_the_newer_of_two_messages_handled_at_once_wins(known, newer_first):
         step += 1
         streamer = _streamer(known)
         pushes = [
-            lambda: streamer.set_balance(100, payout=10, sent_at=1.0),
-            lambda: streamer.set_balance(110, payout=10, sent_at=2.0),
+            lambda: streamer.set_balance(100, payout=10, sent_ns=1),
+            lambda: streamer.set_balance(110, payout=10, sent_ns=2),
         ]
         if newer_first:
             pushes.reverse()

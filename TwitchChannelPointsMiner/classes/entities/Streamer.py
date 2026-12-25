@@ -337,7 +337,7 @@ class Streamer(object):
         "_balance",
         "_first_balance",
         "_first_read",
-        "_last_push_at",
+        "_last_push_ns",
         "_push_lock",
         "community_goals",
         "minute_watched_requests",
@@ -398,7 +398,7 @@ class Streamer(object):
         self._first_read = _Balance()
         # When Twitch sent the newest PubSub message whose balance was
         # counted, and the lock for comparing with it.
-        self._last_push_at: float | None = None
+        self._last_push_ns: int | None = None
         self._push_lock = Lock()
         self.community_goals = {}
         self.minute_watched_requests = None
@@ -454,37 +454,38 @@ class Streamer(object):
         balance: int,
         payout: int = 0,
         read: _Balance | None = None,
-        sent_at: float | None = None,
+        sent_ns: int | None = None,
     ) -> None:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it.
         `read` is what start_balance_read returned for the request the balance
         answers; without it, the balance is news and replaces what is there.
-        `sent_at` is when Twitch sent the message the balance came in: one
-        sent before the last message counted here doesn't replace the balance
-        (#664). One sent at the same moment, or without a send time, does. So
-        does one sent before a refresh or a goal contribution and handled
-        after it, if it is newer than the last message: those have no send
-        time of Twitch's to compare with, and the local clock can be off."""
+        `sent_ns` is when Twitch sent the message the balance came in, in
+        nanoseconds since the epoch: one sent before the last message counted
+        here doesn't replace the balance (#664). One sent at the same moment,
+        or without a send time, does. So does one sent before a refresh or a
+        goal contribution and handled after it, if it is newer than the last
+        message: those have no send time of Twitch's to compare with, and the
+        local clock can be off."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
             return
-        if sent_at is None:
+        if sent_ns is None:
             self.__store_balance(balance, payout, read)
             return
         # Messages can be handled on two websocket threads at once, so the
         # comparison and the store are one step. Only these messages take the
         # lock: reading the balance never waits for it, nor does end().
         with self._push_lock:
-            if self._last_push_at is not None and sent_at < self._last_push_at:
+            if self._last_push_ns is not None and sent_ns < self._last_push_ns:
                 logger.debug(
                     f"Keeping the balance of {self.username}: the message with "
                     f"{balance} was sent before the last one counted"
                 )
                 return
-            self._last_push_at = sent_at
+            self._last_push_ns = sent_ns
             self.__store_balance(balance, payout)
 
     def __store_balance(

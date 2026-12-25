@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from datetime import timezone
 from threading import Lock, RLock, Thread, Timer
@@ -65,6 +66,28 @@ def _payload_sent_at(message):
     ):
         return float(server_time)
     return None
+
+
+# The fraction of a second in a timestamp, up to the nanoseconds Twitch gives.
+_SECOND_FRACTION = re.compile(r":\d\d\.(\d{1,9})")
+
+
+def _payload_sent_ns(message):
+    """_payload_sent_at in whole nanoseconds, to tell which of two messages
+    was sent first: Twitch's timestamps have up to nine digits after the
+    second, and _payload_sent_at keeps six. None when that is None."""
+
+    sent_at = _payload_sent_at(message)
+    if sent_at is None:
+        return None
+    second = math.floor(sent_at)
+    timestamp = message.data.get("timestamp")
+    fraction = (
+        _SECOND_FRACTION.search(timestamp) if isinstance(timestamp, str) else None
+    )
+    if fraction is None:
+        return second * 10**9 + int((sent_at - second) * 10**9)
+    return second * 10**9 + int(fraction[1].ljust(9, "0"))
 
 
 def _epoch(timestamp):
@@ -1002,7 +1025,7 @@ class WebSocketsPool:
                             streamer.set_balance(
                                 balance,
                                 payout=point_gain.get("total_points", 0),
-                                sent_at=_payload_sent_at(message),
+                                sent_ns=_payload_sent_ns(message),
                             )
                             # Analytics switch
                             if Settings.enable_analytics is True:
