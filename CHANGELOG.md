@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.30.8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.7...3.30.8) (2026-12-24)
+
+
+### Bug Fixes
+
+* **chat:** stop a stalled IRC connect promptly on macOS and without a traceback ([#657](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/657)) ([8a1e0a5](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/8a1e0a520f6001689d05495409ceceabce7dd9d5))
+* **drops:** finish loading a discovered channel whose topic subscription failed ([#668](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/668)) ([02ecb03](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/02ecb03f8bd4c7bd6fefbcd76158e04738dc2cc3))
+* **points:** keep a payout's balance when a slower refresh returns an older one ([#675](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/675)) ([903a273](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/903a273f4f78d3daa67232b8a15d1607e6d4fa1b))
+
 ## [3.30.7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.6...3.30.7) (2026-12-24)
 
 
