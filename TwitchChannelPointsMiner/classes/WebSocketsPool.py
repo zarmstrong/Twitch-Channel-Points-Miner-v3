@@ -393,10 +393,9 @@ class WebSocketsPool:
                 websocket.forced_close = True
                 retired.append(websocket)
         for websocket, removed in removals:
-            if websocket not in retired and websocket.is_opened and removed:
-                auth_token = self.twitch.twitch_login.get_auth_token()
+            if websocket not in retired and websocket.is_opened:
                 for topic in removed:
-                    websocket.unlisten(topic, auth_token)
+                    self.__listen(websocket, topic)
         for websocket in retired:
             websocket.close()
 
@@ -427,14 +426,28 @@ class WebSocketsPool:
             return websocket, False
         return websocket, newly_added
 
-    def __listen(self, websocket, topic, auth_token=None):
-        if auth_token is None:
+    def __listen(self, websocket, topic):
+        """Make an open socket listen to the topic if the pool holds it there,
+        and stop listening if it doesn't; sends nothing when that's already so.
+
+        Called after every change to an open socket's topics. When threads
+        remove and add the same topic at once, the last one here sees the
+        final state, so neither a late UNLISTEN (#673) nor a second LISTEN
+        (#677) goes out. listen_lock is taken before topic_lock, never while
+        holding it."""
+        name = str(topic)
+        with websocket.listen_lock:
+            with self.topic_lock:
+                wanted = websocket in self.ws and topic in websocket.topics
+            if wanted == (name in websocket.listened_topics):
+                return
             auth_token = self.twitch.twitch_login.get_auth_token()
-        websocket.listen(topic, auth_token)
-        with self.topic_lock:
-            still_configured = websocket in self.ws and topic in websocket.topics
-        if not still_configured:
-            websocket.unlisten(topic, auth_token)
+            if wanted:
+                websocket.listen(topic, auth_token)
+                websocket.listened_topics.add(name)
+            else:
+                websocket.unlisten(topic, auth_token)
+                websocket.listened_topics.discard(name)
 
     def __new(self, index):
         return TwitchWebSocket(
