@@ -148,6 +148,28 @@ def test_send_times_are_compared_to_the_nanosecond(newer, newer_first):
     assert streamer.channel_points == 110
 
 
+@pytest.mark.parametrize("server_time, balance", [(0.1, 60), (0.09, 110)])
+def test_a_server_time_stands_in_for_a_missing_timestamp(server_time, balance):
+    streamer = _streamer(100)
+    spend = _pubsub(
+        "community-points-user-v1",
+        "2",
+        {
+            "type": "points-spent",
+            "data": {
+                "server_time": 1797577285 + server_time,
+                "balance": {"balance": 60, "channel_id": "2"},
+            },
+        },
+    )
+
+    # 1797577285.1
+    _handle(streamer, _points_earned("WATCH", 10, "2026-12-18T07:01:25.1Z", 110))
+    _handle(streamer, spend)
+
+    assert streamer.channel_points == balance
+
+
 @pytest.mark.parametrize(
     "late", [_payout(500, 1), _spend(500, 1)], ids=["payout", "spend"]
 )

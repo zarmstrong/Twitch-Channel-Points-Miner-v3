@@ -7,6 +7,7 @@ import random
 import re
 import time
 from datetime import timezone
+from decimal import Decimal
 from threading import Lock, RLock, Thread, Timer
 
 from dateutil import parser
@@ -80,14 +81,16 @@ def _payload_sent_ns(message):
     sent_at = _payload_sent_at(message)
     if sent_at is None:
         return None
-    second = math.floor(sent_at)
     timestamp = message.data.get("timestamp")
     fraction = (
         _SECOND_FRACTION.search(timestamp) if isinstance(timestamp, str) else None
     )
     if fraction is None:
-        return second * 10**9 + int((sent_at - second) * 10**9)
-    return second * 10**9 + int(fraction[1].ljust(9, "0"))
+        # A server_time, or a whole second. As it is written: a float's own
+        # value is a little off, and would order it before a timestamp of
+        # the same moment.
+        return int(Decimal(repr(sent_at)) * 10**9)
+    return math.floor(sent_at) * 10**9 + int(fraction[1].ljust(9, "0"))
 
 
 def _epoch(timestamp):
