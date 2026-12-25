@@ -1407,6 +1407,8 @@ def test_websocket_pool_removes_and_unlistens_streamer_topics():
         topics=[target_topic, retained_topic],
         pending_topics=[target_topic],
         is_opened=True,
+        listened_topics={str(target_topic), str(retained_topic)},
+        listen_lock=threading.Lock(),
         removed=removed,
     )
     websocket.unlisten = unlisten
@@ -1422,15 +1424,15 @@ def test_websocket_pool_removes_and_unlistens_streamer_topics():
         token_requests.append(True)
         return "oauth-token"
 
-    pool = SimpleNamespace(
-        ws=[websocket, untouched_websocket],
-        topic_lock=topic_lock,
-        twitch=SimpleNamespace(
-            twitch_login=SimpleNamespace(get_auth_token=get_auth_token)
-        ),
+    pool = WebSocketsPool(
+        SimpleNamespace(twitch_login=SimpleNamespace(get_auth_token=get_auth_token)),
+        [],
+        {},
     )
+    pool.ws = [websocket, untouched_websocket]
+    pool.topic_lock = topic_lock
 
-    WebSocketsPool.remove_streamer_topics(pool, target)
+    pool.remove_streamer_topics(target)
 
     assert websocket.topics == [retained_topic]
     assert websocket.pending_topics == []
@@ -1459,6 +1461,8 @@ def test_websocket_pool_listens_after_releasing_topic_lock():
         topics=[],
         pending_topics=[],
         is_opened=True,
+        listened_topics=set(),
+        listen_lock=threading.Lock(),
         listen=listen,
         unlisten=lambda _topic, _token: pytest.fail("unexpected unlisten"),
     )
@@ -1686,6 +1690,8 @@ def test_websocket_on_open_drains_pending_topics_outside_lock(monkeypatch):
         is_closed=True,
         forced_close=False,
         ping=lambda: None,
+        listened_topics=set(),
+        listen_lock=threading.Lock(),
         listen=listen,
         unlisten=lambda _topic, _token: pytest.fail("unexpected unlisten"),
     )
@@ -1725,6 +1731,8 @@ def test_websocket_reconnection_replays_topics_after_releasing_lock(
         topics=[],
         pending_topics=[],
         is_opened=replacement_opened,
+        listened_topics=set(),
+        listen_lock=threading.Lock(),
         listen=listen,
         unlisten=lambda _topic, _token: pytest.fail("unexpected unlisten"),
     )
