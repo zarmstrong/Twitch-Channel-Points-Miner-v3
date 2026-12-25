@@ -54,6 +54,7 @@ files = [
     "TwitchChannelPointsMiner/classes/StreamSegmentWatcher.py",
     "TwitchChannelPointsMiner/classes/TwitchDropsApp.py",
     "TwitchChannelPointsMiner/classes/TwitchLogin.py",
+    "TwitchChannelPointsMiner/classes/TwitchHermesWebSocket.py",
     "TwitchChannelPointsMiner/classes/TwitchWebSocket.py",
     "TwitchChannelPointsMiner/classes/WebSocketsPool.py",
     "TwitchChannelPointsMiner/classes/gql/__init__.py",

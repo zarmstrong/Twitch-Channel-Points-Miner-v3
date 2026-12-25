@@ -156,6 +156,7 @@ from TwitchChannelPointsMiner.constants import (
     CLIENT_ID,
     CLIENT_VERSION,
     DROP_ID,
+    PUSH_TRANSPORT_DEFAULT,
     URL,
     USER_AGENTS,
     WATCH_EVENT_TRANSPORT_DEFAULT,
@@ -543,6 +544,12 @@ BONUS_POLL_AFTER_SECONDS = 3 * 60
 BONUS_POLL_SECONDS = 60
 
 
+def _push_server_name(twitch):
+    """The server live events come from (push_transport), for log lines."""
+    transport = getattr(twitch, "push_transport", PUSH_TRANSPORT_DEFAULT)
+    return "Hermes" if transport == "hermes" else "PubSub"
+
+
 class Twitch(object):
     __slots__ = [
         "cookies_file",
@@ -601,6 +608,7 @@ class Twitch(object):
         "reward_group_prune_at",
         "drop_watch_health",
         "watch_event_transport",
+        "push_transport",
         "track_drop_item_art",
         "scrape_drop_progress_on_load",
         "log_drop_checks",
@@ -852,6 +860,9 @@ class Twitch(object):
         # How minute-watched events are sent (run() sets it): with "gql" the
         # spade URL is never used, so it isn't scraped either.
         self.watch_event_transport = WATCH_EVENT_TRANSPORT_DEFAULT
+        # The socket live events arrive on (run() sets it); WebSocketsPool
+        # reads it for each connection it makes.
+        self.push_transport = PUSH_TRANSPORT_DEFAULT
         self.track_drop_item_art = False
         self.scrape_drop_progress_on_load = False
         self.log_drop_checks = False
@@ -10465,7 +10476,8 @@ class Twitch(object):
                 )
 
     def _poll_bonus_claims_without_push(self, streamers, state, claims_push_available):
-        """Claim the watched channels' bonuses without PubSub (#565).
+        """Claim the watched channels' bonuses without PubSub, or without
+        Hermes when that is the push_transport (#565).
 
         PubSub announces a bonus on community-points-user-v1. Once that
         topic has had no open socket, or been refused, for
@@ -10483,11 +10495,12 @@ class Twitch(object):
         """
         if claims_push_available is None:
             return
+        server_name = _push_server_name(self)
         now = time.monotonic()
         if claims_push_available():
             if state.bonus_polling:
                 logger.info(
-                    "PubSub delivers bonus claims again; no longer checking "
+                    f"{server_name} delivers bonus claims again; no longer checking "
                     "the watched channels for a bonus",
                     extra={"emoji": ":gift:"},
                 )
@@ -10502,7 +10515,7 @@ class Twitch(object):
         if not state.bonus_polling:
             state.bonus_polling = True
             logger.warning(
-                "PubSub hasn't been able to deliver bonus claims for "
+                f"{server_name} hasn't been able to deliver bonus claims for "
                 f"{BONUS_POLL_AFTER_SECONDS // 60} minutes; checking the "
                 "watched channels for a bonus every minute until it can",
                 extra={"emoji": ":warning:"},
@@ -19697,11 +19710,12 @@ class Twitch(object):
         Runs the sweep on a background thread; the websocket thread never blocks."""
         if not isinstance(data, dict):
             return
-        logger.debug(f"PubSub drop-claim received: {data}")
+        server_name = _push_server_name(self)
+        logger.debug(f"{server_name} drop-claim received: {data}")
         if not data.get("drop_instance_id"):
             return
         self.__start_drop_claim_thread(
-            self.__claim_drops_from_event_worker, "Drop claim (PubSub)"
+            self.__claim_drops_from_event_worker, f"Drop claim ({server_name})"
         )
 
     def __claim_drops_from_event_worker(self):
@@ -19720,7 +19734,8 @@ class Twitch(object):
                 return
             if time.monotonic() >= deadline:
                 logger.warning(
-                    "Drop claim after PubSub event timed out waiting for a running "
+                    f"Drop claim after {_push_server_name(self)} event timed out "
+                    "waiting for a running "
                     "claim pass"
                 )
                 return
@@ -19730,7 +19745,8 @@ class Twitch(object):
             self.claim_all_drops_from_inventory()
         except Exception:
             logger.error(
-                "Claim after PubSub drop-claim event failed; the sync cycle will retry",
+                f"Claim after {_push_server_name(self)} drop-claim event failed; "
+                "the sync cycle will retry",
                 exc_info=True,
             )
         finally:

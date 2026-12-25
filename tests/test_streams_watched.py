@@ -4399,9 +4399,9 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
     )
 
     # The stream source switches (#443) were appended after it the same way,
-    # then wildcard_quests (#358), watch_event_transport (#564) and
-    # watch_pause_schedule (#566).
-    assert parameters[-8:] == [
+    # then wildcard_quests (#358), watch_event_transport (#564),
+    # watch_pause_schedule (#566) and push_transport (#565).
+    assert parameters[-9:] == [
         "wildcard_category_pin_active",
         "watch_streak_max_minutes",
         "streamers_enabled",
@@ -4410,6 +4410,7 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
         "wildcard_quests",
         "watch_event_transport",
         "watch_pause_schedule",
+        "push_transport",
     ]
 
 

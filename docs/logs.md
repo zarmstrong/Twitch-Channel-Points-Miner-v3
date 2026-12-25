@@ -40,6 +40,10 @@ claims again the miner logs it and stops after the pass in progress.
 Raids, predictions and moments still need PubSub; a channel going offline
 is still noticed by the regular stream refresh, only later.
 
+With [`push_transport`](settings.md#push-transport) set to `"hermes"`, the same
+applies to the Hermes connection, which counts as able to deliver claims once
+it has accepted the topic. The log lines name Hermes instead of PubSub.
+
 ## Graceful-shutdown report
 
 During a controlled shutdown—such as `Ctrl+C` or Docker's normal stop signal—the
