@@ -681,12 +681,16 @@ class WebSocketsPool:
             return
 
         def run():
-            ws.is_opened = True
-            ws.ping()
-
+            # Marked open in the same step that takes the pending topics: a
+            # reconnect's replay then finds the socket either not open and
+            # leaves the topic to this thread, or open and listens to it
+            # itself. In between it did both (#671).
             with ws.parent_pool.topic_lock:
+                ws.is_opened = True
                 pending_topics = list(ws.pending_topics)
                 ws.pending_topics.clear()
+            ws.ping()
+
             for topic in pending_topics:
                 ws.parent_pool.__listen(ws, topic)
 
