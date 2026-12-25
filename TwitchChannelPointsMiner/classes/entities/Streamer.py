@@ -337,6 +337,8 @@ class Streamer(object):
         "_balance",
         "_first_balance",
         "_first_read",
+        "_last_push_at",
+        "_push_lock",
         "community_goals",
         "minute_watched_requests",
         "viewer_is_mod",
@@ -394,6 +396,10 @@ class Streamer(object):
         self._first_balance: dict[str, tuple[int, _Balance]] = {}
         # Where the reads that go out before that put their answers.
         self._first_read = _Balance()
+        # When Twitch sent the newest PubSub message whose balance was
+        # counted, and the lock for comparing with it.
+        self._last_push_at: float | None = None
+        self._push_lock = Lock()
         self.community_goals = {}
         self.minute_watched_requests = None
         self.viewer_is_mod = False
@@ -444,17 +450,43 @@ class Streamer(object):
         return self._first_read if first is None else self._balance or first[1]
 
     def set_balance(
-        self, balance: int, payout: int = 0, read: _Balance | None = None
+        self,
+        balance: int,
+        payout: int = 0,
+        read: _Balance | None = None,
+        sent_at: float | None = None,
     ) -> None:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it.
         `read` is what start_balance_read returned for the request the balance
-        answers; without it, the balance is news and replaces what is there."""
+        answers; without it, the balance is news and replaces what is there.
+        `sent_at` is when Twitch sent the message the balance came in: one
+        sent before the last message counted here doesn't replace the balance
+        (#664). One sent at the same moment, or without a send time, does."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
             return
+        if sent_at is None:
+            self.__store_balance(balance, payout, read)
+            return
+        # Messages can be handled on two websocket threads at once, so the
+        # comparison and the store are one step. Only these messages take the
+        # lock: reading the balance never waits for it, nor does end().
+        with self._push_lock:
+            if self._last_push_at is not None and sent_at < self._last_push_at:
+                logger.debug(
+                    f"Keeping the balance of {self.username}: the message with "
+                    f"{balance} was sent before the last one counted"
+                )
+                return
+            self._last_push_at = sent_at
+            self.__store_balance(balance, payout)
+
+    def __store_balance(
+        self, balance: int, payout: int, read: _Balance | None = None
+    ) -> None:
         if read is None:
             place = _Balance(balance)
         else:
