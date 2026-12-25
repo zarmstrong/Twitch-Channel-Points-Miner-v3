@@ -462,7 +462,10 @@ class Streamer(object):
         answers; without it, the balance is news and replaces what is there.
         `sent_at` is when Twitch sent the message the balance came in: one
         sent before the last message counted here doesn't replace the balance
-        (#664). One sent at the same moment, or without a send time, does."""
+        (#664). One sent at the same moment, or without a send time, does. So
+        does one sent before a refresh or a goal contribution and handled
+        after it, if it is newer than the last message: those have no send
+        time of Twitch's to compare with, and the local clock can be off."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
