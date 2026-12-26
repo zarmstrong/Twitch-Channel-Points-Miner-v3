@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.31.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.8...3.31.0) (2026-12-26)
+
+
+### Features
+
+* **pubsub:** add an opt-in Hermes socket for live events ([#674](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/674)) ([fd92f7c](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/fd92f7c69cfc41992a4ccaa2ec37bbc6773eb34b))
+
+
+### Bug Fixes
+
+* **points:** keep the newer balance when a payout or spend is handled late ([#681](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/681)) ([d365c24](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d365c241c4d2dfd13bad9da1f1ae25695b912bc6))
+* **points:** take a goal contribution off the balance only once ([#683](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/683)) ([6fd203a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/6fd203a6c00b378fa172e1f863fc1bdc061e4b3a))
+* **websocket:** keep one subscription when a channel is removed and added again ([#680](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/680)) ([3deec91](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/3deec911f93a106ca292f21203ff41f42da91f2d))
+* **websocket:** subscribe a topic once when a socket opens during a reconnect's replay ([#676](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/676)) ([5552e6e](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5552e6e0834f19e44218e785477bbf4e9fda0ed6))
+
 ## [3.30.8](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.7...3.30.8) (2026-12-24)
 
 
