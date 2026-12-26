@@ -21479,9 +21479,10 @@ class Twitch(object):
     def __read_balance_after_spend(self, streamer):
         """Read the balance once, after a spend during which another balance
         came in: that one may be from before the spend (a payout) or after it.
-        If the read fails, or isn't sent as the miner is stopping, it stays,
-        too high by the amount in the first case, until the next message,
-        refresh or contribution. Never raises: the spend is made."""
+        If the read fails, or isn't sent as the miner is stopping, the balance
+        stays as take_off_spend left it, which may be wrong (too high by the
+        amount in the first case) until the next message, refresh or
+        contribution. Never raises: the spend is made."""
         if not self.running:
             return
         balance_reads = []

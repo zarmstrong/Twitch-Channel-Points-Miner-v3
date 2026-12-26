@@ -408,8 +408,8 @@ class Streamer(object):
         # Where the reads that go out before that put their answers.
         self._first_read = _Balance(_Stored(0))
         # When Twitch sent the newest PubSub message whose balance was
-        # counted, and the lock for the stores that compare first (with it, or
-        # in take_off_spend).
+        # counted, and the lock for all stores but those of a read's answer:
+        # they compare with it, or with another balance (take_off_spend).
         self._last_push_ns: int | None = None
         self._push_lock = Lock()
         self.community_goals = {}
@@ -484,21 +484,22 @@ class Streamer(object):
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
             return
-        if sent_ns is None:
+        if read is not None:
             self.__store_balance(balance, payout, read)
             return
         # Messages can be handled on two websocket threads at once, so the
         # comparison and the store are one step. Only these messages and
-        # take_off_spend take the lock: reading the balance never waits for
-        # it, nor does end().
+        # take_off_spend take the lock: reading the balance and storing a
+        # read's answer never wait for it, nor does end().
         with self._push_lock:
-            if self._last_push_ns is not None and sent_ns < self._last_push_ns:
-                logger.debug(
-                    f"Keeping the balance of {self.username}: the message with "
-                    f"{balance} was sent before the last one counted"
-                )
-                return
-            self._last_push_ns = sent_ns
+            if sent_ns is not None:
+                if self._last_push_ns is not None and sent_ns < self._last_push_ns:
+                    logger.debug(
+                        f"Keeping the balance of {self.username}: the message with "
+                        f"{balance} was sent before the last one counted"
+                    )
+                    return
+                self._last_push_ns = sent_ns
             self.__store_balance(balance, payout)
 
     def take_off_spend(self, amount: int, before: _Stored) -> bool:

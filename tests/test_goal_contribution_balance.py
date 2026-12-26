@@ -614,7 +614,8 @@ def test_a_newer_read_answered_as_the_amount_is_taken_off_stays():
     assert streamer.channel_points == 70
 
 
-def test_a_message_at_any_step_of_taking_the_amount_off_wins():
+@pytest.mark.parametrize("sent_ns", [1, None])
+def test_a_message_at_any_step_of_taking_the_amount_off_wins(sent_ns):
     # It has the 40 off and 10 more: whichever comes first, 60 is left.
     step = 0
     results = set()
@@ -625,7 +626,7 @@ def test_a_message_at_any_step_of_taking_the_amount_off_wins():
         if not _while_at_step(
             lambda: results.add(streamer.take_off_spend(40, before)),
             step,
-            lambda: streamer.set_balance(60, payout=10, sent_ns=1),
+            lambda: streamer.set_balance(60, payout=10, sent_ns=sent_ns),
         ):
             break
         assert streamer.channel_points == 60, step
