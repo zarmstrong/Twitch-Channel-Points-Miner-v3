@@ -554,7 +554,9 @@ def test_an_answer_at_any_step_of_storing_another_leaves_the_later_send_s(
     known, stored
 ):
     # Two reads went out with no balance in between, and their answers are
-    # stored on two threads at once (#684).
+    # stored on two threads at once (#684). The older one comes in last only
+    # when it is stored meanwhile after the newer one; then the balance is
+    # unsettled however the steps fall.
     step = 0
     starts = set()
     while True:
@@ -562,14 +564,21 @@ def test_an_answer_at_any_step_of_storing_another_leaves_the_later_send_s(
         streamer = _streamer(known)
         older = streamer.start_balance_read()
         newer = streamer.start_balance_read()
+        results = {}
         answers = {
-            "older": lambda: streamer.set_balance(4990, read=older),
-            "newer": lambda: streamer.set_balance(5010, read=newer),
+            "older": lambda: results.update(
+                older=streamer.set_balance(4990, read=older)
+            ),
+            "newer": lambda: results.update(
+                newer=streamer.set_balance(5010, read=newer)
+            ),
         }
         meanwhile = answers["newer" if stored == "older" else "older"]
         if not _push_at_step(answers[stored], meanwhile, step):
             break
         assert streamer.channel_points == 5010, step
+        assert results["newer"] is True, step
+        assert streamer.start_balance_read().settled is results["older"], step
         starts.add(streamer.starting_balance)
 
     assert step > 4
