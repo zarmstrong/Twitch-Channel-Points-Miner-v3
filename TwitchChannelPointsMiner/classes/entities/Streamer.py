@@ -506,7 +506,13 @@ class Streamer(object):
 
         Reads sent with no balance arriving in between share a place. It also
         holds a number, higher for each send, so there the answer to the send
-        made last stays, whichever answer comes in last (#684)."""
+        made last stays, whichever answer comes in last (#684). The number
+        tells when the request was handed to the HTTP client, not when Twitch
+        handled it: one that opens a connection first can reach Twitch after
+        a read numbered later, and its newer answer is then not kept until
+        the next message or read. The answers carry no time of Twitch's fine
+        enough to tell; keeping the answer that comes in last instead is wrong
+        whenever the request sent first is answered last."""
         return _Read(self.__place(), next(_READ_NUMBERS))
 
     def __place(self) -> _Balance:
