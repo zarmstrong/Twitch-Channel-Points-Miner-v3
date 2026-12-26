@@ -319,8 +319,10 @@ class _Stored(NamedTuple):
 
 
 # Numbers the sends of balance reads in the order they go out (see
-# Streamer.start_balance_read). next() on it is one step, with no lock.
+# Streamer.start_balance_read), and the copies _Balance.renew makes. next()
+# on them is one step, with no lock.
 _READ_NUMBERS = itertools.count(1)
+_COPIES = itertools.count(1)
 
 
 class _Balance:
@@ -331,17 +333,17 @@ class _Balance:
     __slots__ = ["_newest"]
 
     def __init__(self, stored: _Stored, settled: bool = True):
-        # [(number of the read send it answers, 1 if unsettled else 0,
-        # balance)]: number 0 for a balance that answers no read, which any
-        # answer stored here replaces. A heap of one entry, so that each
-        # change is one step (see keep_answer).
-        self._newest: list[tuple[int, int, _Stored]] = [
-            (0, 0 if settled else 1, stored)
+        # [(number of the read send it answers, 1 if unsettled else 0, number
+        # of the copy, balance)]: send number 0 for a balance that answers no
+        # read, which any answer stored here replaces. A heap of one entry,
+        # so that each change is one step (see keep_answer).
+        self._newest: list[tuple[int, int, int, _Stored]] = [
+            (0, 0 if settled else 1, 0, stored)
         ]
 
     @property
     def stored(self) -> _Stored:
-        return self._newest[0][2]
+        return self._newest[0][3]
 
     @property
     def settled(self) -> bool:
@@ -356,18 +358,29 @@ class _Balance:
         config reload stores answers while it holds a lock end() waits for,
         see Streamer.set_balance): heappushpop on a heap of one keeps the
         larger of the two entries in a single call that runs no Python code,
-        so no other thread gets in between. Answers' numbers differ, so the
-        balances themselves decide nothing."""
-        entry = (number, 0, stored)
+        so no other thread gets in between. Answers' send numbers differ, so
+        the balances themselves decide nothing."""
+        entry = (number, 0, 0, stored)
         # It hands back the entry it didn't keep.
         return heapq.heappushpop(self._newest, entry) is not entry
 
-    def unsettle(self) -> None:
-        """Mark the balance here as one only a read can tell, in one step as
-        in keep_answer: the same entry marked sorts above the unmarked one,
-        so only the answer to a later send replaces it, which settles it."""
-        number, _settled, stored = self._newest[0]
-        heapq.heappushpop(self._newest, (number, 1, stored))
+    def renew(self, unsettle: bool) -> None:
+        """Put a new copy of the balance here in its place, unsettled if
+        `unsettle`, else as settled as it was: something came in that a
+        spend under way has to see (take_off_spend compares the stored
+        object), though the number stays.
+
+        One step as in keep_answer, and an answer to a later send that came
+        in meanwhile stays: the copy keeps the entry's send number, and of
+        two copies of one entry, the unsettled one stays, else the later."""
+        number, unsettled, _copy, stored = self._newest[0]
+        entry = (
+            number,
+            1 if unsettle else unsettled,
+            next(_COPIES),
+            _Stored(stored.points),
+        )
+        heapq.heappushpop(self._newest, entry)
 
 
 class _Read(NamedTuple):
@@ -605,7 +618,7 @@ class Streamer(object):
             if place.stored is not now:
                 # A read's answer, which takes no lock, came in just now, too
                 # late to be kept. Another read brings the balance.
-                self.__place().unsettle()
+                self.__place().renew(unsettle=True)
                 settled = False
             return settled
 
@@ -624,11 +637,13 @@ class Streamer(object):
                 # The answer to a read sent later is here, though Twitch may
                 # have handled this one after it (see start_balance_read).
                 # Not logged: a handler's lock is a lock too.
-                if place.stored.points == balance or place is not self.__place():
-                    # Nothing to tell, or a newer balance came in since.
-                    return True
-                place.unsettle()
-                return False
+                other = place.stored.points != balance
+                # Seen by a spend under way like an answer that was kept,
+                # also in a place a newer balance replaced meanwhile.
+                place.renew(unsettle=other)
+                # Only another read tells which balance is newer, unless they
+                # are the same or a newer one came in since.
+                return not other or place is not self.__place()
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
         # sets it, and a thread that sees a starting balance never sees the 0
