@@ -2235,7 +2235,7 @@ class HistoryStore(object):
         else:
             matches = f"AND streamer IN ({', '.join('?' for _ in names)})"
             parameters = tuple(names)
-        games = {}
+        games: dict[Any, dict[str, Any]] = {}
         # game -> the channels with watch time, points or drops for it.
         channels: dict[Any, set[Any]] = {}
 
