@@ -7,6 +7,8 @@ older balance back. The production reads and the PubSub handler run here,
 with only Twitch's answers replaced.
 """
 
+import io
+import logging
 import sys
 import threading
 from types import SimpleNamespace
@@ -482,3 +484,47 @@ def test_storing_an_answer_waits_for_no_lock():
     other.join(5)
 
     assert meanwhile == [(5030, 4990)]
+
+
+def test_an_answer_that_is_not_kept_waits_for_no_lock_either():
+    # Not even a log handler's, which the thread end() stopped may hold
+    # (#684). The answer to a read sent later is in already.
+    streamer = _streamer(4990)
+    older = streamer.start_balance_read()
+    streamer.set_balance(5010, read=streamer.start_balance_read())
+    handler = logging.StreamHandler(io.StringIO())
+    module_logger = logging.getLogger(Streamer.__module__)
+    level, disabled = module_logger.level, module_logger.disabled
+    module_logger.addHandler(handler)
+    module_logger.setLevel(logging.DEBUG)
+    module_logger.disabled = False
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        handler.acquire()
+        try:
+            held.set()
+            release.wait(5)
+        finally:
+            handler.release()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    storing = threading.Thread(
+        target=lambda: streamer.set_balance(4990, read=older), daemon=True
+    )
+    try:
+        holder.start()
+        assert held.wait(5)
+        storing.start()
+        storing.join(2)
+        waited = storing.is_alive()
+    finally:
+        release.set()
+        holder.join(5)
+        storing.join(5)
+        module_logger.removeHandler(handler)
+        module_logger.setLevel(level)
+        module_logger.disabled = disabled
+
+    assert not waited
+    assert streamer.channel_points == 5010

@@ -593,10 +593,8 @@ class Streamer(object):
         else:
             place = read.place
             if not place.keep_answer(read.number, _Stored(balance)):
-                logger.debug(
-                    f"Keeping the balance of {self.username}: a read sent after "
-                    f"the one answered with {balance} was answered first"
-                )
+                # The answer to a read sent later is here. Not logged: a
+                # handler's lock is a lock too.
                 return
             place.settled = settled
         start = balance - payout if type(payout) is int else balance
