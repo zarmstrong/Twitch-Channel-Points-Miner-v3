@@ -4,8 +4,10 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from datetime import timezone
+from decimal import Decimal
 from threading import Lock, RLock, Thread, Timer
 
 from dateutil import parser
@@ -65,6 +67,30 @@ def _payload_sent_at(message):
     ):
         return float(server_time)
     return None
+
+
+# The fraction of a second in a timestamp, up to the nanoseconds Twitch gives.
+_SECOND_FRACTION = re.compile(r":\d\d\.(\d{1,9})")
+
+
+def _payload_sent_ns(message):
+    """_payload_sent_at in whole nanoseconds, to tell which of two messages
+    was sent first: Twitch's timestamps have up to nine digits after the
+    second, and _payload_sent_at keeps six. None when that is None."""
+
+    sent_at = _payload_sent_at(message)
+    if sent_at is None:
+        return None
+    timestamp = message.data.get("timestamp")
+    fraction = (
+        _SECOND_FRACTION.search(timestamp) if isinstance(timestamp, str) else None
+    )
+    if fraction is None:
+        # A server_time, or a whole second. As it is written: a float's own
+        # value is a little off, and would order it before a timestamp of
+        # the same moment.
+        return int(Decimal(repr(sent_at)) * 10**9)
+    return math.floor(sent_at) * 10**9 + int(fraction[1].ljust(9, "0"))
 
 
 def _epoch(timestamp):
@@ -189,10 +215,12 @@ def _note_prediction_credit(streamer, reason_code, points, sent_at):
 
 
 def _save_points_series(streamer, event_type):
-    """Add a payout's balance to the streamer's analytics chart. The chart
-    is only for the dashboard, so whatever its write raises is logged and
-    the payout's accounting (log line, History, prediction credits) still
-    runs after it (#613)."""
+    """Add the balance after a payout or spend to the streamer's analytics
+    chart. One handled late gets the channel's newer balance, not its own
+    (#664); its entry isn't skipped, because the History import counts watch
+    streaks by these entries. The chart is only for the dashboard, so
+    whatever its write raises is logged and the payout's accounting (log
+    line, History, prediction credits) still runs after it (#613)."""
 
     try:
         streamer.persistent_series(event_type=event_type)
@@ -998,7 +1026,9 @@ class WebSocketsPool:
                             # The balance already includes what was earned.
                             point_gain = message.data.get("point_gain") or {}
                             streamer.set_balance(
-                                balance, payout=point_gain.get("total_points", 0)
+                                balance,
+                                payout=point_gain.get("total_points", 0),
+                                sent_ns=_payload_sent_ns(message),
                             )
                             # Analytics switch
                             if Settings.enable_analytics is True:
