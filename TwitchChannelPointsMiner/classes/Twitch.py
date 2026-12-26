@@ -21466,7 +21466,8 @@ class Twitch(object):
             )
             return streamer.start_balance_read().settled
         logger.info(f"Contributed {amount} channel points to community goal '{title}'")
-        balance_known = streamer.take_off_spend(amount, before)
+        # Before the balance, which can wait for a lock the main thread holds
+        # where end() stopped it: the record would come too late then.
         history_journal.JOURNAL.record_spend(
             streamer,
             "goal",
@@ -21474,7 +21475,7 @@ class Twitch(object):
             f"goal:{goal_id}:{uuid.uuid4().hex}",
             title=title,
         )
-        return balance_known
+        return streamer.take_off_spend(amount, before)
 
     def __read_balance_after_spend(self, streamer):
         """Read the balance once, after a spend during which another balance

@@ -504,6 +504,34 @@ def test_the_read_comes_after_the_spend_is_recorded(journal):  # noqa: F811
     assert [spend["amount"] for spend in written(journal, "spend")] == [40]
 
 
+def test_a_spend_is_recorded_though_the_balance_has_to_wait(
+    journal, monkeypatch  # noqa: F811
+):
+    # Ctrl+C stopped the main thread as it was storing this channel's balance,
+    # and the contribution of another thread is accepted meanwhile.
+    monkeypatch.setattr(journal_module, "STOP_SPEND_SECONDS", 0.05)
+    streamer = _streamer(90)
+    recorded = threading.Event()
+    record_spend = journal.record_spend
+    monkeypatch.setattr(
+        journal,
+        "record_spend",
+        lambda *args, **kwargs: (record_spend(*args, **kwargs), recorded.set()),
+    )
+    contribution = threading.Thread(
+        target=_contribute, args=(_contributor(), streamer), daemon=True
+    )
+    with streamer._push_lock:
+        contribution.start()
+        assert recorded.wait(5)
+        journal.stop()
+    contribution.join(5)
+
+    assert not contribution.is_alive()
+    assert [spend["amount"] for spend in written(journal, "spend")] == [40]
+    assert streamer.channel_points == 50
+
+
 def _goal(goal_id):
     return SimpleNamespace(
         id=goal_id,
