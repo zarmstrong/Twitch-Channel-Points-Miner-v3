@@ -787,3 +787,84 @@ def test_undoing_a_discovered_channel_writes_nothing_to_history(
     assert chat.ident == 1 and chat.running is False
     assert "one" not in lifecycle
     assert retired == {}
+
+
+@every_path
+def test_a_tracked_channel_whose_subscription_raises_keeps_its_chat(path, monkeypatch):
+    # The undo covers only a channel not yet tracked: "one" is tracked, with
+    # its chat joined, before a subscription raises. It stays tracked with
+    # that chat running, and the next check finishes it (#658), still with
+    # the same chat.
+    miner, check = _discovering(path, ["one"])
+    chats = _online_check_joins_then_raises(miner, path, monkeypatch)
+    miner.twitch.check_streamer_online = lambda streamer: streamer.set_online()
+    failing = "raid.id-one"
+    miner.ws_pool.failing = {failing}
+
+    _run(path, check, f"no thread for {failing}")
+
+    (one,) = miner.streamers
+    (chat,) = chats
+    assert miner.ws_pool.refused == [failing]
+    assert one.irc_chat is chat
+    assert chat.ident == 1 and chat.running is True
+    assert chat.retired is False
+    assert not getattr(miner, "chats_to_retire", None)
+
+    miner.ws_pool.failing = set()
+    check()
+
+    assert list(miner.streamers) == [one]
+    assert chats == [chat] and one.irc_chat is chat
+    assert chat.running is True and chat.retired is False
+    assert miner.ws_pool.held() == _topics("one")
+
+
+@every_path
+@pytest.mark.parametrize("raised_by", ["get_channel_id", "check_streamer_online"])
+def test_a_channel_that_does_not_exist_leaves_no_chat_running(
+    path, raised_by, monkeypatch, caplog
+):
+    # StreamerDoesNotExistException from the channel-id lookup (before the
+    # channel has a chat) or from the online check (after it joined the
+    # chat): "gone" is logged as missing, its chat (if any) is stopped,
+    # nothing tracks it, and "one" still loads.
+    from TwitchChannelPointsMiner.classes.Exceptions import (
+        StreamerDoesNotExistException,
+    )
+
+    miner, check = _discovering(path, ["gone", "one"])
+    chats = _online_check_joins_then_raises(miner, path, monkeypatch)
+    lookup = miner.twitch.get_channel_id
+
+    def get_channel_id(username):
+        if raised_by == "get_channel_id" and username == "gone":
+            raise StreamerDoesNotExistException
+        return lookup(username)
+
+    def check_streamer_online(streamer):
+        streamer.set_online()
+        if raised_by == "check_streamer_online" and streamer.username == "gone":
+            raise StreamerDoesNotExistException
+
+    miner.twitch.get_channel_id = get_channel_id
+    miner.twitch.check_streamer_online = check_streamer_online
+
+    with caplog.at_level(logging.INFO):
+        check()
+
+    assert "Streamer gone does not exist" in [
+        record.getMessage() for record in caplog.records
+    ]
+    assert _names(miner) == ["one"]
+    (one,) = miner.streamers
+    assert one.irc_chat is chats[-1] and chats[-1].running is True
+    if raised_by == "get_channel_id":
+        assert len(chats) == 1
+    else:
+        gone_chat, _ = chats
+        # The setup did what it claims: the online check joined this chat.
+        assert gone_chat.ident == 1
+        assert gone_chat.running is False and gone_chat.retired is True
+    assert not getattr(miner, "chats_to_retire", None)
+    assert miner.ws_pool.held() == _topics("one")
