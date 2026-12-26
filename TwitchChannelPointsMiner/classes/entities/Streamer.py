@@ -4,6 +4,7 @@ import os
 import time
 from datetime import datetime
 from threading import Lock, RLock, Thread
+from typing import NamedTuple
 
 from TwitchChannelPointsMiner.analytics_files import chart_file_name
 from TwitchChannelPointsMiner.classes.Chat import (
@@ -308,15 +309,22 @@ class StreamerSettings(object):
         return f"StreamerSettings(make_predictions={self.make_predictions}, follow_raid={self.follow_raid}, claim_drops={self.claim_drops}, claim_moments={self.claim_moments}, watch_streak={self.watch_streak}, streak_only={self.streak_only}, favorite={self.favorite}, points_limit={self.points_limit}, community_goals={self.community_goals}, bet={self.bet}, chat={self.chat}, gift_sub_thanks={self.gift_sub_thanks}, gift_sub_message={self.gift_sub_message!r})"
 
 
+class _Stored(NamedTuple):
+    """A balance that was stored. `settled` is False while it may lack a
+    spend (see Streamer.take_off_spend)."""
+
+    points: int
+    settled: bool
+
+
 class _Balance:
-    """A place for one balance. See Streamer.start_balance_read. `settled`
-    is False while the balance may lack a spend (Streamer.take_off_spend)."""
+    """A place for one balance. See Streamer.start_balance_read. Each one put
+    here is an object of its own, which tells it from the same number."""
 
-    __slots__ = ["points", "settled"]
+    __slots__ = ["stored"]
 
-    def __init__(self, points: int = 0, settled: bool = True):
-        self.points = points
-        self.settled = settled
+    def __init__(self, stored: _Stored):
+        self.stored = stored
 
 
 class Streamer(object):
@@ -397,7 +405,7 @@ class Streamer(object):
         # could wait for as a signal handler.
         self._first_balance: dict[str, tuple[int, _Balance]] = {}
         # Where the reads that go out before that put their answers.
-        self._first_read = _Balance()
+        self._first_read = _Balance(_Stored(0, True))
         # When Twitch sent the newest PubSub message whose balance was
         # counted, and the lock for the stores that compare first (with it, or
         # in take_off_spend).
@@ -423,7 +431,7 @@ class Streamer(object):
     @property
     def channel_points(self) -> int:
         first = self._first_balance.get("first")
-        return 0 if first is None else (self._balance or first[1]).points
+        return 0 if first is None else (self._balance or first[1]).stored.points
 
     @channel_points.setter
     def channel_points(self, balance: int) -> None:
@@ -492,25 +500,27 @@ class Streamer(object):
             self._last_push_ns = sent_ns
             self.__store_balance(balance, payout)
 
-    def take_off_spend(self, amount: int, place: _Balance, points: int) -> bool:
+    def take_off_spend(self, amount: int, before: _Stored) -> bool:
         """Take `amount`, which Twitch just accepted as spent, off the
-        balance. `place` is what start_balance_read returned before the
-        request went out, and `points` the balance in it then.
+        balance. `before` is what was stored in the place start_balance_read
+        returned before the request went out.
 
         When another balance came in since (a PubSub message, a read's
         answer, another spend), it is kept, as it may include this spend or
         not. Only a new read tells (#682): False until one is answered or a
-        message brings the balance, also for the spends after this one."""
+        message brings the balance, also for the spends after this one. A
+        read's answer that comes in as this stores the balance is dropped,
+        like one that comes in after it."""
         # One step for the messages, as in set_balance. The main thread can
         # hold the lock when end() stops it there, so end() may not take it.
         with self._push_lock:
-            now = self.start_balance_read()
-            unchanged = now is place and now.points == points
+            now = self.start_balance_read().stored
+            unchanged = now is before
             settled = unchanged and now.settled
             # In a new place either way: the answer to a read that was sent
             # before this goes to the old one.
             self.__store_balance(
-                points - amount if unchanged else now.points, 0, settled=settled
+                now.points - amount if unchanged else now.points, 0, settled=settled
             )
             return settled
 
@@ -521,12 +531,12 @@ class Streamer(object):
         read: _Balance | None = None,
         settled: bool = True,
     ) -> None:
+        stored = _Stored(balance, settled)
         if read is None:
-            place = _Balance(balance, settled)
+            place = _Balance(stored)
         else:
             place = read
-            place.points = balance
-            place.settled = settled
+            place.stored = stored
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
         # sets it, and a thread that sees a starting balance never sees the 0

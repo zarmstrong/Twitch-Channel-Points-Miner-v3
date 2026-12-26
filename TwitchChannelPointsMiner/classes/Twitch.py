@@ -21449,8 +21449,7 @@ class Twitch(object):
         # Before the first send, not each one as for a read: a try that
         # failed here may have reached Twitch, so a balance that comes in
         # before the next try can already include the spend.
-        place = streamer.start_balance_read()
-        points = place.points
+        before = streamer.start_balance_read().stored
         try:
             response = self.gql.contribute_to_community_goal(
                 streamer.channel_id, goal_id, amount
@@ -21466,7 +21465,7 @@ class Twitch(object):
             )
             return True
         logger.info(f"Contributed {amount} channel points to community goal '{title}'")
-        balance_known = streamer.take_off_spend(amount, place, points)
+        balance_known = streamer.take_off_spend(amount, before)
         history_journal.JOURNAL.record_spend(
             streamer,
             "goal",

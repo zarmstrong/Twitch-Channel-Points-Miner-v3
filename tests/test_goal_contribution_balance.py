@@ -115,24 +115,19 @@ def test_a_payout_that_brings_the_same_balance_is_a_new_one():
     assert streamer.channel_points == 90
 
 
-def test_a_read_answered_during_the_request_is_not_taken_off_again():
+@pytest.mark.parametrize(
+    "answer, left",
+    [(50, 50), (90, 50), (90, 90)],
+    ids=["after_the_spend", "before_it", "after_it_and_a_bonus_of_40"],
+)
+def test_a_read_answered_during_the_request_leaves_the_balance_to_a_read(answer, left):
     streamer = _streamer(90)
-    twitch = _contributor(during=lambda: _refresh(_twitch(50), streamer), then=50)
+    twitch = _contributor(during=lambda: _refresh(_twitch(answer), streamer), then=left)
 
     _contribute(twitch, streamer)
 
-    assert streamer.channel_points == 50
+    assert streamer.channel_points == left
     assert twitch.gql.log == [40, "read"]
-
-
-def test_a_read_with_the_old_balance_during_the_request_changes_nothing():
-    streamer = _streamer(90)
-    twitch = _contributor(during=lambda: _refresh(_twitch(90), streamer))
-
-    _contribute(twitch, streamer)
-
-    assert streamer.channel_points == 50
-    assert twitch.gql.log == [40]
 
 
 def test_another_contribution_during_the_request_leaves_the_balance_to_a_read():
@@ -521,9 +516,9 @@ def test_a_message_at_any_step_of_taking_the_amount_off_wins():
     while True:
         step += 1
         streamer = _streamer(90)
-        place = streamer.start_balance_read()
+        before = streamer.start_balance_read().stored
         if not _while_at_step(
-            lambda: results.add(streamer.take_off_spend(40, place, 90)),
+            lambda: results.add(streamer.take_off_spend(40, before)),
             step,
             lambda: streamer.set_balance(60, payout=10, sent_ns=1),
         ):
