@@ -397,7 +397,8 @@ class Streamer(object):
         # Where the reads that go out before that put their answers.
         self._first_read = _Balance()
         # When Twitch sent the newest PubSub message whose balance was
-        # counted, and the lock for comparing with it.
+        # counted, and the lock for the stores that compare first (with it, or
+        # in take_off_spend).
         self._last_push_ns: int | None = None
         self._push_lock = Lock()
         self.community_goals = {}
@@ -476,8 +477,9 @@ class Streamer(object):
             self.__store_balance(balance, payout, read)
             return
         # Messages can be handled on two websocket threads at once, so the
-        # comparison and the store are one step. Only these messages take the
-        # lock: reading the balance never waits for it, nor does end().
+        # comparison and the store are one step. Only these messages and
+        # take_off_spend take the lock: reading the balance never waits for
+        # it, nor does end().
         with self._push_lock:
             if self._last_push_ns is not None and sent_ns < self._last_push_ns:
                 logger.debug(
@@ -487,6 +489,24 @@ class Streamer(object):
                 return
             self._last_push_ns = sent_ns
             self.__store_balance(balance, payout)
+
+    def take_off_spend(self, amount: int, place: _Balance, points: int) -> bool:
+        """Take `amount`, which Twitch just accepted as spent, off the
+        balance. `place` is what start_balance_read returned before the
+        request went out, and `points` the balance in it then.
+
+        False, with the balance kept, when another one came in since (a
+        PubSub message, a read's answer, another spend): it may include this
+        spend or not, which only a new read tells (#682)."""
+        # One step for the messages, as in set_balance. The main thread can
+        # hold the lock when end() stops it there, so end() may not take it.
+        with self._push_lock:
+            if self.start_balance_read() is not place or place.points != points:
+                return False
+            # In a new place: the answer to a read that was sent before the
+            # spend goes to the old one.
+            self.__store_balance(points - amount, 0)
+            return True
 
     def __store_balance(
         self, balance: int, payout: int, read: _Balance | None = None

@@ -1,0 +1,428 @@
+"""A goal contribution against the balances that arrive while it is out (#682).
+
+Twitch answers that it took the points, but not what is left. A balance that
+came in since the request went out may include the contribution already, so
+the amount is taken off only when none did; else the balance is read again.
+The production contribution, reads and PubSub handler run here, with only
+Twitch's answers made up.
+"""
+
+import threading
+from types import SimpleNamespace
+
+import pytest
+import requests
+from test_balance_read_order import (
+    _balance_payload,
+    _payout,
+    _real_client,
+    _refresh,
+    _spend,
+    _streamer,
+    _twitch,
+)
+from test_gql import FakeResponse
+from test_history_call_sites import journal, written  # noqa: F401
+from test_late_points_message import _while_at_step
+from test_websockets_pool_on_message import POOL_MODULE
+
+from TwitchChannelPointsMiner.classes.Exceptions import StreamerDoesNotExistException
+from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
+from TwitchChannelPointsMiner.history import journal as journal_module
+
+
+@pytest.fixture(autouse=True)
+def _no_analytics(monkeypatch):
+    monkeypatch.setattr(f"{POOL_MODULE}.Settings.enable_analytics", False)
+
+
+def _nothing():
+    pass
+
+
+def _contributor(during=_nothing, then=None, while_reading=_nothing, error=None):
+    """A Twitch that takes the contribution, with `during` run while that
+    request is out, and answers a balance read with `then`. Its `log` lists
+    the requests."""
+    twitch = _twitch(then, while_out=while_reading)
+    twitch.gql.log = []
+    read = twitch.gql.get_channel_points_context
+
+    def contribute(_channel_id, _goal_id, amount):
+        twitch.gql.log.append(amount)
+        during()
+        return SimpleNamespace(error=error)
+
+    def logged_read(*args, **kwargs):
+        twitch.gql.log.append("read")
+        return read(*args, **kwargs)
+
+    twitch.gql.contribute_to_community_goal = contribute
+    twitch.gql.get_channel_points_context = logged_read
+    return twitch
+
+
+def _contribute(twitch, streamer, amount=40):
+    twitch.contribute_to_community_goal(streamer, "goal", "Goal", amount)
+
+
+def test_a_contribution_with_nothing_meanwhile_is_taken_off_without_a_read():
+    streamer = _streamer(90)
+    twitch = _contributor(then=77)
+
+    _contribute(twitch, streamer)
+
+    assert (streamer.channel_points, streamer.starting_balance) == (50, 90)
+    assert twitch.gql.log == [40]
+
+    # The next one starts from there.
+    _contribute(twitch, streamer, 30)
+    assert streamer.channel_points == 20
+    assert twitch.gql.log == [40, 30]
+
+
+def test_a_spend_message_during_the_request_is_not_taken_off_again():
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _spend(streamer, 50), then=50)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert twitch.gql.log == [40, "read"]
+
+
+@pytest.mark.parametrize("paid", [60, 100], ids=["after_the_spend", "before_it"])
+def test_a_payout_during_the_request_leaves_the_balance_to_a_read(paid):
+    # 10 points came in, and the message doesn't say whether the 40 are
+    # already off its balance.
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _payout(streamer, paid, 10), then=60)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 60
+    assert twitch.gql.log == [40, "read"]
+
+
+def test_a_payout_that_brings_the_same_balance_is_a_new_one():
+    # 90, 40 to the goal and a bonus of 40: the number is the one from
+    # before, but the message is newer.
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _payout(streamer, 90, 40), then=90)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 90
+
+
+def test_a_read_answered_during_the_request_is_not_taken_off_again():
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _refresh(_twitch(50), streamer), then=50)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert twitch.gql.log == [40, "read"]
+
+
+def test_a_read_with_the_old_balance_during_the_request_changes_nothing():
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _refresh(_twitch(90), streamer))
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert twitch.gql.log == [40]
+
+
+def test_another_contribution_during_the_request_leaves_the_balance_to_a_read():
+    # A refresh and a goal message can contribute on two threads.
+    streamer = _streamer(90)
+    other = _contributor()
+    twitch = _contributor(during=lambda: _contribute(other, streamer, 20), then=30)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 30
+    assert (other.gql.log, twitch.gql.log) == ([20], [40, "read"])
+
+
+def test_a_refused_contribution_keeps_the_balance():
+    streamer = _streamer(90)
+    twitch = _contributor(
+        during=lambda: _payout(streamer, 100, 10), then=77, error="NOT_IN_STOCK"
+    )
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 100
+    assert twitch.gql.log == [40]
+
+
+def test_a_contribution_without_an_answer_keeps_the_balance():
+    streamer = _streamer(90)
+
+    def fail():
+        _payout(streamer, 100, 10)
+        raise RetryError("ContributeCommunityPointsCommunityGoal", [])
+
+    twitch = _contributor(during=fail, then=77)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 100
+    assert twitch.gql.log == [40]
+
+
+def test_a_spend_message_after_a_failed_try_counts_as_the_contributions():
+    # The first try reached Twitch and its answer got lost. The client sends
+    # the same transaction again, so the message is about the first one.
+    streamer = _streamer(90)
+    sent = []
+
+    def lost():
+        sent.append("lost")
+        _spend(streamer, 50)
+        raise requests.Timeout("read timed out")
+
+    def taken():
+        sent.append("taken")
+        return FakeResponse(
+            {
+                "data": {"contributeCommunityPointsCommunityGoal": {"error": None}},
+                "extensions": {
+                    "operationName": "ContributeCommunityPointsCommunityGoal"
+                },
+            }
+        )
+
+    def read():
+        sent.append("read")
+        return _balance_payload(50)
+
+    _contribute(_real_client(lost, taken, read), streamer)
+
+    assert streamer.channel_points == 50
+    assert sent == ["lost", "taken", "read"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RetryError("ChannelPointsContext", []),
+        StreamerDoesNotExistException(),
+        ValueError("made up"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+def test_a_failed_read_keeps_the_pushed_balance(error):
+    streamer = _streamer(90)
+
+    def fail():
+        raise error
+
+    twitch = _contributor(during=lambda: _spend(streamer, 50), while_reading=fail)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert twitch.gql.log == [40, "read"]
+
+
+def test_a_failed_read_is_not_tried_again():
+    streamer = _streamer(90)
+    sent = []
+
+    def taken():
+        sent.append("taken")
+        _spend(streamer, 50)
+        return FakeResponse(
+            {
+                "data": {"contributeCommunityPointsCommunityGoal": {"error": None}},
+                "extensions": {
+                    "operationName": "ContributeCommunityPointsCommunityGoal"
+                },
+            }
+        )
+
+    def lost():
+        sent.append("lost")
+        raise requests.Timeout("read timed out")
+
+    _contribute(_real_client(taken, lost, lost), streamer)
+
+    assert streamer.channel_points == 50
+    assert sent == ["taken", "lost"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        SimpleNamespace(community=None),
+        SimpleNamespace(community=SimpleNamespace(channel=None)),
+        SimpleNamespace(community=SimpleNamespace(channel=SimpleNamespace(edge=None))),
+        SimpleNamespace(
+            community=SimpleNamespace(
+                channel=SimpleNamespace(edge=SimpleNamespace(community_points=None))
+            )
+        ),
+        SimpleNamespace(
+            community=SimpleNamespace(
+                channel=SimpleNamespace(
+                    edge=SimpleNamespace(community_points=SimpleNamespace(balance=None))
+                )
+            )
+        ),
+    ],
+    ids=["community", "channel", "edge", "community_points", "balance"],
+)
+def test_a_read_without_a_balance_keeps_the_pushed_one(answer, caplog):
+    streamer = _streamer(90)
+    twitch = _contributor(during=lambda: _spend(streamer, 50))
+
+    def read(_username, before_send, **_retries):
+        before_send()
+        return answer
+
+    twitch.gql.get_channel_points_context = read
+    with caplog.at_level("DEBUG"):
+        _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert "Unable to read the balance" not in caplog.text
+
+
+def test_a_message_during_the_read_wins():
+    streamer = _streamer(90)
+    twitch = _contributor(
+        during=lambda: _spend(streamer, 50),
+        then=50,
+        while_reading=lambda: _payout(streamer, 60, 10),
+    )
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 60
+
+
+@pytest.mark.parametrize("stopped", ["during_the_request", "waiting_for_a_read"])
+def test_a_stopping_miner_does_not_read_the_balance(stopped):
+    streamer = _streamer(90)
+
+    def during():
+        _spend(streamer, 50)
+        if stopped == "during_the_request":
+            twitch.running = False
+
+    class SlotFreedAfterAStop:
+        def __enter__(self):
+            twitch.running = False
+
+        def __exit__(self, *_exc):
+            return False
+
+    twitch = _contributor(during=during, then=77)
+    if stopped == "waiting_for_a_read":
+        twitch.channel_points_semaphore = SlotFreedAfterAStop()
+
+    _contribute(twitch, streamer)
+
+    assert streamer.channel_points == 50
+    assert twitch.gql.log == [40]
+
+
+def test_the_read_takes_one_of_the_read_slots():
+    streamer = _streamer(90)
+    slots = threading.BoundedSemaphore(1)
+    free = []
+    twitch = _contributor(
+        during=lambda: _spend(streamer, 50),
+        then=50,
+        while_reading=lambda: free.append(slots.acquire(blocking=False)),
+    )
+    twitch.channel_points_semaphore = slots
+
+    _contribute(twitch, streamer)
+
+    assert free == [False]
+    assert slots.acquire(blocking=False)
+
+
+def test_the_read_comes_after_the_spend_is_recorded(journal):  # noqa: F811
+    # Stopping the miner waits for the spend, not for the read.
+    streamer = _streamer(90)
+    seen = []
+
+    def while_reading():
+        spends = [spend["amount"] for spend in written(journal, "spend")]
+        seen.append((spends, dict(journal_module.JOURNAL._spending)))
+
+    twitch = _contributor(
+        during=lambda: _spend(streamer, 50), then=50, while_reading=while_reading
+    )
+
+    _contribute(twitch, streamer)
+
+    assert seen == [([40], {})]
+    # The one spend, however the balance came about.
+    assert [spend["amount"] for spend in written(journal, "spend")] == [40]
+
+
+def _goal(goal_id):
+    return SimpleNamespace(
+        id=goal_id,
+        title=goal_id,
+        is_in_stock=True,
+        points_contributed=0,
+        amount_needed=100_000,
+        per_stream_user_maximum_contribution=40,
+        status="STARTED",
+    )
+
+
+@pytest.mark.parametrize("left, second", [(25, 25), (0, None), (200, 40)])
+def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
+    # Through the refresh, whose own read is done by then: it holds no read
+    # slot while it contributes.
+    streamer = _streamer(90, goals=True)
+    messages = iter([lambda: _spend(streamer, 50)])
+    twitch = _contributor(during=lambda: next(messages, _nothing)(), then=left)
+    first_read = _twitch(90, goals=[_goal("first"), _goal("second")]).gql
+    reads = iter([first_read.get_channel_points_context])
+    reread = twitch.gql.get_channel_points_context
+    twitch.gql.get_channel_points_context = lambda *args, **kwargs: next(reads, reread)(
+        *args, **kwargs
+    )
+    twitch.gql.get_user_points_contribution = lambda _username: SimpleNamespace(
+        goal_contributions=[
+            SimpleNamespace(id=goal_id, user_points_contributed_this_stream=0)
+            for goal_id in ("first", "second")
+        ]
+    )
+    twitch.channel_points_semaphore = threading.BoundedSemaphore(1)
+
+    twitch.load_channel_points_context(streamer)
+
+    assert twitch.gql.log == [40, "read", *([second] if second else [])]
+    assert streamer.channel_points == left - (second or 0)
+
+
+def test_a_message_at_any_step_of_taking_the_amount_off_wins():
+    # It has the 40 off and 10 more: whichever comes first, 60 is left.
+    step = 0
+    results = set()
+    while True:
+        step += 1
+        streamer = _streamer(90)
+        place = streamer.start_balance_read()
+        if not _while_at_step(
+            lambda: results.add(streamer.take_off_spend(40, place, 90)),
+            step,
+            lambda: streamer.set_balance(60, payout=10, sent_ns=1),
+        ):
+            break
+        assert streamer.channel_points == 60, step
+
+    # A step for each of the method's own lines, at least.
+    assert step > 6
+    assert results == {True, False}
