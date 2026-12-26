@@ -202,6 +202,58 @@ def test_of_two_contributions_the_read_after_both_wins():
     assert streamer.channel_points == 40
 
 
+def test_a_contribution_during_the_read_after_another_reads_as_well():
+    # The first one kept the 100 of a payout, which lacks its 40. The second
+    # one starts from there, and its new place takes that read's answer away.
+    streamer = _streamer(90)
+    second = _contributor(then=40)
+    first = _contributor(
+        during=lambda: _payout(streamer, 100, 10),
+        then=60,
+        while_reading=lambda: _contribute(second, streamer, 20),
+    )
+
+    _contribute(first, streamer)
+
+    assert streamer.channel_points == 40
+    assert second.gql.log == [20, "read"]
+
+
+@pytest.mark.parametrize("settled_by", ["read", "refresh", "message"])
+def test_contributions_read_the_balance_until_it_is_settled(settled_by):
+    streamer = _streamer(90)
+
+    def fail():
+        raise RetryError("ChannelPointsContext", [])
+
+    # Its balance lacks the 40, and the read that would tell fails.
+    _contribute(
+        _contributor(during=lambda: _payout(streamer, 100, 10), while_reading=fail),
+        streamer,
+    )
+    assert streamer.channel_points == 100
+
+    second = _contributor(while_reading=fail)
+    _contribute(second, streamer, 20)
+    assert streamer.channel_points == 80
+    assert second.gql.log == [20, "read"]
+
+    if settled_by == "read":
+        third = _contributor(then=35)
+        _contribute(third, streamer, 5)
+        assert third.gql.log == [5, "read"]
+    elif settled_by == "refresh":
+        _refresh(_twitch(35), streamer)
+    else:
+        _spend(streamer, 35)
+    assert streamer.channel_points == 35
+
+    last = _contributor(then=77)
+    _contribute(last, streamer, 5)
+    assert streamer.channel_points == 30
+    assert last.gql.log == [5]
+
+
 def test_a_refused_contribution_keeps_the_balance():
     streamer = _streamer(90)
     twitch = _contributor(

@@ -309,12 +309,14 @@ class StreamerSettings(object):
 
 
 class _Balance:
-    """A place for one balance. See Streamer.start_balance_read."""
+    """A place for one balance. See Streamer.start_balance_read. `settled`
+    is False while the balance may lack a spend (Streamer.take_off_spend)."""
 
-    __slots__ = ["points"]
+    __slots__ = ["points", "settled"]
 
-    def __init__(self, points: int = 0):
+    def __init__(self, points: int = 0, settled: bool = True):
         self.points = points
+        self.settled = settled
 
 
 class Streamer(object):
@@ -495,27 +497,36 @@ class Streamer(object):
         balance. `place` is what start_balance_read returned before the
         request went out, and `points` the balance in it then.
 
-        False, with the balance kept, when another one came in since (a
-        PubSub message, a read's answer, another spend): it may include this
-        spend or not, which only a new read tells (#682)."""
+        When another balance came in since (a PubSub message, a read's
+        answer, another spend), it is kept, as it may include this spend or
+        not. Only a new read tells (#682): False until one is answered or a
+        message brings the balance, also for the spends after this one."""
         # One step for the messages, as in set_balance. The main thread can
         # hold the lock when end() stops it there, so end() may not take it.
         with self._push_lock:
             now = self.start_balance_read()
             unchanged = now is place and now.points == points
+            settled = unchanged and now.settled
             # In a new place either way: the answer to a read that was sent
             # before this goes to the old one.
-            self.__store_balance(points - amount if unchanged else now.points, 0)
-            return unchanged
+            self.__store_balance(
+                points - amount if unchanged else now.points, 0, settled=settled
+            )
+            return settled
 
     def __store_balance(
-        self, balance: int, payout: int, read: _Balance | None = None
+        self,
+        balance: int,
+        payout: int,
+        read: _Balance | None = None,
+        settled: bool = True,
     ) -> None:
         if read is None:
-            place = _Balance(balance)
+            place = _Balance(balance, settled)
         else:
             place = read
             place.points = balance
+            place.settled = settled
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
         # sets it, and a thread that sees a starting balance never sees the 0
