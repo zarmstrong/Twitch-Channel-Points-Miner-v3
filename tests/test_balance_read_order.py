@@ -149,8 +149,9 @@ def test_a_read_with_no_push_meanwhile_updates_the_balance(read, balance):
 
 
 @both_reads
-def test_two_first_reads_with_no_push_meanwhile_both_count(read):
-    # Sent by two threads before a balance was known: the later answer stays.
+def test_of_two_first_reads_the_answer_to_the_later_send_stays(read):
+    # Sent by two threads before a balance was known. The one sent first is
+    # answered last, with an older balance (#684).
     streamer = _streamer()
 
     def other_read():
@@ -158,7 +159,66 @@ def test_two_first_reads_with_no_push_meanwhile_both_count(read):
 
     read(_twitch(5000, while_out=other_read), streamer)
 
-    assert (streamer.channel_points, streamer.starting_balance) == (5000, 4990)
+    assert (streamer.channel_points, streamer.starting_balance) == (4990, 4990)
+
+
+def _read_after_spend(twitch, streamer):
+    twitch._Twitch__read_balance_after_spend(streamer)
+
+
+all_reads = [_refresh, _bonus_check, _read_after_spend]
+
+
+@pytest.mark.parametrize("first", all_reads, ids=lambda read: read.__name__.strip("_"))
+@pytest.mark.parametrize("then", all_reads, ids=lambda read: read.__name__.strip("_"))
+@pytest.mark.parametrize("known", [None, 50])
+def test_of_two_reads_out_at_once_the_answer_to_the_later_send_stays(
+    first, then, known
+):
+    # `first` is sent at 60. Points come in on Twitch's side, and `then` is
+    # sent and answered with 70 while `first` is still out. `first` is
+    # answered last, with 60 (#684).
+    streamer = _streamer(known)
+
+    first(_twitch(60, while_out=lambda: then(_twitch(70), streamer)), streamer)
+
+    assert streamer.channel_points == 70
+    assert streamer.starting_balance == (70 if known is None else 50)
+
+    # A read sent after both still updates it.
+    first(_twitch(80), streamer)
+    assert streamer.channel_points == 80
+
+
+@pytest.mark.parametrize(
+    "then", [_refresh, _bonus_check], ids=lambda read: read.__name__.strip("_")
+)
+@pytest.mark.parametrize("during, kept", [("first", 60), ("second", 70)])
+def test_a_retry_is_as_new_as_its_own_send(then, during, kept):
+    # The refresh's first try times out, and the client sends it again. The
+    # other read is sent and answered with 70 during one of the tries.
+    streamer = _streamer(50)
+    sent = []
+
+    def other_read():
+        then(_twitch(70), streamer)
+
+    def first():
+        sent.append("first")
+        if during == "first":
+            other_read()
+        raise requests.Timeout("read timed out")
+
+    def second():
+        sent.append("second")
+        if during == "second":
+            other_read()
+        return _balance_payload(60)
+
+    _refresh(_real_client(first, second), streamer)
+
+    assert sent == ["first", "second"]
+    assert streamer.channel_points == kept
 
 
 @both_reads
@@ -358,6 +418,35 @@ def test_a_push_at_any_step_of_storing_an_answer_wins(known):
 
     # A step for each of the store's own lines, at least.
     assert step > 4
+
+
+@pytest.mark.parametrize("known", [None, 4900])
+@pytest.mark.parametrize("stored", ["older", "newer"])
+def test_an_answer_at_any_step_of_storing_another_leaves_the_later_send_s(
+    known, stored
+):
+    # Two reads went out with no balance in between, and their answers are
+    # stored on two threads at once (#684).
+    step = 0
+    starts = set()
+    while True:
+        step += 1
+        streamer = _streamer(known)
+        older = streamer.start_balance_read()
+        newer = streamer.start_balance_read()
+        answers = {
+            "older": lambda: streamer.set_balance(4990, read=older),
+            "newer": lambda: streamer.set_balance(5010, read=newer),
+        }
+        meanwhile = answers["newer" if stored == "older" else "older"]
+        if not _push_at_step(answers[stored], meanwhile, step):
+            break
+        assert streamer.channel_points == 5010, step
+        starts.add(streamer.starting_balance)
+
+    assert step > 4
+    # Whichever answer brings a first balance is its baseline.
+    assert starts <= ({4990, 5010} if known is None else {4900})
 
 
 def test_storing_an_answer_waits_for_no_lock():
