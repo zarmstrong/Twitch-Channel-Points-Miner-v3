@@ -557,7 +557,8 @@ class _Interrupted(Streamer):
             after()
 
 
-def test_a_read_answered_as_the_amount_is_taken_off_leads_to_another():
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_read_answered_as_the_amount_is_taken_off_leads_to_another(failed):
     # The answer has the 40 off and 10 more. It comes in after the comparison
     # and before the store.
     streamer = _Interrupted("alpha", explicitly_configured=True)
@@ -567,13 +568,24 @@ def test_a_read_answered_as_the_amount_is_taken_off_leads_to_another():
         read = streamer.start_balance_read()
         streamer.before_store = lambda: streamer.set_balance(60, read=read)
 
-    twitch = _contributor(during=during, then=60)
+    def fail():
+        raise RetryError("ChannelPointsContext", [])
+
+    twitch = _contributor(
+        during=during, then=60, while_reading=fail if failed else _nothing
+    )
 
     _contribute(twitch, streamer)
 
     assert streamer.before_store is None
-    assert streamer.channel_points == 60
+    assert streamer.channel_points == (50 if failed else 60)
     assert twitch.gql.log == [40, "read"]
+
+    # The next one reads only if that failed.
+    following = _contributor(then=50)
+    _contribute(following, streamer, 10)
+    assert streamer.channel_points == 50
+    assert following.gql.log == ([10, "read"] if failed else [10])
 
 
 def test_a_newer_read_answered_as_the_amount_is_taken_off_stays():

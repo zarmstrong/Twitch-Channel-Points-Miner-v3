@@ -21464,7 +21464,7 @@ class Twitch(object):
             logger.error(
                 f"Unable to contribute channel points to community goal '{title}', reason '{response.error}'"
             )
-            return streamer.start_balance_read().stored.settled
+            return streamer.start_balance_read().settled
         logger.info(f"Contributed {amount} channel points to community goal '{title}'")
         balance_known = streamer.take_off_spend(amount, before)
         history_journal.JOURNAL.record_spend(

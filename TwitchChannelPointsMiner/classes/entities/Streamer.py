@@ -310,21 +310,22 @@ class StreamerSettings(object):
 
 
 class _Stored(NamedTuple):
-    """A balance that was stored. `settled` is False while it may lack a
-    spend (see Streamer.take_off_spend)."""
+    """A balance that was stored: an object of its own each time, which tells
+    it from the same number."""
 
     points: int
-    settled: bool
 
 
 class _Balance:
-    """A place for one balance. See Streamer.start_balance_read. Each one put
-    here is an object of its own, which tells it from the same number."""
+    """A place for one balance. See Streamer.start_balance_read. `settled` is
+    False while only a read can tell whether the balance is right, as after
+    some spends (Streamer.take_off_spend)."""
 
-    __slots__ = ["stored"]
+    __slots__ = ["stored", "settled"]
 
-    def __init__(self, stored: _Stored):
+    def __init__(self, stored: _Stored, settled: bool = True):
         self.stored = stored
+        self.settled = settled
 
 
 class Streamer(object):
@@ -405,7 +406,7 @@ class Streamer(object):
         # could wait for as a signal handler.
         self._first_balance: dict[str, tuple[int, _Balance]] = {}
         # Where the reads that go out before that put their answers.
-        self._first_read = _Balance(_Stored(0, True))
+        self._first_read = _Balance(_Stored(0))
         # When Twitch sent the newest PubSub message whose balance was
         # counted, and the lock for the stores that compare first (with it, or
         # in take_off_spend).
@@ -515,15 +516,17 @@ class Streamer(object):
             place = self.start_balance_read()
             now = place.stored
             unchanged = now is before
-            settled = unchanged and now.settled
+            settled = unchanged and place.settled
             # In a new place either way: the answer to a read that was sent
             # before this goes to the old one.
             self.__store_balance(
                 now.points - amount if unchanged else now.points, 0, settled=settled
             )
-            # A read's answer, which takes no lock, may have come in just now,
-            # too late to be kept: another read then brings the balance.
-            return settled and place.stored is now
+            if place.stored is not now:
+                # A read's answer, which takes no lock, came in just now, too
+                # late to be kept. Another read brings the balance.
+                settled = self.start_balance_read().settled = False
+            return settled
 
     def __store_balance(
         self,
@@ -532,12 +535,12 @@ class Streamer(object):
         read: _Balance | None = None,
         settled: bool = True,
     ) -> None:
-        stored = _Stored(balance, settled)
         if read is None:
-            place = _Balance(stored)
+            place = _Balance(_Stored(balance), settled)
         else:
             place = read
-            place.stored = stored
+            place.stored = _Stored(balance)
+            place.settled = settled
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
         # sets it, and a thread that sees a starting balance never sees the 0
