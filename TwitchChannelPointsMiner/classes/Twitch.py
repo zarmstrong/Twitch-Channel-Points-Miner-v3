@@ -21444,8 +21444,10 @@ class Twitch(object):
             self.__read_balance_after_spend(streamer)
 
     def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
-        """Returns False when the points went to the goal and the balance has
-        to be read again (see Streamer.take_off_spend)."""
+        """Returns False when the balance has to be read again: the points
+        went to the goal and it may lack them (see Streamer.take_off_spend),
+        or Twitch refused and it may have lacked an earlier spend, so the
+        amount may have been too high."""
         # Before the first send, not each one as for a read: a try that
         # failed here may have reached Twitch, so a balance that comes in
         # before the next try can already include the spend.
@@ -21463,7 +21465,7 @@ class Twitch(object):
             logger.error(
                 f"Unable to contribute channel points to community goal '{title}', reason '{response.error}'"
             )
-            return True
+            return before.settled
         logger.info(f"Contributed {amount} channel points to community goal '{title}'")
         balance_known = streamer.take_off_spend(amount, before)
         history_journal.JOURNAL.record_spend(
@@ -21478,9 +21480,9 @@ class Twitch(object):
     def __read_balance_after_spend(self, streamer):
         """Read the balance once, after a spend during which another balance
         came in: that one may be from before the spend (a payout) or after it.
-        If the read fails, it stays, too high by the amount in the first case,
-        until the next message, refresh or contribution. Never raises: the
-        spend is made."""
+        If the read fails, or isn't sent as the miner is stopping, it stays,
+        too high by the amount in the first case, until the next message,
+        refresh or contribution. Never raises: the spend is made."""
         balance_reads = []
         semaphore = getattr(self, "channel_points_semaphore", None)
         try:

@@ -249,6 +249,27 @@ def test_contributions_read_the_balance_until_it_is_settled(settled_by):
     assert last.gql.log == [5]
 
 
+def test_a_contribution_refused_on_an_unsettled_balance_reads_it():
+    # The 100 lacks the 80 that went to the first goal, and the read that
+    # would tell fails. Twitch refuses the next 40, as only 20 are left.
+    streamer = _streamer(90)
+
+    def fail():
+        raise RetryError("ChannelPointsContext", [])
+
+    _contribute(
+        _contributor(during=lambda: _payout(streamer, 100, 10), while_reading=fail),
+        streamer,
+        80,
+    )
+    refused = _contributor(then=20, error="NOT_ENOUGH_POINTS")
+
+    _contribute(refused, streamer)
+
+    assert streamer.channel_points == 20
+    assert refused.gql.log == [40, "read"]
+
+
 def test_a_refused_contribution_keeps_the_balance():
     streamer = _streamer(90)
     twitch = _contributor(
