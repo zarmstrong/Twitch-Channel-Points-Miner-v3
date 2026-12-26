@@ -180,7 +180,6 @@ def _read_after_spend(twitch, streamer):
 
 
 all_reads = [_refresh, _bonus_check, _read_after_spend]
-reads_again = {_refresh, _bonus_check}
 
 
 @pytest.mark.parametrize("first", all_reads, ids=lambda read: read.__name__.strip("_"))
@@ -191,26 +190,48 @@ def test_of_two_reads_out_at_once_the_answer_to_the_later_send_stays(
 ):
     # `first` is sent at 60. Points come in on Twitch's side, and `then` is
     # sent and answered with 70 while `first` is still out. `first` is
-    # answered last, with 60 (#684). A refresh or a bonus check then reads
-    # once more, and Twitch has 75 by then; the read after a spend doesn't.
+    # answered last, with 60 (#684). It then reads once more, and Twitch has
+    # 75 by then.
     streamer = _streamer(known)
     twitch = _twitch(60, while_out=lambda: then(_twitch(70), streamer), again=75)
 
     first(twitch, streamer)
 
-    again = first in reads_again
-    assert streamer.channel_points == (75 if again else 70)
-    assert twitch.gql.answered == ([60, 75] if again else [60])
+    assert streamer.channel_points == 75
+    assert twitch.gql.answered == [60, 75]
     assert streamer.starting_balance == (70 if known is None else 50)
-    # Without the read, only a read can tell: the next spend leads to one.
-    assert streamer.start_balance_read().settled is again
+    assert streamer.start_balance_read().settled is True
 
-    # A read sent after both still updates it, and settles it.
+    # A read sent after both still updates it.
     later = _twitch(80)
     first(later, streamer)
     assert streamer.channel_points == 80
     assert later.gql.answered == [80]
     assert streamer.start_balance_read().settled is True
+
+
+def test_reading_again_stops_after_three_reads():
+    # Each read is answered after another one sent later, with another
+    # balance each time. The balance is left unsettled, so the next spend
+    # reads again.
+    streamer = _streamer(50)
+    sent = []
+    others = iter([70, 71, 72, 73])
+
+    def get_channel_points_context(_username, before_send, **_retries):
+        before_send()
+        sent.append("again")
+        _refresh(_twitch(next(others)), streamer)
+        return _twitch(60).gql.get_channel_points_context(_username)
+
+    twitch = _twitch(None)
+    twitch.gql.get_channel_points_context = get_channel_points_context
+
+    _read_after_spend(twitch, streamer)
+
+    assert sent == ["again"] * 3
+    assert streamer.channel_points == 72
+    assert streamer.start_balance_read().settled is False
 
 
 @pytest.mark.parametrize("first", all_reads, ids=lambda read: read.__name__.strip("_"))

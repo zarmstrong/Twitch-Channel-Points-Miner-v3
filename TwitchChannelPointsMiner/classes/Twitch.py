@@ -21492,14 +21492,21 @@ class Twitch(object):
         spend during which another balance came in (that one may be from
         before the spend, a payout, or after it), or after a read whose
         answer came in after another read's with another balance (#684, see
-        Streamer.set_balance). This read's own answer isn't followed up so.
-        If the read fails, or isn't sent as the miner is stopping, the balance
-        stays as it was left, which may be wrong (after a spend, too high by
-        the amount in the first case) until the next message, refresh or
-        contribution. Never raises: the spend is made, and the read that
-        asked for this one is done."""
-        if not self.running:
-            return
+        Streamer.set_balance). When this read's answer is such an answer
+        too, it reads again, three times in all at most.
+        If a read fails, isn't sent as the miner is stopping, or the third
+        is such an answer as well, the balance stays as it was left, which
+        may be wrong (after a spend, too high by the amount in the first
+        case; else older) until the next message, refresh or contribution.
+        Never raises: the spend is made, and the read that asked for this one
+        is done."""
+        for _ in range(3):
+            if not self.running or self.__read_balance_once(streamer):
+                return
+
+    def __read_balance_once(self, streamer) -> bool:
+        """One read of __read_balance_again. False only when its answer came
+        in after another read's with another balance."""
         balance_reads = []
         try:
             # Without a slot of channel_points_semaphore: the websocket's
@@ -21515,10 +21522,13 @@ class Twitch(object):
             community_points = edge.community_points if edge is not None else None
             if community_points is not None:
                 # A balance pushed since the request went out is newer.
-                streamer.set_balance(community_points.balance, read=balance_reads[-1])
+                return streamer.set_balance(
+                    community_points.balance, read=balance_reads[-1]
+                )
         except RetryError as error:
             logger.debug(f"Unable to read the balance of {streamer.username}: {error}")
         except Exception:
             logger.debug(
                 f"Unable to read the balance of {streamer.username}", exc_info=True
             )
+        return True
