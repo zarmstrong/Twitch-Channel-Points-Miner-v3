@@ -60,15 +60,24 @@ def _streamer(balance=None, goals=False):
     return streamer
 
 
-def _twitch(balance, while_out=lambda: None, claim=None, goals=()):
+def _twitch(balance, while_out=lambda: None, claim=None, goals=(), again=None):
     """A Twitch whose channel points request is answered with `balance`,
-    after `while_out` ran."""
+    after `while_out` ran. Requests after the first are answered with
+    `again` if given, with nothing run meanwhile. `twitch.gql.answered`
+    lists the balances answered."""
+    answered = []
 
     def get_channel_points_context(_username, before_send=lambda: None, **_retries):
         before_send()
-        while_out()
+        if answered and again is not None:
+            answer = again
+        else:
+            if not answered:
+                while_out()
+            answer = balance
+        answered.append(answer)
         points = SimpleNamespace(
-            balance=balance,
+            balance=answer,
             active_multipliers=[SimpleNamespace(factor=1.2)],
             available_claim=claim,
         )
@@ -83,9 +92,11 @@ def _twitch(balance, while_out=lambda: None, claim=None, goals=()):
 
     twitch = Twitch.__new__(Twitch)
     twitch.running = True
+
     twitch.gql = SimpleNamespace(
         get_channel_points_context=get_channel_points_context,
         contribute_to_community_goal=lambda *_args: SimpleNamespace(error=None),
+        answered=answered,
     )
     return twitch
 
@@ -151,24 +162,25 @@ def test_a_read_with_no_push_meanwhile_updates_the_balance(read, balance):
 
 
 @both_reads
-def test_of_two_first_reads_the_answer_to_the_later_send_stays(read):
+def test_of_two_first_reads_the_one_answered_last_is_read_again(read):
     # Sent by two threads before a balance was known. The one sent first is
-    # answered last, with an older balance (#684).
+    # answered last, with another balance: which of the two Twitch handled
+    # last can't be told, so it reads once more (#684).
     streamer = _streamer()
+    twitch = _twitch(5000, while_out=lambda: read(_twitch(4990), streamer), again=5005)
 
-    def other_read():
-        read(_twitch(4990), streamer)
+    read(twitch, streamer)
 
-    read(_twitch(5000, while_out=other_read), streamer)
-
-    assert (streamer.channel_points, streamer.starting_balance) == (4990, 4990)
+    assert (streamer.channel_points, streamer.starting_balance) == (5005, 4990)
+    assert twitch.gql.answered == [5000, 5005]
 
 
 def _read_after_spend(twitch, streamer):
-    twitch._Twitch__read_balance_after_spend(streamer)
+    twitch._Twitch__read_balance_again(streamer)
 
 
 all_reads = [_refresh, _bonus_check, _read_after_spend]
+reads_again = {_refresh, _bonus_check}
 
 
 @pytest.mark.parametrize("first", all_reads, ids=lambda read: read.__name__.strip("_"))
@@ -179,26 +191,84 @@ def test_of_two_reads_out_at_once_the_answer_to_the_later_send_stays(
 ):
     # `first` is sent at 60. Points come in on Twitch's side, and `then` is
     # sent and answered with 70 while `first` is still out. `first` is
-    # answered last, with 60 (#684).
+    # answered last, with 60 (#684). A refresh or a bonus check then reads
+    # once more, and Twitch has 75 by then; the read after a spend doesn't.
     streamer = _streamer(known)
+    twitch = _twitch(60, while_out=lambda: then(_twitch(70), streamer), again=75)
 
-    first(_twitch(60, while_out=lambda: then(_twitch(70), streamer)), streamer)
+    first(twitch, streamer)
+
+    again = first in reads_again
+    assert streamer.channel_points == (75 if again else 70)
+    assert twitch.gql.answered == ([60, 75] if again else [60])
+    assert streamer.starting_balance == (70 if known is None else 50)
+    # Without the read, only a read can tell: the next spend leads to one.
+    assert streamer.start_balance_read().settled is again
+
+    # A read sent after both still updates it, and settles it.
+    later = _twitch(80)
+    first(later, streamer)
+    assert streamer.channel_points == 80
+    assert later.gql.answered == [80]
+    assert streamer.start_balance_read().settled is True
+
+
+@pytest.mark.parametrize("first", all_reads, ids=lambda read: read.__name__.strip("_"))
+def test_of_two_reads_out_at_once_with_the_same_balance_none_is_read_again(first):
+    streamer = _streamer(50)
+    twitch = _twitch(70, while_out=lambda: _refresh(_twitch(70), streamer), again=75)
+
+    first(twitch, streamer)
 
     assert streamer.channel_points == 70
-    assert streamer.starting_balance == (70 if known is None else 50)
+    assert twitch.gql.answered == [70]
+    assert streamer.start_balance_read().settled is True
 
-    # A read sent after both still updates it.
-    first(_twitch(80), streamer)
-    assert streamer.channel_points == 80
+
+def test_a_balance_read_says_when_only_another_read_can_tell():
+    streamer = _streamer(50)
+    older, newer = streamer.start_balance_read(), streamer.start_balance_read()
+    assert streamer.set_balance(70, read=newer) is True
+    assert streamer.set_balance(70, read=older) is True
+    assert (streamer.channel_points, streamer.start_balance_read().settled) == (
+        70,
+        True,
+    )
+    assert streamer.set_balance(60, read=older) is False
+    assert (streamer.channel_points, streamer.start_balance_read().settled) == (
+        70,
+        False,
+    )
+    assert streamer.set_balance(75, read=streamer.start_balance_read()) is True
+    assert (streamer.channel_points, streamer.start_balance_read().settled) == (
+        75,
+        True,
+    )
+
+    # Answers in the order of their sends, and an answer after a push.
+    older, newer = streamer.start_balance_read(), streamer.start_balance_read()
+    assert streamer.set_balance(80, read=older) is True
+    assert streamer.set_balance(90, read=newer) is True
+    assert streamer.set_balance(100, payout=10) is True
+    assert streamer.set_balance(85, read=older) is True
+    assert (streamer.channel_points, streamer.start_balance_read().settled) == (
+        100,
+        True,
+    )
 
 
 @pytest.mark.parametrize(
     "then", [_refresh, _bonus_check], ids=lambda read: read.__name__.strip("_")
 )
-@pytest.mark.parametrize("during, kept", [("first", 60), ("second", 70)])
-def test_a_retry_is_as_new_as_its_own_send(then, during, kept):
+@pytest.mark.parametrize(
+    "during, kept, sends",
+    [("first", 60, ["first", "second"]), ("second", 75, ["first", "second", "again"])],
+)
+def test_a_retry_is_as_new_as_its_own_send(then, during, kept, sends):
     # The refresh's first try times out, and the client sends it again. The
-    # other read is sent and answered with 70 during one of the tries.
+    # other read is sent and answered with 70 during one of the tries. In the
+    # second, the retry is answered last with another balance, and the
+    # refresh reads once more.
     streamer = _streamer(50)
     sent = []
 
@@ -217,10 +287,66 @@ def test_a_retry_is_as_new_as_its_own_send(then, during, kept):
             other_read()
         return _balance_payload(60)
 
-    _refresh(_real_client(first, second), streamer)
+    def again():
+        sent.append("again")
+        return _balance_payload(75)
 
-    assert sent == ["first", "second"]
+    _refresh(_real_client(first, second, again), streamer)
+
+    assert sent == sends
     assert streamer.channel_points == kept
+
+
+def test_when_the_read_again_fails_the_next_spend_reads():
+    streamer = _streamer(50)
+    sent = []
+
+    def first():
+        sent.append("first")
+        _bonus_check(_twitch(70), streamer)
+        return _balance_payload(60)
+
+    def again():
+        sent.append("again")
+        raise requests.Timeout("read timed out")
+
+    _refresh(_real_client(first, again), streamer)
+
+    assert sent == ["first", "again"]
+    assert streamer.channel_points == 70
+    assert streamer.start_balance_read().settled is False
+
+    contributor = _twitch(80)
+    contributor.contribute_to_community_goal(streamer, "goal", "Goal", 20)
+    assert contributor.gql.answered == [80]
+    assert streamer.channel_points == 80
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_the_bonus_check_reads_again_after_its_claim_while_tracked(retired):
+    # A channel that leaves the list during the claim isn't read again.
+    streamer = _streamer(50)
+    streamers = [streamer]
+    events = []
+    twitch = _twitch(
+        60,
+        while_out=lambda: _refresh(_twitch(70), streamer),
+        claim=SimpleNamespace(id="bonus"),
+        again=75,
+    )
+
+    def claim(*_args, **_retries):
+        events.append("claim")
+        if retired:
+            streamers.remove(streamer)
+
+    twitch.gql.claim_community_points = claim
+
+    twitch._Twitch__claim_bonus_without_push(streamer, streamers)
+
+    assert events == ["claim"]
+    assert twitch.gql.answered == ([60] if retired else [60, 75])
+    assert streamer.channel_points == (70 if retired else 75)
 
 
 @both_reads

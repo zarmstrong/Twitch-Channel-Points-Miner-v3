@@ -10603,9 +10603,12 @@ class Twitch(object):
                 "not claiming"
             )
             return
+        settled = True
         if community_points.balance is not None:
             # A balance pushed since the answer's request went out is newer.
-            streamer.set_balance(community_points.balance, read=balance_reads[-1])
+            settled = streamer.set_balance(
+                community_points.balance, read=balance_reads[-1]
+            )
         available_claim = community_points.available_claim
         # Both checked again as late as possible, right before the claim is
         # sent: a stop or a retirement during the read sends nothing more.
@@ -10616,6 +10619,10 @@ class Twitch(object):
                 attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
                 should_stop=stopping,
             )
+        if not settled and not stopping() and tracked():
+            # Another read's answer, which may be older, came in first with
+            # another balance (#684).
+            self.__read_balance_again(streamer)
 
     @staticmethod
     def __watch_paused(pause_schedule, was_paused) -> bool:
@@ -11273,7 +11280,10 @@ class Twitch(object):
             )
             return
         # A balance pushed since the answer's request went out is newer (#661).
-        streamer.set_balance(community_points.balance, read=balance_reads[-1])
+        if not streamer.set_balance(community_points.balance, read=balance_reads[-1]):
+            # Another read's answer, which may be older, came in first with
+            # another balance (#684).
+            self.__read_balance_again(streamer)
         streamer.activeMultipliers = [
             {"factor": multiplier.factor}
             for multiplier in community_points.active_multipliers
@@ -21441,7 +21451,7 @@ class Twitch(object):
             )
         # Out here, as the stop doesn't need to wait for this one.
         if not balance_known:
-            self.__read_balance_after_spend(streamer)
+            self.__read_balance_again(streamer)
 
     def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
         """Returns False when the balance has to be read again: the points
@@ -21477,13 +21487,17 @@ class Twitch(object):
         )
         return streamer.take_off_spend(amount, before)
 
-    def __read_balance_after_spend(self, streamer):
-        """Read the balance once, after a spend during which another balance
-        came in: that one may be from before the spend (a payout) or after it.
+    def __read_balance_again(self, streamer):
+        """Read the balance once more, when only a read can tell it: after a
+        spend during which another balance came in (that one may be from
+        before the spend, a payout, or after it), or after a read whose
+        answer came in after another read's with another balance (#684, see
+        Streamer.set_balance). This read's own answer isn't followed up so.
         If the read fails, or isn't sent as the miner is stopping, the balance
-        stays as take_off_spend left it, which may be wrong (too high by the
-        amount in the first case) until the next message, refresh or
-        contribution. Never raises: the spend is made."""
+        stays as it was left, which may be wrong (after a spend, too high by
+        the amount in the first case) until the next message, refresh or
+        contribution. Never raises: the spend is made, and the read that
+        asked for this one is done."""
         if not self.running:
             return
         balance_reads = []

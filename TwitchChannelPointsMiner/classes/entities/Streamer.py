@@ -507,12 +507,14 @@ class Streamer(object):
         Reads sent with no balance arriving in between share a place. It also
         holds a number, higher for each send, so there the answer to the send
         made last stays, whichever answer comes in last (#684). The number
-        tells when the request was handed to the HTTP client, not when Twitch
-        handled it: one that opens a connection first can reach Twitch after
-        a read numbered later, and its newer answer is then not kept until
-        the next message or read. The answers carry no time of Twitch's fine
-        enough to tell; keeping the answer that comes in last instead is wrong
-        whenever the request sent first is answered last."""
+        tells when the request was handed to the HTTP client, though, not
+        when Twitch handled it: one that opens a connection first can reach
+        Twitch after a read numbered later, and the answers carry no time of
+        Twitch's fine enough to tell. So when an answer comes in after the
+        answer to a later send and brings another balance, set_balance
+        returns False: a read sent then goes out after both answers came in,
+        which tells. Answers that come in in the order of their sends are
+        taken as they come."""
         return _Read(self.__place(), next(_READ_NUMBERS))
 
     def __place(self) -> _Balance:
@@ -525,7 +527,7 @@ class Streamer(object):
         payout: int = 0,
         read: _Read | None = None,
         sent_ns: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it.
         `read` is what start_balance_read returned for the send the balance
@@ -536,15 +538,21 @@ class Streamer(object):
         or without a send time, does. So does one sent before a refresh or a
         goal contribution and handled after it, if it is newer than the last
         message: those have no send time of Twitch's to compare with, and the
-        local clock can be off."""
+        local clock can be off.
+
+        Returns False when only another read can tell the balance: `read`'s
+        answer came in after the answer to a later send with another balance
+        and wasn't kept, though it may be the newer one (see
+        start_balance_read), and no balance came in since that would be newer
+        than both. The balance is unsettled until a read is answered, as
+        after some spends (take_off_spend). True otherwise."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
-            return
+            return True
         if read is not None:
-            self.__store_balance(balance, payout, read)
-            return
+            return self.__store_balance(balance, payout, read)
         # Messages can be handled on two websocket threads at once, so the
         # comparison and the store are one step. Only these messages and
         # take_off_spend take the lock: reading the balance and storing a
@@ -556,9 +564,9 @@ class Streamer(object):
                         f"Keeping the balance of {self.username}: the message with "
                         f"{balance} was sent before the last one counted"
                     )
-                    return
+                    return True
                 self._last_push_ns = sent_ns
-            self.__store_balance(balance, payout)
+            return self.__store_balance(balance, payout)
 
     def take_off_spend(self, amount: int, before: _Stored) -> bool:
         """Take `amount`, which Twitch just accepted as spent, off the
@@ -593,15 +601,20 @@ class Streamer(object):
         payout: int,
         read: _Read | None = None,
         settled: bool = True,
-    ) -> None:
+    ) -> bool:
         if read is None:
             place = _Balance(_Stored(balance), settled)
         else:
             place = read.place
             if not place.keep_answer(read.number, _Stored(balance)):
-                # The answer to a read sent later is here. Not logged: a
-                # handler's lock is a lock too.
-                return
+                # The answer to a read sent later is here, though Twitch may
+                # have handled this one after it (see start_balance_read).
+                # Not logged: a handler's lock is a lock too.
+                if place.stored.points == balance or place is not self.__place():
+                    # Nothing to tell, or a newer balance came in since.
+                    return True
+                place.settled = False
+                return False
             place.settled = settled
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
@@ -612,6 +625,7 @@ class Streamer(object):
             # Not the first one, which is read from there: storing that again
             # could undo a newer balance another thread has set since.
             self._balance = place
+        return True
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
