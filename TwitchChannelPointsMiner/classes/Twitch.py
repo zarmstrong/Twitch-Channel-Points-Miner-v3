@@ -21482,21 +21482,18 @@ class Twitch(object):
         If the read fails, or isn't sent as the miner is stopping, it stays,
         too high by the amount in the first case, until the next message,
         refresh or contribution. Never raises: the spend is made."""
+        if not self.running:
+            return
         balance_reads = []
-        semaphore = getattr(self, "channel_points_semaphore", None)
         try:
-            with semaphore if semaphore is not None else nullcontext():
-                # Checked once the read slot is held, which can take a while.
-                if not self.running:
-                    return
-                response = self.gql.get_channel_points_context(
-                    streamer.username,
-                    attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
-                    should_stop=lambda: not self.running,
-                    before_send=lambda: balance_reads.append(
-                        streamer.start_balance_read()
-                    ),
-                )
+            # Without a slot of channel_points_semaphore: the websocket's
+            # thread can be here, and shouldn't wait for other channels' reads.
+            response = self.gql.get_channel_points_context(
+                streamer.username,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=lambda: not self.running,
+                before_send=lambda: balance_reads.append(streamer.start_balance_read()),
+            )
             channel = response.community.channel if response.community else None
             edge = channel.edge if channel is not None else None
             community_points = edge.community_points if edge is not None else None

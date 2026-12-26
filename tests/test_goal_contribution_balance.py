@@ -450,25 +450,14 @@ def test_a_message_during_the_read_wins():
     assert streamer.channel_points == 60
 
 
-@pytest.mark.parametrize("stopped", ["during_the_request", "waiting_for_a_read"])
-def test_a_stopping_miner_does_not_read_the_balance(stopped):
+def test_a_stopping_miner_does_not_read_the_balance():
     streamer = _streamer(90)
 
     def during():
         _spend(streamer, 50)
-        if stopped == "during_the_request":
-            twitch.running = False
-
-    class SlotFreedAfterAStop:
-        def __enter__(self):
-            twitch.running = False
-
-        def __exit__(self, *_exc):
-            return False
+        twitch.running = False
 
     twitch = _contributor(during=during, then=77)
-    if stopped == "waiting_for_a_read":
-        twitch.channel_points_semaphore = SlotFreedAfterAStop()
 
     _contribute(twitch, streamer)
 
@@ -476,21 +465,23 @@ def test_a_stopping_miner_does_not_read_the_balance(stopped):
     assert twitch.gql.log == [40]
 
 
-def test_the_read_takes_one_of_the_read_slots():
+def test_the_read_does_not_wait_for_a_read_slot():
+    # A goal message contributes on the websocket's thread, and the slots can
+    # be taken by other channels' slow reads.
+    class NoneFree:
+        def __enter__(self):
+            raise AssertionError("waits for a slot")
+
+        def __exit__(self, *_exc):
+            return False
+
     streamer = _streamer(90)
-    slots = threading.BoundedSemaphore(1)
-    free = []
-    twitch = _contributor(
-        during=lambda: _spend(streamer, 50),
-        then=50,
-        while_reading=lambda: free.append(slots.acquire(blocking=False)),
-    )
-    twitch.channel_points_semaphore = slots
+    twitch = _contributor(during=lambda: _payout(streamer, 100, 10), then=60)
+    twitch.channel_points_semaphore = NoneFree()
 
     _contribute(twitch, streamer)
 
-    assert free == [False]
-    assert slots.acquire(blocking=False)
+    assert streamer.channel_points == 60
 
 
 def test_the_read_comes_after_the_spend_is_recorded(journal):  # noqa: F811
@@ -527,8 +518,7 @@ def _goal(goal_id):
 
 @pytest.mark.parametrize("left, second", [(25, 25), (0, None), (200, 40)])
 def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
-    # Through the refresh, whose own read is done by then: it holds no read
-    # slot while it contributes.
+    # Through the refresh, as at startup.
     streamer = _streamer(90, goals=True)
     messages = iter([lambda: _spend(streamer, 50)])
     twitch = _contributor(during=lambda: next(messages, _nothing)(), then=left)
@@ -544,7 +534,6 @@ def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
             for goal_id in ("first", "second")
         ]
     )
-    twitch.channel_points_semaphore = threading.BoundedSemaphore(1)
 
     twitch.load_channel_points_context(streamer)
 
@@ -552,31 +541,65 @@ def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
     assert streamer.channel_points == left - (second or 0)
 
 
+class _Interrupted(Streamer):
+    """Runs `before_store` and `after_store` around the next store, as
+    another thread can: reads take no lock."""
+
+    before_store = after_store = None
+
+    def _Streamer__store_balance(self, *args, **kwargs):
+        before, after = self.before_store, self.after_store
+        self.before_store = self.after_store = None
+        if before is not None:
+            before()
+        super()._Streamer__store_balance(*args, **kwargs)
+        if after is not None:
+            after()
+
+
 def test_a_read_answered_as_the_amount_is_taken_off_leads_to_another():
-    # Reads take no lock: this answer, with the 40 off and 10 more, comes in
-    # after the comparison and before the store.
-    answers = []
-
-    class AnsweredWhileStoring(Streamer):
-        def _Streamer__store_balance(self, *args, **kwargs):
-            if answers:
-                answers.pop()()
-            super()._Streamer__store_balance(*args, **kwargs)
-
-    streamer = AnsweredWhileStoring("alpha", explicitly_configured=True)
+    # The answer has the 40 off and 10 more. It comes in after the comparison
+    # and before the store.
+    streamer = _Interrupted("alpha", explicitly_configured=True)
     streamer.channel_points = 90
 
     def during():
         read = streamer.start_balance_read()
-        answers.append(lambda: streamer.set_balance(60, read=read))
+        streamer.before_store = lambda: streamer.set_balance(60, read=read)
 
     twitch = _contributor(during=during, then=60)
 
     _contribute(twitch, streamer)
 
-    assert answers == []
+    assert streamer.before_store is None
     assert streamer.channel_points == 60
     assert twitch.gql.log == [40, "read"]
+
+
+def test_a_newer_read_answered_as_the_amount_is_taken_off_stays():
+    # A read sent before the contribution is answered right after the store,
+    # then one that was sent after it, and the last one fails.
+    streamer = _Interrupted("alpha", explicitly_configured=True)
+    streamer.channel_points = 90
+
+    def during():
+        older = streamer.start_balance_read()
+
+        def answers():
+            streamer.set_balance(60, read=older)
+            streamer.set_balance(70, read=streamer.start_balance_read())
+
+        streamer.after_store = answers
+
+    def fail():
+        raise RetryError("ChannelPointsContext", [])
+
+    twitch = _contributor(during=during, while_reading=fail)
+
+    _contribute(twitch, streamer)
+
+    assert streamer.after_store is None
+    assert streamer.channel_points == 70
 
 
 def test_a_message_at_any_step_of_taking_the_amount_off_wins():
