@@ -360,9 +360,10 @@ def test_a_push_at_any_step_of_storing_an_answer_wins(known):
     assert step > 4
 
 
-def test_storing_a_balance_waits_for_no_lock():
+def test_storing_an_answer_waits_for_no_lock():
     # end() reads balances as a signal handler, on a thread it may have
-    # stopped in the middle of a store.
+    # stopped in the middle of a store. It also waits for a config reload,
+    # which stores the answers to its reads.
     streamer = _streamer(4990)
     read = []
     stopped, go_on = threading.Event(), threading.Event()
@@ -371,15 +372,16 @@ def test_storing_a_balance_waits_for_no_lock():
         _push_at_step(
             lambda: streamer.set_balance(5010, payout=20),
             lambda: (stopped.set(), go_on.wait(5)),
-            3,
+            5,
         )
 
     storing = threading.Thread(target=store, daemon=True)
     storing.start()
     assert stopped.wait(5)
+    assert streamer._push_lock.locked()
 
     def use():
-        streamer.set_balance(5030)
+        streamer.set_balance(5030, read=streamer.start_balance_read())
         read.append((streamer.channel_points, streamer.starting_balance))
 
     other = threading.Thread(target=use, daemon=True)

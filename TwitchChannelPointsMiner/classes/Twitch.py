@@ -21436,9 +21436,21 @@ class Twitch(object):
                     f"Not contributing to community goal '{title}': the miner is stopping"
                 )
                 return
-            self._contribute_to_community_goal(streamer, goal_id, title, amount)
+            balance_known = self._contribute_to_community_goal(
+                streamer, goal_id, title, amount
+            )
+        # Out here, as the stop doesn't need to wait for this one.
+        if not balance_known:
+            self.__read_balance_after_spend(streamer)
 
     def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
+        """Returns False when the balance has to be read again: the points
+        went to the goal and it may lack them (see Streamer.take_off_spend),
+        or Twitch refused while it may lack another spend."""
+        # Before the first send, not each one as for a read: a try that
+        # failed here may have reached Twitch, so a balance that comes in
+        # before the next try can already include the spend.
+        before = streamer.start_balance_read().stored
         try:
             response = self.gql.contribute_to_community_goal(
                 streamer.channel_id, goal_id, amount
@@ -21447,20 +21459,52 @@ class Twitch(object):
             logger.error(
                 f"Unable to contribute channel points to community goal '{title}', reason '{error}'"
             )
-            return
+            return True
         if response.error:
             logger.error(
                 f"Unable to contribute channel points to community goal '{title}', reason '{response.error}'"
             )
-        else:
-            logger.info(
-                f"Contributed {amount} channel points to community goal '{title}'"
+            return streamer.start_balance_read().settled
+        logger.info(f"Contributed {amount} channel points to community goal '{title}'")
+        # Before the balance, which can wait for a lock the main thread holds
+        # where end() stopped it: the record would come too late then.
+        history_journal.JOURNAL.record_spend(
+            streamer,
+            "goal",
+            amount,
+            f"goal:{goal_id}:{uuid.uuid4().hex}",
+            title=title,
+        )
+        return streamer.take_off_spend(amount, before)
+
+    def __read_balance_after_spend(self, streamer):
+        """Read the balance once, after a spend during which another balance
+        came in: that one may be from before the spend (a payout) or after it.
+        If the read fails, or isn't sent as the miner is stopping, the balance
+        stays as take_off_spend left it, which may be wrong (too high by the
+        amount in the first case) until the next message, refresh or
+        contribution. Never raises: the spend is made."""
+        if not self.running:
+            return
+        balance_reads = []
+        try:
+            # Without a slot of channel_points_semaphore: the websocket's
+            # thread can be here, and shouldn't wait for other channels' reads.
+            response = self.gql.get_channel_points_context(
+                streamer.username,
+                attempt_strategy=BONUS_POLL_ATTEMPT_STRATEGY,
+                should_stop=lambda: not self.running,
+                before_send=lambda: balance_reads.append(streamer.start_balance_read()),
             )
-            streamer.channel_points -= amount
-            history_journal.JOURNAL.record_spend(
-                streamer,
-                "goal",
-                amount,
-                f"goal:{goal_id}:{uuid.uuid4().hex}",
-                title=title,
+            channel = response.community.channel if response.community else None
+            edge = channel.edge if channel is not None else None
+            community_points = edge.community_points if edge is not None else None
+            if community_points is not None:
+                # A balance pushed since the request went out is newer.
+                streamer.set_balance(community_points.balance, read=balance_reads[-1])
+        except RetryError as error:
+            logger.debug(f"Unable to read the balance of {streamer.username}: {error}")
+        except Exception:
+            logger.debug(
+                f"Unable to read the balance of {streamer.username}", exc_info=True
             )
