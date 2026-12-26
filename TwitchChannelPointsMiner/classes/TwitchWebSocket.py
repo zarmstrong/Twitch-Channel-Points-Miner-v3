@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 class TwitchWebSocket(WebSocketApp):
+    # For the log lines of the code that handles both transports.
+    server_name = "PubSub"
+    heartbeat_name = "PONG"
+    stalled_message = "The last PING was sent more than 10 minutes ago"
+
     def __init__(self, index, parent_pool, *args, **kw):
         super().__init__(*args, **kw)
         self.index = index
@@ -30,6 +35,11 @@ class TwitchWebSocket(WebSocketApp):
         # Custom attribute
         self.topics = []
         self.pending_topics = []
+        # The names of the topics this socket sent a LISTEN for and no
+        # UNLISTEN since, and the lock held while deciding on and sending
+        # either (see WebSocketsPool.__listen).
+        self.listened_topics = set()
+        self.listen_lock = Lock()
         # The topic each LISTEN still waiting for its RESPONSE asked for, by
         # nonce, and the topics Twitch refused (see
         # WebSocketsPool.claims_push_available).
@@ -72,6 +82,11 @@ class TwitchWebSocket(WebSocketApp):
                 "data": data,
             }
         )
+
+    def can_deliver(self, topic):
+        """Whether Twitch sends this socket's topic, as far as is known."""
+        # PubSub: unless it refused the topic. Defensive getattr: see listen().
+        return str(topic) not in getattr(self, "refused_topics", ())
 
     def ping(self):
         # Only a PING that went out counts, so the main loop's "no PING for

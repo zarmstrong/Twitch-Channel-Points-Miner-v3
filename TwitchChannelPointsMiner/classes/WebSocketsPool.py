@@ -2,11 +2,12 @@ import functools
 import json
 import logging
 import math
+import os
 import random
+import re
 import time
 from datetime import timezone
-
-# import os
+from decimal import Decimal
 from threading import Lock, RLock, Thread, Timer
 
 from dateutil import parser
@@ -22,8 +23,15 @@ from TwitchChannelPointsMiner.classes.entities.Streamer import (
     run_under_state_lock,
 )
 from TwitchChannelPointsMiner.classes.Settings import Events, Settings
+from TwitchChannelPointsMiner.classes.TwitchHermesWebSocket import TwitchHermesWebSocket
 from TwitchChannelPointsMiner.classes.TwitchWebSocket import TwitchWebSocket
-from TwitchChannelPointsMiner.constants import WEBSOCKET
+from TwitchChannelPointsMiner.constants import (
+    HERMES_TOPICS_PER_SOCKET,
+    HERMES_UNAUTHORIZED,
+    PUBSUB_TOPICS_PER_SOCKET,
+    PUSH_TRANSPORT_DEFAULT,
+    WEBSOCKET,
+)
 from TwitchChannelPointsMiner.history import journal as history_journal
 from TwitchChannelPointsMiner.utils import get_streamer, internet_connection_available
 
@@ -59,6 +67,30 @@ def _payload_sent_at(message):
     ):
         return float(server_time)
     return None
+
+
+# The fraction of a second in a timestamp, up to the nanoseconds Twitch gives.
+_SECOND_FRACTION = re.compile(r":\d\d\.(\d{1,9})")
+
+
+def _payload_sent_ns(message):
+    """_payload_sent_at in whole nanoseconds, to tell which of two messages
+    was sent first: Twitch's timestamps have up to nine digits after the
+    second, and _payload_sent_at keeps six. None when that is None."""
+
+    sent_at = _payload_sent_at(message)
+    if sent_at is None:
+        return None
+    timestamp = message.data.get("timestamp")
+    fraction = (
+        _SECOND_FRACTION.search(timestamp) if isinstance(timestamp, str) else None
+    )
+    if fraction is None:
+        # A server_time, or a whole second. As it is written: a float's own
+        # value is a little off, and would order it before a timestamp of
+        # the same moment.
+        return int(Decimal(repr(sent_at)) * 10**9)
+    return math.floor(sent_at) * 10**9 + int(fraction[1].ljust(9, "0"))
 
 
 def _epoch(timestamp):
@@ -183,10 +215,12 @@ def _note_prediction_credit(streamer, reason_code, points, sent_at):
 
 
 def _save_points_series(streamer, event_type):
-    """Add a payout's balance to the streamer's analytics chart. The chart
-    is only for the dashboard, so whatever its write raises is logged and
-    the payout's accounting (log line, History, prediction credits) still
-    runs after it (#613)."""
+    """Add the balance after a payout or spend to the streamer's analytics
+    chart. One handled late gets the channel's newer balance, not its own
+    (#664); its entry isn't skipped, because the History import counts watch
+    streaks by these entries. The chart is only for the dashboard, so
+    whatever its write raises is logged and the payout's accounting (log
+    line, History, prediction credits) still runs after it (#613)."""
 
     try:
         streamer.persistent_series(event_type=event_type)
@@ -313,11 +347,17 @@ class WebSocketsPool:
     The two limits above are likely to be relaxed for approved third-party applications, as we start to better understand third-party requirements.
     """
 
+    def __uses_hermes(self):
+        """Whether MINE_CONFIG["push_transport"] is "hermes" (set on Twitch
+        by run(), before the pool is made)."""
+        transport = getattr(self.twitch, "push_transport", PUSH_TRANSPORT_DEFAULT)
+        return transport == "hermes"
+
     def claims_push_available(self):
         """Whether PubSub can deliver bonus claims now: a socket holding the
         community-points-user-v1 topic is open, not reconnecting, and Twitch
-        didn't refuse the topic. True while no socket holds it (nothing is
-        expected from PubSub yet)."""
+        didn't refuse the topic (on Hermes: accepted it). True while no socket
+        holds it (nothing is expected from PubSub yet)."""
         with self.topic_lock:
             sockets = list(self.ws)
         held = False
@@ -330,10 +370,16 @@ class WebSocketsPool:
                     websocket.is_opened is True
                     and websocket.is_closed is False
                     and websocket.is_reconnecting is False
-                    and str(topic) not in getattr(websocket, "refused_topics", ())
+                    and websocket.can_deliver(topic)
                 ):
                     return True
         return not held
+
+    def __has_room(self, websocket):
+        if self.__uses_hermes():
+            used = len(websocket.topics) + websocket.cancelled_topics()
+            return used < HERMES_TOPICS_PER_SOCKET
+        return len(websocket.topics) < PUBSUB_TOPICS_PER_SOCKET
 
     def submit(self, topic):
         """Subscribe to a topic; does nothing when a socket already holds it.
@@ -350,7 +396,7 @@ class WebSocketsPool:
                     # connection has its topics replayed. Pending there as
                     # well, the topic would be listened to twice (#658).
                     return
-                if index is None and len(websocket.topics) < 50:
+                if index is None and self.__has_room(websocket):
                     index = current_index
             if index is None:
                 self.ws.append(self.__new(len(self.ws)))
@@ -393,10 +439,9 @@ class WebSocketsPool:
                 websocket.forced_close = True
                 retired.append(websocket)
         for websocket, removed in removals:
-            if websocket not in retired and websocket.is_opened and removed:
-                auth_token = self.twitch.twitch_login.get_auth_token()
+            if websocket not in retired and websocket.is_opened:
                 for topic in removed:
-                    websocket.unlisten(topic, auth_token)
+                    self.__listen(websocket, topic)
         for websocket in retired:
             websocket.close()
 
@@ -427,16 +472,39 @@ class WebSocketsPool:
             return websocket, False
         return websocket, newly_added
 
-    def __listen(self, websocket, topic, auth_token=None):
-        if auth_token is None:
+    def __listen(self, websocket, topic):
+        """Make an open socket listen to the topic if the pool holds it there,
+        and stop listening if it doesn't; sends nothing when that's already so.
+
+        Called after every change to an open socket's topics. When threads
+        remove and add the same topic at once, the last one here sees the
+        final state, so neither a late UNLISTEN (#673) nor a second LISTEN
+        (#677) goes out. listen_lock is taken before topic_lock, never while
+        holding it."""
+        name = str(topic)
+        with websocket.listen_lock:
+            with self.topic_lock:
+                wanted = websocket in self.ws and topic in websocket.topics
+            if wanted == (name in websocket.listened_topics):
+                return
             auth_token = self.twitch.twitch_login.get_auth_token()
-        websocket.listen(topic, auth_token)
-        with self.topic_lock:
-            still_configured = websocket in self.ws and topic in websocket.topics
-        if not still_configured:
-            websocket.unlisten(topic, auth_token)
+            if wanted:
+                websocket.listen(topic, auth_token)
+                websocket.listened_topics.add(name)
+            else:
+                websocket.unlisten(topic, auth_token)
+                websocket.listened_topics.discard(name)
 
     def __new(self, index):
+        if self.__uses_hermes():
+            return TwitchHermesWebSocket(
+                index=index,
+                parent_pool=self,
+                on_message=WebSocketsPool.on_message,
+                on_open=WebSocketsPool.on_open,
+                on_error=WebSocketsPool.on_error,
+                on_close=WebSocketsPool.on_close,
+            )
         return TwitchWebSocket(
             index=index,
             parent_pool=self,
@@ -681,12 +749,16 @@ class WebSocketsPool:
             return
 
         def run():
-            ws.is_opened = True
-            ws.ping()
-
+            # Marked open in the same step that takes the pending topics: a
+            # reconnect's replay then finds the socket either not open and
+            # leaves the topic to this thread, or open and listens to it
+            # itself. In between it did both (#671).
             with ws.parent_pool.topic_lock:
+                ws.is_opened = True
                 pending_topics = list(ws.pending_topics)
                 ws.pending_topics.clear()
+            ws.ping()
+
             for topic in pending_topics:
                 ws.parent_pool.__listen(ws, topic)
 
@@ -699,7 +771,7 @@ class WebSocketsPool:
 
                     if ws.elapsed_last_pong() > 5:
                         logger.info(
-                            f"#{ws.index} - The last PONG was received more than 5 minutes ago"
+                            f"#{ws.index} - The last {getattr(ws, 'heartbeat_name', 'PONG')} was received more than 5 minutes ago"
                         )
                         WebSocketsPool.handle_reconnection(ws)
 
@@ -768,7 +840,7 @@ class WebSocketsPool:
 
         if ws.forced_close is False:
             logger.info(
-                f"#{ws.index} - Reconnecting to Twitch PubSub server in ~60 seconds"
+                f"#{ws.index} - Reconnecting to Twitch {getattr(ws, 'server_name', 'PubSub')} server in ~60 seconds"
             )
             time.sleep(30)
 
@@ -954,7 +1026,9 @@ class WebSocketsPool:
                             # The balance already includes what was earned.
                             point_gain = message.data.get("point_gain") or {}
                             streamer.set_balance(
-                                balance, payout=point_gain.get("total_points", 0)
+                                balance,
+                                payout=point_gain.get("total_points", 0),
+                                sent_ns=_payload_sent_ns(message),
                             )
                             # Analytics switch
                             if Settings.enable_analytics is True:
@@ -1216,12 +1290,21 @@ class WebSocketsPool:
             error_message = response.get("error", "")
             logger.error(f"Error while trying to listen for a topic: {error_message}")
 
-            # Check if the error message indicates an authentication issue (ERR_BADAUTH)
-            if "ERR_BADAUTH" in error_message:
+            # Check if the error message indicates an authentication issue
+            # (ERR_BADAUTH from PubSub, SUB007 from Hermes)
+            bad_auth = next(
+                (c for c in ("ERR_BADAUTH", HERMES_UNAUTHORIZED) if c in error_message),
+                None,
+            )
+            if bad_auth is not None:
                 # Inform the user about the potential outdated cookie file
                 username = ws.twitch.twitch_login.username
+                # The Android login has its own file.
+                cookie_name = os.path.basename(
+                    getattr(ws.twitch, "cookies_file", f"{username}.pkl")
+                )
                 logger.error(
-                    f'Received the ERR_BADAUTH error, most likely you have an outdated cookie file "cookies\\{username}.pkl". Delete this file and try again.'
+                    f'Received the {bad_auth} error, most likely you have an outdated cookie file "cookies\\{cookie_name}". Delete this file and try again.'
                 )
                 # Attempt to delete the outdated cookie file
                 # try:

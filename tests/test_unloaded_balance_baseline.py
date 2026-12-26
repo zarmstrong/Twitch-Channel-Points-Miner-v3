@@ -605,16 +605,21 @@ def test_another_thread_sees_the_first_balance_and_its_baseline_together(bring, 
     ids=["baseline", "balance"],
 )
 def test_a_first_balance_does_not_undo_a_newer_one(arrived):
-    # A second payout is handled as soon as the first one's balance is there,
-    # or its baseline: both count.
+    # A second payout comes in on another thread as soon as the first one's
+    # balance is there, or its baseline: both count.
     streamer = Streamer("alpha")
     paid = []
+    second = threading.Thread(
+        target=lambda: streamer.set_balance(5020, payout=10), daemon=True
+    )
 
     def pay(_frame, _event, _arg):
         if not paid and arrived(streamer):
             paid.append(True)
             sys.settrace(None)
-            streamer.set_balance(5020, payout=10)
+            second.start()
+            # Done by then, unless it waits for the first one's store.
+            second.join(0.05)
             sys.settrace(pay)
         return pay
 
@@ -626,6 +631,8 @@ def test_a_first_balance_does_not_undo_a_newer_one(arrived):
         sys.settrace(previous)
 
     assert paid
+    second.join(5)
+    assert not second.is_alive()
     assert (streamer.channel_points, streamer.starting_balance) == (5020, 5000)
 
 
