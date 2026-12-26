@@ -2975,6 +2975,9 @@ class TwitchChannelPointsMiner:
                 ):
                     continue
 
+                # The object being loaded, until it is tracked: an error in
+                # between undoes what it got, as _add_streamers does (#670).
+                loading = None
                 try:
                     streamer = Streamer(
                         username,
@@ -2987,6 +2990,7 @@ class TwitchChannelPointsMiner:
                         from_badge_campaign=True,
                         discovery_category_slugs=game_slugs_by_username.get(username),
                     )
+                    loading = streamer
                     streamer.channel_id = self.twitch.get_channel_id(username)
                     streamer.settings = set_default_settings(
                         streamer.settings, Settings.streamer_settings
@@ -3006,6 +3010,7 @@ class TwitchChannelPointsMiner:
                     existing_streamers[username] = streamer
                     added += 1
                     self.streamers.append(streamer)
+                    loading = None
                     self.original_streamers.append(_session_baseline(streamer))
                     self._record_daily_report_streamers([streamer])
                     # Tracked before its subscriptions, so no PubSub message
@@ -3013,11 +3018,15 @@ class TwitchChannelPointsMiner:
                     # one raises, the next check finishes it (#658).
                     _finish_loading_streamer(self, streamer)
                 except StreamerDoesNotExistException:
+                    if loading is not None:
+                        self.__unload_streamer(loading)
                     logger.info(
                         f"Streamer {username} does not exist",
                         extra={"emoji": ":cry:"},
                     )
                 except Exception as error:
+                    if loading is not None:
+                        self.__unload_streamer(loading)
                     logger.warning(
                         f"Unable to add badge Drop streamer {username}: {error}",
                         extra={"emoji": ":warning:", "category_log": True},
@@ -3663,6 +3672,9 @@ class TwitchChannelPointsMiner:
                     existing.discovery_category_slugs = set(new_slugs)
                 continue
 
+            # The object being loaded, until it is tracked: an error in
+            # between undoes what it got, as _add_streamers does (#670).
+            loading = None
             try:
                 streamer = Streamer(
                     username,
@@ -3675,6 +3687,7 @@ class TwitchChannelPointsMiner:
                     from_wildcard_category=wildcard,
                     discovery_category_slugs=category_slugs_by_username.get(username),
                 )
+                loading = streamer
                 streamer.channel_id = self.twitch.get_channel_id(username)
                 streamer.settings = set_default_settings(
                     streamer.settings, Settings.streamer_settings
@@ -3694,17 +3707,22 @@ class TwitchChannelPointsMiner:
                 existing_streamers[username] = streamer
                 added += 1
                 self.streamers.append(streamer)
+                loading = None
                 self.original_streamers.append(_session_baseline(streamer))
                 self._record_daily_report_streamers([streamer])
                 # Tracked before its subscriptions, so no PubSub message for
                 # it is dropped as one for an untracked channel.
                 _finish_loading_streamer(self, streamer)
             except StreamerDoesNotExistException:
+                if loading is not None:
+                    self.__unload_streamer(loading)
                 logger.info(
                     f"Streamer {username} does not exist",
                     extra={"emoji": ":cry:"},
                 )
             except Exception as error:
+                if loading is not None:
+                    self.__unload_streamer(loading)
                 if username not in existing_streamers:
                     raise
                 if errors is not None:
@@ -4619,13 +4637,13 @@ class TwitchChannelPointsMiner:
                 raise
 
     def __unload_streamer(self, streamer):
-        """Undo what _add_streamers gave a channel whose loading raised
-        before it was tracked (#607): the `live` History recorded when the
-        online check found it live, and its chat. Nothing else reached it,
-        so the retry of the same save loads it from the start, and History
-        keeps no retired record of it (each retry builds a new object).
-        Each step runs even when another raises; the caller raises the
-        loading error."""
+        """Undo what _add_streamers, or category or badge discovery (#670),
+        gave a channel whose loading raised before it was tracked (#607):
+        the `live` History recorded when the online check found it live, and
+        its chat. Nothing else reached it, so the retry (of the same save, or
+        the next check) loads it from the start, and History keeps no retired
+        record of it (each retry builds a new object). Each step runs even
+        when another raises; the caller handles the loading error."""
         steps = []
         if getattr(streamer, "is_online", False) is True:
             # Before explicitly_configured goes: History only writes it for
