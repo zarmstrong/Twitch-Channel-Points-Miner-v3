@@ -21446,8 +21446,7 @@ class Twitch(object):
     def _contribute_to_community_goal(self, streamer, goal_id, title, amount):
         """Returns False when the balance has to be read again: the points
         went to the goal and it may lack them (see Streamer.take_off_spend),
-        or Twitch refused and it may have lacked an earlier spend, so the
-        amount may have been too high."""
+        or Twitch refused while it may lack another spend."""
         # Before the first send, not each one as for a read: a try that
         # failed here may have reached Twitch, so a balance that comes in
         # before the next try can already include the spend.
@@ -21465,7 +21464,7 @@ class Twitch(object):
             logger.error(
                 f"Unable to contribute channel points to community goal '{title}', reason '{response.error}'"
             )
-            return before.settled
+            return streamer.start_balance_read().stored.settled
         logger.info(f"Contributed {amount} channel points to community goal '{title}'")
         balance_known = streamer.take_off_spend(amount, before)
         history_journal.JOURNAL.record_spend(

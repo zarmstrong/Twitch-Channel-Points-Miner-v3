@@ -26,6 +26,7 @@ from test_history_call_sites import journal, written  # noqa: F401
 from test_late_points_message import _while_at_step
 from test_websockets_pool_on_message import POOL_MODULE
 
+from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Exceptions import StreamerDoesNotExistException
 from TwitchChannelPointsMiner.classes.gql.Errors import RetryError
 from TwitchChannelPointsMiner.history import journal as journal_module
@@ -268,6 +269,27 @@ def test_a_contribution_refused_on_an_unsettled_balance_reads_it():
 
     assert streamer.channel_points == 20
     assert refused.gql.log == [40, "read"]
+
+
+def test_a_contribution_refused_as_another_left_the_balance_unsettled_reads_it():
+    # Both start from 90. The other one's 40 are not off the 100 that a
+    # payout brings, and its read fails, so Twitch refuses the 80.
+    streamer = _streamer(90)
+
+    def fail():
+        raise RetryError("ChannelPointsContext", [])
+
+    other = _contributor(during=lambda: _payout(streamer, 100, 10), while_reading=fail)
+    refused = _contributor(
+        during=lambda: _contribute(other, streamer),
+        then=60,
+        error="NOT_ENOUGH_POINTS",
+    )
+
+    _contribute(refused, streamer, 80)
+
+    assert streamer.channel_points == 60
+    assert refused.gql.log == [80, "read"]
 
 
 def test_a_refused_contribution_keeps_the_balance():
@@ -528,6 +550,38 @@ def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
 
     assert twitch.gql.log == [40, "read", *([second] if second else [])]
     assert streamer.channel_points == left - (second or 0)
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_a_read_answered_as_the_amount_is_taken_off_wins(paid):
+    # Reads take no lock: this answer, with the 40 off and 10 more, comes in
+    # after the comparison and before the store.
+    answers = []
+
+    class AnsweredWhileStoring(Streamer):
+        def _Streamer__store_balance(self, *args, **kwargs):
+            if answers:
+                answers.pop()()
+            super()._Streamer__store_balance(*args, **kwargs)
+
+    streamer = AnsweredWhileStoring("alpha", explicitly_configured=True)
+    streamer.channel_points = 90
+
+    def during():
+        if paid:
+            streamer.set_balance(100, payout=10, sent_ns=1)
+        read = streamer.start_balance_read()
+        answers.append(lambda: streamer.set_balance(60, read=read))
+
+    twitch = _contributor(during=during, while_reading=lambda: seen.append(streamer))
+    seen = []
+
+    _contribute(twitch, streamer)
+
+    # The read that follows brings no balance here.
+    assert streamer.channel_points == 60
+    assert twitch.gql.log == [40, "read"]
+    assert seen == [streamer]
 
 
 def test_a_message_at_any_step_of_taking_the_amount_off_wins():

@@ -508,13 +508,12 @@ class Streamer(object):
         When another balance came in since (a PubSub message, a read's
         answer, another spend), it is kept, as it may include this spend or
         not. Only a new read tells (#682): False until one is answered or a
-        message brings the balance, also for the spends after this one. A
-        read's answer that comes in as this stores the balance is dropped,
-        like one that comes in after it."""
+        message brings the balance, also for the spends after this one."""
         # One step for the messages, as in set_balance. The main thread can
         # hold the lock when end() stops it there, so end() may not take it.
         with self._push_lock:
-            now = self.start_balance_read().stored
+            place = self.start_balance_read()
+            now = place.stored
             unchanged = now is before
             settled = unchanged and now.settled
             # In a new place either way: the answer to a read that was sent
@@ -522,6 +521,10 @@ class Streamer(object):
             self.__store_balance(
                 now.points - amount if unchanged else now.points, 0, settled=settled
             )
+            if place.stored is not now:
+                # A read's answer, which takes no lock, came in meanwhile.
+                settled = False
+                self.__store_balance(place.stored.points, 0, settled=settled)
             return settled
 
     def __store_balance(
