@@ -147,6 +147,61 @@ def test_another_contribution_during_the_request_leaves_the_balance_to_a_read():
     assert (other.gql.log, twitch.gql.log) == ([20], [40, "read"])
 
 
+class _Paused:
+    """`work` on a thread, held where it calls the `pause` it is given until
+    `go_on`."""
+
+    def __init__(self, work):
+        self._reached, self._released = threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=work, args=(self._pause,), daemon=True)
+        self._thread.start()
+        assert self._reached.wait(5)
+
+    def _pause(self):
+        self._reached.set()
+        assert self._released.wait(5)
+
+    def go_on(self):
+        self._released.set()
+        self._thread.join(5)
+        assert not self._thread.is_alive()
+
+
+def test_a_read_sent_before_the_answer_does_not_undo_the_new_read():
+    # A refresh goes out after a payout and before Twitch takes the points,
+    # and is answered last.
+    streamer = _streamer(90)
+    refreshes = []
+
+    def during():
+        _payout(streamer, 100, 10)
+        refreshes.append(
+            _Paused(lambda pause: _refresh(_twitch(100, while_out=pause), streamer))
+        )
+
+    _contribute(_contributor(during=during, then=60), streamer)
+    assert streamer.channel_points == 60
+
+    refreshes[0].go_on()
+    assert streamer.channel_points == 60
+
+
+def test_of_two_contributions_the_read_after_both_wins():
+    # Both are out as a payout comes in, so both read the balance. The first
+    # read is from before the second spend, and is answered last.
+    streamer = _streamer(90)
+    second = _Paused(
+        lambda pause: _contribute(_contributor(during=pause, then=40), streamer, 20)
+    )
+    first = _contributor(
+        during=lambda: _payout(streamer, 100, 10), then=60, while_reading=second.go_on
+    )
+
+    _contribute(first, streamer)
+
+    assert streamer.channel_points == 40
+
+
 def test_a_refused_contribution_keeps_the_balance():
     streamer = _streamer(90)
     twitch = _contributor(

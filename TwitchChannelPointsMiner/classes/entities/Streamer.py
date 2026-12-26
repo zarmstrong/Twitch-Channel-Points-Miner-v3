@@ -501,12 +501,12 @@ class Streamer(object):
         # One step for the messages, as in set_balance. The main thread can
         # hold the lock when end() stops it there, so end() may not take it.
         with self._push_lock:
-            if self.start_balance_read() is not place or place.points != points:
-                return False
-            # In a new place: the answer to a read that was sent before the
-            # spend goes to the old one.
-            self.__store_balance(points - amount, 0)
-            return True
+            now = self.start_balance_read()
+            unchanged = now is place and now.points == points
+            # In a new place either way: the answer to a read that was sent
+            # before this goes to the old one.
+            self.__store_balance(points - amount if unchanged else now.points, 0)
+            return unchanged
 
     def __store_balance(
         self, balance: int, payout: int, read: _Balance | None = None
