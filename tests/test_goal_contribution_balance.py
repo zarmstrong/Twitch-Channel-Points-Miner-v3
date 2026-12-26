@@ -552,8 +552,7 @@ def test_the_next_goal_is_limited_by_the_balance_that_was_read(left, second):
     assert streamer.channel_points == left - (second or 0)
 
 
-@pytest.mark.parametrize("paid", [False, True])
-def test_a_read_answered_as_the_amount_is_taken_off_wins(paid):
+def test_a_read_answered_as_the_amount_is_taken_off_leads_to_another():
     # Reads take no lock: this answer, with the 40 off and 10 more, comes in
     # after the comparison and before the store.
     answers = []
@@ -568,20 +567,16 @@ def test_a_read_answered_as_the_amount_is_taken_off_wins(paid):
     streamer.channel_points = 90
 
     def during():
-        if paid:
-            streamer.set_balance(100, payout=10, sent_ns=1)
         read = streamer.start_balance_read()
         answers.append(lambda: streamer.set_balance(60, read=read))
 
-    twitch = _contributor(during=during, while_reading=lambda: seen.append(streamer))
-    seen = []
+    twitch = _contributor(during=during, then=60)
 
     _contribute(twitch, streamer)
 
-    # The read that follows brings no balance here.
+    assert answers == []
     assert streamer.channel_points == 60
     assert twitch.gql.log == [40, "read"]
-    assert seen == [streamer]
 
 
 def test_a_message_at_any_step_of_taking_the_amount_off_wins():

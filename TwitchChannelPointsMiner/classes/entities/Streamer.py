@@ -521,11 +521,9 @@ class Streamer(object):
             self.__store_balance(
                 now.points - amount if unchanged else now.points, 0, settled=settled
             )
-            if place.stored is not now:
-                # A read's answer, which takes no lock, came in meanwhile.
-                settled = False
-                self.__store_balance(place.stored.points, 0, settled=settled)
-            return settled
+            # A read's answer, which takes no lock, may have come in just now,
+            # too late to be kept: another read then brings the balance.
+            return settled and place.stored is now
 
     def __store_balance(
         self,
