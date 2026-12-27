@@ -40,16 +40,16 @@ so nothing is lost; this only happens once.
    for the Standard installer (recommended), or
    `TwitchChannelPointsMiner-Portable-<version>.zip` for the portable build.
    Do not download **Source code**.
-   - **Installer:** run the downloaded `.exe` and follow its prompts.
+   - **Installer:** run the downloaded `.exe`. For a new setup, **Prefill a
+     new configuration** lets you enter your Twitch username and a
+     comma-separated list of channels. You can also enter them in the app.
    - **Portable:** open your **Downloads** folder, right-click the ZIP file,
      select **Extract All...**, choose a permanent location you can easily
      find (such as `Documents\TwitchChannelPointsMiner`), and select
      **Extract**. Do not run the program from inside the ZIP file.
 3. Launch the app (the installer offers to do this automatically; for the
    portable build, open the extracted folder and double-click
-   `TwitchChannelPointsMiner-Portable.exe`). The first run creates the
-   configuration file and opens a desktop window directly on the **Config**
-   tab, ready for you to fill in.
+   `TwitchChannelPointsMiner-Portable.exe`).
 
 Only download the executable from the project's official Releases page. If
 Microsoft Defender SmartScreen appears, check that the publisher warning names
@@ -59,37 +59,44 @@ delete it instead.
 
 ## Set up your account
 
-The desktop window has two tabs: **Dashboard** (the analytics dashboard,
-embedded) and **Console** (the miner's live log output). On first run it
-opens straight to the Dashboard tab's **Config** view.
+1. **Choose the account.** If you see **Welcome!**, enter the Twitch username
+   you want to sign in as and click **Start mining**. If you already supplied
+   a username in the installer or an existing configuration, the miner starts
+   automatically.
+2. **Sign in to Twitch.** If **Sign in to Twitch** appears, click **Copy code**
+   and **Open twitch.tv/activate**. Check that your browser is signed in to
+   the account from step 1, then enter the code. You can also find the link
+   and code on the **Console** tab.
+3. **Choose channels.** Open **Dashboard → Config**. If you see **Dashboard
+   is turned off**, click **Enable dashboard** and restart the app first.
+   Under **Configured streamers**, remove any sample entries, then enter
+   one channel's username and click **Add streamer**. Repeat for each
+   channel you want to add. Use **Configure** beside a channel to review
+   its [prediction settings](predictions.md).
 
-1. If the window asks for a username and password, use your Twitch username
-   and the password printed on the **Console** tab (also saved in
-   `config\config.py`, under `ANALYTICS_CONFIG`).
-2. Under **Configured streamers**, add the channels you want to watch.
-3. Review the other Config tab sections - categories, sources, logging, and
-   notifications. The [configuration guide](../README.md#configuration-file) explains
-   every section in more detail; anything not covered by the Config tab can
-   still be edited directly in `config\config.py` with Notepad.
+If the dashboard asks for credentials, use your Twitch username and the
+**dashboard password** from `ANALYTICS_CONFIG` in `config.py`. To find the
+file in either build, choose **Settings → Open config folder**. The dashboard
+password is separate from your Twitch password.
 
-Changes made in the Config tab are written to `config\config.py`
-automatically; streamer and category changes take effect immediately, and
-other settings after a restart. You can return to this tab any time to enable
-followed channels, Drops categories, predictions, notifications, and other
-settings.
+Save each section you change. The miner picks up streamer and category list
+changes automatically. For settings that require a restart, use **Restart now**
+at the bottom of **Config**. See [the dashboard guide](analytics.md) for
+per-channel settings and [configuration](configuration.md) for file options.
 
 ## Start the miner
 
-The miner starts automatically as soon as the desktop window opens - there is
-no separate step. Watch its progress on the **Dashboard** tab. If Twitch sign-in
-is needed, a window pops up with the activation link and code to enter (also
-available, along with startup errors if the dashboard itself fails to load, on
-the **Console** tab). Use **Open in browser** on either tab to view the
-dashboard in your default browser instead.
+On later launches the miner starts with the saved username. Watch its progress
+on **Dashboard** or check **Console** for startup errors. **Open in browser**
+opens the dashboard in your default browser.
 
-Closing the window stops the miner. Where its settings, login session, and
-logs are saved depends on which distribution you installed (see
-[Standard vs. portable](#standard-vs-portable) above):
+By default, closing the window minimizes the app to the system tray and mining
+continues. To stop it, right-click the tray icon and choose **Quit**. You can
+choose **Quit the app** in **Settings** to stop mining when you close the
+window. Without a system tray, closing the window always quits.
+
+The [build you chose](#standard-vs-portable) determines where the app saves
+settings, login sessions and logs:
 
 - **Standard:** in your Windows user profile
   (`%LOCALAPPDATA%\TwitchChannelPointsMiner`), independent of the installed
