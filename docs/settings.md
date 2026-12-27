@@ -25,6 +25,9 @@ Set `points_limit` in `StreamerSettings` to stop watching a streamer once its
 channel-points balance reaches that value. A pending watch streak can bypass the
 limit until Twitch confirms the streak, so its reward is not missed, for at most
 `watch_streak_max_minutes` (default 20) minutes in a watch slot per broadcast.
+`watch_streak_retry_rounds` (default 1) can give an unconfirmed streak that
+budget again after a 30-minute rest; see
+[Retry rounds](watch-streak.md#retry-rounds).
 Set `favorite=True` per streamer and include `Priority.FAVORITE` to reserve
 watch slots for favorites first.
 
@@ -249,7 +252,7 @@ of these values in each provider's `events` list.
 | `GAIN_FOR_CLAIM` | Channel points are earned from a claimed bonus. |
 | `GAIN_FOR_WATCH` | Channel points are earned for watch time. |
 | `GAIN_FOR_WATCH_STREAK` | Channel points are earned from a watch-streak reward. |
-| `WATCH_STREAK_FAILED` | The miner gave up on a pending watch streak without Twitch confirming it. It is reported once per broadcast within a run: after the final milestone checks for a `streak_only` window, or after time spent pending reaches `watch_streak_max_minutes`. See [Watch streaks](watch-streak.md#missed-streaks). |
+| `WATCH_STREAK_FAILED` | The miner gave up on a pending watch streak without Twitch confirming it. It is reported once per broadcast within a run: after the final milestone checks for a `streak_only` window, or after time spent pending reaches `watch_streak_max_minutes` (in the last round when `watch_streak_retry_rounds` is above `1`; a broadcast that gets a new series of rounds after 24 hours can be reported again). See [Watch streaks](watch-streak.md#missed-streaks). |
 | `BET_WIN` | A prediction wins and its result is credited. |
 | `BET_LOSE` | A prediction loses. |
 | `BET_REFUND` | A prediction is canceled or refunded. |

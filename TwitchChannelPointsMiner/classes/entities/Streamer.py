@@ -773,7 +773,7 @@ class Streamer(object):
                 # late one for the previous broadcast. The milestone check
                 # that follows going online confirms it from Twitch's data.
                 if session is not None and session.claimed is True:
-                    self.stream.watch_streak_missing = False
+                    self.__clear_claimed_watch_streak()
                 elif (
                     self.watch_streak_cache.claimed_at_for_logical_stream(
                         self.username,
@@ -786,7 +786,7 @@ class Streamer(object):
                     # previous one ended is the same Twitch stream for streak
                     # purposes. If that stream was already claimed, do not farm
                     # this continuation again.
-                    self.stream.watch_streak_missing = False
+                    self.__clear_claimed_watch_streak()
             if self.stream.watch_streak_missing is not True:
                 # The cache survived the restart, but History's confirmation
                 # event may not have been written by an older build (or the
@@ -808,6 +808,13 @@ class Streamer(object):
                 "event": Events.STREAMER_ONLINE,
             },
         )
+
+    def __clear_claimed_watch_streak(self):
+        clear = getattr(self.stream, "clear_claimed_watch_streak", None)
+        if callable(clear):
+            clear()
+        else:
+            self.stream.watch_streak_missing = False
 
     def _record_cached_watch_streak_claim(self):
         """Tell History that the durable cache says this stream is claimed.

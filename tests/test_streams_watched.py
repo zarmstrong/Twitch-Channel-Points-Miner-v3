@@ -4400,8 +4400,9 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
 
     # The stream source switches (#443) were appended after it the same way,
     # then wildcard_quests (#358), watch_event_transport (#564),
-    # watch_pause_schedule (#566) and push_transport (#565).
-    assert parameters[-9:] == [
+    # watch_pause_schedule (#566), push_transport (#565) and
+    # watch_streak_retry_rounds (#566).
+    assert parameters[-10:] == [
         "wildcard_category_pin_active",
         "watch_streak_max_minutes",
         "streamers_enabled",
@@ -4411,7 +4412,42 @@ def test_watch_streak_max_minutes_is_the_last_parameter(method):
         "watch_event_transport",
         "watch_pause_schedule",
         "push_transport",
+        "watch_streak_retry_rounds",
     ]
+
+
+@pytest.mark.parametrize("method", ["mine", "run"])
+def test_watch_streak_retry_rounds_is_the_last_parameter(method):
+    parameters = inspect.signature(getattr(TwitchChannelPointsMiner, method)).parameters
+
+    assert list(parameters)[-1] == "watch_streak_retry_rounds"
+    assert parameters["watch_streak_retry_rounds"].default == 1
+
+
+@pytest.mark.parametrize("value", range(1, 11))
+def test_watch_streak_retry_rounds_in_range_is_kept(caplog, value):
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _normalize_watch_streak_retry_rounds,
+    )
+
+    assert _normalize_watch_streak_retry_rounds(value) == value
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize("value", [0, 11, -1, True, False, 2.0, "3", None])
+def test_watch_streak_retry_rounds_invalid_values_use_default(caplog, value):
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _normalize_watch_streak_retry_rounds,
+    )
+
+    normalized = _normalize_watch_streak_retry_rounds(value)
+
+    assert normalized == 1
+    assert type(normalized) is int
+    assert (
+        "watch_streak_retry_rounds must be a whole number between 1 and 10; "
+        "using the default value 1"
+    ) in caplog.text
 
 
 def test_minute_watched_reply_names_the_broadcast_it_was_posted_for(monkeypatch):
