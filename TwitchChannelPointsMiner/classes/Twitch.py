@@ -107,6 +107,8 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
 )
 from TwitchChannelPointsMiner.classes.entities.Stream import (
     WATCH_CREDIT_CHECK_MINUTES,
+    WATCH_STREAK_RETRY_REST_MINUTES,
+    WATCH_STREAK_RETRY_SERIES_HOURS,
     Stream,
 )
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
@@ -161,6 +163,7 @@ from TwitchChannelPointsMiner.constants import (
     USER_AGENTS,
     WATCH_EVENT_TRANSPORT_DEFAULT,
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
+    WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     GQLOperations,
 )
 from TwitchChannelPointsMiner.durable_files import (
@@ -3254,11 +3257,48 @@ class Twitch(object):
         )
         return True
 
+    @staticmethod
+    def _start_due_watch_streak_round(streamer, retry_rounds):
+        """Make a resting or given-up streak pending again when its next
+        round is due (see Stream.start_due_watch_streak_round)."""
+        settings = getattr(streamer, "settings", None)
+        start = getattr(
+            getattr(streamer, "stream", None), "start_due_watch_streak_round", None
+        )
+        if getattr(settings, "watch_streak", False) is not True or not callable(start):
+            return
+        started = start()
+        if started is None:
+            return
+        broadcast_id, started_round, new_series = started
+        reason = (
+            f"{WATCH_STREAK_RETRY_SERIES_HOURS} hours since the first round, "
+            "trying again"
+            if new_series
+            else "rest over"
+        )
+        logger.info(
+            f"[watch-streak] {reason} for streamer={streamer.username}; "
+            f"broadcast={broadcast_id}; starting round {started_round}/{retry_rounds}"
+        )
+
+    @staticmethod
+    def _log_resting_watch_streak(streamer, snapshot, round_note, max_minutes):
+        broadcast_id, watched_minutes, cap_minutes, _ = snapshot
+        logger.info(
+            f"[watch-streak] streak not confirmed{round_note} for "
+            f"streamer={streamer.username}; broadcast={broadcast_id}; "
+            f"watched={watched_minutes:.2f}m in a watch slot, counted toward "
+            f"the cap={cap_minutes:.2f}m; watch_streak_max_minutes={max_minutes:g}; "
+            f"resting {WATCH_STREAK_RETRY_REST_MINUTES} minutes before the next round"
+        )
+
     def _reconcile_due_watch_streaks(
         self,
         streamers,
         now=None,
         max_minutes=WATCH_STREAK_MAX_MINUTES_DEFAULT,
+        retry_rounds=WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         """Recheck pending streaks that have had time to advance mid-broadcast.
 
@@ -3272,7 +3312,9 @@ class Twitch(object):
         A streak Twitch never confirms (a channel without channel points, or
         watch time that is not credited) stops counting as pending after
         ``max_minutes`` watched minutes, so it cannot hold a slot and bypass
-        points_limit for the whole broadcast.
+        points_limit for the whole broadcast. With ``retry_rounds`` above 1 it
+        gets that budget once per round, with a rest in between (see
+        Stream.finish_watch_streak_round).
         """
         current = time.time() if now is None else now
         # At most one milestone lookup per watch cycle: each is a GQL round
@@ -3287,6 +3329,9 @@ class Twitch(object):
                 return
             if getattr(streamer, "is_online", False) is not True:
                 continue
+            if retry_rounds > 1:
+                # Before the pending test: a resting streak isn't pending.
+                self._start_due_watch_streak_round(streamer, retry_rounds)
             if self._has_pending_watch_streak(streamer) is not True:
                 continue
             stream = getattr(streamer, "stream", None)
@@ -3295,17 +3340,36 @@ class Twitch(object):
             final_checks = final_checks or 0
             # The cap also counts slot time whose minute-watched posts failed,
             # so a channel Twitch isn't crediting can't keep its slot.
-            cap_minutes = stream.watch_streak_minutes()
+            # Each round counts from the minutes it started at.
+            cap_minutes = stream.watch_streak_minutes() - (
+                getattr(stream, "watch_streak_round_baseline", 0) or 0
+            )
             if cap_minutes >= max_minutes:
-                snapshot = stream.take_missed_watch_streak(
-                    broadcast_id, max_minutes=max_minutes
-                )
+                round_note = ""
+                finish_round = getattr(stream, "finish_watch_streak_round", None)
+                if retry_rounds > 1 and callable(finish_round):
+                    finished = finish_round(
+                        broadcast_id, max_minutes=max_minutes, rounds=retry_rounds
+                    )
+                    if finished is None:
+                        continue
+                    snapshot, finished_round, rests = finished
+                    round_note = f" in round {finished_round}/{retry_rounds}"
+                    if rests:
+                        self._log_resting_watch_streak(
+                            streamer, snapshot, round_note, max_minutes
+                        )
+                        continue
+                else:
+                    snapshot = stream.take_missed_watch_streak(
+                        broadcast_id, max_minutes=max_minutes
+                    )
                 if snapshot is not None:
                     self._log_missed_watch_streak(
                         streamer,
                         snapshot,
                         "the streak was not confirmed within "
-                        f"watch_streak_max_minutes={max_minutes:g}; "
+                        f"watch_streak_max_minutes={max_minutes:g}{round_note}; "
                         "no longer prioritizing it for this broadcast",
                     )
                 continue
@@ -10415,6 +10479,7 @@ class Twitch(object):
         watch_event_transport=WATCH_EVENT_TRANSPORT_DEFAULT,
         claims_push_available=None,
         pause_schedule=None,
+        watch_streak_retry_rounds=WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         """Run the minute watcher until the miner stops.
 
@@ -10455,6 +10520,7 @@ class Twitch(object):
                         drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
                         watch_status_interval_minutes=watch_status_interval_minutes,
                         watch_streak_max_minutes=watch_streak_max_minutes,
+                        watch_streak_retry_rounds=watch_streak_retry_rounds,
                     )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
@@ -10695,6 +10761,7 @@ class Twitch(object):
         drop_pick_stickiness_minutes,
         watch_status_interval_minutes,
         watch_streak_max_minutes,
+        watch_streak_retry_rounds=WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         """Run one polling iteration of the minute watcher: the selection
         step (``_select_minute_watched_streamers``: streamer selection and
@@ -10708,6 +10775,12 @@ class Twitch(object):
         ``_MinuteWatchedLoopState``) carries ``spade_url_warned`` and the
         normalized ``source_priority`` to the next cycle.
         """
+        # Passed on only when rounds are on, here and to the reconcile.
+        retry_kwargs = (
+            {"watch_streak_retry_rounds": watch_streak_retry_rounds}
+            if watch_streak_retry_rounds > 1
+            else {}
+        )
         selection = self._select_minute_watched_streamers(
             streamers,
             priority,
@@ -10716,6 +10789,7 @@ class Twitch(object):
             drop_progress_stall_minutes=drop_progress_stall_minutes,
             drop_pick_stickiness_minutes=drop_pick_stickiness_minutes,
             watch_streak_max_minutes=watch_streak_max_minutes,
+            **retry_kwargs,
         )
         self._post_minute_watched(
             selection,
@@ -10747,6 +10821,7 @@ class Twitch(object):
         drop_progress_stall_minutes,
         drop_pick_stickiness_minutes,
         watch_streak_max_minutes,
+        watch_streak_retry_rounds=WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         """Choose the channels one minute-watcher cycle watches and return
         them as a ``MinuteWatchedSelection`` for ``_post_minute_watched``.
@@ -10787,8 +10862,16 @@ class Twitch(object):
         # A pending streak can be confirmed mid-broadcast without a
         # WATCH_STREAK event; clear it before choosing this cycle's
         # slots so it stops bypassing points_limit and priority order.
+        retry_kwargs = (
+            {"retry_rounds": watch_streak_retry_rounds}
+            if watch_streak_retry_rounds > 1
+            else {}
+        )
         self._reconcile_due_watch_streaks(
-            streamers_snapshot, now, max_minutes=watch_streak_max_minutes
+            streamers_snapshot,
+            now,
+            max_minutes=watch_streak_max_minutes,
+            **retry_kwargs,
         )
         drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
             streamers_snapshot,

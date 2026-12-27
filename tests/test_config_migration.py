@@ -810,7 +810,7 @@ ANALYTICS_CONFIG = None
 
     assert namespace["MINE_CONFIG"]["watch_event_transport"] == "gql"
     assert old_version == version
-    assert new_version == CONFIG_VERSION == 18
+    assert new_version == CONFIG_VERSION == 19
     assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
     assert namespace["MINE_CONFIG"]["wildcard_quests"] is True
     assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
@@ -2993,3 +2993,50 @@ ANALYTICS_CONFIG = None
 
     assert namespace["MINE_CONFIG"]["push_transport"] == "hermes"
     assert "# My explicit choice." in migrated
+
+
+@pytest.mark.parametrize("version", [0, 17, 18])
+def test_migration_adds_one_watch_streak_retry_round(version):
+    source = f"""\
+CONFIG_VERSION = {version}
+MINER_CONFIG = {{"username": "alice"}}
+STREAMERS = []
+MINE_CONFIG = {{"watch_streak_max_minutes": 45}}
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, _, new_version = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert namespace["MINE_CONFIG"].get("watch_streak_retry_rounds") == 1
+    assert namespace["MINE_CONFIG"]["watch_streak_max_minutes"] == 45
+    assert new_version == namespace["CONFIG_VERSION"] == CONFIG_VERSION
+    assert migrate_config_source(migrated) == (migrated, CONFIG_VERSION, CONFIG_VERSION)
+
+
+def test_version_eighteen_migration_keeps_existing_watch_streak_retry_rounds():
+    source = """\
+CONFIG_VERSION = 18
+MINER_CONFIG = {"username": "alice"}
+STREAMERS = []
+MINE_CONFIG = {"watch_streak_retry_rounds": 3}  # My explicit choice.
+ANALYTICS_CONFIG = None
+"""
+
+    migrated, _, new_version = migrate_config_source(source)
+    namespace = {}
+    exec(migrated, namespace)
+
+    assert new_version == 19
+    assert namespace["MINE_CONFIG"]["watch_streak_retry_rounds"] == 3
+    assert "# My explicit choice." in migrated
+
+
+def test_config_example_has_the_retry_rounds_at_the_current_version():
+    example = Path(__file__).resolve().parents[1] / "config.example.py"
+    namespace = {}
+    exec(example.read_text(encoding="utf-8"), namespace)
+
+    assert namespace["CONFIG_VERSION"] == CONFIG_VERSION
+    assert namespace["MINE_CONFIG"].get("watch_streak_retry_rounds") == 1

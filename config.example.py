@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Copy this template to config/config.py and review each setting before use.
 
-CONFIG_VERSION = 18
+CONFIG_VERSION = 19
 
 import logging
 from colorama import Fore
@@ -356,6 +356,7 @@ MINE_CONFIG = {
     "drop_pick_stickiness_minutes": 15,
     "watch_status_interval_minutes": 15,  # Repeat an unchanged "Watching for points" line after this many minutes; 0 logs it only when it changes
     "watch_streak_max_minutes": 20,  # Stop prioritizing a pending watch streak that Twitch hasn't confirmed after this many minutes in a watch slot per broadcast (11-60)
+    "watch_streak_retry_rounds": 1,  # How many times an unconfirmed streak gets that budget per broadcast, with a 30-minute rest between rounds (1-10); 1 gives up after the first
     "watch_pause_schedule": None,  # A daily window with no watch events, e.g. {"start": "01:00", "end": "07:00", "time_zone": "Europe/Berlin"}; may cross midnight, local time without time_zone. Bonus claims, predictions and Drop claims keep running
     "category_drops_override_streamers": False,  # Twitch counts Drops progress on only one channel at a time, so only one Drops stream is watched, chosen by streamer_source_priority. When True, a configured/followed streamer's Drops for a game NOT in 'categories' rank below category, wildcard, and badge Drops streams even if STREAMERS/FOLLOWERS rank higher.
     "drop_badge_catalog": True,

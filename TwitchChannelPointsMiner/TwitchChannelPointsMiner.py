@@ -67,6 +67,9 @@ from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_MAX_MINUTES_DEFAULT,
     WATCH_STREAK_MAX_MINUTES_MAX,
     WATCH_STREAK_MAX_MINUTES_MIN,
+    WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
+    WATCH_STREAK_RETRY_ROUNDS_MAX,
+    WATCH_STREAK_RETRY_ROUNDS_MIN,
 )
 from TwitchChannelPointsMiner.data_migration import (
     DataMigrationError,
@@ -237,6 +240,20 @@ def _normalize_watch_streak_max_minutes(minutes):
             f"using {clamped:g}"
         )
     return clamped
+
+
+def _normalize_watch_streak_retry_rounds(rounds):
+    if (
+        type(rounds) is int
+        and WATCH_STREAK_RETRY_ROUNDS_MIN <= rounds <= WATCH_STREAK_RETRY_ROUNDS_MAX
+    ):
+        return rounds
+    logger.error(
+        "watch_streak_retry_rounds must be a whole number between "
+        f"{WATCH_STREAK_RETRY_ROUNDS_MIN} and {WATCH_STREAK_RETRY_ROUNDS_MAX}; "
+        f"using the default value {WATCH_STREAK_RETRY_ROUNDS_DEFAULT}"
+    )
+    return WATCH_STREAK_RETRY_ROUNDS_DEFAULT
 
 
 def _normalize_watch_event_transport(transport):
@@ -1266,6 +1283,7 @@ class TwitchChannelPointsMiner:
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
         watch_pause_schedule: dict | None = None,
         push_transport: str = PUSH_TRANSPORT_DEFAULT,
+        watch_streak_retry_rounds: int = WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         # run() refuses to start a second session on a running instance;
         # that refusal must not stop the session that is already running.
@@ -1309,6 +1327,7 @@ class TwitchChannelPointsMiner:
                 watch_event_transport=watch_event_transport,
                 watch_pause_schedule=watch_pause_schedule,
                 push_transport=push_transport,
+                watch_streak_retry_rounds=watch_streak_retry_rounds,
             )
         except Exception as error:
             # Without this, the worker threads (which are not daemons) kept the
@@ -1407,6 +1426,7 @@ class TwitchChannelPointsMiner:
         watch_event_transport: str = WATCH_EVENT_TRANSPORT_DEFAULT,
         watch_pause_schedule: dict | None = None,
         push_transport: str = PUSH_TRANSPORT_DEFAULT,
+        watch_streak_retry_rounds: int = WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     ):
         if self.running:
             logger.error("You can't start multiple sessions of this instance!")
@@ -1443,6 +1463,9 @@ class TwitchChannelPointsMiner:
             )
             watch_streak_max_minutes = _normalize_watch_streak_max_minutes(
                 watch_streak_max_minutes
+            )
+            watch_streak_retry_rounds = _normalize_watch_streak_retry_rounds(
+                watch_streak_retry_rounds
             )
             watch_event_transport = _normalize_watch_event_transport(
                 watch_event_transport
@@ -1933,6 +1956,7 @@ class TwitchChannelPointsMiner:
                     "drop_pick_stickiness_minutes": drop_pick_stickiness_minutes,
                     "watch_status_interval_minutes": watch_status_interval_minutes,
                     "watch_streak_max_minutes": watch_streak_max_minutes,
+                    "watch_streak_retry_rounds": watch_streak_retry_rounds,
                     "watch_event_transport": watch_event_transport,
                     # Read each cycle: the pool starts after this thread.
                     "claims_push_available": lambda: self.ws_pool is None

@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 # this much of it so minute_watched tracks real watch time.
 MINUTE_WATCHED_MAX_STEP_SECONDS = 60
 
+# With watch_streak_retry_rounds above 1: how long an unconfirmed streak rests
+# after a round that isn't the last, and how long after a series of rounds
+# began a broadcast that is still live gets another one. Both are measured on
+# the monotonic clock.
+WATCH_STREAK_RETRY_REST_MINUTES = 30
+WATCH_STREAK_RETRY_SERIES_HOURS = 24
+
 # Guards a stream's per-broadcast watch-streak state, so giving up on one
 # broadcast's streak can't land after another thread has reset the state for
 # the next broadcast.
@@ -64,6 +71,11 @@ class Stream(object):
         "watch_streak_check_due",
         "watch_streak_broadcast_id",
         "watch_streak_transition_to",
+        "watch_streak_round",
+        "watch_streak_round_baseline",
+        "watch_streak_resting_until",
+        "watch_streak_series_started_at",
+        "watch_streak_series_given_up",
         "minute_watched",
         "watch_slot_minutes",
         "live_seen_at",
@@ -229,9 +241,9 @@ class Stream(object):
         otherwise reset it for this one. Returns whether it was kept.
 
         Going offline and back online on the same broadcast ID is the same
-        broadcast: its watched minutes and watch_streak_max_minutes budget
-        carry on instead of starting over. The timers start again from the
-        next post and cycle (see stop_watch_timers()).
+        broadcast: its watched minutes, watch_streak_max_minutes budget and
+        retry rounds carry on instead of starting over. The timers start
+        again from the next post and cycle (see stop_watch_timers()).
         """
         with _WATCH_STREAK_LOCK:
             if (
@@ -267,6 +279,17 @@ class Stream(object):
         self.watch_slot_minutes: float = 0
         self.__watch_slot_timestamp = 0
         self.__timers_stopped = False
+        # The retry rounds (watch_streak_retry_rounds). The baseline is what
+        # watch_streak_minutes() read when the round began, so each round
+        # gets a full budget without resetting minute_watched, which other
+        # checks read too.
+        self.watch_streak_round = 1
+        self.watch_streak_round_baseline: float = 0
+        # Monotonic time the rest between two rounds ends; None outside one.
+        self.watch_streak_resting_until: float | None = None
+        self.watch_streak_series_started_at = time.monotonic()
+        # The last of several rounds ended without a confirmation.
+        self.watch_streak_series_given_up = False
 
     def claim_broadcast_transition(self, previous_broadcast_id, broadcast_id):
         """Claim the missed-offline move from one broadcast to the next.
@@ -317,8 +340,20 @@ class Stream(object):
         can't land in between and receive this award.
         """
         with _WATCH_STREAK_LOCK:
-            self.watch_streak_missing = False
+            self.__clear_earned_watch_streak_locked()
             return self.watch_streak_broadcast_id or self.broadcast_id
+
+    def clear_claimed_watch_streak(self):
+        """Clear the pending streak of a broadcast already known claimed."""
+        with _WATCH_STREAK_LOCK:
+            self.__clear_earned_watch_streak_locked()
+
+    def __clear_earned_watch_streak_locked(self):
+        # Every award and confirmation ends the series too, so no later
+        # round makes an earned streak pending again.
+        self.watch_streak_missing = False
+        self.watch_streak_resting_until = None
+        self.watch_streak_series_given_up = False
 
     def confirm_watch_streak_for(self, broadcast_id):
         """Clear the pending streak if it still belongs to broadcast_id.
@@ -330,18 +365,19 @@ class Stream(object):
         with _WATCH_STREAK_LOCK:
             if (self.watch_streak_broadcast_id or self.broadcast_id) != broadcast_id:
                 return False
-            self.watch_streak_missing = False
+            self.__clear_earned_watch_streak_locked()
             return True
 
     def stop_waiting_for_watch_streak(self, max_minutes):
-        """Stop treating the streak as pending once max_minutes are watched.
+        """Stop treating the streak as pending once max_minutes are watched
+        in the current round.
 
         Checked and changed together under the lock, so the minutes read are
         the current broadcast's. Returns whether the streak was given up.
         """
         with _WATCH_STREAK_LOCK:
             if self.watch_streak_missing is not True or (
-                self.__watch_streak_minutes_locked() < max_minutes
+                self.__watch_streak_round_minutes_locked() < max_minutes
             ):
                 return False
             self.watch_streak_missing = False
@@ -361,18 +397,19 @@ class Stream(object):
         ``broadcast_id`` and that the caller's give-up condition still holds:
 
         - with ``max_minutes``, the minutes counting toward
-          watch_streak_max_minutes reached the cap; the pending flag is
-          cleared because the miner stops prioritizing the streak;
+          watch_streak_max_minutes in the current round reached the cap; the
+          pending flag is cleared because the miner stops prioritizing the
+          streak;
         - with ``window_minutes`` and ``required_final_checks``, the
           streak_only window closed and that many final milestone checks
           answered without confirming it. The pending flag stays set, so a
           late confirmation or award still clears it.
 
         The first caller to meet the condition marks the broadcast as
-        reported and returns ``(broadcast ID, watched minutes, cap minutes,
-        final checks)``; a changed broadcast, a condition that no longer
-        holds, or a second caller returns ``None``. Callers decide failure
-        from Twitch's milestone data, never from the absence of a
+        reported and returns ``(broadcast ID, watched minutes, the round's
+        cap minutes, final checks)``; a changed broadcast, a condition that no
+        longer holds, or a second caller returns ``None``. Callers decide
+        failure from Twitch's milestone data, never from the absence of a
         ``WATCH_STREAK`` points message: the first broadcast of a streak
         advances the milestone without sending one.
         """
@@ -386,14 +423,10 @@ class Stream(object):
                 "required_final_checks"
             )
         with _WATCH_STREAK_LOCK:
-            if (
-                self.watch_streak_missing is not True
-                or self.watch_streak_missed_reported is True
-                or (self.watch_streak_broadcast_id or self.broadcast_id) != broadcast_id
-            ):
+            if self.__watch_streak_unreported_locked(broadcast_id) is not True:
                 return None
             if cap_mode:
-                if self.__watch_streak_minutes_locked() < max_minutes:
+                if self.__watch_streak_round_minutes_locked() < max_minutes:
                     return None
                 self.watch_streak_missing = False
             elif (self.minute_watched or 0) < window_minutes or (
@@ -401,17 +434,106 @@ class Stream(object):
             ) < required_final_checks:
                 return None
             self.watch_streak_missed_reported = True
+            return self.__missed_watch_streak_snapshot_locked()
+
+    def finish_watch_streak_round(self, broadcast_id, *, max_minutes, rounds):
+        """End the current one of several rounds once it used up its budget.
+
+        In one locked step: the state must still belong to ``broadcast_id``,
+        with a pending streak not reported as missed and max_minutes counted
+        in this round. A round before the last then rests for
+        WATCH_STREAK_RETRY_REST_MINUTES; the last one gives the streak up
+        like take_missed_watch_streak(). Either way the streak stops being
+        pending, so a second call returns ``None``.
+
+        Returns ``(take_missed_watch_streak()'s snapshot, the round, whether
+        it rests)``, or ``None`` when a condition doesn't hold.
+        """
+        with _WATCH_STREAK_LOCK:
+            if (
+                self.__watch_streak_unreported_locked(broadcast_id) is not True
+                or self.__watch_streak_round_minutes_locked() < max_minutes
+            ):
+                return None
+            self.watch_streak_missing = False
+            rests = self.watch_streak_round < rounds
+            if rests:
+                self.watch_streak_resting_until = (
+                    time.monotonic() + WATCH_STREAK_RETRY_REST_MINUTES * 60
+                )
+            else:
+                self.watch_streak_missed_reported = True
+                self.watch_streak_series_given_up = True
             return (
-                self.watch_streak_broadcast_id or self.broadcast_id,
-                self.minute_watched or 0,
-                self.__watch_streak_minutes_locked(),
-                self.watch_streak_final_checks or 0,
+                self.__missed_watch_streak_snapshot_locked(),
+                self.watch_streak_round,
+                rests,
             )
 
+    def start_due_watch_streak_round(self):
+        """Make the streak pending again when its next round is due.
+
+        That is when a round's rest is over, or, after the last round ended
+        unconfirmed, once WATCH_STREAK_RETRY_SERIES_HOURS have passed since
+        the first round began: a new series then starts at round 1. An award
+        or confirmation clears both states, so an earned streak never comes
+        back, and neither does one whose broadcast has been replaced.
+
+        Queues a milestone check: Twitch may have confirmed the streak in the
+        meantime without a points message. Returns ``(broadcast ID, round,
+        whether a new series started)``, or ``None`` when nothing is due.
+        """
+        with _WATCH_STREAK_LOCK:
+            broadcast_id = self.watch_streak_broadcast_id or self.broadcast_id
+            if self.watch_streak_missing is True or broadcast_id != self.broadcast_id:
+                return None
+            now = time.monotonic()
+            new_series = False
+            if self.watch_streak_resting_until is not None:
+                if now < self.watch_streak_resting_until:
+                    return None
+                self.watch_streak_round += 1
+            elif (
+                self.watch_streak_series_given_up is True
+                and now - self.watch_streak_series_started_at
+                >= WATCH_STREAK_RETRY_SERIES_HOURS * 3600
+            ):
+                new_series = True
+                self.watch_streak_round = 1
+                self.watch_streak_series_started_at = now
+                self.watch_streak_series_given_up = False
+                self.watch_streak_missed_reported = False
+            else:
+                return None
+            self.watch_streak_resting_until = None
+            self.watch_streak_round_baseline = self.__watch_streak_minutes_locked()
+            self.watch_streak_missing = True
+            self.watch_streak_check_due = True
+            return broadcast_id, self.watch_streak_round, new_series
+
+    def __watch_streak_unreported_locked(self, broadcast_id):
+        return (
+            self.watch_streak_missing is True
+            and self.watch_streak_missed_reported is not True
+            and (self.watch_streak_broadcast_id or self.broadcast_id) == broadcast_id
+        )
+
+    def __missed_watch_streak_snapshot_locked(self):
+        return (
+            self.watch_streak_broadcast_id or self.broadcast_id,
+            self.minute_watched or 0,
+            self.__watch_streak_round_minutes_locked(),
+            self.watch_streak_final_checks or 0,
+        )
+
     def watch_streak_minutes(self):
-        """Minutes that count toward watch_streak_max_minutes."""
+        """Minutes that count toward watch_streak_max_minutes, over all of
+        the broadcast's rounds."""
         with _WATCH_STREAK_LOCK:
             return self.__watch_streak_minutes_locked()
+
+    def __watch_streak_round_minutes_locked(self):
+        return self.__watch_streak_minutes_locked() - self.watch_streak_round_baseline
 
     def __watch_streak_minutes_locked(self):
         # Includes the slot time since the last cycle, which hold_watch_slot()

@@ -44,6 +44,11 @@ WATCH_STREAK_CLOCK_SKEW_SECONDS = 2 * 60
 WATCH_STREAK_MAX_MINUTES_DEFAULT = 20
 WATCH_STREAK_MAX_MINUTES_MIN = 11
 WATCH_STREAK_MAX_MINUTES_MAX = 60
+# watch_streak_retry_rounds: how many times that budget is given per
+# broadcast, with a rest in between. 1 gives the streak up after the first.
+WATCH_STREAK_RETRY_ROUNDS_DEFAULT = 1
+WATCH_STREAK_RETRY_ROUNDS_MIN = 1
+WATCH_STREAK_RETRY_ROUNDS_MAX = 10
 # watch_event_transport: how the minute watcher sends minute-watched events.
 # "spade" posts them to the channel's spade URL, "gql" sends them through the
 # sendSpadeEvents GQL mutation Twitch's web client uses.
