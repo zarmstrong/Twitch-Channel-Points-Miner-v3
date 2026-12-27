@@ -2,6 +2,17 @@
 
 [Back to the README](../README.md)
 
+On the **Config** tab, find the channel under **Configured streamers** and
+click **Configure**. Under **Predictions**, check **Make predictions** to
+participate or clear it to skip predictions for this channel. Save the
+streamer settings and restart the miner for changes to take effect.
+
+In `config.py`, the switch is `make_predictions` in `StreamerSettings`. The
+options below go inside `bet=BetSettings(...)`. A streamer inherits any
+options you leave out from the [global settings](analytics.md).
+The table lists the built-in defaults. The [example config](../config.example.py)
+sets its own minimum balance, stealth mode and filter.
+
 ## BetSettings
 
 | Key | Type | Default | Description |
@@ -18,31 +29,49 @@
 
 ### Bet strategy
 
-- **MOST_VOTED**: Select the option most voted based on users count
-- **HIGH_ODDS**: Select the option with the highest odds
-- **PERCENTAGE**: Select the option with the highest percentage based on odds (It's the same that show Twitch) - Should be the same as select LOWEST_ODDS
-- **SMART_MONEY**: Select the option with the highest points placed.
-- **SMART**: If the majority in percent chose an option, then follow the other users, otherwise select the option with the highest odds
-- **NUMBER_1**: Always select the 1st option, BLUE side if there are only two options
-- **NUMBER_2**: Always select the 2nd option, PINK side if there are only two options
-- **NUMBER_3**: Always select the 3rd option
-- **NUMBER_4**: Always select the 4th option
-- **NUMBER_5**: Always select the 5th option
-- **NUMBER_6**: Always select the 6th option
-- **NUMBER_7**: Always select the 7th option
-- **NUMBER_8**: Always select the 8th option
+The strategy chooses an outcome. **Percentage of balance** (`percentage`)
+controls how many points to put on it, whichever strategy you use.
 
-![Screenshot](../assets/prediction.png)
+Suppose 100 people have placed 10,000 points across three outcomes:
 
-Here is a concrete example:
+| Outcome | People | Total points | Largest single prediction | Odds |
+|---|---:|---:|---:|---:|
+| A | 45 | 3,000 | 800 | 3.33 |
+| B | 35 | 5,000 | 500 | 2.00 |
+| C | 20 | 2,000 | 1,500 | 5.00 |
 
-- **MOST_VOTED**: 21 users selected **“over 7.5”**, compared with 9 for “under 7.5.”
-- **HIGH_ODDS**: The highest odd is 2.27 on **'over 7.5'** vs 1.79 on 'under 7.5'
-- **PERCENTAGE**: The highest percentage is 56% for **'under 7.5'**
-- **SMART**: Calculate the percentage based on the users. The percentages are: 'over 7.5': 70% and 'under 7.5': 30%. If the difference between the two percentages is higher than `percentage_gap` select the highest percentage, else the highest odds.
+| Strategy | What it compares | Pick in this example |
+|---|---|---|
+| `MOST_VOTED` | Number of people on each outcome | **A** has 45 people. |
+| `PERCENTAGE` | Highest odds percentage (approximately the share of all points) | **B** has 50% of the points. |
+| `SMART_MONEY` | Largest single prediction on each outcome | **C** has one prediction of 1,500 points. |
+| `HIGH_ODDS` | Highest odds (total points divided by points on that outcome) | **C** has odds of 5.00. |
+| `SMART` | Lead in share of users between the two most popular outcomes | **C** with the default gap of 20. See below. |
+| `NUMBER_1` through `NUMBER_8` | Position in the list, counting from 1 | `NUMBER_2` picks **B**. A missing position such as `NUMBER_4` falls back to the first outcome (**A**). |
 
-With `percentage_gap=20`, the 40-point difference exceeds the threshold, so the
-miner selects “over 7.5.”
+**How SMART uses the gap.** A leads B by 45% − 35% = 10 percentage points.
+With `percentage_gap=20`, the lead is too small, so the miner looks for the
+highest odds **across all outcomes**, including C. With `percentage_gap=10`,
+the lead meets the threshold exactly, so it picks A. The leader can have
+fewer than half the votes.
+
+![Two-outcome prediction](../assets/prediction.png)
+
+In the screenshot, 21 of 30 people chose “over 7.5” but 56% of the points
+went to “under 7.5”. `MOST_VOTED` picks “over” and `PERCENTAGE` picks “under”.
+`SMART` picks “over” at the default gap because 70% − 30% = 40 percentage points.
+
+### How many points?
+
+With a balance of 10,000, `percentage=5` gives 500 points. Setting
+`max_points=300` caps that at 300. If `stealth_mode` is on and the chosen
+outcome's largest prediction is 250, the miner reduces the amount to just
+below 250. It skips amounts below 10 points.
+
+`minimum_points` checks the balance when scheduling a prediction.
+With `minimum_points=20000`, a balance of exactly 20,000 is too low.
+The miner can spend below that balance once the check passes.
+
 ### FilterCondition
 
 | Key | Type | Default | Description |
@@ -51,17 +80,18 @@ miner selects “over 7.5.”
 | `where` | Condition | `None` | Comparison operator. |
 | `value` | number | `None` | Comparison target. |
 
-Allowed values for `by` are:
-- `PERCENTAGE_USERS` (no sum) [Would never want a sum as it'd always be 100%]
-- `ODDS_PERCENTAGE` (no sum) [Doesn't make sense to sum odds]
-- `ODDS` (no sum) [Doesn't make sense to sum odds]
-- `DECISION_USERS` (no sum)
-- `DECISION_POINTS` (no sum)
-- `TOP_POINTS` (no sum) [Doesn't make sense to the top points of both sides]
-- `TOTAL_USERS` (sum)
-- `TOTAL_POINTS` (sum)
+The miner picks an outcome first. If the filter fails, it skips the whole
+prediction. It never tries the next outcome.
 
-Allowed values for `where` are: `GT, LT, GTE, LTE`
+| Scope | `by` | What the filter compares |
+|---|---|---|
+| All outcomes | `TOTAL_USERS`, `TOTAL_POINTS` | Total participants or points across the prediction. |
+| Selected outcome | `DECISION_USERS`, `DECISION_POINTS` | Participants or points on that outcome. |
+| Selected outcome | `PERCENTAGE_USERS`, `ODDS_PERCENTAGE` | Share of users or odds percentage, on a 0–100 scale. |
+| Selected outcome | `ODDS`, `TOP_POINTS` | Odds or the largest individual prediction on that outcome. |
+
+Use `GT` (greater than), `LT` (less than), `GTE` (at least) or `LTE` (at most)
+for `where`.
 
 #### Example
 
@@ -77,7 +107,7 @@ Require the selected outcome's odds to be at least 1.3:
 FilterCondition(by=OutcomeKeys.ODDS, where=Condition.GTE, value=1.3)
 ```
 
-Require the largest prediction to be below 2,000 points:
+Require the largest prediction on the selected outcome to be below 2,000 points:
 
 ```python
 FilterCondition(by=OutcomeKeys.TOP_POINTS, where=Condition.LT, value=2000)
@@ -85,15 +115,16 @@ FilterCondition(by=OutcomeKeys.TOP_POINTS, where=Condition.LT, value=2000)
 
 ### DelayMode
 
-- **FROM_START**: Will wait `delay` seconds from when the bet was opened
-- **FROM_END**: Wait until `delay` seconds remain in the prediction window
-- **PERCENTAGE**: Will place the bet when `delay` percent of the set timer is elapsed
+For a 10-minute prediction window, these are the target times:
 
-Here's a concrete example. Let's suppose we have a bet that is opened with a timer of 10 minutes:
+| Delay mode | What to enter | Time after opening |
+|---|---|---|
+| `FROM_START` | `delay=20` seconds after opening | 20 seconds |
+| `FROM_END` | `delay=20` seconds before closing | 9 minutes 40 seconds |
+| `PERCENTAGE` | `delay=0.2` for 20% of the window | 2 minutes |
 
-- **FROM_START** with `delay=20`: The bet will be placed 20s after the bet is opened
-- **FROM_END** with `delay=20`: The bet will be placed 20s before the end of the bet (so 9mins 40s after the bet is opened)
-- **PERCENTAGE** with `delay=0.2`: The bet will be placed when the timer went down by 20% (so 2mins after the bet is opened)
+Use a fraction from 0 to 1 for `DelayMode.PERCENTAGE`. The balance setting
+uses whole percentages instead, so 5% of your balance is `percentage=5`.
 
 ## Results of bets placed by hand
 
