@@ -582,9 +582,10 @@ class _RetiredOnBalanceUpdate(Streamer):
     streamers = ()
 
     def set_balance(self, *args, **kwargs):
-        super().set_balance(*args, **kwargs)
+        stored = super().set_balance(*args, **kwargs)
         if self in self.streamers:
             self.streamers.remove(self)
+        return stored
 
 
 def test_a_channel_retired_after_the_read_check_is_still_not_claimed(monkeypatch):

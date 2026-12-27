@@ -1,3 +1,5 @@
+import heapq
+import itertools
 import json
 import logging
 import os
@@ -316,16 +318,85 @@ class _Stored(NamedTuple):
     points: int
 
 
+# Numbers the sends of balance reads in the order they go out (see
+# Streamer.start_balance_read), and the copies _Balance.renew makes. next()
+# on them is one step, with no lock.
+_READ_NUMBERS = itertools.count(1)
+_COPIES = itertools.count(1)
+
+
 class _Balance:
     """A place for one balance. See Streamer.start_balance_read. `settled` is
     False while only a read can tell whether the balance is right, as after
     some spends (Streamer.take_off_spend)."""
 
-    __slots__ = ["stored", "settled"]
+    __slots__ = ["_newest"]
 
     def __init__(self, stored: _Stored, settled: bool = True):
-        self.stored = stored
-        self.settled = settled
+        # [(number of the read send it answers, 1 if unsettled else 0, number
+        # of the copy, balance)]: send number 0 for a balance that answers no
+        # read, which any answer stored here replaces. A heap of one entry,
+        # so that each change is one step (see keep_answer).
+        self._newest: list[tuple[int, int, int, _Stored]] = [
+            (0, 0 if settled else 1, 0, stored)
+        ]
+
+    @property
+    def stored(self) -> _Stored:
+        return self._newest[0][3]
+
+    @property
+    def settled(self) -> bool:
+        return self._newest[0][1] == 0
+
+    def keep_answer(self, number: int, stored: _Stored) -> bool:
+        """Store the answer to the read send numbered `number`, settled,
+        unless the answer to a send numbered higher is here already (#684).
+        True if it was stored.
+
+        The comparison and the store are one step that takes no lock (a
+        config reload stores answers while it holds a lock end() waits for,
+        see Streamer.set_balance): heappushpop on a heap of one keeps the
+        larger of the two entries in a single call that runs no Python code,
+        so no other thread gets in between. Answers' send numbers differ, so
+        the balances themselves decide nothing."""
+        entry = (number, 0, 0, stored)
+        # It hands back the entry it didn't keep.
+        return heapq.heappushpop(self._newest, entry) is not entry
+
+    def renew(self, unsettle: bool) -> None:
+        """Put a new copy of the balance here in its place, unsettled if
+        `unsettle`, else as settled as it was: something came in that a
+        spend under way has to see (take_off_spend compares the stored
+        object), though the number stays.
+
+        One step as in keep_answer, and an answer to a later send that came
+        in meanwhile stays: the copy keeps the entry's send number, and of
+        two copies of one entry, the unsettled one stays, else the later."""
+        number, unsettled, _copy, stored = self._newest[0]
+        entry = (
+            number,
+            1 if unsettle else unsettled,
+            next(_COPIES),
+            _Stored(stored.points),
+        )
+        heapq.heappushpop(self._newest, entry)
+
+
+class _Read(NamedTuple):
+    """A balance read's send: the place its answer goes to and the send's
+    number (see Streamer.start_balance_read)."""
+
+    place: _Balance
+    number: int
+
+    @property
+    def stored(self) -> _Stored:
+        return self.place.stored
+
+    @property
+    def settled(self) -> bool:
+        return self.place.settled
 
 
 class Streamer(object):
@@ -446,18 +517,33 @@ class Streamer(object):
         first = self._first_balance.get("first")
         return None if first is None else first[0]
 
-    def start_balance_read(self) -> _Balance:
+    def start_balance_read(self) -> _Read:
         """Call right before a request for the balance goes out (each send,
         when it is retried), and give what it returns to set_balance with the
         answer.
 
-        It is the place the balance is in now. A balance that arrives while
-        the request is out (a PubSub message, a goal contribution) puts a new
-        place in, so an answer from before it ends up in one nobody reads any
-        more (#661). That takes no lock, which end() could wait for as a
-        signal handler, and no check another thread could get in after. A
-        balance that arrives between this call and the send is kept as well,
-        though the answer may be newer: the next read brings that one."""
+        It holds the place the balance is in now. A balance that arrives
+        while the request is out (a PubSub message, a goal contribution) puts
+        a new place in, so an answer from before it ends up in one nobody
+        reads any more (#661). That takes no lock, which end() could wait for
+        as a signal handler, and no check another thread could get in after.
+        A balance that arrives between this call and the send is kept as
+        well, though the answer may be newer: the next read brings that one.
+
+        Reads sent with no balance arriving in between share a place. It also
+        holds a number, higher for each send, so there the answer to the send
+        made last stays, whichever answer comes in last (#684). The number
+        tells when the request was handed to the HTTP client, though, not
+        when Twitch handled it: one that opens a connection first can reach
+        Twitch after a read numbered later, and the answers carry no time of
+        Twitch's fine enough to tell. So when an answer comes in after the
+        answer to a later send and brings another balance, set_balance
+        returns False: a read sent then goes out after both answers came in,
+        which tells. Answers that come in in the order of their sends are
+        taken as they come."""
+        return _Read(self.__place(), next(_READ_NUMBERS))
+
+    def __place(self) -> _Balance:
         first = self._first_balance.get("first")
         return self._first_read if first is None else self._balance or first[1]
 
@@ -465,12 +551,12 @@ class Streamer(object):
         self,
         balance: int,
         payout: int = 0,
-        read: _Balance | None = None,
+        read: _Read | None = None,
         sent_ns: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Set the channel's balance. `payout` is what the balance already
         includes that was just earned: a first balance starts from before it.
-        `read` is what start_balance_read returned for the request the balance
+        `read` is what start_balance_read returned for the send the balance
         answers; without it, the balance is news and replaces what is there.
         `sent_ns` is when Twitch sent the message the balance came in, in
         nanoseconds since the epoch: one sent before the last message counted
@@ -478,15 +564,21 @@ class Streamer(object):
         or without a send time, does. So does one sent before a refresh or a
         goal contribution and handled after it, if it is newer than the last
         message: those have no send time of Twitch's to compare with, and the
-        local clock can be off."""
+        local clock can be off.
+
+        Returns False when only another read can tell the balance: `read`'s
+        answer came in after the answer to a later send with another balance
+        and wasn't kept, though it may be the newer one (see
+        start_balance_read), and no balance came in since that would be newer
+        than both. The balance is unsettled until a read is answered, as
+        after some spends (take_off_spend). True otherwise."""
         # Twitch's numbers, unchecked so far (json reads 1e309 as infinity):
         # only whole ones are counted with, else the last balance stays.
         if type(balance) is not int:
             logger.debug(f"Ignoring a balance of {balance!r} for {self.username}")
-            return
+            return True
         if read is not None:
-            self.__store_balance(balance, payout, read)
-            return
+            return self.__store_balance(balance, payout, read)
         # Messages can be handled on two websocket threads at once, so the
         # comparison and the store are one step. Only these messages and
         # take_off_spend take the lock: reading the balance and storing a
@@ -498,9 +590,9 @@ class Streamer(object):
                         f"Keeping the balance of {self.username}: the message with "
                         f"{balance} was sent before the last one counted"
                     )
-                    return
+                    return True
                 self._last_push_ns = sent_ns
-            self.__store_balance(balance, payout)
+            return self.__store_balance(balance, payout)
 
     def take_off_spend(self, amount: int, before: _Stored) -> bool:
         """Take `amount`, which Twitch just accepted as spent, off the
@@ -514,7 +606,7 @@ class Streamer(object):
         # One step for the messages, as in set_balance. The main thread can
         # hold the lock when end() stops it there, so end() may not take it.
         with self._push_lock:
-            place = self.start_balance_read()
+            place = self.__place()
             now = place.stored
             unchanged = now is before
             settled = unchanged and place.settled
@@ -526,22 +618,32 @@ class Streamer(object):
             if place.stored is not now:
                 # A read's answer, which takes no lock, came in just now, too
                 # late to be kept. Another read brings the balance.
-                settled = self.start_balance_read().settled = False
+                self.__place().renew(unsettle=True)
+                settled = False
             return settled
 
     def __store_balance(
         self,
         balance: int,
         payout: int,
-        read: _Balance | None = None,
+        read: _Read | None = None,
         settled: bool = True,
-    ) -> None:
+    ) -> bool:
         if read is None:
             place = _Balance(_Stored(balance), settled)
         else:
-            place = read
-            place.stored = _Stored(balance)
-            place.settled = settled
+            place = read.place
+            if not place.keep_answer(read.number, _Stored(balance)):
+                # The answer to a read sent later is here, though Twitch may
+                # have handled this one after it (see start_balance_read).
+                # Not logged: a handler's lock is a lock too.
+                other = place.stored.points != balance
+                # Seen by a spend under way like an answer that was kept,
+                # also in a place a newer balance replaced meanwhile.
+                place.renew(unsettle=other)
+                # Only another read tells which balance is newer, unless they
+                # are the same or a newer one came in since.
+                return not other or place is not self.__place()
         start = balance - payout if type(payout) is int else balance
         # Both in one step: of two threads bringing the first balance, one
         # sets it, and a thread that sees a starting balance never sees the 0
@@ -551,6 +653,7 @@ class Streamer(object):
             # Not the first one, which is read from there: storing that again
             # could undo a newer balance another thread has set since.
             self._balance = place
+        return True
 
     def __repr__(self):
         return f"Streamer(username={self.username}, channel_id={self.channel_id}, channel_points={_millify(self.channel_points)})"
