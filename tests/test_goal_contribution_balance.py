@@ -580,9 +580,10 @@ class _Interrupted(Streamer):
         self.before_store = self.after_store = None
         if before is not None:
             before()
-        super()._Streamer__store_balance(*args, **kwargs)
+        stored = super()._Streamer__store_balance(*args, **kwargs)
         if after is not None:
             after()
+        return stored
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -640,6 +641,40 @@ def test_a_newer_read_answered_as_the_amount_is_taken_off_stays():
 
     assert streamer.after_store is None
     assert streamer.channel_points == 70
+
+
+@pytest.mark.parametrize("late", [100, 80], ids=["same", "other"])
+@pytest.mark.parametrize("when", ["request", "before_store", "after_store"])
+def test_an_older_answer_not_kept_during_the_spend_leads_to_a_read(late, when):
+    # Two reads were out, and the answer to the later one, 100, is in. The
+    # other one's isn't kept: it comes in while the contribution is out, or
+    # as the amount is taken off. Twitch may have handled it after the spend
+    # all the same, so a read tells (#684).
+    streamer = _Interrupted("alpha", explicitly_configured=True)
+    streamer.channel_points = 50
+    older, newer = streamer.start_balance_read(), streamer.start_balance_read()
+    streamer.set_balance(100, read=newer)
+    answered = []
+
+    def answer():
+        answered.append(streamer.set_balance(late, read=older))
+
+    def during():
+        if when == "request":
+            answer()
+        else:
+            setattr(streamer, when, answer)
+
+    twitch = _contributor(during=during, then=100)
+
+    _contribute(twitch, streamer, 50)
+
+    # After the store, the balance the spend left is newer than both: the
+    # spend's own check sees the answer came in.
+    assert answered == [late == 100 or when == "after_store"]
+    assert twitch.gql.log == [50, "read"]
+    assert streamer.channel_points == 100
+    assert streamer.start_balance_read().settled is True
 
 
 @pytest.mark.parametrize("sent_ns", [1, None])
