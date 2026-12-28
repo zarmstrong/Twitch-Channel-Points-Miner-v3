@@ -752,6 +752,24 @@ def test_lookup_does_not_retry_a_client_error(monkeypatch, status):
     assert login.user_lookup_unavailable is False
 
 
+@pytest.mark.parametrize(("known_id", "expected_posts"), [("12345", 0), (None, 1)])
+def test_get_user_id_falls_back_on_an_empty_saved_id(
+    monkeypatch, known_id, expected_posts
+):
+    # A direct call during the run can already have the id from login.
+    login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
+    login.set_token("t" * 30)
+    login.user_id = known_id
+    login.cookies = [{"name": "persistent", "value": ""}]
+    post, posts = failing_posts(
+        [FakeResponse(200, {"data": {"user": {"id": "12345"}}})]
+    )
+    monkeypatch.setattr(login.session, "post", post)
+
+    assert login.get_user_id() == "12345"
+    assert len(posts) == expected_posts
+
+
 def test_lookup_during_the_run_does_not_retry_a_server_error(monkeypatch):
     # get_user_id() runs mid-run, where the lookup was never retried.
     login = make_login(monkeypatch, None)
@@ -763,7 +781,7 @@ def test_lookup_during_the_run_does_not_retry_a_server_error(monkeypatch):
     assert login.stop_event.waits == []
 
 
-@pytest.mark.parametrize("persistent", [None, "", "%3A%3Asaved", "unknown", "0"])
+@pytest.mark.parametrize("persistent", [None, "", "%3A%3Asaved", "unknown", "0", "-1"])
 def test_saved_login_keeps_its_other_cookies_when_the_account_id_is_saved(
     tmp_path, monkeypatch, persistent
 ):
@@ -950,20 +968,25 @@ def test_save_cookies_writes_the_token_and_user_id_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("persistent", "expected"),
-    [("67890%3A%3Asaved", "67890%3A%3Asaved"), ("", "12345")],
+    ("persistent", "known_id", "expected"),
+    [
+        ("67890%3A%3Asaved", "12345", "67890%3A%3Asaved"),
+        ("", "12345", "12345"),
+        ("", None, None),
+    ],
 )
 def test_save_cookies_keeps_a_session_cookie_only_with_a_usable_account_id(
-    tmp_path, persistent, expected
+    tmp_path, persistent, known_id, expected
 ):
     login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
     login.set_token("t" * 30)
-    login.user_id = "12345"
+    login.user_id = known_id
     login.session.cookies.set("persistent", persistent)
     path = tmp_path / "miner.pkl"
 
     login.save_cookies(str(path))
 
+    assert login.session.cookies.get_dict()["persistent"] == persistent
     assert saved_cookie_list(path) == [
         {"name": "persistent", "value": expected},
         {"name": "auth-token", "value": "t" * 30},
