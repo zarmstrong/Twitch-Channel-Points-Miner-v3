@@ -1,5 +1,30 @@
 # Changelog
 
+## [3.32.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.31.0...3.32.0) (2026-12-28)
+
+
+### Features
+
+* **watch-streak:** retry an unconfirmed watch streak in rounds ([#688](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/688)) ([f44e5e0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/f44e5e00ad0b60a7814b41ae21f7b7f2729026b5))
+
+
+### Bug Fixes
+
+* **config:** warn before a restart discards unsaved edits ([#691](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/691)) ([2bca899](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2bca899d6a17eae23a76f868a8c86cdfbccacc47))
+* **drops:** undo a discovered channel's loading when it raises before it is tracked ([#686](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/686)) ([fe0dfc6](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/fe0dfc6da7b162904f57d035c622134e21bc3589))
+* **email:** report a send as delivered when QUIT or close fails afterwards ([#696](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/696)) ([b584cf9](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/b584cf9eb405c0e7ac0b4b19f8ba9018925658c5)), refs [#690](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/690)
+* **email:** report the send error when QUIT or close also fails afterwards ([#699](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/699)) ([acc80bc](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/acc80bc70e860b733f0ee3f7a306f296ad6c260e)), refs [#697](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/697)
+* **email:** report when the SMTP server refuses some recipients ([#689](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/689)) ([ff5e24a](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/ff5e24ad4c5628d74328e0443f632b0a92407c16))
+* **login:** recover a saved login with an empty account ID ([#694](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/694)) ([d8dbd6b](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d8dbd6bfc8d9c1261bd539d1635d3c3f4d78fdf2))
+* **points:** keep the newest balance read when two are out at once ([#685](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/685)) ([9a14ac1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/9a14ac1a69401d583cdef9b69eb9a76ce90764d8))
+
+
+### Documentation
+
+* **predictions:** compare strategies using one three-outcome example ([#692](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/692)) ([e1f9a68](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/e1f9a68612617c4d0bcac6dbc5a133d2ba5c9752))
+* **predictions:** restore the two-outcome side note and document delay mode edge cases ([#698](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/698)) ([5fa02e0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5fa02e0580a2ad7bf4640a47986afe3cad9efe2c)), refs [#695](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/695)
+* **windows:** walk through first sign-in and explain how to quit ([#693](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/693)) ([5ab2852](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/5ab28529447a0406aad8475ed3f3da8e4a56d343))
+
 ## [3.31.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.30.8...3.31.0) (2026-12-26)
 
 
