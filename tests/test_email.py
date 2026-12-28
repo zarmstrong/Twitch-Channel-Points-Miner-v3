@@ -1,3 +1,4 @@
+import logging
 import smtplib
 import socket
 import ssl
@@ -224,3 +225,141 @@ def test_logger_email_skip_flag_must_be_truthy():
         handler._dispatch("email", skipped, "msg")
 
     send.assert_called_once_with(notifier, included, "msg")
+
+
+def _smtp_with_real_teardown(
+    base, quit_reply=(221, b"Bye"), close_error=None, send_error=None, refused=None
+):
+    """Build an SMTP class that keeps CPython's own ``__exit__``.
+
+    No socket is opened: ``smtplib.SMTP`` only connects when a host is passed
+    to ``__init__``, and ``docmd``/``close`` are replaced, so the QUIT reply
+    and the close outcome are whatever the test asks for.
+    """
+
+    class _FakeSMTP(base):
+        instances: list = []
+
+        def __init__(self, host="", port=0, timeout=None, **kwargs):
+            super().__init__(local_hostname="localhost")
+            self.sent = []
+            self.commands = []
+            type(self).instances.append(self)
+
+        def send_message(self, msg, *args, **kwargs):
+            if send_error is not None:
+                raise send_error
+            self.sent.append(msg)
+            return dict(refused or {})
+
+        def docmd(self, cmd, args=""):
+            self.commands.append(cmd)
+            return quit_reply
+
+        def close(self):
+            if close_error is not None:
+                raise close_error
+
+    return _FakeSMTP
+
+
+def _plain_email_notifier(use_ssl=False):
+    return Email(
+        "mail.example.com",
+        465 if use_ssl else 25,
+        "miner@example.com",
+        ["one@example.com", "two@example.com"],
+        [Events.CONFIGURATION],
+        use_ssl=use_ssl,
+        starttls=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base", "patched", "use_ssl"),
+    [
+        (smtplib.SMTP, "SMTP", False),
+        (smtplib.SMTP_SSL, "SMTP_SSL", True),
+    ],
+)
+def test_email_reports_delivered_when_quit_fails_after_send(
+    base, patched, use_ssl, caplog
+):
+    fake = _smtp_with_real_teardown(base, quit_reply=(250, b"2.0.0 queued as AB12"))
+    # Precondition: CPython's own __exit__ raises on a non-221 QUIT reply, so
+    # the send below really goes through the teardown error the issue names.
+    with pytest.raises(smtplib.SMTPResponseException):
+        with fake():
+            pass
+    fake.instances.clear()
+
+    with patch(f"TwitchChannelPointsMiner.classes.Email.smtplib.{patched}", fake):
+        with caplog.at_level(
+            logging.DEBUG, logger="TwitchChannelPointsMiner.classes.Email"
+        ):
+            result = _plain_email_notifier(use_ssl).send("test", Events.CONFIGURATION)
+
+    assert result == (True, None)
+    (smtp,) = fake.instances
+    assert len(smtp.sent) == 1
+    assert smtp.commands == ["QUIT"]
+    assert "SMTPResponseException (SMTP 250)" in caplog.text
+    assert "after the message was accepted" in caplog.text
+
+
+def test_email_reports_delivered_when_close_fails_after_send():
+    fake = _smtp_with_real_teardown(
+        smtplib.SMTP, close_error=OSError("connection reset during close")
+    )
+
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", fake):
+        result = _plain_email_notifier().send("test", Events.CONFIGURATION)
+
+    assert result == (True, None)
+    (smtp,) = fake.instances
+    assert len(smtp.sent) == 1
+
+
+def test_email_keeps_partial_refusal_when_quit_fails_after_send():
+    fake = _smtp_with_real_teardown(
+        smtplib.SMTP,
+        quit_reply=(421, b"closing"),
+        refused={"two@example.com": (550, b"Unknown mailbox")},
+    )
+
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", fake):
+        result = _plain_email_notifier().send("test", Events.CONFIGURATION)
+
+    assert result == (
+        False,
+        "The SMTP server accepted some recipient addresses but rejected others.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("send_error", "expected"),
+    [
+        (
+            smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+            "The SMTP server disconnected before delivery completed.",
+        ),
+        (
+            smtplib.SMTPDataError(554, b"Transaction failed"),
+            "SMTP message was rejected (SMTP 554): Transaction failed.",
+        ),
+        (
+            OSError("network is unreachable"),
+            "Unable to reach SMTP server mail.example.com:25.",
+        ),
+    ],
+)
+def test_email_still_reports_errors_raised_before_send_returns(send_error, expected):
+    fake = _smtp_with_real_teardown(smtplib.SMTP, send_error=send_error)
+
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", fake):
+        result = _plain_email_notifier().send("test", Events.CONFIGURATION)
+
+    assert result == (False, expected)
+    (smtp,) = fake.instances
+    assert smtp.sent == []
+    assert smtp.commands == ["QUIT"]

@@ -1,3 +1,4 @@
+import logging
 import smtplib
 import socket
 import ssl
@@ -5,6 +6,8 @@ from email.message import EmailMessage
 
 from TwitchChannelPointsMiner.classes.NotificationError import SendResult
 from TwitchChannelPointsMiner.classes.Settings import Events
+
+logger = logging.getLogger(__name__)
 
 
 class Email(object):
@@ -62,14 +65,35 @@ class Email(object):
 
         try:
             smtp_class = smtplib.SMTP_SSL if self.use_ssl else smtplib.SMTP
-            with smtp_class(self.host, self.port, timeout=self.timeout) as smtp:
-                if self.starttls:
-                    smtp.starttls(context=ssl.create_default_context())
-                if self.username:
-                    smtp.login(self.username, self.password or "")
-                # send_message raises if all recipients are refused, but returns
-                # the refused addresses when at least one was accepted.
-                refused = smtp.send_message(email)
+            delivered = False
+            refused: dict = {}
+            try:
+                with smtp_class(self.host, self.port, timeout=self.timeout) as smtp:
+                    if self.starttls:
+                        smtp.starttls(context=ssl.create_default_context())
+                    if self.username:
+                        smtp.login(self.username, self.password or "")
+                    # send_message raises if all recipients are refused, but
+                    # returns the refused addresses when at least one was
+                    # accepted.
+                    refused = smtp.send_message(email)
+                    delivered = True
+            except (smtplib.SMTPException, OSError) as error:
+                # Leaving the with block sends QUIT and closes the socket.
+                # smtplib raises SMTPResponseException when QUIT gets any
+                # reply other than 221, and closing can raise OSError. Once
+                # send_message has returned, the server has accepted the
+                # message, so an error from that teardown doesn't make the
+                # send a failure.
+                if not delivered:
+                    raise
+                logger.debug(
+                    "SMTP session to %s:%s ended with %s after the message was "
+                    "accepted; reporting the send as delivered.",
+                    self.host,
+                    self.port,
+                    _smtp_error_label(error),
+                )
             if refused:
                 return SendResult(
                     False,
@@ -121,6 +145,12 @@ class Email(object):
             )
         except smtplib.SMTPException:
             return SendResult(False, "The SMTP server rejected the message.")
+
+
+def _smtp_error_label(error: BaseException) -> str:
+    code = getattr(error, "smtp_code", None)
+    name = type(error).__name__
+    return f"{name} (SMTP {code})" if code is not None else name
 
 
 def _smtp_status_error(prefix: str, error: smtplib.SMTPResponseException) -> str:
