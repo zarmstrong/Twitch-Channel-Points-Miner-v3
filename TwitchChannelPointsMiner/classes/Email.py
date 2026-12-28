@@ -67,7 +67,14 @@ class Email(object):
                     smtp.starttls(context=ssl.create_default_context())
                 if self.username:
                     smtp.login(self.username, self.password or "")
-                smtp.send_message(email)
+                # send_message raises if all recipients are refused, but returns
+                # the refused addresses when at least one was accepted.
+                refused = smtp.send_message(email)
+            if refused:
+                return SendResult(
+                    False,
+                    "The SMTP server accepted some recipient addresses but rejected others.",
+                )
             return SendResult(True, None)
         except smtplib.SMTPAuthenticationError:
             return SendResult(
