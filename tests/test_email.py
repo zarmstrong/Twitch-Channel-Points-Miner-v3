@@ -23,17 +23,40 @@ def test_email_sends_with_starttls_and_authentication():
     )
     smtp = MagicMock()
     smtp.__enter__.return_value = smtp
+    smtp.send_message.return_value = {}
 
     with patch(
         "TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", return_value=smtp
     ):
-        notifier.send("Today's activity", Events.DAILY_REPORT)
+        result = notifier.send("Today's activity", Events.DAILY_REPORT)
 
+    assert result == (True, None)
     smtp.starttls.assert_called_once()
     smtp.login.assert_called_once_with("user", "secret")
     message = smtp.send_message.call_args.args[0]
     assert message["To"] == "one@example.com, two@example.com"
     assert message["Subject"] == "Twitch Channel Points Miner: Daily Report"
+
+
+def test_email_reports_partial_refusal_without_exposing_addresses_or_retrying():
+    notifier = Email(
+        "mail.example.com",
+        25,
+        "miner@example.com",
+        ["one@example.com", "two@example.com"],
+        [Events.CONFIGURATION],
+        starttls=False,
+    )
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP") as client:
+        smtp = client.return_value.__enter__.return_value
+        smtp.send_message.return_value = {"two@example.com": (550, b"Unknown mailbox")}
+        result = notifier.send("test", Events.CONFIGURATION)
+
+    smtp.send_message.assert_called_once()
+    assert result == (
+        False,
+        "The SMTP server accepted some recipient addresses but rejected others.",
+    )
 
 
 def test_email_ignores_events_not_selected():
