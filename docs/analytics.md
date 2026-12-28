@@ -14,7 +14,9 @@ reports, History settings, and notification providers. Streamer additions/remova
 list changes are detected by the running miner; controls marked in the page as
 restart-required take effect on the next start, or immediately through the
 **Restart now** button at the bottom of the Config tab (the in-process
-restart the dashboard already uses for reauthentication).
+restart the dashboard already uses for reauthentication). Save each section
+you edited before restarting. If you still have unsaved edits, cancel the
+restart to keep them on the page.
 
 Each streamer in the **Configured streamers** list has a **Configure** button.
 It opens a dialog with every `StreamerSettings` option, the prediction

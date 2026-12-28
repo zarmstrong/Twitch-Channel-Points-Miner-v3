@@ -2803,9 +2803,15 @@ function restartMiner() {
             showConfigMessage('Could not confirm within 3 minutes that the miner restarted. Check its logs, then reload this page.', true);
         });
     }
+    // The Add forms aren't tracked by configEdits. A reload clears them too.
+    var hasDrafts = configEdits.keys().length > 0
+        || $('#new-streamer').val().trim() !== ''
+        || $('#new-category').val().trim() !== '';
     showConfirmDialog({
         title: 'Restart the miner?',
-        message: 'Settings that require a restart (per-streamer, constructor, analytics and most mining changes) take effect immediately after it. The dashboard will be briefly unavailable.',
+        message: hasDrafts
+            ? 'The dashboard will reload and discard any unsaved changes. Cancel to save your edits or finish adding a streamer or category first.'
+            : 'Settings that require a restart (per-streamer, constructor, analytics and most mining changes) take effect immediately after it. The dashboard will be briefly unavailable.',
         confirmLabel: 'Restart',
         onConfirm: function () {
             var button = $('#restart-miner').prop('disabled', true);

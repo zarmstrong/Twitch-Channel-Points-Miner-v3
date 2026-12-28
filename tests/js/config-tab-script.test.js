@@ -3106,6 +3106,47 @@ test('the focused field keeps the focus when the reply cannot be drawn', async (
   assert.equal(tab.context.document.activeElement, typed);
 });
 
+test('cancelling a restart keeps a notification draft after another section was saved', async () => {
+  const tab = await loadedTab();
+  tab.change(TOKEN, 'typed-secret');
+  tab.change('#console-log-level', 'ERROR');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply());
+
+  tab.context.restartMiner();
+  const message = tab.field('#confirm-modal-message').textContent;
+  assert.match(message, /unsaved changes/i);
+  assert.doesNotMatch(message, /typed-secret/);
+  assert.equal(tab.context.document.activeElement, tab.field('#confirm-modal-cancel'));
+  tab.click('#confirm-modal-cancel');
+  await tab.settle();
+  assert.equal(tab.field(TOKEN).value, 'typed-secret');
+  assert.equal(tab.sent.length, 2);
+});
+
+test('the restart warning clears once the last edit is saved', async () => {
+  const tab = await loadedTab();
+  tab.change('#console-log-level', 'ERROR');
+  tab.submit('logging-settings-form', 'saveLoggingSettings');
+  await tab.answer(configReply({ logging: ERROR_LOGGING }));
+  tab.context.restartMiner();
+  assert.doesNotMatch(tab.field('#confirm-modal-message').textContent, /unsaved changes/i);
+  tab.click('#confirm-modal-confirm');
+  await tab.settle();
+  assert.equal(tab.sent[2].url, '/config/restart');
+});
+
+test('restart warns about names typed but not added yet', async () => {
+  const tab = await loadedTab();
+  for (const field of ['#new-streamer', '#new-category']) {
+    tab.change(field, 'example');
+    tab.context.restartMiner();
+    assert.match(tab.field('#confirm-modal-message').textContent, /unsaved changes/i);
+    tab.click('#confirm-modal-cancel');
+    tab.change(field, '');
+  }
+});
+
 test('a restart waits for the saves made before it', async () => {
   const tab = await loadedTab();
   tab.context.showConfirmDialog = (options) => options.onConfirm();
