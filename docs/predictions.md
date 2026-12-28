@@ -60,6 +60,8 @@ fewer than half the votes.
 In the screenshot, 21 of 30 people chose “over 7.5” but 56% of the points
 went to “under 7.5”. `MOST_VOTED` picks “over” and `PERCENTAGE` picks “under”.
 `SMART` picks “over” at the default gap because 70% − 30% = 40 percentage points.
+In a two-outcome prediction like this one, `NUMBER_1` is the blue side and
+`NUMBER_2` the pink side.
 
 ### How many points?
 
@@ -125,6 +127,15 @@ For a 10-minute prediction window, these are the target times:
 
 Use a fraction from 0 to 1 for `DelayMode.PERCENTAGE`. The balance setting
 uses whole percentages instead, so 5% of your balance is `percentage=5`.
+
+With `FROM_START`, a `delay` longer than the window targets the moment the
+window closes. With `FROM_END`, a `delay` longer than the window targets the
+moment the prediction opened.
+
+The miner schedules the bet when Twitch's message that the prediction has
+opened reaches it. It goes by the time stamped on that message, or by its own
+clock if the message has none. If the target time is not later than that, the
+miner doesn't schedule a bet and skips the prediction.
 
 ## Results of bets placed by hand
 
