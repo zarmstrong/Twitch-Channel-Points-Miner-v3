@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from TwitchChannelPointsMiner.classes.entities.Bet import DelayMode
 from TwitchChannelPointsMiner.classes.entities.Message import Message
 from TwitchChannelPointsMiner.classes.entities.Streamer import Streamer
 from TwitchChannelPointsMiner.classes.Settings import Settings
@@ -378,6 +379,75 @@ def test_on_message_bets_for_its_streamer_after_the_list_is_reordered(
     assert event_prediction_class.call_args.args[0] is target
     assert websocket.events_predictions == {"event-1": event_prediction}
     timer.return_value.start.assert_called_once()
+    logger.error.assert_not_called()
+
+
+class _DelayedStreamer(FakeStreamer):
+    """A streamer whose bet target comes from the real delay-mode rules."""
+
+    def __init__(self, delay_mode, delay):
+        super().__init__("target", "1")
+        self.settings = SimpleNamespace(
+            bet=SimpleNamespace(minimum_points=None, delay_mode=delay_mode, delay=delay)
+        )
+
+    def get_prediction_window(self, prediction_window_seconds):
+        return Streamer.get_prediction_window(self, prediction_window_seconds)
+
+
+# docs/predictions.md (DelayMode): the bet is scheduled only while the target
+# time is still later than the "event-created" message's timestamp. The
+# FROM_START cap and FROM_END floor themselves are pinned by
+# tests/test_streamer.py::test_prediction_window_modes.
+@pytest.mark.parametrize(
+    ("delay_mode", "delay", "seconds_after_opening", "expected_start_after"),
+    [
+        pytest.param(DelayMode.FROM_START, 20, 5, 15, id="from-start-ahead"),
+        pytest.param(DelayMode.FROM_START, 20, 30, None, id="from-start-passed"),
+        pytest.param(DelayMode.FROM_START, 20, 20, None, id="from-start-exactly-now"),
+        pytest.param(DelayMode.FROM_START, 90, 50, 10, id="from-start-capped"),
+        pytest.param(DelayMode.FROM_END, 20, 30, 10, id="from-end-ahead"),
+        pytest.param(DelayMode.FROM_END, 90, 1, None, id="from-end-longer-than-window"),
+    ],
+)
+def test_on_message_schedules_a_prediction_only_while_its_target_is_ahead(
+    monkeypatch, logger, delay_mode, delay, seconds_after_opening, expected_start_after
+):
+    timer = MagicMock()
+    monkeypatch.setattr(f"{POOL_MODULE}.Timer", timer)
+    streamer = _DelayedStreamer(delay_mode, delay)
+    websocket = _websocket([streamer])
+
+    WebSocketsPool.on_message(
+        websocket,
+        _pubsub(
+            "predictions-channel-v1",
+            "1",
+            {
+                "type": "event-created",
+                "data": {
+                    "timestamp": f"2026-10-30T12:00:{seconds_after_opening:02d}Z",
+                    "event": {
+                        "id": "event-1",
+                        "status": "ACTIVE",
+                        "title": "Who wins?",
+                        "created_at": "2026-10-30T12:00:00Z",
+                        "prediction_window_seconds": 60,
+                        "outcomes": [],
+                    },
+                },
+            },
+        ),
+    )
+
+    if expected_start_after is None:
+        assert websocket.events_predictions == {}
+        timer.assert_not_called()
+    else:
+        assert list(websocket.events_predictions) == ["event-1"]
+        timer.assert_called_once()
+        assert timer.call_args.args[0] == expected_start_after
+        timer.return_value.start.assert_called_once()
     logger.error.assert_not_called()
 
 
