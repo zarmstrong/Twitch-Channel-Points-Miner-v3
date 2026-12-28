@@ -140,13 +140,16 @@ def saved_login(tmp_path, monkeypatch, cookies, response):
     return twitch, posts
 
 
-def test_saved_login_with_an_account_id_skips_the_lookup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("persistent", ["12345", "12345%3A%3Asaved"])
+def test_saved_login_with_an_account_id_skips_the_lookup(
+    tmp_path, monkeypatch, persistent
+):
     twitch, posts = saved_login(
         tmp_path,
         monkeypatch,
         [
             {"name": "auth-token", "value": "t" * 30},
-            {"name": "persistent", "value": "12345"},
+            {"name": "persistent", "value": persistent},
         ],
         FakeResponse(200, {"data": {"user": None}}),
     )
@@ -155,6 +158,7 @@ def test_saved_login_with_an_account_id_skips_the_lookup(tmp_path, monkeypatch):
 
     assert posts == []
     assert twitch.twitch_login.get_user_id() == 12345
+    assert saved_cookies(tmp_path)["persistent"] == persistent
 
 
 def test_saved_login_without_an_account_id_looks_it_up(tmp_path, monkeypatch):
@@ -759,22 +763,25 @@ def test_lookup_during_the_run_does_not_retry_a_server_error(monkeypatch):
     assert login.stop_event.waits == []
 
 
+@pytest.mark.parametrize("persistent", [None, "", "%3A%3Asaved", "unknown", "0"])
 def test_saved_login_keeps_its_other_cookies_when_the_account_id_is_saved(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, persistent
 ):
-    twitch, _posts = saved_login(
+    twitch, posts = saved_login(
         tmp_path,
         monkeypatch,
         [
             {"name": "auth-token", "value": "t" * 30},
             {"name": "unique_id", "value": "abc"},
-            {"name": "persistent", "value": None},
+            {"name": "persistent", "value": persistent},
         ],
         FakeResponse(200, {"data": {"user": {"id": "12345"}}}),
     )
 
     twitch.login()
 
+    assert len(posts) == 1
+    assert twitch.twitch_login.get_user_id() == 12345
     assert saved_cookies(tmp_path) == {
         "auth-token": "t" * 30,
         "unique_id": "abc",
@@ -942,16 +949,22 @@ def test_save_cookies_writes_the_token_and_user_id_unchanged(tmp_path):
     ]
 
 
-def test_save_cookies_keeps_an_existing_persistent_session_cookie(tmp_path):
+@pytest.mark.parametrize(
+    ("persistent", "expected"),
+    [("67890%3A%3Asaved", "67890%3A%3Asaved"), ("", "12345")],
+)
+def test_save_cookies_keeps_a_session_cookie_only_with_a_usable_account_id(
+    tmp_path, persistent, expected
+):
     login = TwitchLogin(CLIENT_ID, "device", "miner", "agent")
     login.set_token("t" * 30)
     login.user_id = "12345"
-    login.session.cookies.set("persistent", "67890%3A%3Asaved")
+    login.session.cookies.set("persistent", persistent)
     path = tmp_path / "miner.pkl"
 
     login.save_cookies(str(path))
 
     assert saved_cookie_list(path) == [
-        {"name": "persistent", "value": "67890%3A%3Asaved"},
+        {"name": "persistent", "value": expected},
         {"name": "auth-token", "value": "t" * 30},
     ]
