@@ -122,6 +122,7 @@ def test_email_returns_send_result(succeeded):
     )
     smtp = MagicMock()
     smtp.__enter__.return_value = smtp
+    smtp.send_message.return_value = {}
     options = {"return_value": smtp}
     if not succeeded:
         options = {"side_effect": ConnectionRefusedError()}

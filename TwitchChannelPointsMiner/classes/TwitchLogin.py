@@ -136,6 +136,17 @@ class _LegacyCookieUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError("global objects are not allowed in cookie files")
 
 
+def _persistent_user_id(value: str | None) -> int | None:
+    """A saved account id, either on its own or before an encoded suffix."""
+    if value is None:
+        return None
+    try:
+        user_id = int(value.partition("%")[0])
+    except ValueError:
+        return None
+    return user_id if user_id > 0 else None
+
+
 def _validate_cookies(cookies):
     if not isinstance(cookies, list):
         raise ValueError("cookie data must be a list")
@@ -541,7 +552,7 @@ class TwitchLogin(object):
         cookies_dict: dict[str, str | None] = dict(self.session.cookies.get_dict())
         # print(f"cookies_dict2pickle: {cookies_dict}")
         cookies_dict["auth-token"] = self.token
-        if "persistent" not in cookies_dict:  # saving user id cookies
+        if _persistent_user_id(cookies_dict.get("persistent")) is None:
             cookies_dict["persistent"] = self.user_id
 
         # old way saves only 'auth-token' and 'persistent'
@@ -618,11 +629,11 @@ class TwitchLogin(object):
             logger.info("Migrating the legacy cookie file to JSON...")
             self._write_cookies(cookies_file)
 
+    def saved_user_id(self) -> int | None:
+        return _persistent_user_id(self.get_cookie_value("persistent"))
+
     def get_user_id(self):
-        persistent = self.get_cookie_value("persistent")
-        user_id = (
-            int(persistent.split("%")[0]) if persistent is not None else self.user_id
-        )
+        user_id = self.saved_user_id() or self.user_id
         if user_id is None:
             if self.__set_user_id() is True:
                 return self.user_id

@@ -356,7 +356,9 @@ Gotify(
 ## Email / SMTP
 
 Email uses Python's built-in SMTP support and accepts one recipient or a list or
-tuple of recipients.
+tuple of recipients. If the SMTP server accepts some recipients and rejects
+others, the miner reports a partial failure. It sends the message only once
+so the accepted recipients don't get duplicates.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
