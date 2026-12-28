@@ -198,17 +198,17 @@ MINER_CONFIG = {
         gift_sub_thanks=False,  # If True, thank gifters in chat when someone gifts you a sub (requires chat presence)
         gift_sub_message="Thanks for the sub!",  # Optional placeholders: {gifter}, {channel}, {tier} - e.g. "Thanks for the {tier} sub, {gifter}!"
         bet=BetSettings(
-            strategy=Strategy.SMART,  # Choose you strategy!
-            percentage=5,  # Place the x% of your channel points
-            percentage_gap=20,  # Gap difference between outcomesA and outcomesB (for SMART strategy)
-            max_points=50000,  # If the x percentage of your channel points is gt bet_max_points set this value
-            stealth_mode=True,  # If the calculated amount of channel points is GT the highest bet, place the highest value minus 1-2 points Issue #33
-            delay_mode=DelayMode.FROM_END,  # When placing a bet, we will wait until `delay` seconds before the end of the timer
-            delay=6,
-            minimum_points=20000,  # Place the bet only if we have at least 20k points. Issue #113
+            strategy=Strategy.SMART,  # Compare strategies in docs/predictions.md
+            percentage=5,  # Start with 5% of this channel's balance
+            percentage_gap=20,  # SMART switches to highest odds if the leader is ahead by less than 20 percentage points
+            max_points=50000,  # Cap the calculated amount at 50,000 points
+            stealth_mode=True,  # Stay below the largest prediction on the chosen outcome, if any
+            delay_mode=DelayMode.FROM_END,
+            delay=6,  # With FROM_END, aim for 6 seconds before predictions close
+            minimum_points=20000,  # The balance must be above 20,000 points
             filter_condition=FilterCondition(
-                by=OutcomeKeys.TOTAL_USERS,  # Where apply the filter. Allowed [PERCENTAGE_USERS, ODDS_PERCENTAGE, ODDS, TOP_POINTS, TOTAL_USERS, TOTAL_POINTS]
-                where=Condition.LTE,  # 'by' must be [GT, LT, GTE, LTE] than value
+                by=OutcomeKeys.TOTAL_USERS,  # Count participants across all outcomes
+                where=Condition.LTE,  # Skip if more than 800 people have participated
                 value=800,
             ),
         ),
