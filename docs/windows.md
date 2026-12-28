@@ -77,11 +77,13 @@ delete it instead.
 If the dashboard asks for credentials, use your Twitch username and the
 **dashboard password** from `ANALYTICS_CONFIG` in `config.py`. To find the
 file in either build, choose **Settings → Open config folder**. The dashboard
-password is separate from your Twitch password.
+password is separate from your Twitch password. You can use Notepad to edit
+settings in `config.py` that the dashboard doesn't cover.
 
-Save each section you change. The miner picks up streamer and category list
-changes automatically. For settings that require a restart, use **Restart now**
-at the bottom of **Config**. See [the dashboard guide](analytics.md) for
+Each settings section has its own **Save** button. Adding or removing a
+streamer or category saves the change immediately, and the miner picks it up
+automatically. For settings that require a restart, use **Restart now** at
+the bottom of **Config**. See [the dashboard guide](analytics.md) for
 per-channel settings and [configuration](configuration.md) for file options.
 
 ## Start the miner
@@ -93,7 +95,9 @@ opens the dashboard in your default browser.
 By default, closing the window minimizes the app to the system tray and mining
 continues. To stop it, right-click the tray icon and choose **Quit**. You can
 choose **Quit the app** in **Settings** to stop mining when you close the
-window. Without a system tray, closing the window always quits.
+window. If there's no system tray and the miner is running, the app asks
+**Stop mining?** when you close the window. Confirm to quit or choose **Cancel**
+to keep mining.
 
 The [build you chose](#standard-vs-portable) determines where the app saves
 settings, login sessions and logs:
