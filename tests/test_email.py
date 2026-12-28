@@ -363,3 +363,90 @@ def test_email_still_reports_errors_raised_before_send_returns(send_error, expec
     (smtp,) = fake.instances
     assert smtp.sent == []
     assert smtp.commands == ["QUIT"]
+
+
+_SEND_FAILURES = [
+    pytest.param(
+        lambda: smtplib.SMTPDataError(554, b"Transaction failed"),
+        "SMTP message was rejected (SMTP 554): Transaction failed.",
+        id="data",
+    ),
+    pytest.param(
+        lambda: smtplib.SMTPRecipientsRefused(
+            {"one@example.com": (550, b"No such user")}
+        ),
+        "The SMTP server rejected every recipient address.",
+        id="recipients",
+    ),
+    pytest.param(
+        lambda: smtplib.SMTPSenderRefused(553, b"Sender refused", "miner@example.com"),
+        "The SMTP server rejected the configured sender address.",
+        id="sender",
+    ),
+    pytest.param(
+        lambda: smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+        "The SMTP server disconnected before delivery completed.",
+        id="disconnected",
+    ),
+]
+
+_TEARDOWN_FAILURES = [
+    pytest.param(
+        lambda: {"quit_reply": (421, b"closing")}, "SMTPResponseException", id="quit"
+    ),
+    pytest.param(
+        lambda: {"close_error": OSError("connection reset during close")},
+        "OSError",
+        id="close",
+    ),
+]
+
+
+@pytest.mark.parametrize(("make_send_error", "expected"), _SEND_FAILURES)
+@pytest.mark.parametrize(("make_teardown", "teardown_label"), _TEARDOWN_FAILURES)
+def test_email_reports_send_error_when_teardown_also_fails(
+    make_send_error, expected, make_teardown, teardown_label, caplog
+):
+    # Fresh exception objects per run: raising one sets its __context__.
+    send_error = make_send_error()
+    fake = _smtp_with_real_teardown(
+        smtplib.SMTP, send_error=send_error, **make_teardown()
+    )
+    # Precondition: with these settings CPython's own __exit__ raises while
+    # handling the send error, so the teardown error really replaces it.
+    with pytest.raises((smtplib.SMTPException, OSError)) as replaced:
+        with fake() as smtp:
+            smtp.send_message(None)
+    assert replaced.value is not send_error
+    assert replaced.value.__context__ is send_error
+    fake.instances.clear()
+
+    send_error = make_send_error()
+    fake = _smtp_with_real_teardown(
+        smtplib.SMTP, send_error=send_error, **make_teardown()
+    )
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", fake):
+        with caplog.at_level(
+            logging.DEBUG, logger="TwitchChannelPointsMiner.classes.Email"
+        ):
+            result = _plain_email_notifier().send("test", Events.CONFIGURATION)
+
+    assert result == (False, expected)
+    (smtp,) = fake.instances
+    assert smtp.sent == []
+    assert smtp.commands == ["QUIT"]
+    assert f"ended with {teardown_label}" in caplog.text
+    assert "reporting the earlier error" in caplog.text
+
+
+def test_email_lets_non_smtp_send_error_through_when_quit_fails():
+    send_error = ValueError("message has more than one 'Resent-' header block")
+    fake = _smtp_with_real_teardown(
+        smtplib.SMTP, send_error=send_error, quit_reply=(421, b"closing")
+    )
+
+    with patch("TwitchChannelPointsMiner.classes.Email.smtplib.SMTP", fake):
+        with pytest.raises(ValueError) as raised:
+            _plain_email_notifier().send("test", Events.CONFIGURATION)
+
+    assert raised.value is send_error

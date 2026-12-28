@@ -67,16 +67,26 @@ class Email(object):
             smtp_class = smtplib.SMTP_SSL if self.use_ssl else smtplib.SMTP
             delivered = False
             refused: dict = {}
+            # The error raised inside the session, if any. Leaving the with
+            # block can raise a second error that replaces it (see below), so
+            # it is kept here by identity rather than read back from the
+            # teardown error's __context__, which smtplib also sets for its
+            # own internal chaining.
+            session_error: BaseException | None = None
             try:
                 with smtp_class(self.host, self.port, timeout=self.timeout) as smtp:
-                    if self.starttls:
-                        smtp.starttls(context=ssl.create_default_context())
-                    if self.username:
-                        smtp.login(self.username, self.password or "")
-                    # send_message raises if all recipients are refused, but
-                    # returns the refused addresses when at least one was
-                    # accepted.
-                    refused = smtp.send_message(email)
+                    try:
+                        if self.starttls:
+                            smtp.starttls(context=ssl.create_default_context())
+                        if self.username:
+                            smtp.login(self.username, self.password or "")
+                        # send_message raises if all recipients are refused,
+                        # but returns the refused addresses when at least one
+                        # was accepted.
+                        refused = smtp.send_message(email)
+                    except BaseException as error:
+                        session_error = error
+                        raise
                     delivered = True
             except (smtplib.SMTPException, OSError) as error:
                 # Leaving the with block sends QUIT and closes the socket.
@@ -86,7 +96,20 @@ class Email(object):
                 # message, so an error from that teardown doesn't make the
                 # send a failure.
                 if not delivered:
-                    raise
+                    if session_error is None or error is session_error:
+                        raise
+                    # The session had already failed and the teardown error
+                    # replaced that failure. Report the session's error: it is
+                    # the reason the send failed.
+                    logger.debug(
+                        "SMTP session to %s:%s ended with %s after %s; "
+                        "reporting the earlier error.",
+                        self.host,
+                        self.port,
+                        _smtp_error_label(error),
+                        _smtp_error_label(session_error),
+                    )
+                    raise session_error
                 logger.debug(
                     "SMTP session to %s:%s ended with %s after the message was "
                     "accepted; reporting the send as delivered.",
