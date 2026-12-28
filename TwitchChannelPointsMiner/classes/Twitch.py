@@ -2566,10 +2566,9 @@ class Twitch(object):
                     "doesn't exist",
                     extra={"emoji": ":iphone:", "default_color": ANDROID_LOGIN_COLOR},
                 )
-            # A saved login without an account id (an old or hand-made
-            # cookies file) needs the lookup; without it the miner would mine
-            # and send watch events with no user id.
-            if self.twitch_login.get_cookie_value("persistent") is None:
+            # A saved login may have a persistent cookie with an empty or
+            # unreadable id. Look it up here, before any worker needs it.
+            if self.twitch_login.saved_user_id() is None:
                 try:
                     found = self.twitch_login.check_login()
                 except Exception:

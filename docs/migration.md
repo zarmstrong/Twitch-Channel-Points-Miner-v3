@@ -159,6 +159,10 @@ For Docker, the host directory must be mounted at `/usr/src/app/cookies` as show
 in [Docker](docker.md#docker). The same per-account filename rule applies inside the
 mounted directory. Use a separate cookie and config directory for each account.
 
+If the saved account ID is missing, empty or unreadable, the miner looks it
+up at startup and saves it for the next run. If the lookup fails because
+Twitch is unavailable, keep the file and try again later.
+
 The legacy cookie may no longer be accepted by Twitch. If the miner reports an
 invalid or unsafe file, remove it and authenticate again. If Twitch rejects a
 previously valid saved token, the miner clears the cached login and restarts so
