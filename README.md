@@ -182,11 +182,13 @@ or run from removable media. See [Windows](docs/windows.md#windows) for the full
    [Releases page](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/releases)
    and run it. The steps below describe the installer; see
    [Windows](docs/windows.md#windows) for the portable ZIP instead.
-2. Let the installer finish and launch the app. It creates a configuration
-   file and opens a desktop window directly on the **Config** tab.
-3. Fill in your Twitch username and the channels to watch, or edit the
-   configuration file directly as described below.
-4. Follow the Twitch sign-in instructions shown in the window's Console tab.
+2. If the installer shows **Configure the miner**, you can enter your own
+   Twitch username and a comma-separated list of channels to watch.
+3. Launch the app. If you see **Welcome!**, enter your own Twitch username
+   and click **Start mining**. Follow the Twitch activation prompt if it appears.
+4. Open **Dashboard → Config → Configured streamers** to review the list
+   and add any channels you skipped. See [account setup](docs/windows.md#set-up-your-account)
+   for the activation code and dashboard password.
 
 The later [Windows reference](docs/windows.md#windows) covers both distributions, updates,
 and troubleshooting in detail.
