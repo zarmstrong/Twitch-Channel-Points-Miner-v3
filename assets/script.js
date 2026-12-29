@@ -24,6 +24,12 @@ function toApexDateFormat(format) {
 
 var chartDateFormat = toApexDateFormat(dateFormat);
 
+var pointsFormatter = new Intl.NumberFormat();
+
+function formatPoints(value) {
+    return Number.isFinite(value) ? pointsFormatter.format(value) : String(value ?? '');
+}
+
 // https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/
 var options = {
     series: [],
@@ -64,6 +70,7 @@ var options = {
         },
     },
     yaxis: {
+        labels: { formatter: formatPoints },
         title: {
             text: 'Channel points'
         },
@@ -93,7 +100,7 @@ var options = {
                 <div class="apexcharts-tooltip-series-group apexcharts-active" style="order: 1; display: flex; padding-bottom: 0px !important;">
                     <div class="apexcharts-tooltip-text">
                         <div class="apexcharts-tooltip-y-group">
-                            <span class="apexcharts-tooltip-text-label"><b>Points</b>: ${escapeHtml(String(series[seriesIndex][dataPointIndex] ?? ''))}</span><br>
+                            <span class="apexcharts-tooltip-text-label"><b>Points</b>: ${escapeHtml(formatPoints(series[seriesIndex][dataPointIndex]))}</span><br>
                             <span class="apexcharts-tooltip-text-label"><b>Reason</b>: ${w.globals.seriesZ[seriesIndex][dataPointIndex] ? escapeHtml(String(w.globals.seriesZ[seriesIndex][dataPointIndex])) : ''}</span>
                         </div>
                     </div>
@@ -617,7 +624,7 @@ function renderStreamers() {
             $('<span>').addClass('streamer-name').text(streamer.name.replace(".json", ""))
         );
         if (sortField == 'points') {
-            streamerLink.append($('<span>').addClass('streamer-sort-value').text(streamer.points));
+            streamerLink.append($('<span>').addClass('streamer-sort-value').text(formatPoints(streamer.points)));
         } else if (sortField == 'last_activity') {
             streamerLink.append(
                 $('<span>').addClass('streamer-sort-value').text(formatDisplayDate(streamer.last_activity))
@@ -974,11 +981,11 @@ function renderNowWatching(entries) {
             line.text(`Currently watching ${entry.username} for ${label2}`);
         } else if (entry.reason === 'streak') {
             line.text(
-                `Currently watching ${entry.username} for watch streak (${entry.channel_points})`
+                `Currently watching ${entry.username} for watch streak (${formatPoints(entry.channel_points)})`
             );
         } else {
             line.text(
-                `Currently watching ${entry.username} for points (${entry.channel_points})`
+                `Currently watching ${entry.username} for points (${formatPoints(entry.channel_points)})`
             );
         }
 
