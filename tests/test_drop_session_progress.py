@@ -11,6 +11,7 @@ import pytest
 from test_twitch_drop_claim import bare_twitch, campaign_data
 from test_websockets_pool_on_message import _user_drop_event, _websocket
 from TwitchChannelPointsMiner.classes.CopyOnWriteList import CopyOnWriteList
+from TwitchChannelPointsMiner.classes.DropInventory import DropInventory
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
 from TwitchChannelPointsMiner.classes.entities.Drop import Drop
 from TwitchChannelPointsMiner.classes.gql.Errors import (
@@ -144,11 +145,15 @@ class SyncLoop:
         )
         for name in (
             "__save_drop_snapshot_from_dict",
-            "__merge_completed_drop_campaigns",
-            "__record_completed_badge_campaigns",
             "__check_connection_handler",
         ):
             monkeypatch.setattr(Twitch, "_Twitch" + name, lambda self, *a, **kw: None)
+        # The inventory read calls these on DropInventory, not on Twitch.
+        for name in (
+            "merge_completed_drop_campaigns",
+            "record_completed_badge_campaigns",
+        ):
+            monkeypatch.setattr(DropInventory, name, lambda self, *a, **kw: None)
 
         def sleep(twitch, seconds, chunk_size=3):
             if self.streamer.stream.campaigns and self.tracked_drop is None:

@@ -1842,11 +1842,11 @@ def test_continuing_gist_stand_down_is_repeated_hourly(monkeypatch, caplog):
 
 
 def test_unsignable_warning_repeats_only_for_a_new_streak_or_high(monkeypatch, caplog):
-    import TwitchChannelPointsMiner.classes.Twitch as twitch_module
+    import TwitchChannelPointsMiner.classes.DropInventory as drop_inventory_module
 
     clock = [1000.0]
-    monkeypatch.setattr(twitch_module.time, "monotonic", lambda: clock[0])
-    hour = twitch_module.COMPLETED_BADGE_UNSIGNABLE_WARNING_SECONDS
+    monkeypatch.setattr(drop_inventory_module.time, "monotonic", lambda: clock[0])
+    hour = drop_inventory_module.COMPLETED_BADGE_UNSIGNABLE_WARNING_SECONDS
     twitch = bare_twitch(SimpleNamespace())
     clean = {"completedRewardCampaigns": []}
     one = {"completedRewardCampaigns": [None]}

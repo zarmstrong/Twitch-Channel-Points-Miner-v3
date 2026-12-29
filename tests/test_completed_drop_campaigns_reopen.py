@@ -1,6 +1,7 @@
 import logging
 from types import SimpleNamespace
 
+from TwitchChannelPointsMiner.classes.DropInventory import DropInventory
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 
 
@@ -223,14 +224,14 @@ def test_inventory_read_updates_completions_under_one_lock(monkeypatch):
         [{"completedRewardCampaigns": [], "dropCampaignsInProgress": []}]
     )
     held = []
-    record = Twitch._Twitch__record_completed_badge_campaigns
+    record = DropInventory.record_completed_badge_campaigns
 
     def checking_record(self, inventory):
-        held.append(self.inventory_completions_lock.locked())
+        held.append(twitch.inventory_completions_lock.locked())
         return record(self, inventory)
 
     monkeypatch.setattr(
-        Twitch, "_Twitch__record_completed_badge_campaigns", checking_record
+        DropInventory, "record_completed_badge_campaigns", checking_record
     )
 
     twitch._Twitch__get_inventory()
