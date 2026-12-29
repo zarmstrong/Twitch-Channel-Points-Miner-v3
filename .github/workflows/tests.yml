@@ -98,6 +98,7 @@ jobs:
 
       - name: Run dashboard script tests
         run: |
+          node tests/js/points-format.test.js
           node tests/js/history-delete.test.js
           node tests/js/history-import-note.test.js
           node tests/js/history-drops.test.js
