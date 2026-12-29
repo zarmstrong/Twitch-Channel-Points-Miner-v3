@@ -124,6 +124,7 @@ var options = {
 
 var chart = new ApexCharts(document.querySelector("#chart"), options);
 var chartRendered = false;
+var renderedPointsStreamer = null;
 var currentStreamer = null;
 var pointSeries = [];
 var annotations = [];
@@ -932,6 +933,13 @@ function updateAnnotations() {
 
 function renderPointsChart() {
     if (!chartRendered || $('#points-panel').is(':hidden')) return;
+
+    // ApexCharts keeps the previous zoom's Y bounds across updateSeries().
+    // Reset only on a channel switch, including one made while Points was hidden.
+    if (renderedPointsStreamer && renderedPointsStreamer !== currentStreamer) {
+        chart.resetSeries();
+    }
+    renderedPointsStreamer = currentStreamer;
 
     var series = currentStreamer ? [{
         name: currentStreamer.replace(".json", ""),
