@@ -30,17 +30,10 @@ function formatPoints(value) {
     return Number.isFinite(value) ? pointsFormatter.format(value) : String(value ?? '');
 }
 
-function formatPointsTick(value, index, chartState) {
-    // On a one-point zoom, several ticks can round to the same balance.
-    // Label only the closest tick, preferring the lower one on a tie.
-    if (chartState && Number.isInteger(index)) {
-        var ticks = chartState.globals.yAxisScale[0].result;
-        var whole = Math.round(value);
-        var distance = Math.abs(value - whole);
-        if (Math.abs(ticks[index - 1] - whole) <= distance ||
-            Math.abs(ticks[index + 1] - whole) < distance) return '';
-    }
-    return pointsFormatter.format(Math.round(value));
+var pointsTickFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+function formatPointsTick(value) {
+    return Number.isFinite(value) ? pointsTickFormatter.format(value) : String(value ?? '');
 }
 
 // https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/

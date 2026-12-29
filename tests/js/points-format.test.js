@@ -35,16 +35,21 @@ test('Points groups balances by locale without coercing missing values', () => {
   assert.equal(formatPoints(1000.25), '1,000.25');
 });
 
-test('the Points axis groups whole numbers and labels each balance once when zoomed', () => {
+test('the Points axis labels fractional ticks at their position when zoomed', () => {
   const axis = pointsPage('en-US').options.yaxis;
   assert.equal(axis.tickAmount, 5);
-  assert.equal(axis.labels.formatter(1318809.5), '1,318,810');
-  assert.equal(axis.labels.formatter(100.474), '100');
-  // ApexCharts 3.42's ticks for a 100 to 101 balance change.
-  const ticks = [99.95, 100.17, 100.39, 100.61, 100.83, 101.05];
-  const state = { globals: { yAxisScale: [{ result: ticks }] } };
-  const labels = ticks.map((value, index) => axis.labels.formatter(value, index, state));
-  assert.deepEqual(labels, ['100', '', '', '', '', '101']);
+  const format = axis.labels.formatter;
+  assert.equal(format(1318809), '1,318,809');
+  assert.equal(format(102.00000000000003), '102');
+  assert.equal(pointsPage('de-DE').options.yaxis.labels.formatter(1318809.5), '1.318.809,5');
+
+  // ApexCharts 3.42 tick positions for balances spanning one, two and three points.
+  assert.deepEqual([99.95, 100.17, 100.39, 100.61, 100.83, 101.05].map(format),
+    ['100', '100.2', '100.4', '100.6', '100.8', '101.1']);
+  assert.deepEqual([100, 100.4, 100.8, 101.2, 101.6, 102].map(format),
+    ['100', '100.4', '100.8', '101.2', '101.6', '102']);
+  assert.deepEqual([99.2, 100, 100.8, 101.6, 102.4, 103.2].map(format),
+    ['99.2', '100', '100.8', '101.6', '102.4', '103.2']);
 });
 
 test('Currently watching omits a missing balance but shows a real zero', () => {
