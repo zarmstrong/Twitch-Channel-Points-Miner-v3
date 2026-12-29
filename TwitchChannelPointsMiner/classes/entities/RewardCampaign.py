@@ -56,7 +56,7 @@ EARNED_GROUP_STATUSES = frozenset(["CLAIMED", "FULFILLED"])
 # that reports a status the miner does not know, and Twitch has a handful of
 # statuses and a campaign a handful of groups, so it stays small; it is
 # never cleared, so a pair is never logged twice.
-_logged_unknown_statuses = set()
+_logged_unknown_statuses: set[tuple[str, str]] = set()
 _logged_unknown_statuses_lock = threading.Lock()
 
 
@@ -413,7 +413,9 @@ def _watch_group_categories(group, choice_tracks=None, selections=None) -> list:
     return _group_categories(group["progressCriteria"])
 
 
-def unwatchable_reward_groups(campaign, track_selections=None, game_tied=None) -> dict:
+def unwatchable_reward_groups(
+    campaign: object, track_selections=None, game_tied=None
+) -> dict[str, list[str]]:
     """Why campaign_from_reward_groups found nothing to watch for in a
     reward campaign: each reason (see _watch_group_exclusion) with the names
     of the groups it left out, in Twitch's order. Pass the track_selections
@@ -435,7 +437,7 @@ def unwatchable_reward_groups(campaign, track_selections=None, game_tied=None) -
     groups = with_game_category(groups, game_tied)
     choice_tracks = lane_choice_tracks(groups)
     selections = _snapshot_of(track_selections)
-    excluded = {}
+    excluded: dict[str, list[str]] = {}
     for group in groups:
         reason = _watch_group_exclusion(group, choice_tracks, selections)
         if reason is None:
@@ -722,11 +724,12 @@ def _snapshot_of(track_selections) -> Optional[SelectedLanes]:
 # _logged_unknown_statuses. Never cleared, so each is logged once. A pair
 # logged at DEBUG while the selection was not known yet carries a third
 # item, "unknown", so the INFO line still follows once it is known.
-_logged_lane_waits = set()
+_LaneWaitKey = tuple[str, str] | tuple[str, str, str]
+_logged_lane_waits: set[_LaneWaitKey] = set()
 _logged_lane_waits_lock = threading.Lock()
 
 
-def _first_lane_wait_log(key) -> bool:
+def _first_lane_wait_log(key: _LaneWaitKey) -> bool:
     """Whether key (see _logged_lane_waits) is logged for the first time,
     noting it."""
     with _logged_lane_waits_lock:
@@ -1014,7 +1017,7 @@ def _pool_contents(reward) -> Optional[dict]:
         for entry in entries
     ):
         return None
-    kinds = set()
+    kinds: set[Optional[str]] = set()
     rewards = []
     for entry in entries:
         detail = entry.get("dropDetail")
@@ -1449,8 +1452,11 @@ def with_game_category(groups, game_tied) -> list:
 
 
 def campaign_from_reward_groups(
-    campaign, now: Optional[datetime] = None, track_selections=None, game_tied=None
-):
+    campaign: object,
+    now: Optional[datetime] = None,
+    track_selections=None,
+    game_tied=None,
+) -> Optional[dict]:
     """Convert a reward campaign, as DropChannelCampaignsProgress or the
     dropsCampaign query sends it, into the Drop campaign shape, keeping only
     the reward groups watching can earn.
@@ -1518,10 +1524,10 @@ def campaign_from_reward_groups(
     # Every category watching can count in, including those of the groups
     # left out for now: a group Twitch reports no progress on can unlock
     # later, and its category is where that will show.
-    categories = {}
+    categories_by_id: dict[str, dict] = {}
     for group in groups:
         for category in _watch_group_categories(group, choice_tracks, selections):
-            categories.setdefault(category["id"], category)
+            categories_by_id.setdefault(category["id"], category)
     # A drop converted only for its claim (see _reward_group_drop) adds no
     # category: the campaign is watched for in, and read from, those
     # watching can count in. Its own names the game only when no group
@@ -1529,11 +1535,11 @@ def campaign_from_reward_groups(
     watched_drops = [
         drop for drop in drops if lane_drop_selected(drop, selections) is True
     ]
-    if not categories:
+    if not categories_by_id:
         for drop in drops:
             for category in drop[REWARD_GROUP_KEY]["categories"]:
-                categories.setdefault(category["id"], category)
-    if not categories:
+                categories_by_id.setdefault(category["id"], category)
+    if not categories_by_id:
         return None
     # The first category of a kept group names the game. A campaign whose
     # watch groups are all left out keeps its (empty) record: it says, on the
@@ -1543,12 +1549,14 @@ def campaign_from_reward_groups(
             category
             for drop in watched_drops
             for category in drop[REWARD_GROUP_KEY]["categories"][:1]
-            if category["id"] in categories
+            if category["id"] in categories_by_id
         ),
-        next(iter(categories.values())),
+        next(iter(categories_by_id.values())),
     )
     categories = [first] + [
-        category for category in categories.values() if category["id"] != first["id"]
+        category
+        for category in categories_by_id.values()
+        if category["id"] != first["id"]
     ]
     # A group watching could earn that Twitch reports no progress on, while
     # it does on others: one left out above until something unlocks it.
