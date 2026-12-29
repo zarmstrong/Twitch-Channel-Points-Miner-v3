@@ -11,6 +11,7 @@ from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
     TwitchChannelPointsMiner,
 )
 from TwitchChannelPointsMiner.classes.Chat import ChatPresence
+from TwitchChannelPointsMiner.classes.DropInventory import DropInventory
 from TwitchChannelPointsMiner.classes.entities.Streamer import (
     Streamer,
     StreamerSettings,
@@ -44,6 +45,13 @@ class FakeCatalog:
                 "eligible_drops": [{"name": "Restricted Badge"}],
             },
         ]
+
+
+class FakeSignaturesInventory(DropInventory):
+    """The real inventory code, with the fake Twitch's own signatures."""
+
+    def completed_badge_campaign_signatures(self, inventory):
+        return self._state.completed_badge_campaign_signatures(inventory)
 
 
 class FakeTwitch:
@@ -95,9 +103,11 @@ class FakeTwitch:
     drops_inventory_completions_state = staticmethod(
         Twitch.drops_inventory_completions_state
     )
-    completed_badge_campaign_signatures_or_cached = (
-        Twitch.completed_badge_campaign_signatures_or_cached
-    )
+
+    def completed_badge_campaign_signatures_or_cached(self, inventory):
+        return FakeSignaturesInventory(
+            SimpleNamespace(state=self)
+        ).completed_badge_campaign_signatures_or_cached(inventory)
 
     def get_channel_id(self, username):
         return f"id-{username}"
