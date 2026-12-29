@@ -43,7 +43,7 @@ test('the Points axis labels fractional ticks at their position when zoomed', ()
   assert.equal(format(102.00000000000003), '102');
   assert.equal(pointsPage('de-DE').options.yaxis.labels.formatter(1318809.5), '1.318.809,5');
 
-  // ApexCharts 3.42 tick positions for balances spanning one, two and three points.
+  // ApexCharts 3.42 tick positions for one- and three-point spans and a zoom to 100-102.
   assert.deepEqual([99.95, 100.17, 100.39, 100.61, 100.83, 101.05].map(format),
     ['100', '100.2', '100.4', '100.6', '100.8', '101.1']);
   assert.deepEqual([100, 100.4, 100.8, 101.2, 101.6, 102].map(format),
