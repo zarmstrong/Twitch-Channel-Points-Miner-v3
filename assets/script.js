@@ -30,6 +30,19 @@ function formatPoints(value) {
     return Number.isFinite(value) ? pointsFormatter.format(value) : String(value ?? '');
 }
 
+function formatPointsTick(value, index, chartState) {
+    // On a one-point zoom, several ticks can round to the same balance.
+    // Label only the closest tick, preferring the lower one on a tie.
+    if (chartState && Number.isInteger(index)) {
+        var ticks = chartState.globals.yAxisScale[0].result;
+        var whole = Math.round(value);
+        var distance = Math.abs(value - whole);
+        if (Math.abs(ticks[index - 1] - whole) <= distance ||
+            Math.abs(ticks[index + 1] - whole) < distance) return '';
+    }
+    return pointsFormatter.format(Math.round(value));
+}
+
 // https://apexcharts.com/javascript-chart-demos/line-charts/zoomable-timeseries/
 var options = {
     series: [],
@@ -70,7 +83,10 @@ var options = {
         },
     },
     yaxis: {
-        labels: { formatter: formatPoints },
+        // ApexCharts 3.42 caps ticks at the balance range with a numeric
+        // formatter, even at zero range. Pin its usual five intervals.
+        tickAmount: 5,
+        labels: { formatter: formatPointsTick },
         title: {
             text: 'Channel points'
         },
@@ -961,6 +977,7 @@ function renderNowWatching(entries) {
 
     entries.forEach(function (entry) {
         var line = $('<div class="now-watching-entry"></div>');
+        var balance = Number.isFinite(entry.channel_points) ? ` (${formatPoints(entry.channel_points)})` : '';
 
         if ((entry.reason === 'drops' || entry.reason === 'badge') && entry.game) {
             var label = entry.reason === 'badge' ? 'Badge campaign' : 'Drops';
@@ -980,13 +997,9 @@ function renderNowWatching(entries) {
             var label2 = entry.reason === 'badge' ? 'Badge campaign' : 'Drops';
             line.text(`Currently watching ${entry.username} for ${label2}`);
         } else if (entry.reason === 'streak') {
-            line.text(
-                `Currently watching ${entry.username} for watch streak (${formatPoints(entry.channel_points)})`
-            );
+            line.text(`Currently watching ${entry.username} for watch streak${balance}`);
         } else {
-            line.text(
-                `Currently watching ${entry.username} for points (${formatPoints(entry.channel_points)})`
-            );
+            line.text(`Currently watching ${entry.username} for points${balance}`);
         }
 
         list.append(line);
