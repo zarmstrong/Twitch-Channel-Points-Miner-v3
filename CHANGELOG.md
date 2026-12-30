@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.32.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.32.0...3.32.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **points:** group digits in web dashboard balances and chart labels ([#701](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/701)) ([288cbfa](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/288cbfa617b3430c0f0e71f4a35a52de635fa760))
+* **points:** reset chart zoom when switching streamers ([#700](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/700)) ([2a14122](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/2a141228e2648e81060fda2f9ac6d76394792923))
+
 ## [3.32.0](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.31.0...3.32.0) (2026-12-28)
 
 
