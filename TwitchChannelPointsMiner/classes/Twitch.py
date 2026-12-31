@@ -1953,12 +1953,13 @@ class Twitch(object):
         """Whether the candidate can take over from a channel whose Drop
         progress stalled, apart from the checks every candidate gets (live,
         Drops-eligible, not benched, not just online). For a stall found by
-        the live game game_slug (campaign_ids None): a category or wildcard
-        channel live in the same game, as before. For a Drop badge channel's
-        stall found by its campaigns (#709, see
-        __badge_pick_progress_campaigns): a category, wildcard or badge
-        channel live in the same game, live in a game the campaigns' rows
-        are filed under, or whose own campaigns share one of them."""
+        the live game game_slug (campaign_ids None, a
+        category or wildcard channel's): a category or wildcard channel live
+        in the same game, as before. For a Drop badge channel's stall, found
+        by its campaigns (#709, see __badge_pick_progress_campaigns): a
+        category, wildcard or badge channel live in the same game, live in a
+        game the campaigns' rows are filed under, or whose own campaigns
+        share one of them."""
         candidate_slug = self.__slugify(candidate.stream.game_name() or "")
         if campaign_ids is None:
             return is_category_tier(candidate) and candidate_slug == game_slug
@@ -2000,9 +2001,14 @@ class Twitch(object):
         for game_slug in list(health):
             # A Drop badge channel's state is filed under its live game but
             # kept by its campaigns' rows (see below).
-            if game_slug not in progress_by_game and not self.__progress_rows_of(
-                progress_by_game, health[game_slug].get("campaign_ids")
-            ):
+            entry = health[game_slug]
+            if "campaign_ids" in entry:
+                has_rows = bool(
+                    self.__progress_rows_of(progress_by_game, entry["campaign_ids"])
+                )
+            else:
+                has_rows = game_slug in progress_by_game
+            if not has_rows:
                 health.pop(game_slug, None)
                 continue
             blocked_until = health[game_slug].get("blocked_until", {})
@@ -2053,13 +2059,15 @@ class Twitch(object):
         for streamer in watched_streamers:
             game_name = streamer.stream.game_name() or ""
             game_slug = self.__slugify(game_name)
-            progress = progress_by_game.get(game_slug)
-            # Set when the rows come from a badge channel's campaigns: the
-            # live game has none (see __badge_pick_progress_campaigns).
+            # A Drop badge channel is judged by its own campaigns' rows,
+            # whichever game they are filed under: its live game's rows can
+            # be other campaigns' (see __badge_pick_progress_campaigns).
             campaign_ids = None
-            if not progress and StreamerSource.BADGES in discovery_sources(streamer):
+            if StreamerSource.BADGES in discovery_sources(streamer):
                 campaign_ids = self.__badge_pick_progress_campaigns(streamer)
                 progress = self.__progress_rows_of(progress_by_game, campaign_ids)
+            else:
+                progress = progress_by_game.get(game_slug)
             if not progress:
                 continue
 
@@ -2144,6 +2152,15 @@ class Twitch(object):
                     )
                     or self.__drops_condition(candidate) is not True
                     or blocked_until.get(candidate.username, 0) > now
+                    # Benched in its own live game (another game's state for
+                    # a badge channel's stall; this one for the others).
+                    or (
+                        health.get(self.__slugify(candidate.stream.game_name() or ""))
+                        or {}
+                    )
+                    .get("blocked_until", {})
+                    .get(candidate.username, 0)
+                    > now
                     or (candidate.online_at != 0 and (now - candidate.online_at) <= 30)
                 ):
                     continue
@@ -7224,7 +7241,11 @@ class Twitch(object):
         the only link, as for completedRewardCampaigns (see
         __twitchdrops_app_fallback). Names are compared by
         __campaign_name_key or by slug, which also drops accents: the
-        catalog writes "Pokemon" where Twitch writes "Pokémon".
+        catalog writes "Pokemon" where Twitch writes "Pokémon". A record of
+        another edition that reuses the name is no link: its window
+        (startAt-endAt) must overlap the catalog campaign's (starts_at -
+        ends_at; one with no start has started by now, as the fallback
+        keeps only running ones), as far as each says.
 
         Empty when nothing links it: a Drop campaign, a dashboard or
         authoritative summary, or a catalog campaign whose reward record
@@ -7236,8 +7257,8 @@ class Twitch(object):
         stored = self.__watch_reward_campaigns().get(campaign_id)
         if stored is not None:
             return [stored]
-        names = [
-            str(campaign.get("name") or "")
+        catalog = [
+            campaign
             for campaign in (
                 (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
                 or []
@@ -7245,19 +7266,54 @@ class Twitch(object):
             if isinstance(campaign, dict)
             and str(campaign.get("id") or "") == campaign_id
         ]
-        keys = {self.__campaign_name_key(name) for name in names} - {""}
-        slugs = {self.__slugify(name) for name in names} - {""}
-        if not keys and not slugs:
-            return []
+
+        def window(campaign, start_key, end_key):
+            return (
+                self.__parse_twitch_datetime(campaign.get(start_key)),
+                self.__parse_twitch_datetime(campaign.get(end_key)),
+            )
+
+        def links(entry, record):
+            name = str(entry.get("name") or "")
+            key = self.__campaign_name_key(name)
+            name_slug = self.__slugify(name)
+            if not (
+                (key and self.__campaign_name_key(record.get("name")) == key)
+                or (
+                    name_slug
+                    and self.__slugify(str(record.get("name") or "")) == name_slug
+                )
+            ):
+                return False
+            entry_start, entry_end = window(entry, "starts_at", "ends_at")
+            record_start, record_end = window(record, "startAt", "endAt")
+            # The catalog campaign is running (the fallback keeps no other),
+            # so with no start of its own it has started by now at least.
+            entry_start = entry_start or utc_now()
+            return (record_end is None or entry_start < record_end) and (
+                record_start is None or entry_end is None or record_start < entry_end
+            )
+
         return [
             record
             for record in records
             if isinstance(record, dict)
-            and (
-                self.__campaign_name_key(record.get("name")) in keys
-                or self.__slugify(str(record.get("name") or "")) in slugs
-            )
+            and any(links(entry, record) for entry in catalog)
         ]
+
+    def __counts_in_categories(self, categories, game_id, game_slug) -> bool:
+        """Whether a stream of the game with ID game_id (slug game_slug)
+        counts in one of the reward categories: one has the game's ID or,
+        failing that, its slug (the rule of Campaign.reward_category_for)."""
+        if game_id not in [None, ""] and any(
+            str(category.get("id") or "") == str(game_id) for category in categories
+        ):
+            return True
+        return bool(game_slug) and any(
+            self.__slugify(category.get("displayName") or category.get("name") or "")
+            == game_slug
+            for category in categories
+        )
 
     def __reward_record_counts_in(self, record, game_id, game_slug) -> bool:
         """Whether watching a stream of the game with ID game_id (slug
@@ -7270,15 +7326,30 @@ class Twitch(object):
         game's ID or, failing that, its slug (the rule of
         Campaign.reward_category_for), or when the group names no category.
         These are the drops a progress row stands for (see
-        __watch_reward_progress_rows)."""
+        __watch_reward_progress_rows).
+
+        A record stored with no progress known (only the reward-group lookup
+        answered) keeps its categories but no drops (see
+        __remember_watch_reward_campaign): nothing says whether it is finished,
+        so it counts in a game among its categories, or anywhere when it
+        names none."""
         if self.__is_open_drop_campaign(
             record
         ) is not True or self.__quest_named_closed(record.get("id")):
             return False
+        details = record.get("_watch_reward") or {}
+        if details.get("progress_known") is not True:
+            categories = [
+                category
+                for category in details.get("categories") or []
+                if isinstance(category, dict)
+            ]
+            return not categories or self.__counts_in_categories(
+                categories, game_id, game_slug
+            )
         now = utc_now()
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
         selections = getattr(self, "reward_track_selections", None)
-        game_id = str(game_id) if game_id not in [None, ""] else None
         for drop in record.get("timeBasedDrops") or []:
             if not isinstance(drop, dict):
                 continue
@@ -7312,17 +7383,7 @@ class Twitch(object):
             ]
             if not categories:
                 return True
-            if game_id is not None and any(
-                str(category.get("id") or "") == game_id for category in categories
-            ):
-                return True
-            if game_slug and any(
-                self.__slugify(
-                    category.get("displayName") or category.get("name") or ""
-                )
-                == game_slug
-                for category in categories
-            ):
+            if self.__counts_in_categories(categories, game_id, game_slug):
                 return True
         return False
 
