@@ -108,6 +108,15 @@ class Miner:
         self.monkeypatch, self.tmp_path = monkeypatch, tmp_path
         self.start_at, self.end_at = start_at, end_at
         self.inventory = []
+        # The miner's clock runs this far behind the awards' (Twitch's), so
+        # an Inventory read of a drop minutes short comes before an award
+        # dated a few minutes ago, as it does in a run. An award must not be
+        # made before the drop could have its minutes in (see
+        # Twitch.__awarded_drop_ids); tests of that set it to zero.
+        self.read_clock_behind = timedelta(minutes=30)
+        monkeypatch.setattr(
+            twitch_module, "utc_now", lambda: utc_now() - self.read_clock_behind
+        )
         self.new_session()
 
     def new_session(self):
@@ -515,6 +524,7 @@ def test_an_award_made_over_a_day_ago_confirms_nothing(miner):
     [({"hours": 23}, "captured"), ({"hours": 25}, "in_progress")],
 )
 def test_an_award_confirms_a_drop_within_a_day(miner, awarded_ago, expected):
+    miner.read_clock_behind = timedelta(0)
     # Seen 25 minutes in a day ago, so an award since can be the drop's
     # (see test_an_award_made_before_the_drop_was_seen_short_confirms_nothing).
     with miner.monkeypatch.context() as patch:
@@ -615,15 +625,21 @@ def test_a_lagging_claimed_snapshot_keeps_the_confirmed_minutes(miner):
 
 @pytest.mark.parametrize(
     "minutes, awarded_ago, expected",
-    [(5, 60, ("in_progress", 5)), (5, 1, ("in_progress", 5)), (29, 1, None)],
+    [
+        (5, 60, ("in_progress", 5)),
+        (5, 1, ("in_progress", 5)),
+        (29, 1, ("in_progress", 29)),
+        (29, -2, None),
+    ],
 )
 def test_an_award_made_before_the_drop_was_seen_short_confirms_nothing(
     miner, minutes, awarded_ago, expected
 ):
     """An earlier drop's award of the same benefit, made before this run,
-    while that drop has left the inventory (review loop round 8): a drop
-    seen 5 minutes in can't have been done a minute ago. One seen a minute
-    short can, within the clocks' tolerance."""
+    while that drop has left the inventory (review loop rounds 8 and 12): a
+    drop seen 5 or 29 minutes in can't have been done a minute ago. One
+    awarded after it could have its minutes in can be its."""
+    miner.read_clock_behind = timedelta(0)
     miner.sync(miner.in_progress(minutes))
 
     miner.sync(
@@ -1081,6 +1097,7 @@ def test_the_startup_scrape_keeps_declining_an_award_made_before_the_drop_was_sh
     """An award the run declined, as made before the inventory showed the
     drop minutes short, is not recorded for it after a restart either
     (review loop round 10)."""
+    miner.read_clock_behind = timedelta(0)
     miner.sync(miner.in_progress(5))
     earlier = award(awarded_at=twitch_time(minutes=1))
     miner.sync(miner.in_progress(5), awards=[earlier])

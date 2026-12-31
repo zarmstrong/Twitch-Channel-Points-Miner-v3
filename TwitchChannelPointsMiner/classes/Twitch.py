@@ -214,10 +214,6 @@ DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
 # name it and after its end date (if it has one), when no stored record of
 # it remains (see __note_listing_word).
 WATCH_REWARD_LISTING_WORD_GRACE = timedelta(hours=24)
-# How much earlier than an Inventory read allows an award may be dated and
-# still be the drop's (see __awarded_drop_ids): Twitch's clock against ours,
-# and an Inventory answer lagging behind the drop's minutes.
-AWARD_CLOCK_TOLERANCE = timedelta(minutes=15)
 # How long a light pass's minutes stay comparable with a late Inventory reply.
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
@@ -16819,12 +16815,16 @@ class Twitch(object):
         drop's alone. The sync and the channel checks see an award within
         minutes of it.
 
-        Nor is an award a drop's when it was made before a read showed the
-        drop still minutes short (more than AWARD_CLOCK_TOLERANCE before
-        the earliest time those minutes could be in; see
+        Nor is an award a drop's unless an Inventory read of this run showed
+        the drop short of its minutes, and the award was made no earlier
+        than the time those minutes could be in (see
         __drop_done_no_earlier_than): e.g. an earlier drop's award of the
-        same benefit, made before this run while that drop has left the
-        inventory, is not taken for a drop now in progress.
+        same benefit, made before this run or while the drop was minutes
+        short, while that drop has left the inventory, is not taken for a
+        drop now in progress. No allowance is made for Twitch's clock or an
+        Inventory answer lagging behind: a genuine award declined is left to
+        the channel and inventory paths, a wrong one would capture a drop
+        not earned.
 
         With `cached`, also the awards any earlier inventory read showed
         (awarded_game_event_drops). Of the awards of a drop that gives
@@ -16867,14 +16867,12 @@ class Twitch(object):
                 continue
             drop = known[candidates[0]]
             done_no_earlier_than = drop.get("done_no_earlier_than")
-            if (
-                done_no_earlier_than is not None
-                and awarded_at < done_no_earlier_than - AWARD_CLOCK_TOLERANCE
-            ):
-                # Made before a read showed the drop still minutes short of
-                # it, give or take the clocks' difference: not this drop's.
-                # Only ever a reason to confirm nothing; never to rule a
-                # rival out, which would make an award look unique.
+            if done_no_earlier_than is None or awarded_at < done_no_earlier_than:
+                # Made before a read showed the drop could have its minutes
+                # in, or no read of this run showed it short: then it may be
+                # an earlier drop's award of the same benefit. Only ever a
+                # reason to confirm nothing; never to rule a rival out,
+                # which would make an award look unique.
                 continue
             if drop["from_inventory"] and not drop["quest"]:
                 order = (awarded_at, str(award["id"]))
