@@ -2004,7 +2004,9 @@ class Twitch(object):
             )
         )
 
-    def __selector_would_pick(self, candidate, now, priority=None) -> bool:
+    def __selector_would_pick(
+        self, candidate, now, priority=None, source_priority=None
+    ) -> bool:
         """Whether MinuteWatchedSelector.select can give the candidate a
         slot at all, by the filters it applies besides being online and
         Drops-eligible: no active ban, and under its points limit and not
@@ -2013,7 +2015,11 @@ class Twitch(object):
         DROPS take any channel left (a Drops-eligible one for DROPS), STREAK
         one with a streak pending, SUBSCRIBED one with a points multiplier,
         FAVORITE a favorite. A stall rotation to a channel it would drop
-        leaves the Drops slot empty: discovered channels get no backfill."""
+        leaves the Drops slot empty: discovered channels get no backfill. A
+        channel ranked under another of its sources (a followed one that
+        category discovery found too, by source_priority, see
+        discovery_source) can be backfilled into the freed slot whatever
+        the priorities."""
         if self.__channel_ban_active(candidate, now):
             return False
         if not (
@@ -2026,8 +2032,14 @@ class Twitch(object):
             return False
         if priority is None:
             return True
+        from TwitchChannelPointsMiner.classes.entities.Streamer import (
+            DROP_DISCOVERY_SOURCES,
+            discovery_source,
+        )
         from TwitchChannelPointsMiner.classes.Settings import Priority
 
+        if discovery_source(candidate, source_priority) not in DROP_DISCOVERY_SOURCES:
+            return True
         for prior in priority:
             if prior in (
                 Priority.ORDER,
@@ -2066,12 +2078,18 @@ class Twitch(object):
         }
 
     def __drop_progress_streamer_cooldowns(
-        self, streamers, now: float, stall_seconds: float, priority=None
+        self,
+        streamers,
+        now: float,
+        stall_seconds: float,
+        priority=None,
+        source_priority=None,
     ) -> set:
         """The (live game slug, login) pairs the watch selection skips this
-        pass because their Drop progress stalled while watched. priority,
-        the configured selection priorities, decides which replacements the
-        selector can watch (see __selector_would_pick)."""
+        pass because their Drop progress stalled while watched. priority
+        and source_priority, the configured selection priorities and source
+        order, decide which replacements the selector can watch (see
+        __selector_would_pick)."""
         if stall_seconds <= 0:
             self.drop_watch_health = {}
             return set()
@@ -2162,11 +2180,16 @@ class Twitch(object):
         judged_names: dict = {}
         for streamer, _, _, key, _, _ in judged:
             judged_names.setdefault(key, set()).add(streamer.username)
-        # A state nobody watched this pass waits: no progress while its
-        # channel wasn't watched (another source had the slot, or it was
-        # benched) isn't a stall, so its clock restarts when it's back.
+        # A state whose channel wasn't watched this pass waits: no progress
+        # while another source had the slot, or while it was benched, isn't
+        # a stall, so its clock restarts when it's back. Watched but not
+        # judged (its Drops condition briefly not True, the selector keeping
+        # it as a pick still farming) isn't a gap.
+        watching_now = {
+            streamer.username for streamer in streamers if streamer.is_watching is True
+        }
         for key, state in health.items():
-            if key not in judged_names:
+            if state.get("username") not in watching_now:
                 state["unwatched"] = True
         for streamer, game_name, game_slug, key, campaign_ids, progress in judged:
             state = health.setdefault(
@@ -2255,7 +2278,9 @@ class Twitch(object):
                         candidate, game_slug, campaign_ids, progress_by_game
                     )
                     or self.__drops_condition(candidate) is not True
-                    or not self.__selector_would_pick(candidate, now, priority)
+                    or not self.__selector_would_pick(
+                        candidate, now, priority, source_priority
+                    )
                     or blocked_until.get(candidate.username, 0) > now
                     or (
                         self.__slugify(candidate.stream.game_name() or ""),
@@ -10790,6 +10815,7 @@ class Twitch(object):
             now,
             max(float(drop_progress_stall_minutes), 0) * 60,
             priority=priority,
+            source_priority=getattr(state, "source_priority", None),
         )
         # Refresh eligibility for every online streamer before filtering
         # streamers_index below - a category streamer excluded here for a

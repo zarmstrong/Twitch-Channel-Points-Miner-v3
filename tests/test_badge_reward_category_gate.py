@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from TwitchChannelPointsMiner.classes.Settings import Priority
+from TwitchChannelPointsMiner.classes.Settings import Priority, StreamerSource
 import requests
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
@@ -606,9 +606,13 @@ def stall_twitch(progress, eligibility):
     return twitch
 
 
-def stall_calls(twitch, streamers, times=(1000, 1700), priority=None):
+def stall_calls(
+    twitch, streamers, times=(1000, 1700), priority=None, source_priority=None
+):
     results = []
     extra = {} if priority is None else {"priority": priority}
+    if source_priority is not None:
+        extra["source_priority"] = source_priority
     for now in times:
         twitch.drop_inventory_progress_updated_at = now
         results.append(
@@ -1248,6 +1252,78 @@ def test_time_the_channel_wasnt_watched_isnt_a_stall(monkeypatch, case):
 
     assert stall_calls(twitch, [pick, alternative], times=(1700, 2200, 2400)) == [
         set(),
+        set(),
+        {(live_slug, username)},
+    ]
+
+
+FOLLOWERS_FIRST = [
+    StreamerSource.STREAMERS,
+    StreamerSource.FOLLOWERS,
+    StreamerSource.CATEGORIES,
+    StreamerSource.BADGES,
+    StreamerSource.WILDCARD_CATEGORIES,
+]
+DISCOVERY_FIRST = [
+    StreamerSource.CATEGORIES,
+    StreamerSource.BADGES,
+    StreamerSource.WILDCARD_CATEGORIES,
+    StreamerSource.FOLLOWERS,
+    StreamerSource.STREAMERS,
+]
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+@pytest.mark.parametrize(
+    "source_priority,pickable",
+    [(FOLLOWERS_FIRST, True), (DISCOVERY_FIRST, False)],
+    ids=["ranked-as-followed", "ranked-as-discovered"],
+)
+def test_followed_alternative_is_backfilled_whatever_the_priorities(
+    monkeypatch, case, source_priority, pickable
+):
+    # Category discovery found a channel the user follows too: ranked under
+    # Followers it is backfilled into the freed slot though no priority
+    # takes it; ranked as discovered, it gets no backfill.
+    twitch, pick, alternative, live_slug, username = case()
+    with_traits(pick)
+    with_traits(alternative)
+    alternative.from_followers = True
+
+    expected = {(live_slug, username)} if pickable else set()
+    assert stall_calls(
+        twitch,
+        [pick, alternative],
+        priority=[Priority.SUBSCRIBED],
+        source_priority=source_priority,
+    ) == [set(), expected]
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+def test_watched_channel_briefly_not_drops_eligible_keeps_its_clock(monkeypatch, case):
+    # Still watched (the selector keeps a pick still farming) while its
+    # Drops condition misses a pass: no gap, so its frozen progress since
+    # 1000 is a stall at 1700.
+    twitch, pick, alternative, live_slug, username = case()
+    real = Twitch._Twitch__drops_condition
+    missing = set()
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drops_condition",
+        lambda self, streamer: (
+            None if streamer.username in missing else real(self, streamer)
+        ),
+    )
+    assert stall_calls(twitch, [pick, alternative], times=(1000,)) == [set()]
+    missing.add(username)
+    assert stall_calls(twitch, [pick, alternative], times=(1300,)) == [set()]
+    missing.clear()
+
+    assert stall_calls(twitch, [pick, alternative], times=(1400, 1700)) == [
         set(),
         {(live_slug, username)},
     ]
