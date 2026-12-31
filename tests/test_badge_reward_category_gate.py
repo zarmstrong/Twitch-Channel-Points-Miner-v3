@@ -20,6 +20,8 @@ import pytest
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    TRACK_SELECTION_REFRESH_SECONDS,
+    TrackSelections,
     campaign_from_reward_groups,
 )
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
@@ -343,6 +345,39 @@ def test_live_category_group_that_cant_be_watched_for_does_not_count(
     assert twitch._Twitch__category_drops_condition(badge_streamer_with_gist()) is False
 
 
+def test_lane_selected_on_the_account_decides_as_it_changes(monkeypatch):
+    # The account's saved lane selection, read through TrackSelections:
+    # the live category's group counts while its lane is the one selected.
+    clock = [1000.0]
+    selections = TrackSelections(clock=lambda: clock[0])
+    selections.note_tracks({"track-1"})
+
+    def select(lane):
+        clock[0] += TRACK_SELECTION_REFRESH_SECONDS
+        tracks = selections.begin_read()
+        assert tracks == ["track-1"]
+        selections.finish_read(tracks, {"track-1": lane})
+
+    record = generic_and_go_record()
+    record["timeBasedDrops"][0]["_reward_group"]["lane"] = {
+        "track": "track-1",
+        "lane": "lane-a",
+        "choice": True,
+    }
+    twitch = gate_twitch(monkeypatch, [record])
+    twitch.reward_track_selections = selections
+    twitch.category_campaign_eligibility[("pokemon", "badge-channel")] = (1, 1)
+    verdicts = []
+    for lane in ["lane-a", "lane-b", "lane-a"]:
+        select(lane)
+        verdicts.append(
+            twitch._Twitch__category_drops_condition(badge_streamer_with_gist())
+        )
+
+    # The record's other group counts in Pokémon GO and UNITE only.
+    assert verdicts == [True, False, True]
+
+
 def unknown_progress_record():
     """A record stored when only the reward-group lookup answered: no
     progress known, so no drops kept, only the categories (see
@@ -579,6 +614,20 @@ def test_badge_pick_state_is_dropped_once_its_rows_are_gone(monkeypatch):
     twitch.drop_inventory_progress = {}
     assert stall_calls(twitch, [pick, alternative], times=(1800,)) == [set()]
     assert twitch.drop_watch_health == {}
+
+
+def test_badge_pick_state_goes_with_its_rows_whatever_its_live_game_has(monkeypatch):
+    twitch, pick, alternative, live_slug = special_events_case()
+    stall_calls(twitch, [pick, alternative])
+    assert twitch.drop_watch_health[live_slug]["blocked_until"] == {
+        "badge-channel": 2300
+    }
+
+    # Only the badge campaign's rows go; the live game keeps others' rows.
+    twitch.drop_inventory_progress = {"example-game": (progress_row("other"),)}
+
+    assert stall_calls(twitch, [pick, alternative], times=(1800,)) == [set()]
+    assert live_slug not in twitch.drop_watch_health
 
 
 def test_unrelated_channel_is_no_alternative_for_a_badge_pick(monkeypatch, caplog):
