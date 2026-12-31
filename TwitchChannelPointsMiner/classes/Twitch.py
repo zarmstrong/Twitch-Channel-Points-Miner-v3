@@ -561,9 +561,6 @@ class Twitch(object):
         "drop_report_captured_keys",
         "drop_report_file_only_captured_keys",
         "confirmed_drop_rows_finished",
-        "confirmed_drop_awards_pending",
-        "known_drop_benefits",
-        "known_drop_benefits_lock",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "reward_group_finished_lock",
@@ -1611,11 +1608,6 @@ class Twitch(object):
         return re.sub(r"[^a-z0-9]+", "-", ascii_value.lower()).strip("-")
 
     def __cache_drop_inventory_progress(self, inventory: dict):
-        # Every Inventory read's drops, for matching awards once their
-        # campaign has left it (see __awarded_drop_ids): category discovery,
-        # the claim sweep and the startup scrape read it too, not only the
-        # sync.
-        self.__remember_drop_benefits((), inventory.get("dropCampaignsInProgress"))
         with self.__drop_state_lock("drop_inventory_cache_lock"):
             progress_by_game = {}
             finished_ids = set()
@@ -16677,225 +16669,10 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
 
-    def __remember_drop_benefits(self, campaigns, campaigns_in_progress):
-        """Keep each drop's benefit IDs and window, for __awarded_drop_ids,
-        once its campaign has left the inventory: from the synced campaigns
-        (before clear_drops takes their claimed drops out) and the entries
-        of every Inventory read (see __cache_drop_inventory_progress), the
-        sync's and others'. Only an inventory entry is sure to have the
-        drop's own dates (`from_inventory`): a campaign built from a channel
-        listing gives its drops the campaign's, which can be wider. So a
-        synced campaign never replaces an inventory entry, and a drop known
-        from a synced campaign alone can only make an award ambiguous.
-
-        A drop that ended more than a day ago is forgotten: __awarded_drop_ids
-        takes no award older than that, which such a drop's window can't
-        hold."""
-        updates = {}
-
-        def remember(drop_id, edges, start_at, end_at, campaign_id, **source):
-            edges = list(edges or [])
-            benefits = [
-                edge["benefit"]
-                for edge in edges
-                if isinstance(edge, dict) and isinstance(edge.get("benefit"), dict)
-            ]
-            benefit_ids = frozenset(
-                str(benefit["id"])
-                for benefit in benefits
-                if benefit.get("id") not in [None, ""]
-            )
-            if drop_id in [None, ""] or not start_at or not end_at:
-                return
-            updates[str(drop_id)] = {
-                "benefit_ids": benefit_ids,
-                # An edge without a benefit, or a benefit without an ID (or
-                # none listed), could be any: the drop then makes every
-                # award its window holds ambiguous (see __awarded_drop_ids).
-                "incomplete": not edges
-                or len(benefits) < len(edges)
-                or len(benefit_ids) < len(benefits),
-                "start_at": start_at,
-                "end_at": end_at,
-                "campaign_id": campaign_id,
-                **source,
-            }
-
-        for campaign in campaigns or []:
-            quest = bool(getattr(campaign, "reward_categories", None))
-            for drop in getattr(campaign, "drops", None) or []:
-                remember(
-                    drop.id,
-                    getattr(drop, "benefit_edges", None),
-                    getattr(drop, "start_at", None),
-                    getattr(drop, "end_at", None),
-                    campaign.id,
-                    quest=quest,
-                    from_inventory=False,
-                )
-        for progress in (
-            campaigns_in_progress if isinstance(campaigns_in_progress, list) else []
-        ):
-            if not isinstance(progress, dict):
-                continue
-            for drop in progress.get("timeBasedDrops") or []:
-                if isinstance(drop, dict):
-                    remember(
-                        drop.get("id"),
-                        drop.get("benefitEdges"),
-                        self.__parse_twitch_datetime(drop.get("startAt")),
-                        self.__parse_twitch_datetime(drop.get("endAt")),
-                        progress.get("id"),
-                        quest=False,
-                        from_inventory=True,
-                        done_no_earlier_than=self.__drop_done_no_earlier_than(drop),
-                    )
-
-        cutoff = utc_now() - timedelta(days=1)
-        # Several threads read the Inventory: the record is changed under its
-        # own leaf lock, and readers take the dict it publishes as a whole.
-        with self.__drop_state_lock("known_drop_benefits_lock"):
-            known = dict(getattr(self, "known_drop_benefits", None) or {})
-            for drop_id, drop in updates.items():
-                previous = known.get(drop_id) or {}
-                if not drop["from_inventory"] and previous.get("from_inventory"):
-                    continue
-                # A drop's rewards don't change: an answer that leaves one's
-                # ID out must not make an award of it look like another
-                # drop's alone.
-                known[drop_id] = {
-                    **drop,
-                    "benefit_ids": drop["benefit_ids"]
-                    | previous.get("benefit_ids", frozenset()),
-                    # Complete once any read listed every benefit's ID.
-                    "incomplete": drop["incomplete"]
-                    and previous.get("incomplete", True),
-                }
-                # The latest time any read showed the drop could be done by.
-                times = [
-                    entry.get("done_no_earlier_than")
-                    for entry in (drop, previous)
-                    if entry.get("done_no_earlier_than") is not None
-                ]
-                if times:
-                    known[drop_id]["done_no_earlier_than"] = max(times)
-            self.known_drop_benefits = {
-                drop_id: drop
-                for drop_id, drop in known.items()
-                if drop["end_at"] >= cutoff
-            }
-
-    def __drop_done_no_earlier_than(self, drop):
-        """The earliest time an inventory entry's drop can be done by: now
-        plus the minutes it still lacks, when it is listed unclaimed and
-        short of them; None otherwise. Twitch counts at most one minute a
-        minute, so an award made before that time is not this drop's."""
-        own = drop.get("self") if isinstance(drop.get("self"), dict) else {}
-        required = drop.get("requiredMinutesWatched")
-        current = own.get("currentMinutesWatched")
-        if (
-            own.get("isClaimed") is True
-            or not self.__valid_drop_minutes(required, positive=True)
-            or not self.__valid_drop_minutes(current)
-            or current >= required
-        ):
-            return None
-        return utc_now() + timedelta(minutes=required - current)
-
-    def __awarded_drop_ids(self, inventory, cached=False) -> dict:
-        """The known drops (see __remember_drop_benefits) the inventory's
-        gameEventDrops show awarded, each with its award. An award is matched
-        by benefit ID only, never by name, and must be the drop's alone: made
-        within its window, with no other known drop of that benefit whose
-        window holds it too. Two kinds of drop can make an award ambiguous,
-        but are never returned: one no inventory listed in progress, whose
-        own window isn't known, and a quest's, whose rows are finished from
-        its own record.
-
-        An award made more than a day ago confirms nothing: the drops that
-        could have been it, and ended since, are forgotten (see
-        __remember_drop_benefits), so it could no longer be known to be this
-        drop's alone. The sync and the channel checks see an award within
-        minutes of it.
-
-        Nor is an award a drop's unless an Inventory read of this run showed
-        the drop short of its minutes, and the award was made no earlier
-        than the time those minutes could be in (see
-        __drop_done_no_earlier_than): e.g. an earlier drop's award of the
-        same benefit, made before this run or while the drop was minutes
-        short, while that drop has left the inventory, is not taken for a
-        drop now in progress. No allowance is made for Twitch's clock or an
-        Inventory answer lagging behind: a genuine award declined is left to
-        the channel and inventory paths, a wrong one would capture a drop
-        not earned.
-
-        With `cached`, also the awards any earlier inventory read showed
-        (awarded_game_event_drops). Of the awards of a drop that gives
-        several benefits, the first made is returned."""
-        awards = (
-            inventory.get("gameEventDrops") if isinstance(inventory, dict) else None
-        )
-        awards = list(awards) if isinstance(awards, list) else []
-        if cached:
-            # list(): another thread's inventory read can add to the cache.
-            awards += list(
-                (getattr(self, "awarded_game_event_drops", None) or {}).values()
-            )
-        # Read after the awards: an inventory read records the drops it lists
-        # before it caches its awards (see DropInventory.get_inventory), so
-        # every drop an award read above could be, from any thread's read,
-        # is known here. The dict is replaced, never changed in place.
-        known = getattr(self, "known_drop_benefits", None) or {}
-        cutoff = utc_now() - timedelta(days=1)
-        awarded = {}
-        for award in awards:
-            if not isinstance(award, dict) or award.get("id") in [None, ""]:
-                continue
-            awarded_at = self.__parse_twitch_datetime(award.get("lastAwardedAt"))
-            if awarded_at is None or awarded_at < cutoff:
-                continue
-            candidates = [
-                drop_id
-                for drop_id, drop in known.items()
-                if str(award["id"]) in drop["benefit_ids"]
-                and drop["start_at"] <= awarded_at <= drop["end_at"]
-            ]
-            if len(candidates) != 1 or any(
-                drop.get("incomplete")
-                and drop["start_at"] <= awarded_at <= drop["end_at"]
-                for drop in known.values()
-            ):
-                # Ambiguous, or a drop whose benefits aren't all known could
-                # be it: confirm nothing.
-                continue
-            drop = known[candidates[0]]
-            done_no_earlier_than = drop.get("done_no_earlier_than")
-            if done_no_earlier_than is None or awarded_at < done_no_earlier_than:
-                # Made before a read showed the drop could have its minutes
-                # in, or no read of this run showed it short: then it may be
-                # an earlier drop's award of the same benefit. Only ever a
-                # reason to confirm nothing; never to rule a rival out,
-                # which would make an award look unique.
-                continue
-            if drop["from_inventory"] and not drop["quest"]:
-                order = (awarded_at, str(award["id"]))
-                previous = awarded.get(candidates[0])
-                if previous is None or order < previous[0]:
-                    awarded[candidates[0]] = (order, award)
-        return {drop_id: award for drop_id, (_, award) in awarded.items()}
-
     def __prune_confirmed_drops(self, now):
-        """Forget the rows whose award was not seen within 24 hours of their
-        being marked captured (confirmed_drop_awards_pending), and the drops
-        handled more than 2 days ago (confirmed_drop_rows_finished). Creates
-        both when missing. Called with the analytics lock held."""
-        self.confirmed_drop_awards_pending = {
-            drop_id: (marked_at, row)
-            for drop_id, (marked_at, row) in (
-                getattr(self, "confirmed_drop_awards_pending", None) or {}
-            ).items()
-            if now - marked_at <= 24 * 60 * 60
-        }
+        """Forget the drops handled more than 2 days ago
+        (confirmed_drop_rows_finished), creating it when missing. Called
+        with the analytics lock held."""
         self.confirmed_drop_rows_finished = {
             drop_id: handled_at
             for drop_id, handled_at in (
@@ -16904,63 +16681,30 @@ class Twitch(object):
             if now - handled_at <= 2 * 24 * 60 * 60
         }
 
-    def __journal_confirmed_awards(self, inventory=None):
-        """Write to History the awards of the drops of which
-        __finish_confirmed_drop_rows took a row, in memory or in the file,
-        from not captured to captured, as the startup reconcile does for the
-        rows it marks captured: that reconcile skips these rows from now on.
-        An award is looked for in `inventory` and in the awards seen so far;
-        a drop without one stays pending, and so does one whose rows are not
-        saved yet, until 24 hours after its row was marked: then it is
-        dropped, unrecorded. A drop noted again after its award was recorded
-        gives the same claim key, which History counts once; it also counts a
-        drop once when the miner's own claim of it is recorded. The caller
-        must not hold the claim lock, drop_report_order_lock,
-        drops_report_file_lock, watch_reward_lock, analytics_mutex or
-        reward_group_finished_lock."""
-        mutex = getattr(self, "analytics_mutex", None)
-        if mutex is None:
-            return
-        with mutex:
-            self.__prune_confirmed_drops(time.time())
-            if not self.confirmed_drop_awards_pending:
-                return
-        awarded = self.__awarded_drop_ids(inventory, cached=True)
-        with mutex:
-            pending = self.confirmed_drop_awards_pending
-            saved = self.confirmed_drop_rows_finished
-            due = [
-                (pending.pop(drop_id)[1], awarded[drop_id])
-                for drop_id in list(pending)
-                if drop_id in awarded and drop_id in saved
-            ]
-        for row, award in due:
-            self.__drop_report().journal_confirmed_award(row, award)
-
-    def __finish_confirmed_drop_rows(self, drop_ids, source, recheck=None):
+    def __finish_confirmed_drop_rows(self, drop_ids, source):
         """Mark captured the report rows of the Drop campaign drops Twitch
-        confirmed earned: a channel listing's CLAIMED, never CLAIMABLE (see
-        __remember_finished_reward_groups), or an award that can only be the
-        drop's (see __awarded_drop_ids). `source` names it in the log. The
-        drops of stored reward campaigns are left to
-        __finish_earned_reward_rows.
+        confirmed earned by their own ID: a channel listing's CLAIMED, never
+        CLAIMABLE (see __remember_finished_reward_groups). `source` names it
+        in the log. The drops of stored reward campaigns are left to
+        __finish_earned_reward_rows. An inventory award (gameEventDrops)
+        finishes nothing here: it names a benefit, not a drop, and several
+        drops can give the same benefit.
 
         The campaign can leave the inventory before the next sync, and then
         nothing else writes the drop's last row. A finished row is kept over
         a later write of the drop from an older copy
-        (drop_report_captured_keys). One only the file has (written in an
-        earlier run) is finished in the file alone and stays out of memory,
-        which the session and daily reports count as this session's
-        progress; drop_report_file_only_captured_keys keeps it over any
-        later write of the drop. A captured row whose minutes lag behind
-        (a claimed snapshot with fewer minutes) is finished again. One only
-        memory has, because its write
-        failed, is added to the file. A drop without a row gets none. One
-        with a row, in memory or in the file, that was not captured before is
-        noted with that row for 24 hours, for __journal_confirmed_awards.
-        That includes a drop captured in memory already whose row in the file
-        a failed write left in progress: its award can be journalled again,
-        under the same claim key, and History counts it once.
+        (drop_report_captured_keys), and carries captured_on_confirmation,
+        which keeps it, with its full minutes, over a later write in the
+        file too (see DropReport._keep_confirmed_row). One only the file has
+        (written in an earlier run) is finished in the file alone and stays
+        out of memory, which the session and daily reports count as this
+        session's progress; drop_report_file_only_captured_keys keeps it
+        over any later write of the drop. A captured row whose minutes lag
+        behind (a claimed snapshot with fewer minutes) is finished again.
+        One only memory has, because its write failed, is added to the file.
+        A drop without a row gets none. Nothing is written to History: the
+        startup reconcile of awarded inventory rewards skips captured rows,
+        so the award of a drop finished here is not recorded there.
 
         A drop is done when its rows could be read and written and the file
         has every row memory has of it. That is remembered for 2 days
@@ -17016,7 +16760,6 @@ class Twitch(object):
             ):
                 return False
             row.pop("awaiting_claim", None)
-            flipped = row.get("status") != "captured"
             # Newer than the write it replaces (a lagging claimed one too).
             row["x"] = now_ms
             row["datetime"] = now_dt
@@ -17027,16 +16770,9 @@ class Twitch(object):
                 row.get("minutes_required") or 0,
             )
             row["percentage_progress"] = 100
-            if flipped or str(row["drop_id"]) in self.confirmed_drop_awards_pending:
-                # In the file too: a later write of the drop keeps the row
-                # (see DropReport._keep_confirmed_row).
-                row["captured_on_confirmation"] = True
-            if flipped:
-                # Before the file is saved: if that fails, the next try finds
-                # the in-memory row captured already.
-                self.confirmed_drop_awards_pending.setdefault(
-                    str(row["drop_id"]), (now, row.copy())
-                )
+            # In the file too: a later write of the drop keeps the row (see
+            # DropReport._keep_confirmed_row).
+            row["captured_on_confirmation"] = True
             finished.add(str(row["drop_id"]))
             return True
 
@@ -17055,14 +16791,6 @@ class Twitch(object):
         try:
             # The locks are taken as in __finish_earned_reward_rows.
             with _drops_report_file_lock(self):
-                if recheck is not None:
-                    # The evidence again, now the file's lock is held: while
-                    # this waited for it, another Inventory read can have
-                    # made an award ambiguous. A drop no longer confirmed is
-                    # left as it is.
-                    pending &= {str(drop_id) for drop_id in recheck() or ()}
-                    if not pending:
-                        return
                 with mutex:
                     state = getattr(self, "drop_report_state", None)
                     if state is None:
@@ -17169,7 +16897,6 @@ class Twitch(object):
                 + ", ".join(sorted(finished)),
                 level=logging.DEBUG,
             )
-        self.__journal_confirmed_awards()
 
     def __sync_campaigns(self, campaigns):
         self.__log_drop_check("sync cycle: checking inventory for drop progress")
@@ -17223,7 +16950,6 @@ class Twitch(object):
         # The watch-earned reward campaigns the inventory never lists. They
         # are synced even when the inventory sent no progress list at all.
         watch_reward_entries = self.__watch_reward_progress_entries()
-        self.__remember_drop_benefits(campaigns, campaigns_in_progress)
         if campaigns_in_progress not in [None, {}] or watch_reward_entries:
             campaigns_by_id = {campaign.id: campaign for campaign in campaigns}
             for campaign in campaigns:
@@ -17311,16 +17037,6 @@ class Twitch(object):
                         campaign_name_override=campaign_name_override,
                         category_name_override=category_name_override,
                     )
-        # Also with nothing in progress: a campaign can leave the inventory
-        # as its last drop is awarded. With the awards earlier Inventory reads
-        # showed too: this one's can be missing (a partial answer).
-        self.__finish_confirmed_drop_rows(
-            self.__awarded_drop_ids(inventory, cached=True),
-            "the inventory's awards",
-            recheck=lambda: self.__awarded_drop_ids(inventory, cached=True),
-        )
-        # Also the drops a channel listing confirmed before their award showed.
-        self.__journal_confirmed_awards(inventory)
         self.__remove_ineligible_badge_drops(campaigns)
         return campaigns
 

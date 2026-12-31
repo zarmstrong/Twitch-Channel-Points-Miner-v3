@@ -66,32 +66,23 @@ channel and the drops credited to it.
 - **Game event drops**, which Twitch awards without a claim (they are listed
   in the inventory as awarded), are recorded when the miner marks the drop's
   row captured in the Drops data, dated when Twitch awarded them. That needs
-  analytics on. An award counts once however often the inventory reports it; a
-  new award of the same reward counts again. A row is marked in one of two
-  ways:
-  - **At startup**, the inventory's awards are matched to the rows of an
-    existing Drops data file by the reward's name and image. The row is marked
-    captured but the drop is not recorded when it could be several awards (the
-    same reward awarded more than once, with nothing to tell them apart), when
-    the award's time can't be read or is after the drop ended, or when another
-    drop's row could be the same award, already captured ones included. A drop
-    is recorded only in the pass that marks its row captured.
-  - **While running**, a row is marked when Twitch's list of a channel's Drops
-    says the drop is claimed, or when the inventory shows an award with the
-    reward's ID, made within the drop's own dates and the last day, that
-    could be no other drop the miner knows of and not made before the
-    inventory last showed the drop still minutes short of it. The miner knows a drop's own
-    dates only once the inventory has listed it in progress in the same run.
-    The drop is recorded once an inventory read shows such an award, in the
-    same run and within a day of the row being marked. If the miner stops
-    first, the drop isn't recorded: the restored row is captured, which the
-    startup scrape skips. A missed record is preferred over recording an
-    award that may be another drop's.
-
-  A drop whose row was marked captured before (by a version without this, or
-  in a run whose journal couldn't start; the journal runs whenever analytics
-  is on) isn't recorded later. The one-time import of the Drops data (see
-  [Importing existing analytics data](#importing-existing-analytics-data))
+  analytics on and the Drops data file present. An award counts once however
+  often the inventory reports it; a new award of the same reward counts again.
+  When the inventory lists several awards the drop could be (the same reward
+  awarded more than once, with nothing to tell them apart) or doesn't say when
+  it was awarded, the drop is still marked captured but not recorded. The
+  same goes for an award made after the drop ended, and for an award that
+  another drop's row in the Drops data could also be, already captured ones
+  included (the reward's name and image are all the inventory gives to match
+  it by). A drop is recorded only in the pass that marks its row captured, so
+  one marked captured before (by a version without this, or in a run whose
+  journal couldn't start; the journal runs whenever analytics is on) isn't
+  recorded later. While running, the miner also marks a drop's row captured
+  once Twitch's list of a channel's Drops says the drop is claimed; such a
+  drop isn't recorded either. The inventory's award names only the reward,
+  which more than one drop can give, so it can't be tied to that drop for
+  sure, and the startup pass skips captured rows. The one-time import of the
+  Drops data (see [Importing existing analytics data](#importing-existing-analytics-data))
   counts such a drop only if it runs after the row was marked captured;
   otherwise the drop is missing from History.
 - **Channel:** a drop is credited to the channel Twitch last named for its

@@ -755,32 +755,13 @@ class DropReport:
 
         return updated
 
-    @staticmethod
-    def __record_award_claim(claim):
-        """Write one award (see __award_claim) to History's journal."""
-        history_journal.JOURNAL.record_drop(
-            claim["drop_id"],
-            claim["claim_key"],
-            name=claim["name"],
-            benefits=claim["benefits"],
-            campaign=claim["campaign"],
-            campaign_id=None,
-            game=claim["game"],
-            quest=claim["quest"],
-            minutes_required=claim["minutes_required"],
-            image=claim["image"],
-            already_claimed=False,
-            claimed_at=claim["claimed_at"],
-        )
-
     def __journal_awarded_game_event_drops(self, rewards, items, rows):
         """Write to History's journal the rewards Twitch awarded without a
         claim (the inventory's gameEventDrops), one record per report row
         __reconcile_awarded_game_event_drops marked captured and saved.
 
-        Only what that reconcile marks captured is recorded here (a row the
-        miner finished before it is left to journal_confirmed_award), so
-        nothing is recorded while analytics is off or drops_by_category.json is
+        History records only what that reconcile marks captured, so nothing
+        is recorded while analytics is off or drops_by_category.json is
         missing (it returns before marking anything).  A row is recorded
         only in the pass that marks it captured: one already captured (by
         an older version, or while the journal wasn't running) is skipped
@@ -846,7 +827,20 @@ class DropReport:
                     )
                     continue
                 try:
-                    self.__record_award_claim(claim)
+                    history_journal.JOURNAL.record_drop(
+                        claim["drop_id"],
+                        claim["claim_key"],
+                        name=claim["name"],
+                        benefits=claim["benefits"],
+                        campaign=claim["campaign"],
+                        campaign_id=None,
+                        game=claim["game"],
+                        quest=claim["quest"],
+                        minutes_required=claim["minutes_required"],
+                        image=claim["image"],
+                        already_claimed=False,
+                        claimed_at=claim["claimed_at"],
+                    )
                 except Exception:
                     logger.debug(
                         "Unable to journal an awarded game event drop", exc_info=True
@@ -855,80 +849,6 @@ class DropReport:
             logger.debug(
                 "Unable to journal the awarded game event drops", exc_info=True
             )
-
-    def __award_claim(self, item, drop_id, reward, awarded_at):
-        """What History records for a captured row (`item`) whose award is
-        `reward`, made at `awarded_at` (a naive UTC datetime)."""
-        awarded_at = awarded_at.replace(tzinfo=timezone.utc)
-        claim_key = "|".join(
-            [
-                "game-event",
-                self.__game_event_reward_identity(reward),
-                # One form for the same instant however Twitch wrote it.
-                awarded_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-            ]
-        )
-        benefit = item.get("benefit")
-        benefits = [
-            (
-                benefit
-                if isinstance(benefit, str) and benefit.strip()
-                else reward.get("name")
-            )
-        ]
-        try:
-            quest = self._hooks.is_watch_reward_drop(drop_id)
-        except Exception:
-            quest = False
-        image = None
-        if getattr(self._state, "track_drop_item_art", False) is True:
-            image = reward.get("imageURL") or item.get("item_art_url")
-        # The drop's own ID: the History import and the Drops data import
-        # count one claim per drop, so this merges with the drop's copy from
-        # the Drops data and any claim of it, and it goes to the channel
-        # noted for the drop.
-        return {
-            "drop_id": drop_id,
-            "claim_key": claim_key,
-            "name": item.get("item_name"),
-            "benefits": benefits,
-            "campaign": item.get("campaign"),
-            "game": item.get("category"),
-            "quest": quest,
-            "minutes_required": item.get("minutes_required"),
-            "image": image,
-            "claimed_at": awarded_at.timestamp(),
-        }
-
-    def journal_confirmed_award(self, row, award):
-        """Write to History's journal the award of a drop whose row the
-        miner marked captured because Twitch confirmed it earned (see
-        Twitch.__finish_confirmed_drop_rows), under the claim key the
-        reconcile of awarded inventory rewards gives that award, so it
-        counts once whichever sees it first. The caller matched the award to
-        the drop. Never raises.
-
-        A row captured from a channel listing whose award no inventory read
-        shows within 24 hours is not recorded here (see
-        Twitch.__journal_confirmed_awards), nor is one whose award this run
-        hadn't recorded by a shutdown or restart: the restored row is
-        captured, and the startup reconcile skips captured rows. A missed
-        record is accepted over recording an award that may be another
-        drop's."""
-        try:
-            drop_id = str(row.get("drop_id") or "").strip()
-            awarded_at = self._hooks.parse_twitch_datetime(award.get("lastAwardedAt"))
-            if not drop_id or awarded_at is None:
-                logger.debug(
-                    f"Not recording the award of drop {drop_id!r} in History:"
-                    " it has no drop id or no award time that can be read"
-                )
-                return
-            self.__record_award_claim(
-                self.__award_claim(row, drop_id, award, awarded_at)
-            )
-        except Exception:
-            logger.debug("Unable to journal a confirmed drop award", exc_info=True)
 
     def __game_event_award_candidates(self, rewards, item):
         """The awards a report row could be, as {(reward identity, award
@@ -1028,7 +948,40 @@ class DropReport:
                 " its award time can't be read"
             )
             return None
+        awarded_at = awarded_at.replace(tzinfo=timezone.utc)
+        claim_key = "|".join(
+            [
+                "game-event",
+                self.__game_event_reward_identity(reward),
+                # One form for the same instant however Twitch wrote it.
+                awarded_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            ]
+        )
+        benefit = item.get("benefit")
+        benefits = [
+            benefit if isinstance(benefit, str) and benefit.strip() else reward["name"]
+        ]
+        try:
+            quest = self._hooks.is_watch_reward_drop(drop_id)
+        except Exception:
+            quest = False
+        image = None
+        if getattr(self._state, "track_drop_item_art", False) is True:
+            image = reward.get("imageURL") or item.get("item_art_url")
+        # The drop's own ID: the History import and the Drops data import
+        # count one claim per drop, so this merges with the drop's copy from
+        # the Drops data and any claim of it, and it goes to the channel
+        # noted for the drop.
         return {
             "award": award,
-            **self.__award_claim(item, drop_id, reward, awarded_at),
+            "drop_id": drop_id,
+            "claim_key": claim_key,
+            "name": item_name,
+            "benefits": benefits,
+            "campaign": item.get("campaign"),
+            "game": item.get("category"),
+            "quest": quest,
+            "minutes_required": item.get("minutes_required"),
+            "image": image,
+            "claimed_at": awarded_at.timestamp(),
         }

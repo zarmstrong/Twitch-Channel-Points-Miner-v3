@@ -80,9 +80,7 @@ class DropInventoryHooks:
     - ``log_drop_check``: ``Twitch.__log_drop_check``. Side effects: it logs;
     - ``cache_drop_inventory_progress``:
       ``Twitch.__cache_drop_inventory_progress``. Side effects: it replaces
-      the cached progress of the drops in progress and records their
-      benefit IDs and dates; it is called before the answer's awards are
-      cached;
+      the cached progress of the drops in progress;
     - ``reward_group_finished_ids``: ``Twitch.__reward_group_finished_ids``;
     - ``parse_twitch_datetime``: ``Twitch.__parse_twitch_datetime``;
     - ``reward_group_prune_grace_seconds``:
@@ -847,10 +845,6 @@ class DropInventory:
                     self._hooks.log_drop_check(message, level=logging.DEBUG)
                 else:
                     logger.warning(message, extra={"emoji": ":warning:"})
-            # Before the awards are published: a sync matching a cached award
-            # must already know every drop this answer lists that the award
-            # could be (see Twitch.__awarded_drop_ids).
-            self._hooks.cache_drop_inventory_progress(inventory)
             for awarded_drop in inventory.get("gameEventDrops", []) or []:
                 if not isinstance(awarded_drop, dict):
                     continue
@@ -864,6 +858,7 @@ class DropInventory:
                     )
                 if cache_key:
                     self._state.awarded_game_event_drops[str(cache_key)] = awarded_drop
+            self._hooks.cache_drop_inventory_progress(inventory)
             with self.inventory_completions_lock():
                 self.merge_completed_drop_campaigns(inventory)
                 # Sync and startup inventory reads also observe completions.
