@@ -1578,14 +1578,30 @@ def test_channel_limited_group_left_out_at_conversion_keeps_the_fallback(
     assert checked_condition(twitch, badge_streamer(UNITE)) is bool(channels)
 
 
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        {"requirementType": "SUB"},
+        {
+            "requirementType": "WATCH",
+            "requirements": {"minutesWatched": 0, "subs": None},
+        },
+        {
+            "requirementType": "WATCH",
+            "requirements": {"minutesWatched": None, "subs": None},
+        },
+    ],
+    ids=["sub", "watch-0-minutes", "watch-no-minutes"],
+)
 def test_channel_limited_group_that_earns_no_watch_progress_isnt_counted(
-    monkeypatch,
+    monkeypatch, requirement
 ):
-    # A subscription group limited to channels earns nothing by watching:
-    # leaving it out loses nothing, so the gate still applies.
+    # A subscription group, or one with no minutes to watch, limited to
+    # channels earns nothing by watching: leaving it out loses nothing, so
+    # the gate still applies.
     limited = watch_group("sub-only", [GENERIC])
     limited["progressCriteria"] = dict(
-        limited["progressCriteria"], requirementType="SUB", channels=[{"id": "777"}]
+        limited["progressCriteria"], channels=[{"id": "777"}], **requirement
     )
     record = reward_record(watch_group("pikachu", [GO]), limited)
     assert record["_watch_reward"]["channel_limited_groups"] is False
