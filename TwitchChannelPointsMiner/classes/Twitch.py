@@ -17041,8 +17041,17 @@ class Twitch(object):
                     and not known_drop.get("incomplete", True)
                 ):
                     row["confirmed_benefit_ids"] = sorted(known_drop["benefit_ids"])
-                    row["confirmed_drop_start_at"] = known_drop["start_at"].strftime(
-                        "%Y-%m-%dT%H:%M:%SZ"
+                    # No award made before this is the drop's, as
+                    # __awarded_drop_ids rules: its start, or the earliest a
+                    # read allowed its minutes in, less the clocks' tolerance.
+                    not_before = known_drop["start_at"]
+                    if known_drop.get("done_no_earlier_than") is not None:
+                        not_before = max(
+                            not_before,
+                            known_drop["done_no_earlier_than"] - AWARD_CLOCK_TOLERANCE,
+                        )
+                    row["confirmed_award_not_before"] = not_before.strftime(
+                        "%Y-%m-%dT%H:%M:%S.%fZ"
                     )
             if flipped:
                 # Before the file is saved: if that fails, the next try finds

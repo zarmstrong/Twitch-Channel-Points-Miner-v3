@@ -110,7 +110,7 @@ def _keep_confirmed_row(previous, row):
         return dict(previous)
     kept: dict[str, Any] = dict(row)
     kept["captured_on_confirmation"] = True
-    for field in ("confirmed_benefit_ids", "confirmed_drop_start_at"):
+    for field in ("confirmed_benefit_ids", "confirmed_award_not_before"):
         if field in previous:
             kept[field] = previous[field]
     for field in ("current_minutes_watched", "percentage_progress"):
@@ -709,7 +709,7 @@ class DropReport:
                         item.get("captured_on_confirmation") is True
                         and item.get("item_name") in awarded_by_name
                         and isinstance(item.get("confirmed_benefit_ids"), list)
-                        and isinstance(item.get("confirmed_drop_start_at"), str)
+                        and isinstance(item.get("confirmed_award_not_before"), str)
                     ):
                         # Marked captured on Twitch's confirmation (see
                         # Twitch.__finish_confirmed_drop_rows), maybe before
@@ -767,8 +767,8 @@ class DropReport:
         # Outside the file lock, and only once the file was saved.
         self.__journal_awarded_game_event_drops(rewards, journalled, drops)
         for item in confirmed:
-            starts_at = self._hooks.parse_twitch_datetime(
-                item["confirmed_drop_start_at"]
+            not_before = self._hooks.parse_twitch_datetime(
+                item["confirmed_award_not_before"]
             )
             ids = {str(benefit_id) for benefit_id in item["confirmed_benefit_ids"]}
             own = []
@@ -779,9 +779,9 @@ class DropReport:
                     else None
                 )
                 if (
-                    starts_at is not None
+                    not_before is not None
                     and awarded_at is not None
-                    and awarded_at >= starts_at
+                    and awarded_at >= not_before
                     and str(reward.get("id")) in ids
                 ):
                     own.append(reward)

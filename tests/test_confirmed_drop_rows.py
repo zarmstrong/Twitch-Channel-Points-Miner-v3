@@ -1102,6 +1102,26 @@ def test_the_startup_scrape_records_only_the_confirmed_drops_own_award(miner, re
     assert recorded == []
 
 
+def test_the_startup_scrape_keeps_declining_an_award_made_before_the_drop_was_short(
+    miner, recorded
+):
+    """An award the run declined, as made before the inventory showed the
+    drop minutes short, is not recorded for it after a restart either
+    (review loop round 10)."""
+    miner.sync(miner.in_progress(5))
+    earlier = award(awarded_at=twitch_time(minutes=1))
+    miner.sync(miner.in_progress(5), awards=[earlier])
+    miner.assert_rows("in_progress", 5)
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", REQUIRED)
+
+    miner.new_session()
+    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": [earlier]})
+    miner.twitch.scrape_drop_progress_from_inventory()
+
+    assert recorded == []
+
+
 def test_an_unclaimed_snapshot_after_a_restart_keeps_the_confirmed_row(miner):
     """An Inventory answer from before the claim no longer puts a confirmed
     row back in progress (review loop round 9)."""
