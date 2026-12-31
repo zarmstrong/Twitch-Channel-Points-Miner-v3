@@ -16821,17 +16821,19 @@ class Twitch(object):
         }
 
     def __journal_confirmed_awards(self, inventory=None):
-        """Write to History the awards of the drops whose rows
-        __finish_confirmed_drop_rows took from not captured to captured, as
-        the startup reconcile does for the rows it marks captured: that
-        reconcile skips these rows from now on. An award is looked for in
-        `inventory` and in the awards seen so far; a drop without one stays
-        pending, and so does one whose rows are not saved yet, until 24 hours
-        after its row was marked: then it is dropped, unrecorded. History
-        counts a drop once, also when the miner's own claim of it is
-        recorded. The caller must not hold the claim lock,
-        drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
-        analytics_mutex or reward_group_finished_lock."""
+        """Write to History the awards of the drops of which
+        __finish_confirmed_drop_rows took a row, in memory or in the file,
+        from not captured to captured, as the startup reconcile does for the
+        rows it marks captured: that reconcile skips these rows from now on.
+        An award is looked for in `inventory` and in the awards seen so far;
+        a drop without one stays pending, and so does one whose rows are not
+        saved yet, until 24 hours after its row was marked: then it is
+        dropped, unrecorded. A drop noted again after its award was recorded
+        gives the same claim key, which History counts once; it also counts a
+        drop once when the miner's own claim of it is recorded. The caller
+        must not hold the claim lock, drop_report_order_lock,
+        drops_report_file_lock, watch_reward_lock, analytics_mutex or
+        reward_group_finished_lock."""
         mutex = getattr(self, "analytics_mutex", None)
         if mutex is None:
             return
@@ -16866,14 +16868,19 @@ class Twitch(object):
         in-memory report too, captured already or not, or such a write would
         replace it in the file. One only memory has, because its write
         failed, is added to the file. A drop without a row gets none. One
-        whose row was not captured before is noted with that row for 24
-        hours, for __journal_confirmed_awards.
+        with a row, in memory or in the file, that was not captured before is
+        noted with that row for 24 hours, for __journal_confirmed_awards.
+        That includes a drop captured in memory already whose row in the file
+        a failed write left in progress: its award can be journalled again,
+        under the same claim key, and History counts it once.
 
         A drop is done when its rows could be read and written and the file
-        has every row memory has of it. That is remembered for 2 days: until
-        then it is done again only if the in-memory report has got an
-        unfinished row of it since, and after that once more, for one read of
-        the file. The caller must not hold the claim lock,
+        has every row memory has of it. That is remembered for 2 days
+        (confirmed_drop_rows_finished): until then it is done again only if
+        the in-memory report has got an unfinished row of it since, and after
+        that once more, for one read of the file. Done again, it is forgotten
+        until its rows are saved: a row captured in memory doesn't say that
+        the file has it. The caller must not hold the claim lock,
         drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
         analytics_mutex or reward_group_finished_lock."""
         mutex = getattr(self, "analytics_mutex", None)
@@ -16934,6 +16941,18 @@ class Twitch(object):
             finished.add(str(row["drop_id"]))
             return True
 
+        def finish_memory_rows():
+            """The pending drops' rows in memory, all made captured and kept
+            over a later write. Called with the analytics lock held."""
+            rows = []
+            for key, row in state.items():
+                if isinstance(row, dict) and str(row.get("drop_id") or "") in pending:
+                    finish(row)
+                    # Also a row captured by its minutes alone.
+                    captured_keys.add(key)
+                    rows.append(row)
+            return rows
+
         try:
             # The locks are taken as in __finish_earned_reward_rows.
             with _drops_report_file_lock(self):
@@ -16944,14 +16963,11 @@ class Twitch(object):
                     captured_keys = getattr(self, "drop_report_captured_keys", None)
                     if captured_keys is None:
                         captured_keys = self.drop_report_captured_keys = set()
-                    for key, row in state.items():
-                        finish(row)
-                        if (
-                            isinstance(row, dict)
-                            and str(row.get("drop_id") or "") in pending
-                        ):
-                            # Also a row captured by its minutes alone.
-                            captured_keys.add(key)
+                    # Before memory's rows change: put back once the file is
+                    # saved.
+                    for drop_id in pending:
+                        self.confirmed_drop_rows_finished.pop(drop_id, None)
+                    finish_memory_rows()
 
                 def finish_file_row(row) -> bool:
                     if (
@@ -16980,12 +16996,12 @@ class Twitch(object):
                         if isinstance(row, dict)
                     }
                     with mutex:
+                        # Finished again: another thread can have stored a
+                        # drop's first row since memory's were finished above.
                         return [
                             row.copy()
-                            for row in state.values()
-                            if isinstance(row, dict)
-                            and str(row.get("drop_id") or "") in pending
-                            and self.__drop_report_identity_key(row) not in keys
+                            for row in finish_memory_rows()
+                            if self.__drop_report_identity_key(row) not in keys
                         ]
 
                 self.__finish_report_file_rows(finish_file_row, rows_missing_from)

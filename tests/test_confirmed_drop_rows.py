@@ -7,6 +7,7 @@ import copy
 import importlib
 import json
 import os
+import threading
 from datetime import timedelta, timezone
 from types import SimpleNamespace
 
@@ -424,6 +425,55 @@ def test_an_older_copy_stored_during_the_file_read_does_not_win(miner, minutes):
     miner.assert_rows("captured", 30)
 
 
+def test_a_first_row_stored_during_the_file_read_is_finished(miner, recorded):
+    """A sync stores the drop's first row while the writer reads the file,
+    and writes it to the file after the writer is done."""
+    miner.sync(other_drop(miner.in_progress(7)))
+    cache_awards(miner, AWARD)
+    stored, write = threading.Event(), threading.Event()
+    report_file_lock = drop_report_module._drops_report_file_lock
+    read = twitch_module._read_drops_report_file
+
+    def lock_after_the_writer(state):
+        # The sync takes the file's lock once its row is in memory.
+        stored.set()
+        assert write.wait(10)
+        return report_file_lock(state)
+
+    sync = threading.Thread(
+        target=miner.sync, args=(miner.in_progress(18),), daemon=True
+    )
+
+    def read_while_the_sync_stores(analytics_file):
+        if not stored.is_set():
+            assert miner.memory_rows() == []
+            sync.start()
+            assert stored.wait(10)
+            assert [row["status"] for row in miner.memory_rows()] == ["in_progress"]
+        return read(analytics_file)
+
+    miner.monkeypatch.setattr(
+        drop_report_module, "_drops_report_file_lock", lock_after_the_writer
+    )
+    miner.monkeypatch.setattr(
+        twitch_module, "_read_drops_report_file", read_while_the_sync_stores
+    )
+    try:
+        miner.check_channel("CLAIMED")
+        miner.assert_rows("captured", 30)
+        assert claim_keys(recorded) == [CLAIM_KEY]
+    finally:
+        write.set()
+        sync.join(10)
+    assert not sync.is_alive()
+    miner.assert_rows("captured", 30)
+
+    # Kept over a later older copy too.
+    miner.sync(miner.in_progress(25))
+    miner.assert_rows("captured", 30)
+    assert claim_keys(recorded) == [CLAIM_KEY]
+
+
 def failing_replace(source, target):
     raise OSError("disk full")
 
@@ -503,6 +553,24 @@ def test_a_failed_write_is_tried_again(miner, evidence):
     confirm()
     miner.assert_rows("captured", 30)
     assert DROP_ID in miner.twitch.confirmed_drop_rows_finished
+
+
+def test_a_failed_write_of_a_drop_done_before_is_tried_again(miner):
+    """A drop done while it had no row is not done for the row it gets later
+    until that row is saved."""
+    miner.sync(other_drop(miner.in_progress(7)))
+    miner.check_channel("CLAIMED")
+    miner.sync(miner.in_progress(18))
+    miner.assert_rows("in_progress", 18)
+
+    with miner.monkeypatch.context() as patch:
+        patch.setattr(os, "replace", failing_replace)
+        miner.check_channel("CLAIMED")
+    assert [row["status"] for row in miner.memory_rows()] == ["captured"]
+    assert [row["status"] for row in miner.file_rows()] == ["in_progress"]
+
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", 30)
 
 
 def test_a_finished_drop_listed_again_leaves_the_file_alone(miner):
