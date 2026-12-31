@@ -446,11 +446,12 @@ def test_end_times_a_second_apart_still_link(monkeypatch):
     assert checked_condition(twitch, badge_streamer(GENERIC)) is False
 
 
-def test_catalog_refresh_in_progress_keeps_the_link(monkeypatch):
-    # A refresh clears the catalog before it reads it again, and a failed
-    # read leaves it empty: the channel's last check still names the
-    # catalog's campaign, whose reward record still counts elsewhere.
-    twitch = gate_twitch(monkeypatch, [go_and_unite_record()])
+def catalog_refreshing_twitch(monkeypatch, records):
+    """A gate Twitch whose catalog comes from the real
+    __twitchdrops_app_fallback, over a scraper whose front page and game
+    page (state["front"], state["campaigns"]) a test changes between
+    refreshes."""
+    twitch = gate_twitch(monkeypatch, records)
     twitch.twitchdrops_app_campaigns = {}
     twitch.gql.post_gql_request_raw = lambda operation, request: {
         "data": {"currentUser": {"availableBadges": []}}
@@ -459,50 +460,92 @@ def test_catalog_refresh_in_progress_keeps_the_link(monkeypatch):
     twitch.completed_badge_campaign_signature_cache = None
     twitch.twitchdrops_app_upcoming_starts = {}
     twitch.awarded_game_event_drops = {}
-    pages = {
+    state = {
         "front": lambda self: [
             {
                 "slug": "pokemon",
                 "game": "Pokémon",
                 "url": "https://twitchdrops.app/game/pokemon",
             }
-        ]
+        ],
+        "campaigns": [catalog_campaign(GIST_ID, "Pokemon Evolutions")],
     }
     monkeypatch.setattr(
-        TwitchDropsAppScraper, "scrape_front_page", lambda self: pages["front"](self)
+        TwitchDropsAppScraper, "scrape_front_page", lambda self: state["front"](self)
     )
     monkeypatch.setattr(
         TwitchDropsAppScraper,
         "scrape",
         lambda self, category: {
             "game": "Pokémon",
-            "campaigns": [
-                {
-                    "id": GIST_ID,
-                    "name": "Pokemon Evolutions",
-                    "ends_at": "2099-01-01T00:00:00+00:00",
-                    "all_channels": True,
-                    "channels": [],
-                    "drops": [{"name": "Pikachu"}],
-                }
-            ],
+            "campaigns": copy.deepcopy(state["campaigns"]),
         },
     )
+    return twitch, state
+
+
+def catalog_campaign(campaign_id, name, ends_at="2099-01-01T00:00:00+00:00"):
+    return {
+        "id": campaign_id,
+        "name": name,
+        "ends_at": ends_at,
+        "all_channels": True,
+        "channels": [],
+        "drops": [{"name": f"{name} reward"}],
+    }
+
+
+def refresh_catalog(twitch, inventory=None):
     twitch._Twitch__twitchdrops_app_fallback(
-        ["pokemon"], set(), {"completedRewardCampaigns": []}
+        ["pokemon"], set(), inventory or {"completedRewardCampaigns": []}
     )
+
+
+def test_catalog_refresh_in_progress_keeps_the_link(monkeypatch):
+    # A refresh clears the catalog before it reads it again, and a failed
+    # read leaves it empty: the channel's last check still names the
+    # catalog's campaign, whose reward record still counts elsewhere.
+    twitch, state = catalog_refreshing_twitch(monkeypatch, [go_and_unite_record()])
+    refresh_catalog(twitch)
     assert [c["id"] for c in twitch.twitchdrops_app_campaigns["pokemon"]] == [GIST_ID]
     assert checked_condition(twitch, badge_streamer(GENERIC)) is False
 
     def fail(self):
         raise requests.RequestException("catalog down")
 
-    pages["front"] = fail
-    twitch._Twitch__twitchdrops_app_fallback(
-        ["pokemon"], set(), {"completedRewardCampaigns": []}
-    )
+    state["front"] = fail
+    refresh_catalog(twitch)
 
     assert twitch.twitchdrops_app_campaigns == {}
+    assert twitch._Twitch__category_drops_condition(badge_streamer_with_gist()) is False
+
+
+def test_known_catalog_campaigns_are_merged_pruned_and_kept_on_stand_down(
+    monkeypatch,
+):
+    twitch, state = catalog_refreshing_twitch(monkeypatch, [go_and_unite_record()])
+    twitch.twitchdrops_app_known_campaigns = {
+        "ended": ("Ended Campaign", "2020-01-01T00:00:00+00:00")
+    }
+    refresh_catalog(twitch)
+    # Another campaign in the next read: both are known, the ended one isn't.
+    state["campaigns"] = [catalog_campaign("twitchdrops-app-other", "Other")]
+    refresh_catalog(twitch)
+
+    known = {
+        GIST_ID: ("Pokemon Evolutions", "2099-01-01T00:00:00+00:00"),
+        "twitchdrops-app-other": ("Other", "2099-01-01T00:00:00+00:00"),
+    }
+    assert twitch.twitchdrops_app_known_campaigns == known
+
+    # Without completion evidence the catalog stands down and is emptied;
+    # what is known of its campaigns stays.
+    refresh_catalog(
+        twitch, {"dropCampaignsInProgress": [], "completedRewardCampaigns": None}
+    )
+    assert twitch.twitchdrops_app_campaigns == {}
+    assert twitch.twitchdrops_app_known_campaigns == known
+    twitch.category_campaign_eligibility[("pokemon", "badge-channel")] = (1, 1)
     assert twitch._Twitch__category_drops_condition(badge_streamer_with_gist()) is False
 
 
@@ -640,7 +683,10 @@ def test_badge_pick_with_frozen_progress_rotates(monkeypatch, caplog, case):
 
     assert first == set()
     assert second == {(live_slug, "badge-channel")}
-    assert twitch.drop_watch_health[live_slug]["rotation_from"] == "badge-channel"
+    assert (
+        twitch.drop_watch_health[(live_slug, "badge-channel")]["rotation_from"]
+        == "badge-channel"
+    )
     assert (
         "rotating to another eligible channel for these campaigns (alternative)"
         in caplog.text
@@ -655,9 +701,9 @@ def test_badge_pick_without_alternative_keeps_watching(monkeypatch, caplog, case
     results = stall_calls(twitch, [pick], times=(1000, 1700, 1800))
 
     assert results == [set(), set(), set()]
-    assert twitch.drop_watch_health[live_slug]["waiting_for_alternative"] == (
-        "badge-channel"
-    )
+    assert twitch.drop_watch_health[(live_slug, "badge-channel")][
+        "waiting_for_alternative"
+    ] == ("badge-channel")
     # Warned once, not on every pass.
     assert (
         caplog.text.count(
@@ -677,13 +723,16 @@ def test_badge_pick_progress_moving_resets_the_timer(monkeypatch):
     second = stall_calls(twitch, [pick, alternative], times=(1700,))
 
     assert second == [set()]
-    assert twitch.drop_watch_health[live_slug]["last_progress_at"] == 1700
+    assert (
+        twitch.drop_watch_health[(live_slug, "badge-channel")]["last_progress_at"]
+        == 1700
+    )
 
 
 def test_badge_pick_state_is_dropped_once_its_rows_are_gone(monkeypatch):
     twitch, pick, alternative, live_slug = special_events_case()
     stall_calls(twitch, [pick, alternative])
-    assert live_slug in twitch.drop_watch_health
+    assert (live_slug, "badge-channel") in twitch.drop_watch_health
 
     twitch.drop_inventory_progress = {}
     assert stall_calls(twitch, [pick, alternative], times=(1800,)) == [set()]
@@ -693,7 +742,7 @@ def test_badge_pick_state_is_dropped_once_its_rows_are_gone(monkeypatch):
 def test_badge_pick_state_goes_with_its_rows_whatever_its_live_game_has(monkeypatch):
     twitch, pick, alternative, live_slug = special_events_case()
     stall_calls(twitch, [pick, alternative])
-    assert twitch.drop_watch_health[live_slug]["blocked_until"] == {
+    assert twitch.drop_watch_health[(live_slug, "badge-channel")]["blocked_until"] == {
         "badge-channel": 2300
     }
 
@@ -701,7 +750,7 @@ def test_badge_pick_state_goes_with_its_rows_whatever_its_live_game_has(monkeypa
     twitch.drop_inventory_progress = {"example-game": (progress_row("other"),)}
 
     assert stall_calls(twitch, [pick, alternative], times=(1800,)) == [set()]
-    assert live_slug not in twitch.drop_watch_health
+    assert (live_slug, "badge-channel") not in twitch.drop_watch_health
 
 
 def test_unrelated_channel_is_no_alternative_for_a_badge_pick(monkeypatch, caplog):
@@ -745,7 +794,7 @@ def test_live_games_unrelated_rows_dont_hide_a_badge_stall(monkeypatch, caplog):
     )
 
     assert (first, second) == (set(), {(live_slug, "badge-channel")})
-    assert twitch.drop_watch_health[live_slug]["progress"] == (
+    assert twitch.drop_watch_health[(live_slug, "badge-channel")]["progress"] == (
         progress_row("campaign-1"),
     )
 
@@ -881,11 +930,65 @@ def test_two_watched_channels_in_one_game_dont_reset_each_others_clock(
     assert "for these campaigns (second-badge)" in caplog.text
 
 
+def test_badge_channel_doesnt_hide_a_category_picks_stall_in_its_game(
+    monkeypatch, caplog
+):
+    # A badge channel watched in the second slot (listed first) and the
+    # category Drops pick, live in one game: the badge channel's campaign
+    # moves, the pick's stays frozen. Each is judged by its own rows.
+    game = {"id": "5", "displayName": "Game"}
+    badge = badge_streamer(game, "badge-first")
+    badge.is_watching = True
+    badge.stream.campaigns_ids = ["campaign-a"]
+    pick = badge_streamer(game, "category-pick", badge=False)
+    pick.is_watching = True
+    alternative = badge_streamer(game, "alternative", badge=False)
+    twitch = stall_twitch(
+        {
+            "game": (progress_row("campaign-b"),),
+            "other-game": (progress_row("campaign-a"),),
+        },
+        {
+            ("game", "badge-first"): (1, 1),
+            ("game", "category-pick"): (1, 1),
+            ("game", "alternative"): (1, 1),
+        },
+    )
+    results = []
+    for now, minutes in [(1000, 0), (1700, 1), (2400, 2)]:
+        twitch.drop_inventory_progress["other-game"] = (
+            progress_row("campaign-a", current=minutes),
+        )
+        results.extend(stall_calls(twitch, [badge, pick, alternative], times=(now,)))
+
+    assert results[1] == {("game", "category-pick")}
+    assert "rotating to another eligible Game channel (alternative)" in caplog.text
+
+
+def test_two_watched_category_channels_in_one_game_dont_reset_each_other(
+    monkeypatch, caplog
+):
+    # They share the game's state and rows: the first judged keeps it, the
+    # other doesn't restart its clock on every pass.
+    game = {"id": "5", "displayName": "Game"}
+    first = badge_streamer(game, "first", badge=False)
+    second = badge_streamer(game, "second", badge=False)
+    for streamer in (first, second):
+        streamer.is_watching = True
+    twitch = stall_twitch(
+        {"game": (progress_row("campaign-b"),)},
+        {("game", "first"): (1, 1), ("game", "second"): (1, 1)},
+    )
+
+    assert stall_calls(twitch, [first, second]) == [set(), {("game", "first")}]
+    assert "rotating to another eligible Game channel (second)" in caplog.text
+
+
 def test_rows_filed_under_several_categories_count_once(monkeypatch):
     twitch, pick, alternative, live_slug = linked_reward_case()
     stall_calls(twitch, [pick, alternative], times=(1000,))
 
-    assert twitch.drop_watch_health[live_slug]["progress"] == (
+    assert twitch.drop_watch_health[(live_slug, "badge-channel")]["progress"] == (
         progress_row(REWARD_ID, name=REWARD_NAME),
     )
 
@@ -946,7 +1049,8 @@ def test_alternative_the_selector_wont_pick_is_none(
 
     assert stall_calls(twitch, [pick, alternative]) == [set(), set()]
     assert "rotating" not in caplog.text
-    assert twitch.drop_watch_health[live_slug]["waiting_for_alternative"] == username
+    key = (live_slug, username) if case is badge_stall_case else live_slug
+    assert twitch.drop_watch_health[key]["waiting_for_alternative"] == username
 
 
 @pytest.mark.parametrize(

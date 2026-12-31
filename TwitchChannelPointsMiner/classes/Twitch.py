@@ -2015,6 +2015,18 @@ class Twitch(object):
             and not self._is_streak_only(candidate)
         ) or self._streak_worth_watching(candidate)
 
+    @staticmethod
+    def __health_cooldowns(health, now) -> set:
+        """The (live game slug, login) pairs benched now by the stall
+        states in health, which the selector skips. A Drop badge channel's
+        state is keyed (live game slug, login), the others' by the slug."""
+        return {
+            (key[0] if isinstance(key, tuple) else key, username)
+            for key, state in health.items()
+            for username, deadline in state.get("blocked_until", {}).items()
+            if deadline > now
+        }
+
     def __drop_progress_streamer_cooldowns(
         self, streamers, now: float, stall_seconds: float
     ) -> set:
@@ -2026,32 +2038,27 @@ class Twitch(object):
         health = getattr(self, "drop_watch_health", {})
         self.drop_watch_health = health
 
-        for game_slug in list(health):
-            # A Drop badge channel's state is filed under its live game but
-            # kept by its campaigns' rows (see below).
-            entry = health[game_slug]
+        for key in list(health):
+            # A Drop badge channel's state is its own, filed under its live
+            # game and its login, and kept by its campaigns' rows (see below).
+            entry = health[key]
             if "campaign_ids" in entry:
                 has_rows = bool(
                     self.__progress_rows_of(progress_by_game, entry["campaign_ids"])
                 )
             else:
-                has_rows = game_slug in progress_by_game
+                has_rows = key in progress_by_game
             if not has_rows:
-                health.pop(game_slug, None)
+                health.pop(key, None)
                 continue
-            blocked_until = health[game_slug].get("blocked_until", {})
+            blocked_until = health[key].get("blocked_until", {})
             for username, deadline in list(blocked_until.items()):
                 if deadline <= now:
                     blocked_until.pop(username, None)
 
         inventory_updated_at = getattr(self, "drop_inventory_progress_updated_at", 0)
         if inventory_updated_at == 0 or (now - inventory_updated_at) > 3 * 60:
-            return {
-                (game_slug, username)
-                for game_slug, state in health.items()
-                for username, deadline in state.get("blocked_until", {}).items()
-                if deadline > now
-            }
+            return self.__health_cooldowns(health, now)
 
         # A configured or followed stream that took the Drops slot from a
         # discovered pick it covers is watched for stalls too. When Twitch
@@ -2092,23 +2099,30 @@ class Twitch(object):
             # whichever game they are filed under: its live game's rows can
             # be other campaigns' (see __badge_pick_progress_campaigns).
             campaign_ids = None
+            key = game_slug
             if StreamerSource.BADGES in discovery_sources(streamer):
                 campaign_ids = self.__badge_pick_progress_campaigns(streamer)
                 progress = self.__progress_rows_of(progress_by_game, campaign_ids)
+                # Its own state: another channel live in the game is judged
+                # by other rows, which must not restart its clock.
+                key = (game_slug, streamer.username)
             else:
                 progress = progress_by_game.get(game_slug)
             if progress:
-                judged.append((streamer, game_name, game_slug, campaign_ids, progress))
-        # The channels judged under each game's state this pass. Two of them
-        # watched at once in one game (a badge channel the Followers list
-        # also loaded, say) share the state: the one it follows keeps it, or
-        # each would restart the other's clock on every pass.
+                judged.append(
+                    (streamer, game_name, game_slug, key, campaign_ids, progress)
+                )
+        # The channels judged under each state this pass. Two category or
+        # wildcard channels watched at once in one game (one in the Drops
+        # slot, one the Followers list loaded too, say) share its state and
+        # its rows: the one it follows keeps it, or each would restart the
+        # other's clock on every pass.
         judged_names: dict = {}
-        for streamer, _, game_slug, _, _ in judged:
-            judged_names.setdefault(game_slug, set()).add(streamer.username)
-        for streamer, game_name, game_slug, campaign_ids, progress in judged:
+        for streamer, _, _, key, _, _ in judged:
+            judged_names.setdefault(key, set()).add(streamer.username)
+        for streamer, game_name, game_slug, key, campaign_ids, progress in judged:
             state = health.setdefault(
-                game_slug,
+                key,
                 {
                     "username": streamer.username,
                     "progress": progress,
@@ -2119,7 +2133,7 @@ class Twitch(object):
                 },
             )
             owner = state.get("username")
-            if owner != streamer.username and owner in judged_names[game_slug]:
+            if owner != streamer.username and owner in judged_names[key]:
                 continue
             if campaign_ids is None:
                 state.pop("campaign_ids", None)
@@ -2182,6 +2196,9 @@ class Twitch(object):
                 continue
 
             alternatives = []
+            # Benched channels, as the selector skips them: by their own
+            # live game, whichever state benched them.
+            benched = self.__health_cooldowns(health, now)
             for candidate in streamers:
                 if (
                     candidate.username == streamer.username
@@ -2192,15 +2209,11 @@ class Twitch(object):
                     or self.__drops_condition(candidate) is not True
                     or not self.__selector_would_pick(candidate, now)
                     or blocked_until.get(candidate.username, 0) > now
-                    # Benched in its own live game (another game's state for
-                    # a badge channel's stall; this one for the others).
                     or (
-                        health.get(self.__slugify(candidate.stream.game_name() or ""))
-                        or {}
+                        self.__slugify(candidate.stream.game_name() or ""),
+                        candidate.username,
                     )
-                    .get("blocked_until", {})
-                    .get(candidate.username, 0)
-                    > now
+                    in benched
                     or (candidate.online_at != 0 and (now - candidate.online_at) <= 30)
                 ):
                     continue
@@ -2239,12 +2252,7 @@ class Twitch(object):
                     extra={"emoji": ":warning:", "event": Events.DROP_STATUS},
                 )
 
-        return {
-            (game_slug, username)
-            for game_slug, state in health.items()
-            for username, deadline in state.get("blocked_until", {}).items()
-            if deadline > now
-        }
+        return self.__health_cooldowns(health, now)
 
     def __drop_variant_entries(self, drop_dict):
         benefit_edges = drop_dict.get("benefitEdges", []) or []
