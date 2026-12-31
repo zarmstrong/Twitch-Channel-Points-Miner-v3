@@ -16755,7 +16755,6 @@ class Twitch(object):
         # The pending drops' rows only the file has (or should have): kept
         # over later writes once the file holds them captured.
         file_only_found = set()
-        claimed_before = set()
 
         def finish(row) -> bool:
             # Called with the analytics lock held.
@@ -16789,19 +16788,17 @@ class Twitch(object):
         # confirmation of this session in memory.
         earlier = set()
 
-        def leave_out_of_memory(key, row) -> bool:
-            """Take an earlier run's confirmed drop's row (`row`, an older
-            copy stored in this session) out of memory, which the session
+        def leave_out_of_memory(key):
+            """Take an earlier run's confirmed drop's row (an older copy
+            stored in this session) out of memory, which the session
             and daily reports count as this session's progress, and keep
             later writes of the drop out of it (file_only_found), as
-            DropReport does for a write that finds such a row in the file.
-            A row whose claim Twitch accepted in this session is kept.
-            Called with the analytics lock held."""
-            if row.get("status") == "captured" and key in claimed_before:
-                return False
+            DropReport does for a write that finds such a row in the file:
+            a captured row restored from an earlier session's daily state
+            too, which can be older than the confirmation. Called with the
+            analytics lock held."""
             state.pop(key, None)
             file_only_found.add(key)
-            return True
 
         def finish_memory_rows():
             """The pending drops' rows in memory, all made captured and kept
@@ -16814,7 +16811,8 @@ class Twitch(object):
                     marked_before.setdefault(
                         key, row.get("captured_on_confirmation") is True
                     )
-                    if key in earlier and leave_out_of_memory(key, row):
+                    if key in earlier:
+                        leave_out_of_memory(key)
                         continue
                     finish(row)
                     # Also a row captured by its minutes alone.
@@ -16832,9 +16830,6 @@ class Twitch(object):
                     captured_keys = getattr(self, "drop_report_captured_keys", None)
                     if captured_keys is None:
                         captured_keys = self.drop_report_captured_keys = set()
-                    # The rows captured on a claim Twitch accepted, before this
-                    # pass adds its own.
-                    claimed_before = set(captured_keys)
                     # Before memory's rows change: put back once the file is
                     # saved.
                     for drop_id in pending:
@@ -16879,7 +16874,7 @@ class Twitch(object):
                             # session's baseline.
                             file_only_found.add(key)
                         elif key in earlier:
-                            leave_out_of_memory(key, stored)
+                            leave_out_of_memory(key)
                         elif not settled(stored):
                             # Also over an older copy another thread stored
                             # since memory's rows were finished above.

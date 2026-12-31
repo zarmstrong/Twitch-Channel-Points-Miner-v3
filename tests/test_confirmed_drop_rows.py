@@ -931,6 +931,42 @@ def test_a_stale_copy_stored_during_a_confirmation_stays_out_of_memory(miner, du
     )
 
 
+@pytest.mark.parametrize("then", ["listing", "sync"])
+def test_a_restored_row_older_than_the_confirmation_adds_no_progress(miner, then):
+    """The daily state saved a lagging captured row (25/30) before a channel
+    listing confirmed the drop, and the miner stopped before saving it
+    again: the restored row is an earlier session's copy, older than the
+    file's, and must not turn into minutes gained this session (review
+    loop round 18)."""
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
+    miner.restored_at_25()
+    lagging = miner.in_progress(25)
+    lagging["timeBasedDrops"][0]["self"]["isClaimed"] = True
+    miner.sync(lagging)
+    saved_state = miner.twitch.drop_report_snapshot()
+    assert [row["status"] for row in saved_state.values()] == ["captured"]
+    miner.check_channel("CLAIMED")
+    confirmed = confirmed_fields(miner)
+    miner.new_session()
+    miner.twitch.restore_drop_report_state(saved_state)
+    baseline = miner.twitch.drop_report_snapshot()
+
+    if then == "listing":
+        miner.check_channel("CLAIMED")
+    else:
+        miner.sync(lagging)
+        assert miner.memory_rows() == []
+
+    assert confirmed_fields(miner) == confirmed
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
+
+
 def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
     """The row was kept over later writes before the file held it captured
     (review loop round 7)."""

@@ -553,17 +553,16 @@ class DropReport:
         of memory, which the session and daily reports count as this
         session's progress, and later writes of the drop stay out of it
         (drop_report_file_only_captured_keys), as for a row Twitch confirms
-        while only the file has it. A row whose claim Twitch accepted in
-        this session is kept. Called with the report file's lock held."""
+        while only the file has it. That includes a captured row restored
+        from an earlier session's daily state (restore_drop_report_state),
+        which can be older than the confirmation; a session's own claim of a
+        drop confirmed earned in an earlier run can't be accepted. Called
+        with the report file's lock held."""
         with self._state.analytics_mutex:
             stored = self._state.drop_report_state.get(report_key)
-            captured_keys = getattr(self._state, "drop_report_captured_keys", None)
-            if isinstance(stored, dict) and (
-                stored.get("captured_on_confirmation") is True
-                or (
-                    stored.get("status") == "captured"
-                    and report_key in (captured_keys or ())
-                )
+            if (
+                isinstance(stored, dict)
+                and stored.get("captured_on_confirmation") is True
             ):
                 return
             self._state.drop_report_state.pop(report_key, None)
