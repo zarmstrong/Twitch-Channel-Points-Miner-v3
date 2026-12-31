@@ -323,6 +323,38 @@ def test_a_recent_award_outside_the_drops_dates_leaves_its_row(
     assert before[0][0]["status"] != "captured"
 
 
+def other_inventory_read(miner, *entries):
+    """Category discovery, the claim sweep or the startup scrape read the
+    Inventory: DropInventory hands every answer to this hook."""
+    miner.twitch._Twitch__cache_drop_inventory_progress(
+        {"dropCampaignsInProgress": list(entries), "gameEventDrops": []}
+    )
+
+
+def test_a_drop_only_another_inventory_read_listed_makes_an_award_ambiguous(miner):
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(12), "twin-drop", BENEFIT_ID)
+    other_inventory_read(miner, miner.in_progress(25), twin)
+
+    miner.sync(miner.in_progress(25), awards=[award()])
+
+    miner.assert_rows("in_progress", 25)
+    assert set(miner.twitch.known_drop_benefits) == {DROP_ID, "twin-drop"}
+
+
+def test_a_drop_only_another_inventory_read_listed_is_confirmed(miner):
+    miner.sync(miner.in_progress(18))
+    snapshot = miner.twitch.drop_report_snapshot()
+    miner.new_session()
+    miner.twitch.restore_drop_report_state(snapshot)
+    other_inventory_read(miner, miner.in_progress(25))
+
+    # Gone from the sync's Inventory: only the other read saw the drop.
+    miner.sync(awards=[award()])
+
+    miner.assert_rows("captured", REQUIRED)
+
+
 def test_a_drop_known_from_a_synced_campaign_only_makes_an_award_ambiguous(miner):
     miner.restored_at_25()
     rival = other_drop(miner.campaign, "rival-drop", BENEFIT_ID)

@@ -562,6 +562,7 @@ class Twitch(object):
         "confirmed_drop_rows_finished",
         "confirmed_drop_awards_pending",
         "known_drop_benefits",
+        "known_drop_benefits_lock",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "reward_group_finished_lock",
@@ -1609,6 +1610,11 @@ class Twitch(object):
         return re.sub(r"[^a-z0-9]+", "-", ascii_value.lower()).strip("-")
 
     def __cache_drop_inventory_progress(self, inventory: dict):
+        # Every Inventory read's drops, for matching awards once their
+        # campaign has left it (see __awarded_drop_ids): category discovery,
+        # the claim sweep and the startup scrape read it too, not only the
+        # sync.
+        self.__remember_drop_benefits((), inventory.get("dropCampaignsInProgress"))
         with self.__drop_state_lock("drop_inventory_cache_lock"):
             progress_by_game = {}
             finished_ids = set()
@@ -16673,8 +16679,9 @@ class Twitch(object):
     def __remember_drop_benefits(self, campaigns, campaigns_in_progress):
         """Keep each drop's benefit IDs and window, for __awarded_drop_ids,
         once its campaign has left the inventory: from the synced campaigns
-        (before clear_drops takes their claimed drops out) and the
-        inventory's own entries. Only an inventory entry is sure to have the
+        (before clear_drops takes their claimed drops out) and the entries
+        of every Inventory read (see __cache_drop_inventory_progress), the
+        sync's and others'. Only an inventory entry is sure to have the
         drop's own dates (`from_inventory`): a campaign built from a channel
         listing gives its drops the campaign's, which can be wider. So a
         synced campaign never replaces an inventory entry, and a drop known
@@ -16683,7 +16690,7 @@ class Twitch(object):
         A drop that ended more than a day ago is forgotten: __awarded_drop_ids
         takes no award older than that, which such a drop's window can't
         hold."""
-        known = dict(getattr(self, "known_drop_benefits", None) or {})
+        updates = {}
 
         def remember(drop_id, edges, start_at, end_at, campaign_id, **source):
             benefit_ids = frozenset(
@@ -16695,7 +16702,7 @@ class Twitch(object):
             )
             if drop_id in [None, ""] or not benefit_ids or not start_at or not end_at:
                 return
-            known[str(drop_id)] = {
+            updates[str(drop_id)] = {
                 "benefit_ids": benefit_ids,
                 "start_at": start_at,
                 "end_at": end_at,
@@ -16706,8 +16713,6 @@ class Twitch(object):
         for campaign in campaigns or []:
             quest = bool(getattr(campaign, "reward_categories", None))
             for drop in getattr(campaign, "drops", None) or []:
-                if (known.get(str(drop.id)) or {}).get("from_inventory"):
-                    continue
                 remember(
                     drop.id,
                     getattr(drop, "benefit_edges", None),
@@ -16735,9 +16740,21 @@ class Twitch(object):
                     )
 
         cutoff = utc_now() - timedelta(days=1)
-        self.known_drop_benefits = {
-            drop_id: drop for drop_id, drop in known.items() if drop["end_at"] >= cutoff
-        }
+        # Several threads read the Inventory: the record is changed under its
+        # own leaf lock, and readers take the dict it publishes as a whole.
+        with self.__drop_state_lock("known_drop_benefits_lock"):
+            known = dict(getattr(self, "known_drop_benefits", None) or {})
+            for drop_id, drop in updates.items():
+                if not drop["from_inventory"] and (known.get(drop_id) or {}).get(
+                    "from_inventory"
+                ):
+                    continue
+                known[drop_id] = drop
+            self.known_drop_benefits = {
+                drop_id: drop
+                for drop_id, drop in known.items()
+                if drop["end_at"] >= cutoff
+            }
 
     def __awarded_drop_ids(self, inventory, cached=False) -> dict:
         """The known drops (see __remember_drop_benefits) the inventory's
