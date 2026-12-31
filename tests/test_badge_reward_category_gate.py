@@ -1556,3 +1556,23 @@ def test_row_of_a_group_naming_no_category_counts_anywhere(monkeypatch):
         set(),
         {("pokemon-go", "badge-channel")},
     ]
+
+
+@pytest.mark.parametrize("channels", [[{"id": "777"}], None], ids=["limited", "none"])
+def test_channel_limited_group_left_out_at_conversion_keeps_the_fallback(
+    monkeypatch, channels
+):
+    # The real converter leaves out a watch group limited to channels (an
+    # official channel streaming Pokémon, say): the GO group kept doesn't
+    # say the campaign can't be earned on the badge channel.
+    limited = watch_group("official", [GENERIC])
+    limited["progressCriteria"]["channels"] = channels
+    record = reward_record(watch_group("pikachu", [GO]), limited)
+    if channels:
+        assert [
+            d["_reward_group"]["categories"][0]["id"] for d in record["timeBasedDrops"]
+        ] == [GO["id"]]
+    assert record["_watch_reward"]["channel_limited_groups"] is bool(channels)
+    twitch = gate_twitch(monkeypatch, [record], catalog_slug="pokemon-unite")
+
+    assert checked_condition(twitch, badge_streamer(UNITE)) is bool(channels)

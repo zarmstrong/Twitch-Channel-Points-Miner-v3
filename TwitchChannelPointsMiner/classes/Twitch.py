@@ -7547,9 +7547,13 @@ class Twitch(object):
         ) is not True or self.__quest_named_closed(record.get("id")):
             return False
         details = record.get("_watch_reward") or {}
-        # Some group's categories weren't answered: the ones stored don't
-        # say where the record can't count.
-        incomplete = details.get("groups_incomplete") is True
+        # Some group's categories weren't answered, or a group limited to
+        # channels was left out at conversion: the ones stored don't say
+        # where the record can't count.
+        incomplete = (
+            details.get("groups_incomplete") is True
+            or details.get("channel_limited_groups") is True
+        )
         if details.get("progress_known") is not True:
             categories = [
                 category

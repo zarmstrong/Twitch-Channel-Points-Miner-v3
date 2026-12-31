@@ -1585,6 +1585,13 @@ def campaign_from_reward_groups(
             "categories": categories,
             "progress_known": progress_known,
             "locked_groups": locked,
+            # A watch group limited to channels by ID is left out (no
+            # category says where it counts): the categories kept don't say
+            # where the campaign can't be earned.
+            "channel_limited_groups": any(
+                bool((group.get("progressCriteria") or {}).get("channels"))
+                for group in groups
+            ),
             # Every track its groups name with a lane, those left out for
             # their lane included: what the miner follows the selection on
             # for a stored quest, whose drops may be on none of them.
