@@ -1604,3 +1604,68 @@ def test_malformed_group_criteria_are_left_out_not_raised(criteria):
     assert [
         d["_reward_group"]["categories"][0]["id"] for d in record["timeBasedDrops"]
     ] == [GO["id"]]
+
+
+def recheck_twitch(monkeypatch, stored, answer):
+    """A gate Twitch with the stored record due a recheck, whose reward-group
+    lookup answers with the converted record answer (every group read)."""
+    stored["_watch_reward"].update(
+        read_at=0, categories_checked_at=0, request_order=0, groups_order=0
+    )
+    twitch = gate_twitch(monkeypatch, [stored])
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__request_watch_reward_groups",
+        lambda self, campaign_id: (copy.deepcopy(answer), None, False),
+    )
+    return twitch
+
+
+def with_channel_limited_group(*groups):
+    limited = watch_group("official", [GENERIC])
+    limited["progressCriteria"]["channels"] = [{"id": "777"}]
+    return reward_record(*groups, limited)
+
+
+@pytest.mark.parametrize(
+    "stored_flag,answer_limited,groups_order,expected",
+    [(False, True, 0, True), (True, False, 0, False), (False, True, 10**12, False)],
+    ids=["found", "gone", "older-answer"],
+)
+def test_recheck_replaces_the_channel_limited_flag(
+    monkeypatch, stored_flag, answer_limited, groups_order, expected
+):
+    # Through the real recheck (__recheck_watch_reward_categories); only
+    # the GraphQL lookup is faked. A newer answer replaces the flag both
+    # ways; one requested before the record's newest word doesn't.
+    stored = reward_record(watch_group("pikachu", [GO]))
+    stored["_watch_reward"]["channel_limited_groups"] = stored_flag
+    answer = (
+        with_channel_limited_group(watch_group("pikachu", [GO]))
+        if answer_limited
+        else reward_record(watch_group("pikachu", [GO]))
+    )
+    assert answer["_watch_reward"]["channel_limited_groups"] is answer_limited
+    twitch = recheck_twitch(monkeypatch, stored, answer)
+    twitch.watch_reward_campaigns[REWARD_ID]["_watch_reward"][
+        "groups_order"
+    ] = groups_order
+
+    current = twitch._Twitch__recheck_watch_reward_categories(stored)
+
+    assert current["_watch_reward"]["channel_limited_groups"] is expected
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_groups_word_carries_the_channel_limited_flag(flag):
+    # A listing's record replacing the stored one (or the other way round)
+    # takes the other's word on the groups (__take_groups_word): the flag
+    # goes with it.
+    source = reward_record(watch_group("pikachu", [GO]))
+    source["_watch_reward"]["channel_limited_groups"] = flag
+    target = reward_record(watch_group("pikachu", [GO]))
+    target["_watch_reward"]["channel_limited_groups"] = not flag
+
+    Twitch._Twitch__take_groups_word(source, target)
+
+    assert target["_watch_reward"]["channel_limited_groups"] is flag
