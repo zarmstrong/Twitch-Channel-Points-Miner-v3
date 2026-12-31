@@ -2,6 +2,7 @@
 left the inventory (#705): a channel's tray says CLAIMED, or gameEventDrops
 lists the award."""
 
+import contextlib
 import copy
 import importlib
 import json
@@ -26,6 +27,9 @@ from tests.test_twitch_drop_claim import (
 )
 
 twitch_module = importlib.import_module("TwitchChannelPointsMiner.classes.Twitch")
+drop_report_module = importlib.import_module(
+    "TwitchChannelPointsMiner.classes.DropReport"
+)
 
 DROP_ID = "2be9d4a0-f256-11f1-990b-0a58a9feac02"
 BENEFIT_ID = "518eea5d-f256-11f1-a80b-0a58a9feac02"
@@ -206,31 +210,90 @@ def test_a_claimed_tray_group_finishes_a_restored_row(miner):
     miner.assert_rows("captured", 30)
 
 
+def count_report_file_use(miner):
+    """The report file's reads and writes from here on, in either module."""
+    used = []
+    for module in (twitch_module, drop_report_module):
+        for name in ("_read_drops_report_file", "flush_to_disk"):
+
+            def counted(*args, original=getattr(module, name), name=name):
+                used.append(name)
+                return original(*args)
+
+            miner.monkeypatch.setattr(module, name, counted)
+    return used
+
+
 def test_an_award_finishes_the_row_once_the_campaign_left(miner):
     miner.restored_at_25()
     awarded = award()
+    used = count_report_file_use(miner)
 
     miner.sync(awards=[awarded])
     miner.assert_rows("captured", 30)
+    assert used == ["_read_drops_report_file", "flush_to_disk"]
 
     before = miner.file_rows()[0]["x"]
     miner.monkeypatch.setattr(twitch_module.time, "time", lambda: before / 1000 + 60)
+    used.clear()
     miner.sync(awards=[awarded])
+    assert used == []
     assert [row["x"] for row in miner.file_rows()] == [before]
     miner.assert_rows("captured", 30)
 
 
-def test_an_award_finishes_a_row_known_from_a_synced_campaign_only(miner):
+def listed_campaign(miner, **changes):
+    """A synced campaign built from a channel listing: its drop has the
+    campaign's dates."""
+    listed = campaign_from_channel_progress(
+        tray_group({**miner.campaign, **changes}, "IN_PROGRESS")
+    )
+    return Campaign(listed)
+
+
+@pytest.mark.parametrize("awarded_ago", [{"days": 10}, {"minutes": 1}])
+def test_an_award_does_not_finish_a_drop_known_from_a_synced_campaign_only(
+    monkeypatch, tmp_path, awarded_ago
+):
+    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(days=2))
+    miner.sync(miner.in_progress(18))
+    snapshot = miner.twitch.drop_report_snapshot()
+    miner.new_session()
+    miner.twitch.restore_drop_report_state(snapshot)
+    campaign = listed_campaign(miner, startAt=twitch_time(days=20))
+
+    miner.sync(
+        awards=[award(awarded_at=twitch_time(**awarded_ago))], campaigns=[campaign]
+    )
+
+    miner.assert_rows("in_progress", 18)
+    known = miner.twitch.known_drop_benefits[DROP_ID]
+    assert known["benefit_ids"] == {BENEFIT_ID}
+    assert known["start_at"] < utc_now() - timedelta(days=19)
+
+
+def test_a_synced_campaign_keeps_the_inventorys_dates_of_a_drop(monkeypatch, tmp_path):
+    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(days=2))
     miner.restored_at_25()
-    miner.twitch.known_drop_benefits = {}
-    # Claimed already, so clear_drops takes it out of the entity.
-    campaign = Campaign(copy.deepcopy(miner.campaign))
-    campaign.drops[0].is_claimed = True
+    campaign = listed_campaign(miner, startAt=twitch_time(days=20))
 
-    miner.inventory.append({"gameEventDrops": [award()]})
-    miner.twitch._Twitch__sync_campaigns([campaign])
+    miner.sync(
+        awards=[award(awarded_at=twitch_time(days=10))],
+        campaigns=[copy.deepcopy(campaign)],
+    )
+    miner.assert_rows("in_progress", 25)
 
+    miner.sync(awards=[award()], campaigns=[campaign])
     miner.assert_rows("captured", 30)
+
+
+def test_a_drop_known_from_a_synced_campaign_only_makes_an_award_ambiguous(miner):
+    miner.restored_at_25()
+    rival = other_drop(miner.campaign, "rival-drop", BENEFIT_ID)
+
+    miner.sync(awards=[award()], campaigns=[Campaign(rival)])
+
+    miner.assert_rows("in_progress", 25)
 
 
 @pytest.mark.parametrize(
@@ -323,6 +386,101 @@ def test_a_row_only_the_file_has_is_finished_and_kept(miner):
     miner.assert_rows("captured", 30)
 
 
+def test_a_captured_row_only_the_file_has_is_kept(miner, recorded):
+    miner.sync(miner.in_progress(REQUIRED))
+    captured = miner.file_rows()
+    assert [row["status"] for row in captured] == ["captured"]
+    miner.new_session()
+    assert miner.memory_rows() == []
+
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", 30)
+    # Captured before: its award is not this run's to record.
+    assert miner.twitch.confirmed_drop_awards_pending == {}
+
+    miner.sync(miner.in_progress(25), awards=[AWARD])
+    miner.assert_rows("captured", 30)
+    assert miner.file_rows() == captured
+    assert recorded == []
+
+
+@pytest.mark.parametrize("minutes", [18, REQUIRED])
+def test_an_older_copy_stored_during_the_file_read_does_not_win(miner, minutes):
+    miner.sync(miner.in_progress(18))
+    older_copy = miner.twitch.drop_report_snapshot()
+    miner.sync(miner.in_progress(minutes))
+    miner.new_session()
+    read = twitch_module._read_drops_report_file
+
+    def read_while_another_thread_stores(analytics_file):
+        miner.twitch.drop_report_state.update(copy.deepcopy(older_copy))
+        return read(analytics_file)
+
+    miner.monkeypatch.setattr(
+        twitch_module, "_read_drops_report_file", read_while_another_thread_stores
+    )
+    miner.check_channel("CLAIMED")
+
+    miner.assert_rows("captured", 30)
+
+
+def failing_replace(source, target):
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("file_exists", [True, False])
+def test_a_row_only_memory_has_is_saved_before_its_drop_is_done(
+    miner, recorded, file_exists
+):
+    if file_exists:
+        miner.sync(other_drop(miner.in_progress(7)))
+    with miner.monkeypatch.context() as patch:
+        patch.setattr(os, "replace", failing_replace)
+        with contextlib.suppress(OSError):
+            miner.sync(miner.in_progress(18))
+        miner.inventory.clear()
+        assert [row["status"] for row in miner.memory_rows()] == ["in_progress"]
+        cache_awards(miner, AWARD)
+
+        miner.check_channel("CLAIMED")
+        assert [row["status"] for row in miner.memory_rows()] == ["captured"]
+        assert miner.twitch.confirmed_drop_rows_finished == {}
+        assert recorded == []
+    if file_exists:
+        assert miner.file_rows() == []
+
+    miner.check_channel("CLAIMED")
+
+    miner.assert_rows("captured", 30)
+    assert set(miner.twitch.confirmed_drop_rows_finished) == {DROP_ID}
+    assert claim_keys(recorded) == [CLAIM_KEY]
+    data = json.loads((miner.tmp_path / "drops_by_category.json").read_text())
+    expected = ["other-drop", DROP_ID] if file_exists else [DROP_ID]
+    assert [row["drop_id"] for row in data["drops"]] == expected
+    assert data["version"] == drop_report_module.ANALYTICS_DATA_VERSION
+
+
+def advance_clock(miner, **by):
+    now = twitch_module.time.time() + timedelta(**by).total_seconds()
+    miner.monkeypatch.setattr(twitch_module.time, "time", lambda: now)
+
+
+def test_a_drop_handled_over_two_days_ago_is_handled_again_once(miner):
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    used = count_report_file_use(miner)
+
+    advance_clock(miner, days=1, hours=23)
+    miner.check_channel("CLAIMED")
+    assert used == []
+
+    advance_clock(miner, hours=2)
+    miner.check_channel("CLAIMED")
+    miner.check_channel("CLAIMED")
+    assert used == ["_read_drops_report_file"]
+    miner.assert_rows("captured", 30)
+
+
 @pytest.mark.parametrize("evidence", ["tray", "award"])
 def test_a_failed_write_is_tried_again(miner, evidence):
     miner.restored_at_25()
@@ -334,10 +492,6 @@ def test_a_failed_write_is_tried_again(miner, evidence):
             miner.sync(awards=[award()])
 
     with miner.monkeypatch.context() as patch:
-
-        def failing_replace(source, target):
-            raise OSError("disk full")
-
         patch.setattr(os, "replace", failing_replace)
         confirm()
 
@@ -356,9 +510,9 @@ def test_a_finished_drop_listed_again_leaves_the_file_alone(miner):
     touched = []
     finish_file_rows = Twitch._Twitch__finish_report_file_rows
 
-    def counted(finish):
+    def counted(*args):
         touched.append(True)
-        return finish_file_rows(finish)
+        return finish_file_rows(*args)
 
     miner.monkeypatch.setattr(
         Twitch, "_Twitch__finish_report_file_rows", staticmethod(counted)
@@ -454,6 +608,18 @@ def test_a_claimed_drop_is_recorded_once_its_award_shows(miner, recorded):
     assert miner.twitch.confirmed_drop_awards_pending == {}
 
 
+@pytest.mark.parametrize("hours, expected", [(23, [CLAIM_KEY]), (25, [])])
+def test_an_award_is_waited_for_a_day(miner, recorded, hours, expected):
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+
+    advance_clock(miner, hours=hours)
+    miner.sync(awards=[AWARD])
+
+    assert claim_keys(recorded) == expected
+    assert miner.twitch.confirmed_drop_awards_pending == {}
+
+
 def test_a_drop_finished_by_its_award_is_recorded_once(miner, recorded):
     miner.restored_at_25()
     before = miner.file_rows()
@@ -507,10 +673,6 @@ def test_an_award_that_is_not_the_drops_is_not_recorded(
 def test_an_award_is_recorded_only_once_the_rows_are_saved(miner, recorded):
     miner.restored_at_25()
     with miner.monkeypatch.context() as patch:
-
-        def failing_replace(source, target):
-            raise OSError("disk full")
-
         patch.setattr(os, "replace", failing_replace)
         miner.sync(awards=[AWARD])
     assert recorded == []

@@ -167,6 +167,7 @@ from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     GQLOperations,
 )
+from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
@@ -13460,20 +13461,28 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __finish_report_file_rows(finish):
+    def __finish_report_file_rows(finish, missing_rows=None):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the report file's lock held, and not
-        the analytics lock."""
+        if it changed one. `missing_rows`, when given, is then called with
+        the file's rows and returns the ones to add at its end; with rows to
+        add, a report file that doesn't exist is created. Called with the
+        report file's lock held, and not the analytics lock."""
         if Settings.enable_analytics is not True:
             return
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
-        if os.path.isfile(analytics_file) is False:
+        if missing_rows is None and os.path.isfile(analytics_file) is False:
             return
         # A file that can't be read is moved aside and has no rows to finish;
         # the report's next write recreates it.
         data = _read_drops_report_file(analytics_file)
-        if not [row for row in data.get("drops", []) if finish(row)]:
+        rows = data.get("drops", [])
+        changed = [row for row in rows if finish(row)]
+        added = missing_rows(rows) if missing_rows is not None else []
+        if not changed and not added:
             return
+        if added:
+            data["drops"] = rows + added
+            data["version"] = ANALYTICS_DATA_VERSION
         temp_file = analytics_file + ".temp"
         try:
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
@@ -16665,9 +16674,11 @@ class Twitch(object):
         """Keep each drop's benefit IDs and window, for __awarded_drop_ids,
         once its campaign has left the inventory: from the synced campaigns
         (before clear_drops takes their claimed drops out) and the
-        inventory's own entries. An inventory entry has the drop's own
-        dates, where a channel listing gives it its campaign's, so a synced
-        campaign never replaces one.
+        inventory's own entries. Only an inventory entry is sure to have the
+        drop's own dates (`from_inventory`): a campaign built from a channel
+        listing gives its drops the campaign's, which can be wider. So a
+        synced campaign never replaces an inventory entry, and a drop known
+        from a synced campaign alone can only make an award ambiguous.
 
         A drop that ended more than a day ago is forgotten, unless a drop
         still kept shares a benefit and its window: an award could be
@@ -16741,8 +16752,10 @@ class Twitch(object):
         gameEventDrops show awarded, each with its award. An award is matched
         by benefit ID only, never by name, and must be the drop's alone: made
         within its window, with no other known drop of that benefit whose
-        window holds it too. A quest's drop can make an award ambiguous, but
-        is never returned: its rows are finished from its own record.
+        window holds it too. Two kinds of drop can make an award ambiguous,
+        but are never returned: one no inventory listed in progress, whose
+        own window isn't known, and a quest's, whose rows are finished from
+        its own record.
 
         With `cached`, also the awards any earlier inventory read showed
         (awarded_game_event_drops). Of the awards of a drop that gives
@@ -16776,12 +16789,36 @@ class Twitch(object):
             drop = known[candidates[0]]
             # One that ended before the cutoff is kept as a rival only: its
             # own rivals may be forgotten already.
-            if not drop["quest"] and drop["end_at"] >= cutoff:
+            if (
+                drop["from_inventory"]
+                and not drop["quest"]
+                and drop["end_at"] >= cutoff
+            ):
                 order = (awarded_at, str(award["id"]))
                 previous = awarded.get(candidates[0])
                 if previous is None or order < previous[0]:
                     awarded[candidates[0]] = (order, award)
         return {drop_id: award for drop_id, (_, award) in awarded.items()}
+
+    def __prune_confirmed_drops(self, now):
+        """Forget the rows whose award was not seen within 24 hours of their
+        being marked captured (confirmed_drop_awards_pending), and the drops
+        handled more than 2 days ago (confirmed_drop_rows_finished). Creates
+        both when missing. Called with the analytics lock held."""
+        self.confirmed_drop_awards_pending = {
+            drop_id: (marked_at, row)
+            for drop_id, (marked_at, row) in (
+                getattr(self, "confirmed_drop_awards_pending", None) or {}
+            ).items()
+            if now - marked_at <= 24 * 60 * 60
+        }
+        self.confirmed_drop_rows_finished = {
+            drop_id: handled_at
+            for drop_id, handled_at in (
+                getattr(self, "confirmed_drop_rows_finished", None) or {}
+            ).items()
+            if now - handled_at <= 2 * 24 * 60 * 60
+        }
 
     def __journal_confirmed_awards(self, inventory=None):
         """Write to History the awards of the drops whose rows
@@ -16789,18 +16826,25 @@ class Twitch(object):
         the startup reconcile does for the rows it marks captured: that
         reconcile skips these rows from now on. An award is looked for in
         `inventory` and in the awards seen so far; a drop without one stays
-        pending, and so does one whose rows are not saved yet. History counts
-        a drop once, also when the miner's own claim of it is recorded.
-        Called with no other miner lock held."""
+        pending, and so does one whose rows are not saved yet, until 24 hours
+        after its row was marked: then it is dropped, unrecorded. History
+        counts a drop once, also when the miner's own claim of it is
+        recorded. The caller must not hold the claim lock,
+        drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
+        analytics_mutex or reward_group_finished_lock."""
         mutex = getattr(self, "analytics_mutex", None)
-        if mutex is None or not getattr(self, "confirmed_drop_awards_pending", None):
+        if mutex is None:
             return
+        with mutex:
+            self.__prune_confirmed_drops(time.time())
+            if not self.confirmed_drop_awards_pending:
+                return
         awarded = self.__awarded_drop_ids(inventory, cached=True)
         with mutex:
             pending = self.confirmed_drop_awards_pending
-            saved = getattr(self, "confirmed_drop_rows_finished", None) or frozenset()
+            saved = self.confirmed_drop_rows_finished
             due = [
-                (pending.pop(drop_id), awarded[drop_id])
+                (pending.pop(drop_id)[1], awarded[drop_id])
                 for drop_id in list(pending)
                 if drop_id in awarded and drop_id in saved
             ]
@@ -16819,13 +16863,19 @@ class Twitch(object):
         nothing else writes the drop's last row. A finished row is kept over
         a later write of the drop from an older copy
         (drop_report_captured_keys). One only the file has is taken into the
-        in-memory report too, or such a write would replace it in the file.
-        A drop without a row gets none. One whose row was not captured before
-        is noted with that row, for __journal_confirmed_awards.
+        in-memory report too, captured already or not, or such a write would
+        replace it in the file. One only memory has, because its write
+        failed, is added to the file. A drop without a row gets none. One
+        whose row was not captured before is noted with that row for 24
+        hours, for __journal_confirmed_awards.
 
-        A drop is done once per session, when its rows could be read and
-        written, and again only if the in-memory report has got an
-        unfinished row of it since. Called with no other miner lock held."""
+        A drop is done when its rows could be read and written and the file
+        has every row memory has of it. That is remembered for 2 days: until
+        then it is done again only if the in-memory report has got an
+        unfinished row of it since, and after that once more, for one read of
+        the file. The caller must not hold the claim lock,
+        drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
+        analytics_mutex or reward_group_finished_lock."""
         mutex = getattr(self, "analytics_mutex", None)
         if mutex is None or not drop_ids:
             # No report to update, or nothing to update it with.
@@ -16839,8 +16889,10 @@ class Twitch(object):
                 and row.get("awaiting_claim") is not True
             )
 
+        now = time.time()
         with mutex:
-            done = getattr(self, "confirmed_drop_rows_finished", None) or frozenset()
+            self.__prune_confirmed_drops(now)
+            done = set(self.confirmed_drop_rows_finished)
             captured_keys = getattr(self, "drop_report_captured_keys", None) or ()
             state = getattr(self, "drop_report_state", None) or {}
             unfinished = {
@@ -16851,15 +16903,12 @@ class Twitch(object):
         pending = drop_ids - (done - unfinished)
         if not pending:
             return
-        now_ms = round(time.time() * 1000)
+        now_ms = round(now * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         finished = set()
-        with mutex:
-            awards_pending = getattr(self, "confirmed_drop_awards_pending", None)
-            if awards_pending is None:
-                awards_pending = self.confirmed_drop_awards_pending = {}
 
         def finish(row) -> bool:
+            # Called with the analytics lock held.
             if (
                 not isinstance(row, dict)
                 or str(row.get("drop_id") or "") not in pending
@@ -16879,7 +16928,9 @@ class Twitch(object):
                 row["percentage_progress"] = 100
                 # Before the file is saved: if that fails, the next try finds
                 # the in-memory row captured already.
-                awards_pending.setdefault(str(row["drop_id"]), row.copy())
+                self.confirmed_drop_awards_pending.setdefault(
+                    str(row["drop_id"]), (now, row.copy())
+                )
             finished.add(str(row["drop_id"]))
             return True
 
@@ -16903,24 +16954,45 @@ class Twitch(object):
                             captured_keys.add(key)
 
                 def finish_file_row(row) -> bool:
-                    if not finish(row):
+                    if (
+                        not isinstance(row, dict)
+                        or str(row.get("drop_id") or "") not in pending
+                    ):
                         return False
                     key = self.__drop_report_identity_key(row)
                     with mutex:
-                        if key in state:
-                            # The file keeps what the report holds.
-                            row.update(state[key])
-                        else:
+                        changed = finish(row)
+                        stored = state.get(key)
+                        if stored is None or not settled(stored):
+                            # Also over an older copy another thread stored
+                            # since memory's rows were finished above.
                             state[key] = row.copy()
                             captured_keys.add(key)
-                    return True
+                        elif changed:
+                            # The file keeps what the report holds.
+                            row.update(stored)
+                    return changed
 
-                self.__finish_report_file_rows(finish_file_row)
+                def rows_missing_from(file_rows):
+                    keys = {
+                        self.__drop_report_identity_key(row)
+                        for row in file_rows
+                        if isinstance(row, dict)
+                    }
+                    with mutex:
+                        return [
+                            row.copy()
+                            for row in state.values()
+                            if isinstance(row, dict)
+                            and str(row.get("drop_id") or "") in pending
+                            and self.__drop_report_identity_key(row) not in keys
+                        ]
+
+                self.__finish_report_file_rows(finish_file_row, rows_missing_from)
                 with mutex:
-                    self.confirmed_drop_rows_finished = (
-                        getattr(self, "confirmed_drop_rows_finished", None)
-                        or frozenset()
-                    ) | pending
+                    self.confirmed_drop_rows_finished.update(
+                        dict.fromkeys(pending, now)
+                    )
         except (OSError, ValueError) as error:
             # Tried again the next time Twitch confirms the drops.
             self.__log_drop_check(

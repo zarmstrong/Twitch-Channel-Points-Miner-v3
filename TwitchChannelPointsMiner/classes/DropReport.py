@@ -871,8 +871,9 @@ class DropReport:
         the drop. Never raises.
 
         A row captured from a channel listing whose award no inventory read
-        has shown before the miner stops is not recorded after a restart:
-        the restored row is captured, and that reconcile skips captured
+        shows within 24 hours is not recorded (see
+        Twitch.__journal_confirmed_awards), nor is it after a restart: the
+        restored row is captured, and that reconcile skips captured
         rows."""
         try:
             drop_id = str(row.get("drop_id") or "").strip()
