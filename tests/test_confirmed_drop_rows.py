@@ -495,6 +495,29 @@ def test_a_captured_row_only_the_file_has_is_kept(miner, recorded):
     assert miner.file_rows() == captured
     assert recorded == []
 
+    # Nor does a later snapshot at its full minutes bring it in (review
+    # loop round 3).
+    miner.sync(miner.in_progress(REQUIRED))
+    assert miner.memory_rows() == []
+    assert miner.file_rows() == captured
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
+
+
+def test_an_award_another_inventory_read_cached_finishes_the_row(miner):
+    """The sync's own answer can lack the awards (a partial answer, with
+    gameEventDrops null) when category discovery or the claim sweep has
+    already read and cached them (review loop round 3)."""
+    miner.restored_at_25()
+    cache_awards(miner, AWARD)
+    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": None})
+
+    miner.twitch._Twitch__sync_campaigns([])
+
+    miner.assert_rows("captured", REQUIRED)
+
 
 @pytest.mark.parametrize("minutes", [18, REQUIRED])
 def test_an_older_copy_stored_during_the_file_read_does_not_win(miner, minutes):

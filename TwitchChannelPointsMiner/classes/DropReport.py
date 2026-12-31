@@ -421,18 +421,19 @@ class DropReport:
             # start over after a restart when nothing was saved for the
             # group, so a new repeat can come under the key of one captured
             # before it) or still awaits its claim.
+            if stored is None and report_key in (
+                getattr(self._state, "drop_report_file_only_captured_keys", None) or ()
+            ):
+                # A row captured before this run that only the file holds, of
+                # a drop Twitch has confirmed earned (see
+                # Twitch.__finish_confirmed_drop_rows): kept in the file
+                # whatever this write says, and left out of memory, which the
+                # session and daily reports count as this session's progress.
+                return
             if payload["status"] == "captured":
                 self._state.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
                     captured_keys.add(report_key)
-            elif stored is None and report_key in (
-                getattr(self._state, "drop_report_file_only_captured_keys", None) or ()
-            ):
-                # A captured row only the file holds, of a drop Twitch has
-                # confirmed earned (see Twitch.__finish_confirmed_drop_rows):
-                # kept in the file, and left out of memory, which the session
-                # and daily reports count as this session's progress.
-                return
             elif not (
                 isinstance(stored, dict)
                 and stored.get("status") == "captured"

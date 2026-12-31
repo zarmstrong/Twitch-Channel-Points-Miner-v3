@@ -17213,9 +17213,10 @@ class Twitch(object):
                         category_name_override=category_name_override,
                     )
         # Also with nothing in progress: a campaign can leave the inventory
-        # as its last drop is awarded.
+        # as its last drop is awarded. With the awards earlier Inventory reads
+        # showed too: this one's can be missing (a partial answer).
         self.__finish_confirmed_drop_rows(
-            self.__awarded_drop_ids(inventory), "the inventory's awards"
+            self.__awarded_drop_ids(inventory, cached=True), "the inventory's awards"
         )
         # Also the drops a channel listing confirmed before their award showed.
         self.__journal_confirmed_awards(inventory)
