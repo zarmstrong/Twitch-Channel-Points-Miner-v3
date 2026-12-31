@@ -16698,17 +16698,24 @@ class Twitch(object):
         updates = {}
 
         def remember(drop_id, edges, start_at, end_at, campaign_id, **source):
-            benefit_ids = frozenset(
-                str(edge["benefit"]["id"])
+            benefits = [
+                edge["benefit"]
                 for edge in edges or []
-                if isinstance(edge, dict)
-                and isinstance(edge.get("benefit"), dict)
-                and edge["benefit"].get("id") not in [None, ""]
+                if isinstance(edge, dict) and isinstance(edge.get("benefit"), dict)
+            ]
+            benefit_ids = frozenset(
+                str(benefit["id"])
+                for benefit in benefits
+                if benefit.get("id") not in [None, ""]
             )
-            if drop_id in [None, ""] or not benefit_ids or not start_at or not end_at:
+            if drop_id in [None, ""] or not start_at or not end_at:
                 return
             updates[str(drop_id)] = {
                 "benefit_ids": benefit_ids,
+                # A benefit without an ID (or none listed) could be any:
+                # the drop then makes every award its window holds
+                # ambiguous (see __awarded_drop_ids).
+                "incomplete": not benefits or len(benefit_ids) < len(benefits),
                 "start_at": start_at,
                 "end_at": end_at,
                 "campaign_id": campaign_id,
@@ -16761,6 +16768,9 @@ class Twitch(object):
                     **drop,
                     "benefit_ids": drop["benefit_ids"]
                     | previous.get("benefit_ids", frozenset()),
+                    # Complete once any read listed every benefit's ID.
+                    "incomplete": drop["incomplete"]
+                    and previous.get("incomplete", True),
                 }
                 # The latest time any read showed the drop could be done by.
                 times = [
@@ -16847,7 +16857,13 @@ class Twitch(object):
                 if str(award["id"]) in drop["benefit_ids"]
                 and drop["start_at"] <= awarded_at <= drop["end_at"]
             ]
-            if len(candidates) != 1:
+            if len(candidates) != 1 or any(
+                drop.get("incomplete")
+                and drop["start_at"] <= awarded_at <= drop["end_at"]
+                for drop in known.values()
+            ):
+                # Ambiguous, or a drop whose benefits aren't all known could
+                # be it: confirm nothing.
                 continue
             drop = known[candidates[0]]
             done_no_earlier_than = drop.get("done_no_earlier_than")
@@ -17013,8 +17029,21 @@ class Twitch(object):
             if flipped or str(row["drop_id"]) in self.confirmed_drop_awards_pending:
                 # In the file too: a restart before this run records its
                 # award leaves the startup inventory scrape to record it (see
-                # DropReport.reconcile_awarded_game_event_drops).
+                # DropReport.reconcile_awarded_game_event_drops), by these
+                # benefit IDs only, when every one of the drop's is known.
                 row["captured_on_confirmation"] = True
+                known_drop = (getattr(self, "known_drop_benefits", None) or {}).get(
+                    str(row["drop_id"])
+                ) or {}
+                if (
+                    known_drop.get("benefit_ids")
+                    and known_drop.get("from_inventory")
+                    and not known_drop.get("incomplete", True)
+                ):
+                    row["confirmed_benefit_ids"] = sorted(known_drop["benefit_ids"])
+                    row["confirmed_drop_start_at"] = known_drop["start_at"].strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
             if flipped:
                 # Before the file is saved: if that fails, the next try finds
                 # the in-memory row captured already.

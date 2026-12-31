@@ -92,20 +92,27 @@ def _read_drops_report_file(analytics_file):
 def _keep_confirmed_row(previous, row):
     """The row to store for a write of `row` over `previous`. A row the miner
     marked captured on Twitch's confirmation (captured_on_confirmation; see
-    Twitch.__finish_confirmed_drop_rows) keeps that marker, which the startup
-    scrape's reconcile records the award of, and its full minutes over a
-    later captured write: an Inventory answer can lag behind with fewer
-    minutes on a claimed drop, and nothing may come to finish it again once
-    its campaign is gone."""
+    Twitch.__finish_confirmed_drop_rows) is kept over a later write of its
+    drop as anything but captured, e.g. an unclaimed Inventory snapshot from
+    before the claim after a restart. Over a later captured write it keeps
+    that marker and its confirmed benefit IDs, which the startup scrape's
+    reconcile records the award by, and its full minutes: an Inventory
+    answer can lag behind with fewer minutes on a claimed drop, and nothing
+    may come to finish it again once its campaign is gone."""
     if not (
         isinstance(previous, dict)
         and previous.get("captured_on_confirmation") is True
+        and previous.get("status") == "captured"
         and isinstance(row, dict)
-        and row.get("status") == "captured"
     ):
         return row
+    if row.get("status") != "captured":
+        return dict(previous)
     kept: dict[str, Any] = dict(row)
     kept["captured_on_confirmation"] = True
+    for field in ("confirmed_benefit_ids", "confirmed_drop_start_at"):
+        if field in previous:
+            kept[field] = previous[field]
     for field in ("current_minutes_watched", "percentage_progress"):
         kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
     return kept
@@ -676,6 +683,8 @@ class DropReport:
         updated = 0
         # Copies of the rows marked captured, for History once they are saved.
         journalled = []
+        # Copies of the rows the miner marked captured on confirmation.
+        confirmed = []
 
         # Only the file is changed, as before #392, so analytics_mutex isn't
         # needed. The in-memory row is left as it was: the reward is matched
@@ -699,13 +708,16 @@ class DropReport:
                     if (
                         item.get("captured_on_confirmation") is True
                         and item.get("item_name") in awarded_by_name
+                        and isinstance(item.get("confirmed_benefit_ids"), list)
+                        and isinstance(item.get("confirmed_drop_start_at"), str)
                     ):
                         # Marked captured on Twitch's confirmation (see
                         # Twitch.__finish_confirmed_drop_rows), maybe before
-                        # an earlier run could record its award: recorded as
-                        # a row marked here is. Recorded before, it has the
-                        # same claim key, which History counts once.
-                        journalled.append(dict(item))
+                        # an earlier run could record its award: recorded
+                        # after the save, by the drop's own benefit IDs and
+                        # dates only. Recorded before, it has the same claim
+                        # key, which History counts once.
+                        confirmed.append(dict(item))
                     continue
 
                 item_name = item.get("item_name")
@@ -754,6 +766,27 @@ class DropReport:
 
         # Outside the file lock, and only once the file was saved.
         self.__journal_awarded_game_event_drops(rewards, journalled, drops)
+        for item in confirmed:
+            starts_at = self._hooks.parse_twitch_datetime(
+                item["confirmed_drop_start_at"]
+            )
+            ids = {str(benefit_id) for benefit_id in item["confirmed_benefit_ids"]}
+            own = []
+            for reward in rewards:
+                awarded_at = (
+                    self._hooks.parse_twitch_datetime(reward.get("lastAwardedAt"))
+                    if isinstance(reward, dict)
+                    else None
+                )
+                if (
+                    starts_at is not None
+                    and awarded_at is not None
+                    and awarded_at >= starts_at
+                    and str(reward.get("id")) in ids
+                ):
+                    own.append(reward)
+            if own:
+                self.__journal_awarded_game_event_drops(own, [item], drops)
 
         if updated > 0:
             self._hooks.log_drop_check(

@@ -430,6 +430,20 @@ def test_a_sync_reads_its_awards_before_the_drops_they_could_be(miner):
     miner.assert_rows("in_progress", 25)
 
 
+def test_a_drop_first_seen_without_a_benefits_id_keeps_awards_ambiguous(miner):
+    """A rival whose benefit ID no read has listed could be any award's
+    (review loop round 9): confirm nothing in its window."""
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(29), "twin-drop", BENEFIT_ID)
+    twin["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]["id"] = None
+    other_inventory_read(miner, miner.in_progress(25), twin)
+    assert miner.twitch.known_drop_benefits["twin-drop"]["incomplete"] is True
+
+    miner.sync(miner.in_progress(25), awards=[award()])
+
+    miner.assert_rows("in_progress", 25)
+
+
 def test_a_drop_only_another_inventory_read_listed_is_confirmed(miner):
     miner.sync(miner.in_progress(18))
     snapshot = miner.twitch.drop_report_snapshot()
@@ -1067,6 +1081,38 @@ def test_a_captured_snapshot_keeps_a_confirmed_row_for_the_startup_scrape(
 
     assert [row.get("captured_on_confirmation") for row in miner.file_rows()] == [True]
     assert claim_keys(recorded) == [CLAIM_KEY]
+
+
+def test_the_startup_scrape_records_only_the_confirmed_drops_own_award(miner, recorded):
+    """Another benefit's award of the same name and image is not the row's
+    (review loop round 9)."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    assert [row["confirmed_benefit_ids"] for row in miner.file_rows()] == [[BENEFIT_ID]]
+
+    miner.new_session()
+    miner.inventory.append(
+        {
+            "dropCampaignsInProgress": [],
+            "gameEventDrops": [award(benefit_id="another-benefit")],
+        }
+    )
+    miner.twitch.scrape_drop_progress_from_inventory()
+
+    assert recorded == []
+
+
+def test_an_unclaimed_snapshot_after_a_restart_keeps_the_confirmed_row(miner):
+    """An Inventory answer from before the claim no longer puts a confirmed
+    row back in progress (review loop round 9)."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    confirmed = miner.file_rows()
+
+    miner.new_session()
+    miner.sync(miner.in_progress(25))
+
+    assert miner.file_rows() == confirmed
 
 
 def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
