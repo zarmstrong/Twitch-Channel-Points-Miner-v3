@@ -1207,6 +1207,24 @@ def test_same_game_channel_resolving_other_campaigns_is_no_alternative(
     assert "rotating" not in caplog.text
 
 
+def test_category_replacement_resolving_the_catalog_campaign_is_an_alternative(
+    monkeypatch, caplog
+):
+    # A Pokémon GO category channel whose own check fell back to the
+    # catalog campaign: it stands for the stalled reward.
+    twitch, pick, alternative, live_slug = linked_reward_case()
+    alternative.stream.campaigns_ids = [GIST_ID]
+    twitch.twitchdrops_app_known_campaigns = {
+        GIST_ID: ("Pokemon Evolutions", "2099-01-01T00:00:00+00:00")
+    }
+
+    assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, "badge-channel")},
+    ]
+    assert "for these campaigns (alternative)" in caplog.text
+
+
 @pytest.mark.parametrize("badge", [True, False], ids=["badge", "category"])
 def test_replacement_live_outside_the_rewards_categories_is_none(
     monkeypatch, caplog, badge

@@ -2026,16 +2026,10 @@ class Twitch(object):
             )
 
         stalled_drops = {(row[0], row[2]) for row in stalled_rows or ()}
-        candidate_ids = (
-            self.__badge_pick_progress_campaigns(candidate)
-            if badge
-            else frozenset(
-                str(campaign_id)
-                for campaign_id in (
-                    getattr(candidate.stream, "campaigns_ids", None) or []
-                )
-            )
-        )
+        # Its resolved campaigns, with the reward records a catalog
+        # campaign among them stands for (a category channel's check can
+        # fall back to the catalog too).
+        candidate_ids = self.__badge_pick_progress_campaigns(candidate)
 
         # A row filed under its live game: the campaign counts there, unless
         # the candidate's own check resolved campaigns and this isn't one.
