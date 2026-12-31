@@ -501,7 +501,12 @@ def test_an_award_made_over_a_day_ago_confirms_nothing(miner):
     [({"hours": 23}, "captured"), ({"hours": 25}, "in_progress")],
 )
 def test_an_award_confirms_a_drop_within_a_day(miner, awarded_ago, expected):
-    miner.restored_at_25()
+    # Seen 25 minutes in a day ago, so an award since can be the drop's
+    # (see test_an_award_made_before_the_drop_was_seen_short_confirms_nothing).
+    with miner.monkeypatch.context() as patch:
+        day_ago = utc_now() - timedelta(days=1)
+        patch.setattr(twitch_module, "utc_now", lambda: day_ago)
+        miner.restored_at_25()
 
     miner.sync(awards=[award(awarded_at=twitch_time(**awarded_ago))])
 
@@ -571,10 +576,10 @@ def test_a_row_only_the_file_has_is_finished_and_kept(miner):
     assert miner.memory_rows() == []
 
 
-def test_a_lagging_claimed_snapshot_is_finished_again(miner):
+def test_a_lagging_claimed_snapshot_keeps_the_confirmed_minutes(miner):
     """A claimed snapshot with fewer minutes than the drop needs (an
-    Inventory read lagging behind) overwrote the finished row; the next
-    confirmation puts its minutes back (review loop round 4)."""
+    Inventory read lagging behind) overwrote the finished row (review loop
+    rounds 4 and 8): nothing may come to finish it again."""
     miner.restored_at_25()
     miner.check_channel("CLAIMED")
     miner.assert_rows("captured", REQUIRED)
@@ -582,13 +587,37 @@ def test_a_lagging_claimed_snapshot_is_finished_again(miner):
     lagging["timeBasedDrops"][0]["self"]["isClaimed"] = True
 
     miner.sync(lagging)
-    rows = miner.memory_rows()
-    assert [(row["status"], row["current_minutes_watched"]) for row in rows] == [
-        ("captured", 25)
-    ]
-
-    miner.check_channel("CLAIMED")
     miner.assert_rows("captured", REQUIRED)
+    assert [row["captured_on_confirmation"] for row in miner.file_rows()] == [True]
+
+    # Also over a row confirmed in an earlier run, which memory doesn't hold.
+    miner.new_session()
+    miner.sync(lagging)
+    assert [
+        (row["status"], row["current_minutes_watched"], row["percentage_progress"])
+        for row in miner.file_rows()
+    ] == [("captured", REQUIRED, 100)]
+
+
+@pytest.mark.parametrize(
+    "minutes, awarded_ago, expected",
+    [(5, 60, ("in_progress", 5)), (5, 1, ("in_progress", 5)), (29, 1, None)],
+)
+def test_an_award_made_before_the_drop_was_seen_short_confirms_nothing(
+    miner, minutes, awarded_ago, expected
+):
+    """An earlier drop's award of the same benefit, made before this run,
+    while that drop has left the inventory (review loop round 8): a drop
+    seen 5 minutes in can't have been done a minute ago. One seen a minute
+    short can, within the clocks' tolerance."""
+    miner.sync(miner.in_progress(minutes))
+
+    miner.sync(
+        miner.in_progress(minutes),
+        awards=[award(awarded_at=twitch_time(minutes=awarded_ago))],
+    )
+
+    miner.assert_rows(*(expected or ("captured", REQUIRED)))
 
 
 def test_a_captured_row_only_the_file_has_is_kept(miner, recorded):
@@ -680,7 +709,7 @@ def test_a_first_row_stored_during_the_file_read_is_finished(miner, recorded):
         return report_file_lock(state)
 
     sync = threading.Thread(
-        target=miner.sync, args=(miner.in_progress(18),), daemon=True
+        target=miner.sync, args=(miner.in_progress(28),), daemon=True
     )
 
     def read_while_the_sync_stores(analytics_file):
@@ -742,7 +771,7 @@ def test_a_first_row_stored_during_the_file_write_is_finished(miner, recorded):
         return report_file_lock(state)
 
     sync = threading.Thread(
-        target=miner.sync, args=(miner.in_progress(18),), daemon=True
+        target=miner.sync, args=(miner.in_progress(28),), daemon=True
     )
 
     def flush_while_the_sync_stores(handle):
@@ -799,7 +828,7 @@ def test_a_row_only_memory_has_is_saved_before_its_drop_is_done(
     with miner.monkeypatch.context() as patch:
         patch.setattr(os, "replace", failing_replace)
         with contextlib.suppress(OSError):
-            miner.sync(miner.in_progress(18))
+            miner.sync(miner.in_progress(28))
         miner.inventory.clear()
         assert [row["status"] for row in miner.memory_rows()] == ["in_progress"]
         cache_awards(miner, AWARD)

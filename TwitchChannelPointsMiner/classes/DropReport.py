@@ -89,6 +89,28 @@ def _read_drops_report_file(analytics_file):
         return {}
 
 
+def _keep_confirmed_row(previous, row):
+    """The row to store for a write of `row` over `previous`. A row the miner
+    marked captured on Twitch's confirmation (captured_on_confirmation; see
+    Twitch.__finish_confirmed_drop_rows) keeps that marker, which the startup
+    scrape's reconcile records the award of, and its full minutes over a
+    later captured write: an Inventory answer can lag behind with fewer
+    minutes on a claimed drop, and nothing may come to finish it again once
+    its campaign is gone."""
+    if not (
+        isinstance(previous, dict)
+        and previous.get("captured_on_confirmation") is True
+        and isinstance(row, dict)
+        and row.get("status") == "captured"
+    ):
+        return row
+    kept: dict[str, Any] = dict(row)
+    kept["captured_on_confirmation"] = True
+    for field in ("current_minutes_watched", "percentage_progress"):
+        kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
+    return kept
+
+
 class DropReportHooks:
     """The Twitch state and calls the drop report uses.
 
@@ -431,13 +453,7 @@ class DropReport:
                 # session and daily reports count as this session's progress.
                 return
             if payload["status"] == "captured":
-                if (
-                    isinstance(stored, dict)
-                    and stored.get("captured_on_confirmation") is True
-                ):
-                    # Still left for the startup scrape to record (see the
-                    # file write below).
-                    payload["captured_on_confirmation"] = True
+                payload = _keep_confirmed_row(stored, payload)
                 self._state.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
                     captured_keys.add(report_key)
@@ -486,18 +502,9 @@ class DropReport:
                     compacted[identity_key] = item
 
             # In the place of the drop's saved row, or last when it has none.
-            previous = compacted.get(report_key)
-            if (
-                isinstance(previous, dict)
-                and previous.get("captured_on_confirmation") is True
-                and row.get("status") == "captured"
-                and row.get("captured_on_confirmation") is not True
-            ):
-                # Marked captured on Twitch's confirmation, maybe in an
-                # earlier run, before its award was recorded: a later
-                # captured write keeps that for the startup scrape, which
-                # records such a row's award (reconcile_awarded_game_event_drops).
-                row = {**row, "captured_on_confirmation": True}
+            # A row confirmed in an earlier run, which memory doesn't hold,
+            # is kept as _keep_confirmed_row says.
+            row = _keep_confirmed_row(compacted.get(report_key), row)
             compacted[report_key] = row
             data["drops"] = list(compacted.values())
 

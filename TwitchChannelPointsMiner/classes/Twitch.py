@@ -214,6 +214,10 @@ DROP_PENDING_CLAIM_MISSING_GRACE_SECONDS = 5 * 60
 # name it and after its end date (if it has one), when no stored record of
 # it remains (see __note_listing_word).
 WATCH_REWARD_LISTING_WORD_GRACE = timedelta(hours=24)
+# How much earlier than an Inventory read allows an award may be dated and
+# still be the drop's (see __awarded_drop_ids): Twitch's clock against ours,
+# and an Inventory answer lagging behind the drop's minutes.
+AWARD_CLOCK_TOLERANCE = timedelta(minutes=15)
 # How long a light pass's minutes stay comparable with a late Inventory reply.
 DROP_LIGHT_PATCH_MEMORY_SECONDS = 10 * 60
 # Two PubSub progress messages this close together can arrive out of order.
@@ -16738,6 +16742,7 @@ class Twitch(object):
                         progress.get("id"),
                         quest=False,
                         from_inventory=True,
+                        done_no_earlier_than=self.__drop_done_no_earlier_than(drop),
                     )
 
         cutoff = utc_now() - timedelta(days=1)
@@ -16757,11 +16762,36 @@ class Twitch(object):
                     "benefit_ids": drop["benefit_ids"]
                     | previous.get("benefit_ids", frozenset()),
                 }
+                # The latest time any read showed the drop could be done by.
+                times = [
+                    entry.get("done_no_earlier_than")
+                    for entry in (drop, previous)
+                    if entry.get("done_no_earlier_than") is not None
+                ]
+                if times:
+                    known[drop_id]["done_no_earlier_than"] = max(times)
             self.known_drop_benefits = {
                 drop_id: drop
                 for drop_id, drop in known.items()
                 if drop["end_at"] >= cutoff
             }
+
+    def __drop_done_no_earlier_than(self, drop):
+        """The earliest time an inventory entry's drop can be done by: now
+        plus the minutes it still lacks, when it is listed unclaimed and
+        short of them; None otherwise. Twitch counts at most one minute a
+        minute, so an award made before that time is not this drop's."""
+        own = drop.get("self") if isinstance(drop.get("self"), dict) else {}
+        required = drop.get("requiredMinutesWatched")
+        current = own.get("currentMinutesWatched")
+        if (
+            own.get("isClaimed") is True
+            or not self.__valid_drop_minutes(required, positive=True)
+            or not self.__valid_drop_minutes(current)
+            or current >= required
+        ):
+            return None
+        return utc_now() + timedelta(minutes=required - current)
 
     def __awarded_drop_ids(self, inventory, cached=False) -> dict:
         """The known drops (see __remember_drop_benefits) the inventory's
@@ -16778,6 +16808,13 @@ class Twitch(object):
         __remember_drop_benefits), so it could no longer be known to be this
         drop's alone. The sync and the channel checks see an award within
         minutes of it.
+
+        Nor is an award a drop's when it was made before a read showed the
+        drop still minutes short (more than AWARD_CLOCK_TOLERANCE before
+        the earliest time those minutes could be in; see
+        __drop_done_no_earlier_than): e.g. an earlier drop's award of the
+        same benefit, made before this run while that drop has left the
+        inventory, is not taken for a drop now in progress.
 
         With `cached`, also the awards any earlier inventory read showed
         (awarded_game_event_drops). Of the awards of a drop that gives
@@ -16813,6 +16850,16 @@ class Twitch(object):
             if len(candidates) != 1:
                 continue
             drop = known[candidates[0]]
+            done_no_earlier_than = drop.get("done_no_earlier_than")
+            if (
+                done_no_earlier_than is not None
+                and awarded_at < done_no_earlier_than - AWARD_CLOCK_TOLERANCE
+            ):
+                # Made before a read showed the drop still minutes short of
+                # it, give or take the clocks' difference: not this drop's.
+                # Only ever a reason to confirm nothing; never to rule a
+                # rival out, which would make an award look unique.
+                continue
             if drop["from_inventory"] and not drop["quest"]:
                 order = (awarded_at, str(award["id"]))
                 previous = awarded.get(candidates[0])

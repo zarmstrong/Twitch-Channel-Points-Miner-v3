@@ -79,7 +79,8 @@ channel and the drops credited to it.
   - **While running**, a row is marked when Twitch's list of a channel's Drops
     says the drop is claimed, or when the inventory shows an award with the
     reward's ID, made within the drop's own dates and the last day, that
-    could be no other drop the miner knows of. The miner knows a drop's own
+    could be no other drop the miner knows of and not made before the
+    inventory last showed the drop still minutes short of it. The miner knows a drop's own
     dates only once the inventory has listed it in progress in the same run.
     The drop is recorded once an inventory read shows such an award, in the
     same run and within a day of the row being marked. If the miner stops
