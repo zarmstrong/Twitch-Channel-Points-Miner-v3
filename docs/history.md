@@ -80,7 +80,10 @@ channel and the drops credited to it.
   recorded later. The one-time import of the Drops data (see
   [Importing existing analytics data](#importing-existing-analytics-data))
   counts such a drop only if it runs after the row was marked captured;
-  otherwise the drop is missing from History.
+  otherwise the drop is missing from History. The exception is a row marked
+  captured because Twitch's list of a channel's Drops says the drop is
+  claimed: its award is recorded once the inventory shows it, if that happens
+  in the same run.
 - **Channel:** a drop is credited to the channel Twitch last named for its
   progress (Twitch counts a drop's progress on one channel at a time, and can
   name a channel other than the one the miner asked about). The miner learns
