@@ -16815,7 +16815,11 @@ class Twitch(object):
                         leave_out_of_memory(key)
                         continue
                     finish(row)
-                    # Also a row captured by its minutes alone.
+                    # Also a row captured by its minutes alone, which finish
+                    # leaves as it is: the marker says this session's memory
+                    # knows the confirmation the file gets (see
+                    # DropReport._confirmed_in_earlier_run).
+                    row["captured_on_confirmation"] = True
                     captured_keys.add(key)
                     rows.append(row)
             return rows
@@ -16875,14 +16879,29 @@ class Twitch(object):
                             file_only_found.add(key)
                         elif key in earlier:
                             leave_out_of_memory(key)
-                        elif not settled(stored):
-                            # Also over an older copy another thread stored
-                            # since memory's rows were finished above.
-                            state[key] = row.copy()
-                            captured_keys.add(key)
-                        elif changed:
-                            # The file keeps what the report holds.
-                            row.update(stored)
+                        else:
+                            # The file and memory both carry the marker of
+                            # this session's confirmation, also on a row
+                            # captured by its minutes alone, which finish
+                            # leaves as it is: a write of the drop that finds
+                            # it in the file and not in memory takes memory's
+                            # row for an earlier run's copy (see
+                            # DropReport._confirmed_in_earlier_run).
+                            if row.get("captured_on_confirmation") is not True:
+                                row["captured_on_confirmation"] = True
+                                changed = True
+                            if not settled(stored):
+                                # Also over an older copy another thread
+                                # stored since memory's rows were finished
+                                # above.
+                                state[key] = row.copy()
+                                captured_keys.add(key)
+                            else:
+                                stored["captured_on_confirmation"] = True
+                                if changed:
+                                    # The file keeps what the report holds.
+                                    row.update(stored)
+
                     return changed
 
                 def rows_missing_from(file_rows):

@@ -967,6 +967,55 @@ def test_a_restored_row_older_than_the_confirmation_adds_no_progress(miner, then
     )
 
 
+def test_a_row_captured_this_session_during_a_confirmation_stays_in_memory(miner):
+    """A sync stores the drop captured 30/30 in memory and waits for the
+    report file's lock while a channel listing confirms the drop and marks
+    the file's 25/30 row (review loop round 19): the session's own row is
+    not taken for an earlier run's copy, so the session keeps its
+    progress."""
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
+    miner.restored_at_25()
+    baseline = miner.twitch.drop_report_snapshot()
+    stored, write = threading.Event(), threading.Event()
+    report_file_lock = drop_report_module._drops_report_file_lock
+
+    def lock_after_the_listing(state):
+        stored.set()
+        assert write.wait(10)
+        return report_file_lock(state)
+
+    miner.monkeypatch.setattr(
+        drop_report_module, "_drops_report_file_lock", lock_after_the_listing
+    )
+    sync = threading.Thread(
+        target=miner.sync, args=(miner.in_progress(REQUIRED),), daemon=True
+    )
+    sync.start()
+    try:
+        assert stored.wait(10)
+        assert [
+            (row["status"], row["current_minutes_watched"])
+            for row in miner.memory_rows()
+        ] == [("captured", REQUIRED)]
+        miner.check_channel("CLAIMED")
+    finally:
+        write.set()
+        sync.join(10)
+    assert not sync.is_alive()
+
+    miner.assert_rows("captured", REQUIRED)
+    assert not getattr(miner.twitch, "drop_report_file_only_captured_keys", None)
+    assert [
+        entry["drop_id"]
+        for entry in _drop_progress_report_entries(
+            baseline, miner.twitch.drop_report_snapshot()
+        )
+    ] == [DROP_ID]
+
+
 def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
     """The row was kept over later writes before the file held it captured
     (review loop round 7)."""
