@@ -619,6 +619,7 @@ class Twitch(object):
         "twitchdrops_app_stand_down_logged_at",
         "twitchdrops_app_campaign_filtered_slugs",
         "twitchdrops_app_open_reported_names",
+        "twitchdrops_app_known_campaigns",
         "twitch_campaign_names_by_game",
         "active_drop_campaigns",
         "active_drop_campaign_deadlines",
@@ -864,6 +865,9 @@ class Twitch(object):
         self.unevaluated_category_slugs = set()
         self.awarded_game_event_drops = {}
         self.twitchdrops_app_campaigns = {}
+        # {catalog campaign ID: (name, ends_at)}, kept across catalog
+        # refreshes (see __linked_reward_records).
+        self.twitchdrops_app_known_campaigns = {}
         self.twitchdrops_app_game_names = {}
         self.game_directory_slugs = {}
         self.category_game_slugs = {}
@@ -1969,8 +1973,12 @@ class Twitch(object):
             return False
 
         def earns(row):
-            return row[0] in campaign_ids and (
-                row[6] is None or candidate.username in row[6]
+            # A quest tied to one game counts only where the channel's tray
+            # lists it (#563): its row names no channels.
+            return (
+                row[0] in campaign_ids
+                and (row[6] is None or candidate.username in row[6])
+                and self.__quest_participates(row[0], candidate)
             )
 
         if any(
@@ -2076,6 +2084,7 @@ class Twitch(object):
             )
             and self.__drops_condition(streamer) is True
         ]
+        judged = []
         for streamer in watched_streamers:
             game_name = streamer.stream.game_name() or ""
             game_slug = self.__slugify(game_name)
@@ -2088,9 +2097,16 @@ class Twitch(object):
                 progress = self.__progress_rows_of(progress_by_game, campaign_ids)
             else:
                 progress = progress_by_game.get(game_slug)
-            if not progress:
-                continue
-
+            if progress:
+                judged.append((streamer, game_name, game_slug, campaign_ids, progress))
+        # The channels judged under each game's state this pass. Two of them
+        # watched at once in one game (a badge channel the Followers list
+        # also loaded, say) share the state: the one it follows keeps it, or
+        # each would restart the other's clock on every pass.
+        judged_names: dict = {}
+        for streamer, _, game_slug, _, _ in judged:
+            judged_names.setdefault(game_slug, set()).add(streamer.username)
+        for streamer, game_name, game_slug, campaign_ids, progress in judged:
             state = health.setdefault(
                 game_slug,
                 {
@@ -2102,13 +2118,16 @@ class Twitch(object):
                     "waiting_for_alternative": None,
                 },
             )
+            owner = state.get("username")
+            if owner != streamer.username and owner in judged_names[game_slug]:
+                continue
             if campaign_ids is None:
                 state.pop("campaign_ids", None)
             else:
                 state["campaign_ids"] = campaign_ids
             blocked_until = state["blocked_until"]
 
-            if state.get("username") != streamer.username:
+            if owner != streamer.username:
                 state["username"] = streamer.username
                 state["progress"] = progress
                 state["last_progress_at"] = now
@@ -6082,6 +6101,26 @@ class Twitch(object):
 
             if campaigns:
                 self.twitchdrops_app_campaigns[requested_slug] = campaigns
+                # Kept when the next refresh clears the catalog first, so
+                # that a channel's catalog campaign still links to its
+                # reward record meanwhile (see __linked_reward_records).
+                self.twitchdrops_app_known_campaigns = {
+                    **{
+                        campaign_id: known
+                        for campaign_id, known in (
+                            getattr(self, "twitchdrops_app_known_campaigns", None) or {}
+                        ).items()
+                        if (self.__parse_twitch_datetime(known[1]) or now) >= now
+                    },
+                    **{
+                        str(campaign["id"]): (
+                            str(campaign.get("name") or ""),
+                            campaign.get("ends_at"),
+                        )
+                        for campaign in campaigns
+                        if campaign.get("id")
+                    },
+                }
                 report_game_name = str(report.get("game") or "").strip()
                 if report_game_name:
                     self.twitchdrops_app_game_names[requested_slug] = report_game_name
@@ -7256,21 +7295,27 @@ class Twitch(object):
         """The stored watch-reward records (see watch_reward_campaigns) a
         campaign ID a channel's check resolved stands for (#709): the record
         stored under that ID, or, for a campaign of the Twitch Drops gist
-        catalog for game_slug, the records with the catalog campaign's name.
-        The catalog's IDs are its own ("twitchdrops-app-...", see
-        TwitchDropsApp.parse_campaign) and never Twitch's, so the name is
-        the only link, as for completedRewardCampaigns (see
-        __twitchdrops_app_fallback). Names are compared by
+        catalog for game_slug, the records with the catalog campaign's name
+        and end time. The catalog's IDs are its own ("twitchdrops-app-...",
+        see TwitchDropsApp.parse_campaign) and never Twitch's, so name and
+        end time are the only link, the same pair (with the game) that joins
+        completedRewardCampaigns to the catalog (see
+        completed_signature_matches, __twitchdrops_app_fallback); the game
+        can't be compared here, since the catalog's (Pokémon) need not be one
+        of the reward's categories (Pokémon GO, ...). Names are compared by
         __campaign_name_key or by slug, which also drops accents: the
-        catalog writes "Pokemon" where Twitch writes "Pokémon". A record of
-        another edition that reuses the name is no link: its window
-        (startAt-endAt) must overlap the catalog campaign's (starts_at -
-        ends_at; one with no start has started by now, as the fallback
-        keeps only running ones), as far as each says.
+        catalog writes "Pokemon" where Twitch writes "Pokémon". End times
+        must agree within a second; another edition or another game's
+        campaign of the same name ends at another time.
+
+        The catalog campaign is looked up in the catalog, and failing that in
+        twitchdrops_app_known_campaigns: a refresh clears the catalog before
+        it reads it again, and a channel's last check can still name the
+        campaign meanwhile.
 
         Empty when nothing links it: a Drop campaign, a dashboard or
         authoritative summary, or a catalog campaign whose reward record
-        isn't stored."""
+        isn't stored (or ends at another time)."""
         records = list(self.__watch_reward_campaigns().values())
         if not records:
             return []
@@ -7279,7 +7324,7 @@ class Twitch(object):
         if stored is not None:
             return [stored]
         catalog = [
-            campaign
+            (str(campaign.get("name") or ""), campaign.get("ends_at"))
             for campaign in (
                 (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
                 or []
@@ -7287,15 +7332,14 @@ class Twitch(object):
             if isinstance(campaign, dict)
             and str(campaign.get("id") or "") == campaign_id
         ]
-
-        def window(campaign, start_key, end_key):
-            return (
-                self.__parse_twitch_datetime(campaign.get(start_key)),
-                self.__parse_twitch_datetime(campaign.get(end_key)),
+        if not catalog:
+            known = (getattr(self, "twitchdrops_app_known_campaigns", None) or {}).get(
+                campaign_id
             )
+            catalog = [known] if known is not None else []
 
         def links(entry, record):
-            name = str(entry.get("name") or "")
+            name, ends_at = entry
             key = self.__campaign_name_key(name)
             name_slug = self.__slugify(name)
             if not (
@@ -7306,13 +7350,12 @@ class Twitch(object):
                 )
             ):
                 return False
-            entry_start, entry_end = window(entry, "starts_at", "ends_at")
-            record_start, record_end = window(record, "startAt", "endAt")
-            # The catalog campaign is running (the fallback keeps no other),
-            # so with no start of its own it has started by now at least.
-            entry_start = entry_start or utc_now()
-            return (record_end is None or entry_start < record_end) and (
-                record_start is None or entry_end is None or record_start < entry_end
+            entry_end = self.__parse_twitch_datetime(ends_at)
+            record_end = self.__parse_twitch_datetime(record.get("endAt"))
+            return (
+                entry_end is not None
+                and record_end is not None
+                and abs((entry_end - record_end).total_seconds()) <= 1
             )
 
         return [

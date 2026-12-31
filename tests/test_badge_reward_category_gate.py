@@ -17,6 +17,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
 from TwitchChannelPointsMiner.classes.entities.ChannelBanStatus import ChannelBanStatus
@@ -26,6 +27,7 @@ from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     campaign_from_reward_groups,
 )
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from TwitchChannelPointsMiner.classes.TwitchDropsApp import TwitchDropsAppScraper
 from tests.test_twitch_drop_claim import bare_twitch
 
 GENERIC = {"id": "100", "displayName": "Pokémon", "__typename": "Game"}
@@ -414,28 +416,94 @@ def test_unknown_progress_record_without_categories_counts_anywhere(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "catalog_start", [None, "2025-01-01T00:00:00Z"], ids=["no-start", "start"]
+    "start, end",
+    [
+        ("2020-01-01T00:00:00Z", "2020-02-01T00:00:00Z"),
+        ("2099-06-01T00:00:00Z", "2099-07-01T00:00:00Z"),
+        ("2020-01-01T00:00:00Z", "2098-12-31T23:59:00Z"),
+    ],
+    ids=["earlier-edition", "later-edition", "overlapping-other-campaign"],
 )
-def test_earlier_edition_of_the_same_name_is_no_link(monkeypatch, catalog_start):
-    # Last year's reward of the same name, long over: the catalog's
-    # running campaign is not it.
-    old = go_and_unite_record()
-    old["startAt"] = "2020-01-01T00:00:00Z"
-    old["endAt"] = "2020-02-01T00:00:00Z"
-    twitch = gate_twitch(monkeypatch, [old])
-    twitch.twitchdrops_app_campaigns["pokemon"][0]["starts_at"] = catalog_start
+def test_record_of_the_same_name_ending_at_another_time_is_no_link(
+    monkeypatch, start, end
+):
+    # Another edition of the reward, or another game's campaign that shares
+    # the name and runs at the same time: it ends at another time than the
+    # catalog's campaign (2099-01-01T00:00:00Z).
+    other = go_and_unite_record()
+    other["startAt"] = start
+    other["endAt"] = end
+    twitch = gate_twitch(monkeypatch, [other])
 
     assert checked_condition(twitch, badge_streamer(GENERIC)) is True
 
 
-def test_later_edition_of_the_same_name_is_no_link(monkeypatch):
-    # A record of an edition that starts after the catalog's campaign ends.
-    later = go_and_unite_record()
-    later["startAt"] = "2099-06-01T00:00:00Z"
-    later["endAt"] = "2099-07-01T00:00:00Z"
-    twitch = gate_twitch(monkeypatch, [later])
+def test_end_times_a_second_apart_still_link(monkeypatch):
+    record = go_and_unite_record()
+    record["endAt"] = "2099-01-01T00:00:01Z"
+    twitch = gate_twitch(monkeypatch, [record])
 
-    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+def test_catalog_refresh_in_progress_keeps_the_link(monkeypatch):
+    # A refresh clears the catalog before it reads it again, and a failed
+    # read leaves it empty: the channel's last check still names the
+    # catalog's campaign, whose reward record still counts elsewhere.
+    twitch = gate_twitch(monkeypatch, [go_and_unite_record()])
+    twitch.twitchdrops_app_campaigns = {}
+    twitch.gql.post_gql_request_raw = lambda operation, request: {
+        "data": {"currentUser": {"availableBadges": []}}
+    }
+    twitch.available_badge_names = None
+    twitch.completed_badge_campaign_signature_cache = None
+    twitch.twitchdrops_app_upcoming_starts = {}
+    twitch.awarded_game_event_drops = {}
+    pages = {
+        "front": lambda self: [
+            {
+                "slug": "pokemon",
+                "game": "Pokémon",
+                "url": "https://twitchdrops.app/game/pokemon",
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        TwitchDropsAppScraper, "scrape_front_page", lambda self: pages["front"](self)
+    )
+    monkeypatch.setattr(
+        TwitchDropsAppScraper,
+        "scrape",
+        lambda self, category: {
+            "game": "Pokémon",
+            "campaigns": [
+                {
+                    "id": GIST_ID,
+                    "name": "Pokemon Evolutions",
+                    "ends_at": "2099-01-01T00:00:00+00:00",
+                    "all_channels": True,
+                    "channels": [],
+                    "drops": [{"name": "Pikachu"}],
+                }
+            ],
+        },
+    )
+    twitch._Twitch__twitchdrops_app_fallback(
+        ["pokemon"], set(), {"completedRewardCampaigns": []}
+    )
+    assert [c["id"] for c in twitch.twitchdrops_app_campaigns["pokemon"]] == [GIST_ID]
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+    def fail(self):
+        raise requests.RequestException("catalog down")
+
+    pages["front"] = fail
+    twitch._Twitch__twitchdrops_app_fallback(
+        ["pokemon"], set(), {"completedRewardCampaigns": []}
+    )
+
+    assert twitch.twitchdrops_app_campaigns == {}
+    assert twitch._Twitch__category_drops_condition(badge_streamer_with_gist()) is False
 
 
 def test_catalog_end_time_in_iso_offset_form_still_links(monkeypatch):
@@ -547,7 +615,12 @@ def linked_reward_case():
     )
     twitch.twitchdrops_app_campaigns = {
         "pokemon-go-fest": [
-            {"id": GIST_ID, "name": "Pokemon Evolutions", "all_channels": True}
+            {
+                "id": GIST_ID,
+                "name": "Pokemon Evolutions",
+                "all_channels": True,
+                "ends_at": "2099-01-01T00:00:00+00:00",
+            }
         ]
     }
     twitch.watch_reward_campaigns = {REWARD_ID: go_and_unite_record()}
@@ -766,6 +839,46 @@ def test_alternative_benched_in_its_own_game_is_none(monkeypatch, caplog):
     # The badge channel isn't benched as well: there is nobody to take over.
     assert second == {("special-events", "alternative")}
     assert "no other eligible live channel for these campaigns" in caplog.text
+
+
+def test_alternative_the_stalled_quest_doesnt_count_on_is_none(monkeypatch, caplog):
+    # A quest tied to one game: its row names no channels, and the
+    # candidate's tray leaves it out. The candidate is Drops-eligible for a
+    # campaign of its own and live where the quest's row is filed.
+    caplog.set_level(logging.WARNING)
+    twitch, pick, alternative, live_slug = special_events_case()
+    alternative.stream.campaigns_ids = ["campaign-r"]
+    real = Twitch._Twitch__quest_participates
+
+    def participates(self, campaign_id, streamer):
+        if (campaign_id, streamer.username) == ("campaign-1", "alternative"):
+            return False
+        return real(self, campaign_id, streamer)
+
+    monkeypatch.setattr(Twitch, "_Twitch__quest_participates", participates)
+
+    assert stall_calls(twitch, [pick, alternative]) == [set(), set()]
+    assert "no other eligible live channel for these campaigns" in caplog.text
+
+
+def test_two_watched_channels_in_one_game_dont_reset_each_others_clock(
+    monkeypatch, caplog
+):
+    # Two channels watched at once in one game (a badge channel the
+    # Followers list also loaded takes the second slot) share its state:
+    # the one it follows is judged, the other doesn't restart the clock.
+    twitch, pick, _alternative, live_slug = special_events_case()
+    second = badge_streamer(
+        {"id": "1", "displayName": "Example Game"}, username="second-badge"
+    )
+    second.is_watching = True
+    second.stream.campaigns_ids = ["campaign-1"]
+    twitch.category_campaign_eligibility[("example-game", "second-badge")] = (1, 1)
+
+    results = stall_calls(twitch, [pick, second])
+
+    assert results == [set(), {(live_slug, "badge-channel")}]
+    assert "for these campaigns (second-badge)" in caplog.text
 
 
 def test_rows_filed_under_several_categories_count_once(monkeypatch):
