@@ -474,6 +474,79 @@ def test_a_first_row_stored_during_the_file_read_is_finished(miner, recorded):
     assert claim_keys(recorded) == [CLAIM_KEY]
 
 
+def test_a_first_row_stored_during_the_file_write_is_finished(miner, recorded):
+    """A channel lists two drops claimed. While the writer saves the file
+    for the one with a row, a sync stores the other's first row and writes
+    it to the file after the writer is done: it is saved captured, and that
+    drop is done only once a later confirmation finds it saved."""
+    other = other_drop(miner.in_progress(7))
+    miner.sync(other)
+    cache_awards(miner, AWARD)
+    listed = [
+        campaign_from_channel_progress(tray_group(campaign))
+        for campaign in (miner.campaign, other)
+    ]
+    miner.twitch.gql = SimpleNamespace(
+        get_channel_drop_campaigns_progress=lambda channel_id: SimpleNamespace(
+            campaigns=copy.deepcopy(listed), campaigns_available=True
+        ),
+        get_available_drops=lambda channel_id: pytest.fail("listing not expected"),
+    )
+    stored, write = threading.Event(), threading.Event()
+    report_file_lock = drop_report_module._drops_report_file_lock
+    flush = twitch_module.flush_to_disk
+
+    def lock_after_the_writer(state):
+        # The sync takes the file's lock once its row is in memory.
+        stored.set()
+        assert write.wait(10)
+        return report_file_lock(state)
+
+    sync = threading.Thread(
+        target=miner.sync, args=(miner.in_progress(18),), daemon=True
+    )
+
+    def flush_while_the_sync_stores(handle):
+        if not stored.is_set():
+            assert miner.memory_rows() == []
+            sync.start()
+            assert stored.wait(10)
+            assert [row["status"] for row in miner.memory_rows()] == ["in_progress"]
+        return flush(handle)
+
+    miner.monkeypatch.setattr(
+        drop_report_module, "_drops_report_file_lock", lock_after_the_writer
+    )
+    miner.monkeypatch.setattr(
+        twitch_module, "flush_to_disk", flush_while_the_sync_stores
+    )
+    try:
+        miner.twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+        miner.assert_rows("captured", 30, drop_id="other-drop")
+        assert [
+            (row["status"], row["current_minutes_watched"])
+            for row in miner.memory_rows()
+        ] == [("captured", 30)]
+        assert miner.file_rows() == []
+        # Not done: the file has no row of it yet.
+        assert DROP_ID not in miner.twitch.confirmed_drop_rows_finished
+        assert "other-drop" in miner.twitch.confirmed_drop_rows_finished
+        assert claim_keys(recorded) == []
+    finally:
+        write.set()
+        sync.join(10)
+    assert not sync.is_alive()
+    # The sync's own write saved the captured row.
+    miner.assert_rows("captured", 30)
+
+    # The next confirmation finds it saved: done, and its award recorded.
+    miner.twitch._Twitch__get_campaign_ids_from_streamer(category_streamer())
+    assert DROP_ID in miner.twitch.confirmed_drop_rows_finished
+    assert claim_keys(recorded) == [CLAIM_KEY]
+    miner.sync(miner.in_progress(25))
+    miner.assert_rows("captured", 30)
+
+
 def failing_replace(source, target):
     raise OSError("disk full")
 

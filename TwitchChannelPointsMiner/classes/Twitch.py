@@ -16969,6 +16969,10 @@ class Twitch(object):
                         self.confirmed_drop_rows_finished.pop(drop_id, None)
                     finish_memory_rows()
 
+                # The identity keys of the pending drops' rows this pass saves
+                # (or finds) in the file.
+                covered = set()
+
                 def finish_file_row(row) -> bool:
                     if (
                         not isinstance(row, dict)
@@ -16976,6 +16980,7 @@ class Twitch(object):
                     ):
                         return False
                     key = self.__drop_report_identity_key(row)
+                    covered.add(key)
                     with mutex:
                         changed = finish(row)
                         stored = state.get(key)
@@ -16998,16 +17003,31 @@ class Twitch(object):
                     with mutex:
                         # Finished again: another thread can have stored a
                         # drop's first row since memory's were finished above.
-                        return [
+                        added = [
                             row.copy()
                             for row in finish_memory_rows()
                             if self.__drop_report_identity_key(row) not in keys
                         ]
+                    covered.update(
+                        self.__drop_report_identity_key(row) for row in added
+                    )
+                    return added
 
                 self.__finish_report_file_rows(finish_file_row, rows_missing_from)
                 with mutex:
+                    # A row another thread stored after the file was read
+                    # (its own write waits for the file's lock, held here) is
+                    # finished and kept now, so that write saves it captured.
+                    # Its drop is done only once a pass has saved every row
+                    # of it: until then the next confirmation does it again.
+                    late = {
+                        str(row.get("drop_id") or "")
+                        for row in finish_memory_rows()
+                        if Settings.enable_analytics is True
+                        and self.__drop_report_identity_key(row) not in covered
+                    }
                     self.confirmed_drop_rows_finished.update(
-                        dict.fromkeys(pending, now)
+                        dict.fromkeys(pending - late, now)
                     )
         except (OSError, ValueError) as error:
             # Tried again the next time Twitch confirms the drops.
