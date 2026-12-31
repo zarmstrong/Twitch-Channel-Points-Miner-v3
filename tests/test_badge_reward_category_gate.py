@@ -1327,3 +1327,53 @@ def test_watched_channel_briefly_not_drops_eligible_keeps_its_clock(monkeypatch,
         set(),
         {(live_slug, username)},
     ]
+
+
+def live_in(streamer, name, game_id="9"):
+    streamer.stream.game = {"id": game_id, "displayName": name}
+    streamer.stream.game_name = lambda: name
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+def test_gap_while_the_inventory_is_stale_still_restarts_the_clock(monkeypatch, case):
+    # The inventory stops updating while another source has the slot: the
+    # gap still counts as one, and only 600 s watched since 1700 is a stall.
+    twitch, pick, alternative, live_slug, username = case()
+    assert stall_calls(twitch, [pick, alternative], times=(1000,)) == [set()]
+    pick.is_watching = False
+    twitch.drop_inventory_progress_updated_at = 1000
+    assert (
+        twitch._Twitch__drop_progress_streamer_cooldowns(
+            [pick, alternative], now=1400, stall_seconds=600
+        )
+        == set()
+    )
+    pick.is_watching = True
+
+    assert stall_calls(twitch, [pick, alternative], times=(1700, 2200, 2400)) == [
+        set(),
+        set(),
+        {(live_slug, username)},
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+def test_time_watched_in_another_game_isnt_a_stall_here(monkeypatch, case):
+    # Watched throughout, but live in another game at 1300: back in its game
+    # at 1700, its clock there starts again.
+    twitch, pick, alternative, live_slug, username = case()
+    home = (dict(pick.stream.game), pick.stream.game_name)
+    assert stall_calls(twitch, [pick, alternative], times=(1000,)) == [set()]
+    live_in(pick, "Elsewhere")
+    assert stall_calls(twitch, [pick, alternative], times=(1300,)) == [set()]
+    pick.stream.game, pick.stream.game_name = home
+
+    assert stall_calls(twitch, [pick, alternative], times=(1700, 2200, 2400)) == [
+        set(),
+        set(),
+        {(live_slug, username)},
+    ]

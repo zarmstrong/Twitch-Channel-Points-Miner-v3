@@ -2116,6 +2116,24 @@ class Twitch(object):
                 if deadline <= now:
                     blocked_until.pop(username, None)
 
+        # A state whose channel wasn't watched this pass waits: no progress
+        # while another source had the slot, while it was benched, or while
+        # it was live in another game isn't a stall, so its clock restarts
+        # when it's back. Watched but not judged (its Drops condition
+        # briefly not True, the selector keeping it as a pick still farming)
+        # isn't a gap. Recorded on stale-inventory passes too, which judge
+        # nothing.
+        watching_now = {
+            (self.__slugify(streamer.stream.game_name() or ""), streamer.username)
+            for streamer in streamers
+            if streamer.is_watching is True
+            and getattr(streamer, "stream", None) is not None
+        }
+        for key, state in health.items():
+            state_slug = key[0] if isinstance(key, tuple) else key
+            if (state_slug, state.get("username")) not in watching_now:
+                state["unwatched"] = True
+
         inventory_updated_at = getattr(self, "drop_inventory_progress_updated_at", 0)
         if inventory_updated_at == 0 or (now - inventory_updated_at) > 3 * 60:
             return self.__health_cooldowns(health, now)
@@ -2180,17 +2198,6 @@ class Twitch(object):
         judged_names: dict = {}
         for streamer, _, _, key, _, _ in judged:
             judged_names.setdefault(key, set()).add(streamer.username)
-        # A state whose channel wasn't watched this pass waits: no progress
-        # while another source had the slot, or while it was benched, isn't
-        # a stall, so its clock restarts when it's back. Watched but not
-        # judged (its Drops condition briefly not True, the selector keeping
-        # it as a pick still farming) isn't a gap.
-        watching_now = {
-            streamer.username for streamer in streamers if streamer.is_watching is True
-        }
-        for key, state in health.items():
-            if state.get("username") not in watching_now:
-                state["unwatched"] = True
         for streamer, game_name, game_slug, key, campaign_ids, progress in judged:
             state = health.setdefault(
                 key,
@@ -10810,13 +10817,6 @@ class Twitch(object):
             max_minutes=watch_streak_max_minutes,
             **retry_kwargs,
         )
-        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
-            streamers_snapshot,
-            now,
-            max(float(drop_progress_stall_minutes), 0) * 60,
-            priority=priority,
-            source_priority=getattr(state, "source_priority", None),
-        )
         # Refresh eligibility for every online streamer before filtering
         # streamers_index below - a category streamer excluded here for a
         # stale/negative __drops_condition result would otherwise never be
@@ -10849,6 +10849,17 @@ class Twitch(object):
             # Never let the ban check stop the watcher; channels keep
             # their last known state.
             logger.debug(f"Channel ban check failed: {e}")
+
+        # After the online and ban refreshes: a stall rotation must not
+        # count on a replacement this cycle's refresh just found offline or
+        # banned, which would leave the slot empty for the whole cooldown.
+        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
+            streamers_snapshot,
+            now,
+            max(float(drop_progress_stall_minutes), 0) * 60,
+            priority=priority,
+            source_priority=getattr(state, "source_priority", None),
+        )
 
         hooks = MinuteWatchedSelectionHooks(
             drop_state=self,

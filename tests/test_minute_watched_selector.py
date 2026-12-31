@@ -423,20 +423,22 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
     assert returned is result
     assert [call[0] for call in calls] == [
         "reconcile",
-        "cooldowns",
         "check_online",
         "bans",
+        "cooldowns",
         "select",
     ]
     assert calls[0] == ("reconcile", NOW, 30)
-    assert calls[1] == (
+    # The stall check runs after the online and ban refreshes, so it doesn't
+    # rotate to a replacement this cycle's refresh found offline or banned.
+    assert calls[3] == (
         "cooldowns",
         NOW,
         600.0,
         [Priority.ORDER],
         {"source_priority": [StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES]},
     )
-    assert calls[2] == ("check_online", "stale")
+    assert calls[1] == ("check_online", "stale")
     _, hooks, snapshot, selected_state, kwargs = calls[4]
     assert snapshot == streamers and snapshot is not streamers
     assert selected_state is state
