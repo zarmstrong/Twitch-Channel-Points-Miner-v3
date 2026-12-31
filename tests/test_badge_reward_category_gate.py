@@ -995,6 +995,11 @@ def test_two_badge_channels_in_one_game_are_judged_apart(monkeypatch, caplog):
 
     assert results == [set(), {("game", "frozen-badge")}]
     assert "for these campaigns (alternative)" in caplog.text
+    # The moving channel's own clock followed its campaign.
+    moving_state = twitch.drop_watch_health[("game", "moving-badge")]
+    assert moving_state["last_progress_at"] == 1700
+    assert moving_state["waiting_for_alternative"] is None
+    assert not any("on moving-badge" in r.getMessage() for r in caplog.records)
 
 
 def test_stale_inventory_keeps_a_badge_channels_cooldown(monkeypatch):
