@@ -14653,6 +14653,12 @@ class Twitch(object):
                     details["categories"] = (
                         list(details.get("categories") or []) + added
                     )
+                # Whether a channel-limited watch group was left out, as the
+                # newest answer says (an older one doesn't replace it).
+                if request_order >= (details.get("groups_order") or 0):
+                    details["channel_limited_groups"] = (
+                        campaign["_watch_reward"].get("channel_limited_groups") is True
+                    )
                 self.__take_lane_tracks(campaign["_watch_reward"], details)
             # Whether every group answered this time, whatever was left to
             # watch for: a group may have been added since that failed now,
@@ -14699,6 +14705,9 @@ class Twitch(object):
             if category["id"] not in known_ids
         ]
         details["groups_incomplete"] = source_details.get("groups_incomplete") is True
+        details["channel_limited_groups"] = (
+            source_details.get("channel_limited_groups") is True
+        )
         details["groups_order"] = source_details.get("groups_order") or 0
         Twitch.__take_lane_tracks(source_details, details)
 

@@ -1451,6 +1451,20 @@ def with_game_category(groups, game_tied) -> list:
     return filled
 
 
+def _channel_limited_watch_group(group) -> bool:
+    """Whether a reward group earns by watching (a WATCH requirement with
+    minutes to watch) but only on channels it names by ID, which the
+    conversion leaves out (the channel_limited rule): no category says where
+    it counts, so the categories kept don't say where its campaign can't be
+    earned (#709)."""
+    criteria = _group_criteria(group)
+    return (
+        criteria.get("requirementType") == "WATCH"
+        and _group_minutes_watched(criteria) > 0
+        and bool(criteria.get("channels"))
+    )
+
+
 def campaign_from_reward_groups(
     campaign: object,
     now: Optional[datetime] = None,
@@ -1589,8 +1603,7 @@ def campaign_from_reward_groups(
             # category says where it counts): the categories kept don't say
             # where the campaign can't be earned.
             "channel_limited_groups": any(
-                bool((group.get("progressCriteria") or {}).get("channels"))
-                for group in groups
+                _channel_limited_watch_group(group) for group in groups
             ),
             # Every track its groups name with a lane, those left out for
             # their lane included: what the miner follows the selection on

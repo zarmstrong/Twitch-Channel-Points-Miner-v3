@@ -1576,3 +1576,31 @@ def test_channel_limited_group_left_out_at_conversion_keeps_the_fallback(
     twitch = gate_twitch(monkeypatch, [record], catalog_slug="pokemon-unite")
 
     assert checked_condition(twitch, badge_streamer(UNITE)) is bool(channels)
+
+
+def test_channel_limited_group_that_earns_no_watch_progress_isnt_counted(
+    monkeypatch,
+):
+    # A subscription group limited to channels earns nothing by watching:
+    # leaving it out loses nothing, so the gate still applies.
+    limited = watch_group("sub-only", [GENERIC])
+    limited["progressCriteria"] = dict(
+        limited["progressCriteria"], requirementType="SUB", channels=[{"id": "777"}]
+    )
+    record = reward_record(watch_group("pikachu", [GO]), limited)
+    assert record["_watch_reward"]["channel_limited_groups"] is False
+    twitch = gate_twitch(monkeypatch, [record], catalog_slug="pokemon-unite")
+
+    assert checked_condition(twitch, badge_streamer(UNITE)) is False
+
+
+@pytest.mark.parametrize("criteria", ["broken", ["broken"]], ids=["text", "list"])
+def test_malformed_group_criteria_are_left_out_not_raised(criteria):
+    bad = watch_group("bad", [GENERIC])
+    bad["progressCriteria"] = criteria
+    record = reward_record(watch_group("pikachu", [GO]), bad)
+
+    assert record["_watch_reward"]["channel_limited_groups"] is False
+    assert [
+        d["_reward_group"]["categories"][0]["id"] for d in record["timeBasedDrops"]
+    ] == [GO["id"]]
