@@ -327,18 +327,31 @@ def test_an_award_two_drops_could_be_finishes_neither(miner):
     miner.assert_rows("in_progress", 12, "twin-drop")
 
 
-def test_a_rival_that_ended_days_ago_still_makes_an_award_ambiguous(miner):
-    miner.restored_at_25()
+def test_an_award_made_over_a_day_ago_confirms_nothing(miner):
+    """A drop that shared the benefit and ended days ago is forgotten
+    before the drop that shares it is first seen: the old award, which
+    both windows hold, must not finish the newer one (Codex round 4)."""
     ended = other_drop(miner.in_progress(12), "ended-drop", BENEFIT_ID)
-    ended["timeBasedDrops"][0]["endAt"] = twitch_time(days=2)
-    unrelated = other_drop(miner.in_progress(12), "gone-drop")
-    unrelated["timeBasedDrops"][0]["endAt"] = twitch_time(days=2)
-    miner.sync(miner.in_progress(25), ended, unrelated)
+    ended["timeBasedDrops"][0]["endAt"] = twitch_time(days=3)
+    miner.sync(ended)
+    assert "ended-drop" not in miner.twitch.known_drop_benefits
 
-    miner.sync(awards=[award(awarded_at=twitch_time(days=3))])
+    miner.sync(miner.in_progress(12), awards=[award(awarded_at=twitch_time(days=4))])
 
-    miner.assert_rows("in_progress", 25)
-    assert set(miner.twitch.known_drop_benefits) == {DROP_ID, "ended-drop"}
+    miner.assert_rows("in_progress", 12)
+    assert set(miner.twitch.known_drop_benefits) == {DROP_ID}
+
+
+@pytest.mark.parametrize(
+    "awarded_ago, expected",
+    [({"hours": 23}, "captured"), ({"hours": 25}, "in_progress")],
+)
+def test_an_award_confirms_a_drop_within_a_day(miner, awarded_ago, expected):
+    miner.restored_at_25()
+
+    miner.sync(awards=[award(awarded_at=twitch_time(**awarded_ago))])
+
+    miner.assert_rows(expected, 30 if expected == "captured" else 25)
 
 
 @pytest.mark.parametrize("link", [None, "https://example.test/link"])

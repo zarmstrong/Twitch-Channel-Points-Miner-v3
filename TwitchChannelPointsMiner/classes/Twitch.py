@@ -16680,9 +16680,9 @@ class Twitch(object):
         synced campaign never replaces an inventory entry, and a drop known
         from a synced campaign alone can only make an award ambiguous.
 
-        A drop that ended more than a day ago is forgotten, unless a drop
-        still kept shares a benefit and its window: an award could be
-        either's."""
+        A drop that ended more than a day ago is forgotten: __awarded_drop_ids
+        takes no award older than that, which such a drop's window can't
+        hold."""
         known = dict(getattr(self, "known_drop_benefits", None) or {})
 
         def remember(drop_id, edges, start_at, end_at, campaign_id, **source):
@@ -16735,16 +16735,8 @@ class Twitch(object):
                     )
 
         cutoff = utc_now() - timedelta(days=1)
-        kept = [drop for drop in known.values() if drop["end_at"] >= cutoff]
         self.known_drop_benefits = {
-            drop_id: drop
-            for drop_id, drop in known.items()
-            if drop["end_at"] >= cutoff
-            or any(
-                drop["benefit_ids"] & other["benefit_ids"]
-                and other["start_at"] <= drop["end_at"]
-                for other in kept
-            )
+            drop_id: drop for drop_id, drop in known.items() if drop["end_at"] >= cutoff
         }
 
     def __awarded_drop_ids(self, inventory, cached=False) -> dict:
@@ -16756,6 +16748,12 @@ class Twitch(object):
         but are never returned: one no inventory listed in progress, whose
         own window isn't known, and a quest's, whose rows are finished from
         its own record.
+
+        An award made more than a day ago confirms nothing: the drops that
+        could have been it, and ended since, are forgotten (see
+        __remember_drop_benefits), so it could no longer be known to be this
+        drop's alone. The sync and the channel checks see an award within
+        minutes of it.
 
         With `cached`, also the awards any earlier inventory read showed
         (awarded_game_event_drops). Of the awards of a drop that gives
@@ -16776,7 +16774,7 @@ class Twitch(object):
             if not isinstance(award, dict) or award.get("id") in [None, ""]:
                 continue
             awarded_at = self.__parse_twitch_datetime(award.get("lastAwardedAt"))
-            if awarded_at is None:
+            if awarded_at is None or awarded_at < cutoff:
                 continue
             candidates = [
                 drop_id
@@ -16787,13 +16785,7 @@ class Twitch(object):
             if len(candidates) != 1:
                 continue
             drop = known[candidates[0]]
-            # One that ended before the cutoff is kept as a rival only: its
-            # own rivals may be forgotten already.
-            if (
-                drop["from_inventory"]
-                and not drop["quest"]
-                and drop["end_at"] >= cutoff
-            ):
+            if drop["from_inventory"] and not drop["quest"]:
                 order = (awarded_at, str(award["id"]))
                 previous = awarded.get(candidates[0])
                 if previous is None or order < previous[0]:

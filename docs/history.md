@@ -78,11 +78,11 @@ channel and the drops credited to it.
     is recorded only in the pass that marks its row captured.
   - **While running**, a row is marked when Twitch's list of a channel's Drops
     says the drop is claimed, or when the inventory shows an award with the
-    reward's ID, made within the drop's own dates, that could be no other drop
-    the miner knows of. The miner knows a drop's own dates only once the
-    inventory has listed it in progress in the same run. The drop is recorded
-    once an inventory read shows such an award, in the same run and within a
-    day of the row being marked.
+    reward's ID, made within the drop's own dates and the last day, that
+    could be no other drop the miner knows of. The miner knows a drop's own
+    dates only once the inventory has listed it in progress in the same run.
+    The drop is recorded once an inventory read shows such an award, in the
+    same run and within a day of the row being marked.
 
   A drop whose row was marked captured before (by a version without this, or
   in a run whose journal couldn't start; the journal runs whenever analytics
