@@ -670,6 +670,16 @@ class DropReport:
                 if not isinstance(item, dict):
                     continue
                 if item.get("status") == "captured":
+                    if (
+                        item.get("captured_on_confirmation") is True
+                        and item.get("item_name") in awarded_by_name
+                    ):
+                        # Marked captured on Twitch's confirmation (see
+                        # Twitch.__finish_confirmed_drop_rows), maybe before
+                        # an earlier run could record its award: recorded as
+                        # a row marked here is. Recorded before, it has the
+                        # same claim key, which History counts once.
+                        journalled.append(dict(item))
                     continue
 
                 item_name = item.get("item_name")
@@ -749,8 +759,11 @@ class DropReport:
         claim (the inventory's gameEventDrops), one record per report row
         __reconcile_awarded_game_event_drops marked captured and saved.
 
-        Only what that reconcile marks captured is recorded here (a row the
-        miner finished before it is left to journal_confirmed_award), so
+        Only what that reconcile marks captured is recorded here, and the
+        rows the miner marked captured on Twitch's confirmation
+        (captured_on_confirmation; see Twitch.__finish_confirmed_drop_rows,
+        whose own record, journal_confirmed_award, a restart can cut short),
+        so
         nothing is recorded while analytics is off or drops_by_category.json is
         missing (it returns before marking anything).  A row is recorded
         only in the pass that marks it captured: one already captured (by
@@ -880,12 +893,12 @@ class DropReport:
         the drop. Never raises.
 
         A row captured from a channel listing whose award no inventory read
-        shows within 24 hours is not recorded (see
-        Twitch.__journal_confirmed_awards), nor is it after a restart: the
-        restored row is captured, and that reconcile skips captured
-        rows. Nor is one whose row was saved just before History's journal
-        stopped for a shutdown or restart, as with that reconcile, which
-        also records only once the file is saved."""
+        shows within 24 hours is not recorded here (see
+        Twitch.__journal_confirmed_awards). Nor is one whose award this run
+        hadn't recorded by a shutdown or restart; the row keeps
+        captured_on_confirmation, and the startup inventory scrape
+        (reconcile_awarded_game_event_drops) records it then, when the
+        scrape is on and the award still shows."""
         try:
             drop_id = str(row.get("drop_id") or "").strip()
             awarded_at = self._hooks.parse_twitch_datetime(award.get("lastAwardedAt"))

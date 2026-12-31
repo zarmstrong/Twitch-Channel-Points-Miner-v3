@@ -16782,7 +16782,6 @@ class Twitch(object):
         With `cached`, also the awards any earlier inventory read showed
         (awarded_game_event_drops). Of the awards of a drop that gives
         several benefits, the first made is returned."""
-        known = getattr(self, "known_drop_benefits", None) or {}
         awards = (
             inventory.get("gameEventDrops") if isinstance(inventory, dict) else None
         )
@@ -16792,6 +16791,11 @@ class Twitch(object):
             awards += list(
                 (getattr(self, "awarded_game_event_drops", None) or {}).values()
             )
+        # Read after the awards: an inventory read records the drops it lists
+        # before it caches its awards (see DropInventory.get_inventory), so
+        # every drop an award read above could be, from any thread's read,
+        # is known here. The dict is replaced, never changed in place.
+        known = getattr(self, "known_drop_benefits", None) or {}
         cutoff = utc_now() - timedelta(days=1)
         awarded = {}
         for award in awards:
@@ -16959,6 +16963,11 @@ class Twitch(object):
                 row.get("minutes_required") or 0,
             )
             row["percentage_progress"] = 100
+            if flipped or str(row["drop_id"]) in self.confirmed_drop_awards_pending:
+                # In the file too: a restart before this run records its
+                # award leaves the startup inventory scrape to record it (see
+                # DropReport.reconcile_awarded_game_event_drops).
+                row["captured_on_confirmation"] = True
             if flipped:
                 # Before the file is saved: if that fails, the next try finds
                 # the in-memory row captured already.

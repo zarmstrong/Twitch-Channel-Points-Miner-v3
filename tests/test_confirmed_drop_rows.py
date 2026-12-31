@@ -401,6 +401,35 @@ def test_an_answer_without_a_benefits_id_keeps_the_award_ambiguous(miner):
     miner.assert_rows("in_progress", 25)
 
 
+def test_a_sync_reads_its_awards_before_the_drops_they_could_be(miner):
+    """Another thread's inventory read can record a rival drop and cache the
+    award between the sync's two reads (review loop round 6)."""
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(12), "twin-drop", BENEFIT_ID)
+
+    class RacingAwards(dict):
+        raced = False
+
+        def values(self):
+            if not self.raced:
+                self.raced = True
+                # The other read, as DropInventory.get_inventory orders it.
+                other_inventory_read(miner, twin)
+                self[BENEFIT_ID] = award()
+            return super().values()
+
+    # Not empty, as a falsy cache would not be read at all.
+    miner.twitch.awarded_game_event_drops = RacingAwards(
+        unrelated=award(benefit_id="unrelated")
+    )
+    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": None})
+
+    miner.twitch._Twitch__sync_campaigns([])
+
+    assert set(miner.twitch.known_drop_benefits) == {DROP_ID, "twin-drop"}
+    miner.assert_rows("in_progress", 25)
+
+
 def test_a_drop_only_another_inventory_read_listed_is_confirmed(miner):
     miner.sync(miner.in_progress(18))
     snapshot = miner.twitch.drop_report_snapshot()
@@ -959,6 +988,31 @@ def test_a_claimed_drop_is_recorded_once_its_award_shows(miner, recorded):
     assert miner.twitch.confirmed_drop_awards_pending == {}
 
 
+def test_a_restart_before_the_award_shows_leaves_it_to_the_startup_scrape(
+    miner, recorded
+):
+    """Review loop round 6: the pending award lived only in memory, and the
+    startup scrape skips captured rows."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    assert recorded == []
+    assert [row["captured_on_confirmation"] for row in miner.file_rows()] == [True]
+
+    miner.new_session()
+    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]})
+    miner.twitch.scrape_drop_progress_from_inventory()
+    assert claim_keys(recorded) == [CLAIM_KEY]
+    assert [
+        (row["status"], row["current_minutes_watched"]) for row in miner.file_rows()
+    ] == [("captured", REQUIRED)]
+
+    # Recorded again after another restart: History counts it once.
+    miner.new_session()
+    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]})
+    miner.twitch.scrape_drop_progress_from_inventory()
+    assert set(claim_keys(recorded)) == {CLAIM_KEY}
+
+
 @pytest.mark.parametrize("hours, expected", [(23, [CLAIM_KEY]), (25, [])])
 def test_an_award_is_waited_for_a_day(miner, recorded, hours, expected):
     miner.restored_at_25()
@@ -980,7 +1034,9 @@ def test_a_drop_finished_by_its_award_is_recorded_once(miner, recorded):
 
     reconcile = miner.twitch._Twitch__reconcile_awarded_game_event_drops
     assert reconcile({"gameEventDrops": [AWARD]}) == 0
-    assert claim_keys(recorded) == [CLAIM_KEY]
+    # Recorded again by the reconcile (captured_on_confirmation), under the
+    # same claim key, which History counts once.
+    assert set(claim_keys(recorded)) == {CLAIM_KEY}
 
     # The reconcile records the same claim when it is the one to finish it.
     (miner.tmp_path / "drops_by_category.json").write_text(
