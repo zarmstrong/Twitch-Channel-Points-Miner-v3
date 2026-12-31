@@ -1,0 +1,493 @@
+"""Drop badge channels and the categories a watch reward counts in (#709).
+
+Badge discovery finds channels by the badge catalog's game slug, which can be
+a parent category (Pokémon) of the categories the reward's watch groups count
+in (Pokémon GO, Pokémon UNITE). When the channel's listing leaves the reward
+out, its check resolves the catalog's campaign instead, which carries no
+categories. The catalog's campaign IDs are its own ("twitchdrops-app-..."),
+so the stored reward record is linked by the campaign's name.
+
+The stall rotation reads progress rows by the live game, and a reward's rows
+are filed under each category it counts in: a badge channel's rows are found
+by the campaigns its check resolved instead.
+"""
+
+import copy
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
+    campaign_from_reward_groups,
+)
+from TwitchChannelPointsMiner.classes.Twitch import Twitch
+from tests.test_twitch_drop_claim import bare_twitch
+
+GENERIC = {"id": "100", "displayName": "Pokémon", "__typename": "Game"}
+GO = {"id": "200", "displayName": "Pokémon GO", "__typename": "Game"}
+UNITE = {"id": "300", "displayName": "Pokémon UNITE", "__typename": "Game"}
+REWARD_ID = "reward-evolutions"
+REWARD_NAME = "Pokémon Evolutions"
+# What TwitchDropsApp.parse_campaign makes of a catalog campaign: an ID of
+# its own, never Twitch's.
+GIST_ID = "twitchdrops-app-0123456789abcdef"
+
+
+def slug(category):
+    return Twitch.__new__(Twitch)._Twitch__slugify(category["displayName"])
+
+
+def watch_group(group_id, categories, subs=None, status="IN_PROGRESS", grants=0):
+    return {
+        "id": group_id,
+        "name": f"{group_id} name",
+        "track": None,
+        "lane": None,
+        "progressCriteria": {
+            "requirementType": "WATCH",
+            "requirements": {"minutesWatched": 20, "subs": subs},
+            "isRepeatable": False,
+            "repeatableConfig": None,
+            "channels": None,
+            "categories": categories,
+        },
+        "rewards": [{"id": f"{group_id}-reward", "name": f"{group_id} reward"}],
+        "self": {
+            "status": status,
+            "currentMinutesWatched": 0,
+            "currentSubs": 0,
+            "grantCount": grants,
+            "nextEligibleAt": None,
+            "currentWindow": None,
+        },
+    }
+
+
+def reward_record(*groups, campaign_id=REWARD_ID, name=REWARD_NAME):
+    """A stored watch-reward record, converted as the sync stores one."""
+    converted = campaign_from_reward_groups(
+        {
+            "id": campaign_id,
+            "name": name,
+            "startAt": "2020-01-01T00:00:00Z",
+            "endAt": "2099-01-01T00:00:00Z",
+            "game": None,
+            "rewardGroups": list(groups),
+        }
+    )
+    assert converted is not None
+    return converted
+
+
+def go_and_unite_record():
+    record = reward_record(watch_group("pikachu", [GO, UNITE]))
+    # The categories have slugs of their own, and none is the live
+    # category's: a test can't pass by matching the wrong one.
+    assert {slug(GENERIC), slug(GO), slug(UNITE)} == {
+        "pokemon",
+        "pokemon-go",
+        "pokemon-unite",
+    }
+    # The entity names the first category as its game, not the live one.
+    assert Campaign(record).game["id"] == GO["id"]
+    assert [c["id"] for c in Campaign(record).reward_categories] == ["200", "300"]
+    return record
+
+
+def badge_streamer(game=GENERIC, username="badge-channel", badge=True, category=False):
+    return SimpleNamespace(
+        username=username,
+        channel_id="12345",
+        from_category=True,
+        from_badge_campaign=badge,
+        from_wildcard_category=False,
+        from_followers=False,
+        explicitly_configured=False,
+        is_online=True,
+        is_watching=False,
+        online_at=0,
+        settings=SimpleNamespace(claim_drops=True),
+        stream=SimpleNamespace(
+            game=dict(game),
+            game_name=lambda: game["displayName"],
+            campaigns_ids=[],
+            broadcast_id=None,
+        ),
+    )
+
+
+def gate_twitch(monkeypatch, records, catalog_slug="pokemon", gist_name=REWARD_NAME):
+    """A Twitch whose badge catalog lists the reward under catalog_slug as an
+    open campaign, with the stored records, and whose channel listing
+    answers with nothing."""
+    twitch = bare_twitch(monkeypatch)
+    twitch.gql = SimpleNamespace(
+        get_available_drops=lambda channel_id: SimpleNamespace(
+            campaigns=[], campaigns_available=True
+        )
+    )
+    twitch.discovered_open_drop_campaigns = []
+    twitch.active_drop_campaigns = {}
+    twitch.twitchdrops_app_campaigns = {
+        catalog_slug: [
+            {
+                "id": GIST_ID,
+                "name": gist_name,
+                "all_channels": True,
+                "channels": [],
+                "starts_at": "2020-01-01T00:00:00Z",
+                "ends_at": "2099-01-01T00:00:00Z",
+            }
+        ]
+    }
+    twitch.watch_reward_campaigns = {record["id"]: record for record in records}
+    return twitch
+
+
+def checked_condition(twitch, streamer):
+    """The channel's check through the real resolver, then its Drops
+    condition, as the minute watcher reads it."""
+    ids = twitch._Twitch__get_campaign_ids_from_streamer(streamer)
+    # The listing left the reward out: the catalog's campaign stands in.
+    assert ids == [GIST_ID]
+    streamer.stream.campaigns_ids = ids
+    live_slug = twitch._Twitch__slugify(streamer.stream.game_name())
+    assert twitch.category_campaign_eligibility[(live_slug, streamer.username)] == (
+        1,
+        1,
+    )
+    return twitch._Twitch__category_drops_condition(streamer)
+
+
+@pytest.mark.parametrize(
+    "gist_name",
+    [REWARD_NAME, "Pokemon Evolutions", "  pokémon   EVOLUTIONS "],
+    ids=["same-name", "unaccented", "spacing-and-case"],
+)
+def test_badge_pick_outside_the_rewards_categories_is_not_eligible(
+    monkeypatch, gist_name
+):
+    twitch = gate_twitch(monkeypatch, [go_and_unite_record()], gist_name=gist_name)
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+def test_badge_pick_live_in_a_rewards_category_stays_eligible(monkeypatch):
+    twitch = gate_twitch(
+        monkeypatch, [go_and_unite_record()], catalog_slug="pokemon-go"
+    )
+
+    assert checked_condition(twitch, badge_streamer(GO)) is True
+
+
+def test_category_is_matched_by_game_id_before_its_name(monkeypatch):
+    # Twitch renamed the stream's game; its ID is still the reward's.
+    renamed = {"id": GO["id"], "displayName": "Pokémon GO Fest"}
+    twitch = gate_twitch(
+        monkeypatch, [go_and_unite_record()], catalog_slug="pokemon-go-fest"
+    )
+
+    assert checked_condition(twitch, badge_streamer(renamed)) is True
+
+
+def test_category_is_matched_by_slug_without_a_game_id(monkeypatch):
+    twitch = gate_twitch(
+        monkeypatch, [go_and_unite_record()], catalog_slug="pokemon-go"
+    )
+    streamer = badge_streamer({"displayName": "Pokémon GO"})
+
+    assert checked_condition(twitch, streamer) is True
+
+
+def test_another_game_id_with_a_matching_name_still_counts(monkeypatch):
+    # The rule of Campaign.reward_category_for: the slug is the fallback
+    # when no category has the stream's game ID.
+    twitch = gate_twitch(
+        monkeypatch, [go_and_unite_record()], catalog_slug="pokemon-go"
+    )
+    streamer = badge_streamer({"id": "999", "displayName": "Pokémon GO"})
+
+    assert checked_condition(twitch, streamer) is True
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [],
+        [reward_record(watch_group("pikachu", [GO, UNITE]), name="Another Reward")],
+    ],
+    ids=["no-record", "record-of-another-name"],
+)
+def test_catalog_campaign_with_no_linked_record_keeps_the_fallback(
+    monkeypatch, records
+):
+    # Twitch's listing can leave out a campaign that runs on the channel:
+    # with nothing saying where it counts, the catalog's campaign stands.
+    twitch = gate_twitch(monkeypatch, records)
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+
+
+def test_reward_group_without_categories_counts_anywhere(monkeypatch):
+    record = go_and_unite_record()
+    unrestricted = copy.deepcopy(record)
+    for drop in unrestricted["timeBasedDrops"]:
+        drop["_reward_group"]["categories"] = []
+    twitch = gate_twitch(monkeypatch, [unrestricted])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+
+
+def test_any_linked_record_counting_here_keeps_the_campaign(monkeypatch):
+    # Two stored records carry the catalog campaign's name: the link is
+    # ambiguous, and one of them counts in the live category.
+    elsewhere = go_and_unite_record()
+    here = reward_record(watch_group("eevee", [GENERIC]), campaign_id="reward-other")
+    twitch = gate_twitch(monkeypatch, [elsewhere, here])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+
+
+def test_subscription_only_group_in_the_live_category_does_not_count(monkeypatch):
+    # Watching alone can't earn the group that counts in the live category.
+    record = reward_record(
+        watch_group("sub-only", [GENERIC], subs=1),
+        watch_group("pikachu", [GO, UNITE]),
+    )
+    assert any(
+        drop["_reward_group"]["categories"][0]["id"] == GENERIC["id"]
+        for drop in record["timeBasedDrops"]
+    ), "the subscription group must be stored for the test to mean anything"
+    twitch = gate_twitch(monkeypatch, [record])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+def test_finished_group_in_the_live_category_does_not_count(monkeypatch):
+    record = reward_record(
+        watch_group("piplup", [GENERIC], status="CLAIMED", grants=1),
+        watch_group("pikachu", [GO, UNITE]),
+    )
+    assert [drop["_reward_group"]["finished"] for drop in record["timeBasedDrops"]] == [
+        True,
+        False,
+    ]
+    twitch = gate_twitch(monkeypatch, [record])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+def test_group_marked_finished_does_not_count(monkeypatch):
+    # The record's own word that the group is over (claimed or expired),
+    # whatever its minutes say.
+    record = reward_record(
+        watch_group("piplup", [GENERIC]), watch_group("pikachu", [GO, UNITE])
+    )
+    record["timeBasedDrops"][0]["_reward_group"]["finished"] = True
+    twitch = gate_twitch(monkeypatch, [record])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+    record["timeBasedDrops"][0]["_reward_group"]["finished"] = False
+    assert twitch._Twitch__category_drops_condition(badge_streamer_with_gist()) is True
+
+
+def badge_streamer_with_gist():
+    streamer = badge_streamer(GENERIC)
+    streamer.stream.campaigns_ids = [GIST_ID]
+    return streamer
+
+
+def test_reward_id_resolved_directly_is_judged_by_its_record(monkeypatch):
+    # A check that resolved Twitch's own reward ID links to the record by
+    # that ID, with no name to compare.
+    twitch = gate_twitch(monkeypatch, [go_and_unite_record()])
+    streamer = badge_streamer(GENERIC)
+    streamer.stream.campaigns_ids = [REWARD_ID]
+    twitch.category_campaign_eligibility[("pokemon", streamer.username)] = (1, 1)
+
+    assert twitch._Twitch__category_drops_condition(streamer) is False
+
+    streamer = badge_streamer(UNITE)
+    streamer.stream.campaigns_ids = [REWARD_ID]
+    twitch.category_campaign_eligibility[("pokemon-unite", streamer.username)] = (1, 1)
+
+    assert twitch._Twitch__category_drops_condition(streamer) is True
+
+
+def test_category_channel_is_judged_as_before(monkeypatch):
+    # Only badge channels are gated: a category channel's campaigns are
+    # those of its own category.
+    twitch = gate_twitch(monkeypatch, [go_and_unite_record()])
+    streamer = badge_streamer(GENERIC, badge=False)
+
+    assert checked_condition(twitch, streamer) is True
+
+
+# -- The stall rotation ---------------------------------------------------
+
+
+def progress_row(campaign_id, current=0, name="Campaign", drop_id="drop-1"):
+    return (campaign_id, name, drop_id, f"{drop_id} name", current, 20, None)
+
+
+def stall_twitch(progress, eligibility):
+    twitch = Twitch.__new__(Twitch)
+    twitch.completed_drop_campaigns = set()
+    twitch.category_campaign_eligibility = dict(eligibility)
+    twitch.evaluated_category_campaigns = set()
+    twitch.twitchdrops_app_campaigns = {}
+    twitch.active_drop_campaigns = {}
+    twitch.drop_inventory_progress = progress
+    twitch.drop_watch_health = {}
+    return twitch
+
+
+def stall_calls(twitch, streamers, times=(1000, 1700)):
+    results = []
+    for now in times:
+        twitch.drop_inventory_progress_updated_at = now
+        results.append(
+            twitch._Twitch__drop_progress_streamer_cooldowns(
+                streamers, now=now, stall_seconds=600
+            )
+        )
+    return results
+
+
+def special_events_case():
+    """A badge channel live in Example Game whose check resolved a Special
+    Events campaign: its rows are filed under special-events."""
+    pick = badge_streamer({"id": "1", "displayName": "Example Game"})
+    pick.is_watching = True
+    pick.stream.campaigns_ids = ["campaign-1"]
+    alternative = badge_streamer(
+        {"id": "2", "displayName": "Special Events"},
+        username="alternative",
+        badge=False,
+    )
+    alternative.stream.campaigns_ids = ["campaign-1"]
+    twitch = stall_twitch(
+        {"special-events": (progress_row("campaign-1"),)},
+        {
+            ("example-game", "badge-channel"): (1, 1),
+            ("special-events", "alternative"): (1, 1),
+        },
+    )
+    return twitch, pick, alternative, "example-game"
+
+
+def linked_reward_case():
+    """A badge channel live in a renamed Pokémon GO (its game ID is the
+    reward's) whose check resolved the catalog campaign: the reward's rows
+    are filed under pokemon-go and pokemon-unite."""
+    renamed = {"id": GO["id"], "displayName": "Pokémon GO Fest"}
+    pick = badge_streamer(renamed)
+    pick.is_watching = True
+    pick.stream.campaigns_ids = [GIST_ID]
+    alternative = badge_streamer(GO, username="alternative", badge=False)
+    alternative.stream.campaigns_ids = [REWARD_ID]
+    row = progress_row(REWARD_ID, name=REWARD_NAME)
+    twitch = stall_twitch(
+        {"pokemon-go": (row,), "pokemon-unite": (row,)},
+        {
+            ("pokemon-go-fest", "badge-channel"): (1, 1),
+            ("pokemon-go", "alternative"): (1, 1),
+        },
+    )
+    twitch.twitchdrops_app_campaigns = {
+        "pokemon-go-fest": [
+            {"id": GIST_ID, "name": "Pokemon Evolutions", "all_channels": True}
+        ]
+    }
+    twitch.watch_reward_campaigns = {REWARD_ID: go_and_unite_record()}
+    return twitch, pick, alternative, "pokemon-go-fest"
+
+
+CASES = [special_events_case, linked_reward_case]
+
+
+@pytest.mark.parametrize("case", CASES, ids=["special-events", "linked-reward"])
+def test_badge_pick_with_frozen_progress_rotates(monkeypatch, caplog, case):
+    twitch, pick, alternative, live_slug = case()
+    # The live game has no rows: only the campaigns find them.
+    assert live_slug not in twitch.drop_inventory_progress
+
+    first, second = stall_calls(twitch, [pick, alternative])
+
+    assert first == set()
+    assert second == {(live_slug, "badge-channel")}
+    assert twitch.drop_watch_health[live_slug]["rotation_from"] == "badge-channel"
+    assert (
+        "rotating to another eligible channel for these campaigns (alternative)"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("case", CASES, ids=["special-events", "linked-reward"])
+def test_badge_pick_without_alternative_keeps_watching(monkeypatch, caplog, case):
+    caplog.set_level(logging.WARNING)
+    twitch, pick, _alternative, live_slug = case()
+
+    results = stall_calls(twitch, [pick], times=(1000, 1700, 1800))
+
+    assert results == [set(), set(), set()]
+    assert twitch.drop_watch_health[live_slug]["waiting_for_alternative"] == (
+        "badge-channel"
+    )
+    # Warned once, not on every pass.
+    assert (
+        caplog.text.count(
+            "no other eligible live channel for these campaigns is available"
+        )
+        == 1
+    )
+
+
+def test_badge_pick_progress_moving_resets_the_timer(monkeypatch):
+    twitch, pick, alternative, live_slug = special_events_case()
+    stall_calls(twitch, [pick, alternative], times=(1000,))
+    twitch.drop_inventory_progress = {
+        "special-events": (progress_row("campaign-1", current=1),)
+    }
+
+    second = stall_calls(twitch, [pick, alternative], times=(1700,))
+
+    assert second == [set()]
+    assert twitch.drop_watch_health[live_slug]["last_progress_at"] == 1700
+
+
+def test_badge_pick_state_is_dropped_once_its_rows_are_gone(monkeypatch):
+    twitch, pick, alternative, live_slug = special_events_case()
+    stall_calls(twitch, [pick, alternative])
+    assert live_slug in twitch.drop_watch_health
+
+    twitch.drop_inventory_progress = {}
+    assert stall_calls(twitch, [pick, alternative], times=(1800,)) == [set()]
+    assert twitch.drop_watch_health == {}
+
+
+def test_unrelated_channel_is_no_alternative_for_a_badge_pick(monkeypatch, caplog):
+    twitch, pick, alternative, live_slug = special_events_case()
+    # Live in another game with campaigns of its own.
+    alternative.stream.game = {"id": "3", "displayName": "Other Game"}
+    alternative.stream.game_name = lambda: "Other Game"
+    alternative.stream.campaigns_ids = ["campaign-2"]
+    twitch.category_campaign_eligibility[("other-game", "alternative")] = (1, 1)
+
+    assert stall_calls(twitch, [pick, alternative]) == [set(), set()]
+    assert "no other eligible live channel for these campaigns" in caplog.text
+
+
+def test_channel_live_where_the_rows_are_filed_is_an_alternative(monkeypatch, caplog):
+    # A Pokémon GO channel whose own check resolved nothing it shares: the
+    # reward's rows are filed under its live game, so watching it counts.
+    twitch, pick, alternative, live_slug = linked_reward_case()
+    alternative.stream.campaigns_ids = []
+
+    assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, "badge-channel")},
+    ]
+    assert "for these campaigns (alternative)" in caplog.text

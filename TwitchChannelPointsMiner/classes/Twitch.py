@@ -1904,6 +1904,88 @@ class Twitch(object):
             labels.append(f"{len(progress) - 3} more")
         return ", ".join(labels)
 
+    @staticmethod
+    def __progress_rows_of(progress_by_game, campaign_ids) -> tuple:
+        """The progress-cache rows of the campaigns campaign_ids, under
+        whichever game they are filed, once each (a reward campaign's row
+        is filed under every category it counts in)."""
+        if not campaign_ids:
+            return ()
+        return tuple(
+            sorted(
+                {
+                    row
+                    for rows in (progress_by_game or {}).values()
+                    for row in rows
+                    if row[0] in campaign_ids
+                }
+            )
+        )
+
+    def __badge_pick_progress_campaigns(self, streamer) -> frozenset:
+        """The campaign IDs whose progress rows tell whether a Drop badge
+        channel is earning (#709): those its last check resolved
+        (stream.campaigns_ids) and those of the stored watch-reward records
+        they stand for (see __linked_reward_records). The stall check reads
+        rows by the live game, and a badge channel's campaigns can be filed
+        under other games: a reward's under each category it counts in, a
+        special-events campaign under Special Events."""
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return frozenset()
+        game_slug = self.__slugify(stream.game_name() or "")
+        campaign_ids = {
+            str(campaign_id)
+            for campaign_id in (getattr(stream, "campaigns_ids", None) or [])
+            if campaign_id not in [None, ""]
+        }
+        linked = {
+            str(record.get("id"))
+            for campaign_id in campaign_ids
+            for record in self.__linked_reward_records(campaign_id, game_slug)
+            if record.get("id") not in [None, ""]
+        }
+        return frozenset(campaign_ids | linked)
+
+    def __stall_alternative_earns(
+        self, candidate, game_slug, campaign_ids, progress_by_game
+    ) -> bool:
+        """Whether the candidate can take over from a channel whose Drop
+        progress stalled, apart from the checks every candidate gets (live,
+        Drops-eligible, not benched, not just online). For a stall found by
+        the live game game_slug (campaign_ids None): a category or wildcard
+        channel live in the same game, as before. For a Drop badge channel's
+        stall found by its campaigns (#709, see
+        __badge_pick_progress_campaigns): a category, wildcard or badge
+        channel live in the same game, live in a game the campaigns' rows
+        are filed under, or whose own campaigns share one of them."""
+        candidate_slug = self.__slugify(candidate.stream.game_name() or "")
+        if campaign_ids is None:
+            return is_category_tier(candidate) and candidate_slug == game_slug
+        badge = StreamerSource.BADGES in discovery_sources(candidate)
+        if not (is_category_tier(candidate) or badge):
+            return False
+        if candidate_slug == game_slug:
+            return True
+        if any(
+            row[0] in campaign_ids
+            for row in (progress_by_game or {}).get(candidate_slug) or ()
+        ):
+            return True
+        candidate_ids = (
+            self.__badge_pick_progress_campaigns(candidate)
+            if badge
+            else frozenset(
+                str(campaign_id)
+                for campaign_id in (
+                    getattr(candidate.stream, "campaigns_ids", None) or []
+                )
+            )
+        )
+        return bool(
+            self.__progress_rows_of(progress_by_game, candidate_ids & campaign_ids)
+        )
+
     def __drop_progress_streamer_cooldowns(
         self, streamers, now: float, stall_seconds: float
     ) -> set:
@@ -1916,7 +1998,11 @@ class Twitch(object):
         self.drop_watch_health = health
 
         for game_slug in list(health):
-            if game_slug not in progress_by_game:
+            # A Drop badge channel's state is filed under its live game but
+            # kept by its campaigns' rows (see below).
+            if game_slug not in progress_by_game and not self.__progress_rows_of(
+                progress_by_game, health[game_slug].get("campaign_ids")
+            ):
                 health.pop(game_slug, None)
                 continue
             blocked_until = health[game_slug].get("blocked_until", {})
@@ -1937,7 +2023,9 @@ class Twitch(object):
         # discovered pick it covers is watched for stalls too. When Twitch
         # does not credit it, it stops covering discovered picks for the rest
         # of that broadcast and the slot goes back to the rules it had before
-        # covering existed; the stream itself is not benched.
+        # covering existed; the stream itself is not benched. So is a Drop
+        # badge channel (#709), which badge discovery finds by a catalog
+        # slug that may be no category its campaigns count in.
         covering_streamer = getattr(self, "drop_slot_covering_streamer", None)
         current_broadcasts = {
             streamer.username: getattr(streamer.stream, "broadcast_id", None)
@@ -1954,6 +2042,7 @@ class Twitch(object):
             if streamer.is_watching is True
             and (
                 is_category_tier(streamer)
+                or StreamerSource.BADGES in discovery_sources(streamer)
                 or (
                     covering_streamer is not None
                     and streamer.username == covering_streamer
@@ -1965,6 +2054,12 @@ class Twitch(object):
             game_name = streamer.stream.game_name() or ""
             game_slug = self.__slugify(game_name)
             progress = progress_by_game.get(game_slug)
+            # Set when the rows come from a badge channel's campaigns: the
+            # live game has none (see __badge_pick_progress_campaigns).
+            campaign_ids = None
+            if not progress and StreamerSource.BADGES in discovery_sources(streamer):
+                campaign_ids = self.__badge_pick_progress_campaigns(streamer)
+                progress = self.__progress_rows_of(progress_by_game, campaign_ids)
             if not progress:
                 continue
 
@@ -1979,6 +2074,10 @@ class Twitch(object):
                     "waiting_for_alternative": None,
                 },
             )
+            if campaign_ids is None:
+                state.pop("campaign_ids", None)
+            else:
+                state["campaign_ids"] = campaign_ids
             blocked_until = state["blocked_until"]
 
             if state.get("username") != streamer.username:
@@ -2040,8 +2139,9 @@ class Twitch(object):
                 if (
                     candidate.username == streamer.username
                     or candidate.is_online is not True
-                    or not is_category_tier(candidate)
-                    or self.__slugify(candidate.stream.game_name() or "") != game_slug
+                    or not self.__stall_alternative_earns(
+                        candidate, game_slug, campaign_ids, progress_by_game
+                    )
                     or self.__drops_condition(candidate) is not True
                     or blocked_until.get(candidate.username, 0) > now
                     or (candidate.online_at != 0 and (now - candidate.online_at) <= 30)
@@ -2049,6 +2149,12 @@ class Twitch(object):
                     continue
                 alternatives.append(candidate.username)
 
+            # Rows found by a badge channel's campaigns are no game's.
+            channel_label = (
+                f"{game_name} channel"
+                if campaign_ids is None
+                else "channel for these campaigns"
+            )
             if alternatives:
                 blocked_until[streamer.username] = now + stall_seconds
                 state["username"] = None
@@ -2057,7 +2163,7 @@ class Twitch(object):
                 logger.warning(
                     f"{Fore.YELLOW}Drop progress has not changed for "
                     f"{stalled_for / 60:.0f}m on {streamer.username}; rotating to "
-                    f"another eligible {game_name} channel ({', '.join(alternatives)}). "
+                    f"another eligible {channel_label} ({', '.join(alternatives)}). "
                     f"Current progress: {self.__drop_progress_label(progress)}"
                     f"{Fore.RESET}",
                     extra={
@@ -2070,7 +2176,7 @@ class Twitch(object):
                 logger.warning(
                     f"{Fore.YELLOW}Drop progress has not changed for "
                     f"{stalled_for / 60:.0f}m on {streamer.username}, but no other "
-                    f"eligible live {game_name} channel is available; continuing to "
+                    f"eligible live {channel_label} is available; continuing to "
                     f"watch. Current progress: {self.__drop_progress_label(progress)}"
                     f"{Fore.RESET}",
                     extra={"emoji": ":warning:", "event": Events.DROP_STATUS},
@@ -7108,6 +7214,150 @@ class Twitch(object):
             if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
         }
 
+    def __linked_reward_records(self, campaign_id, game_slug) -> list:
+        """The stored watch-reward records (see watch_reward_campaigns) a
+        campaign ID a channel's check resolved stands for (#709): the record
+        stored under that ID, or, for a campaign of the Twitch Drops gist
+        catalog for game_slug, the records with the catalog campaign's name.
+        The catalog's IDs are its own ("twitchdrops-app-...", see
+        TwitchDropsApp.parse_campaign) and never Twitch's, so the name is
+        the only link, as for completedRewardCampaigns (see
+        __twitchdrops_app_fallback). Names are compared by
+        __campaign_name_key or by slug, which also drops accents: the
+        catalog writes "Pokemon" where Twitch writes "Pokémon".
+
+        Empty when nothing links it: a Drop campaign, a dashboard or
+        authoritative summary, or a catalog campaign whose reward record
+        isn't stored."""
+        records = list(self.__watch_reward_campaigns().values())
+        if not records:
+            return []
+        campaign_id = str(campaign_id)
+        stored = self.__watch_reward_campaigns().get(campaign_id)
+        if stored is not None:
+            return [stored]
+        names = [
+            str(campaign.get("name") or "")
+            for campaign in (
+                (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+            if isinstance(campaign, dict)
+            and str(campaign.get("id") or "") == campaign_id
+        ]
+        keys = {self.__campaign_name_key(name) for name in names} - {""}
+        slugs = {self.__slugify(name) for name in names} - {""}
+        if not keys and not slugs:
+            return []
+        return [
+            record
+            for record in records
+            if isinstance(record, dict)
+            and (
+                self.__campaign_name_key(record.get("name")) in keys
+                or self.__slugify(str(record.get("name") or "")) in slugs
+            )
+        ]
+
+    def __reward_record_counts_in(self, record, game_id, game_slug) -> bool:
+        """Whether watching a stream of the game with ID game_id (slug
+        game_slug) can still earn a drop of the stored watch-reward record:
+        the record is open and not named closed, and one of its drops is
+        neither claimed, claimable nor finished, its window is open, it
+        needs more minutes, its subscription requirement is met, its lane is
+        selected now (see lane_drop_selected), and it counts in that game.
+        A drop counts in a game when one of its group's categories has the
+        game's ID or, failing that, its slug (the rule of
+        Campaign.reward_category_for), or when the group names no category.
+        These are the drops a progress row stands for (see
+        __watch_reward_progress_rows)."""
+        if self.__is_open_drop_campaign(
+            record
+        ) is not True or self.__quest_named_closed(record.get("id")):
+            return False
+        now = utc_now()
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        selections = getattr(self, "reward_track_selections", None)
+        game_id = str(game_id) if game_id not in [None, ""] else None
+        for drop in record.get("timeBasedDrops") or []:
+            if not isinstance(drop, dict):
+                continue
+            group = drop.get("_reward_group") or {}
+            drop_self = drop.get("self") or {}
+            if (
+                drop_self.get("isClaimed") is True
+                or group.get("claimable") is True
+                or group.get("finished") is True
+                or str(drop.get("id")) in accepted_ids
+            ):
+                continue
+            starts_at = self.__parse_twitch_datetime(drop.get("startAt"))
+            ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+            if (starts_at is not None and starts_at > now) or (
+                ends_at is not None and ends_at <= now
+            ):
+                continue
+            required = drop.get("requiredMinutesWatched") or 0
+            current = drop_self.get("currentMinutesWatched") or 0
+            if required <= 0 or current >= required:
+                continue
+            if drop_sub_requirement_unmet(drop):
+                continue
+            if not lane_drop_selected(drop, selections):
+                continue
+            categories = [
+                category
+                for category in group.get("categories") or []
+                if isinstance(category, dict)
+            ]
+            if not categories:
+                return True
+            if game_id is not None and any(
+                str(category.get("id") or "") == game_id for category in categories
+            ):
+                return True
+            if game_slug and any(
+                self.__slugify(
+                    category.get("displayName") or category.get("name") or ""
+                )
+                == game_slug
+                for category in categories
+            ):
+                return True
+        return False
+
+    def __outside_reward_categories(self, campaign_id, streamer) -> bool:
+        """Whether a campaign counted for a Drop badge channel can't be
+        earned there because it is a watch reward that counts only in other
+        categories (#709). Badge discovery finds channels by the catalog's
+        game slug, which can be a parent category (Pokémon) of the ones the
+        reward's groups count in (Pokémon GO, Pokémon UNITE, ...), and a
+        channel listing that leaves the campaign out sends the check to the
+        catalog campaign instead, which carries no categories.
+
+        True only when the campaign links to stored reward records (see
+        __linked_reward_records) and none of them can still earn a drop in
+        the channel's live game (see __reward_record_counts_in). A campaign
+        that links to no record is kept: Twitch's listing can leave out a
+        campaign that runs on the channel, and without the record nothing
+        says where it counts. Channels of other sources are judged as
+        before: a category channel's campaigns are those of its own
+        category."""
+        if StreamerSource.BADGES not in discovery_sources(streamer):
+            return False
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return False
+        game_slug = self.__slugify(stream.game_name() or "")
+        records = self.__linked_reward_records(campaign_id, game_slug)
+        if not records:
+            return False
+        game_id = (getattr(stream, "game", None) or {}).get("id")
+        return not any(
+            self.__reward_record_counts_in(record, game_id, game_slug)
+            for record in records
+        )
+
     def __earnable_campaign_ids(self, campaign_ids, game_slug, streamer):
         """What a channel's cached positive eligibility in a category still
         rests on: (counted, earnable), counted being the campaigns it rests
@@ -7115,11 +7365,14 @@ class Twitch(object):
         __counted_campaign_ids, __quest_named_closed), and earnable those of
         them still earnable on the channel. Every exclusion is applied to
         each campaign: a quest that has nothing to watch for on a lane
-        selected now in the channel's category (see __lane_waiting_ids), and
-        a quest tied to one game the channel does not take part in (#563,
-        see __quest_participates), are not earnable. Any other campaign (a
-        Drop campaign, a sitewide quest, a game-tied quest the channel takes
-        part in, on a lane selected or none) is.
+        selected now in the channel's category (see __lane_waiting_ids), a
+        quest tied to one game the channel does not take part in (#563,
+        see __quest_participates), and, on a Drop badge channel, a watch
+        reward that counts only in categories other than the channel's
+        live game (#709, see __outside_reward_categories), are not
+        earnable. Any other campaign (a Drop campaign, a sitewide quest, a
+        game-tied quest the channel takes part in, on a lane selected or
+        none) is.
 
         Decided from the lanes and trays known now, each time the channel is
         judged: the count is only replaced by the next check or discovery
@@ -7140,6 +7393,7 @@ class Twitch(object):
             for campaign_id in counted
             if campaign_id not in waiting
             and self.__quest_participates(campaign_id, streamer)
+            and not self.__outside_reward_categories(campaign_id, streamer)
         }
         return counted, earnable
 
@@ -7209,9 +7463,10 @@ class Twitch(object):
                 )
                 if counted and not earnable:
                     # Counted only for quests not earnable here, whatever
-                    # the reason for each: a lane no longer selected, or a
+                    # the reason for each: a lane no longer selected, a
                     # game-tied quest this channel's tray does not list
-                    # (#563). See __earnable_campaign_ids.
+                    # (#563), or a reward counting only in other categories
+                    # (#709). See __earnable_campaign_ids.
                     return False
             return eligible_campaigns > 0
 
