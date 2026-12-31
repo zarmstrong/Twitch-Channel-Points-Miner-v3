@@ -431,6 +431,13 @@ class DropReport:
                 # session and daily reports count as this session's progress.
                 return
             if payload["status"] == "captured":
+                if (
+                    isinstance(stored, dict)
+                    and stored.get("captured_on_confirmation") is True
+                ):
+                    # Still left for the startup scrape to record (see the
+                    # file write below).
+                    payload["captured_on_confirmation"] = True
                 self._state.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
                     captured_keys.add(report_key)
@@ -479,6 +486,18 @@ class DropReport:
                     compacted[identity_key] = item
 
             # In the place of the drop's saved row, or last when it has none.
+            previous = compacted.get(report_key)
+            if (
+                isinstance(previous, dict)
+                and previous.get("captured_on_confirmation") is True
+                and row.get("status") == "captured"
+                and row.get("captured_on_confirmation") is not True
+            ):
+                # Marked captured on Twitch's confirmation, maybe in an
+                # earlier run, before its award was recorded: a later
+                # captured write keeps that for the startup scrape, which
+                # records such a row's award (reconcile_awarded_game_event_drops).
+                row = {**row, "captured_on_confirmation": True}
             compacted[report_key] = row
             data["drops"] = list(compacted.values())
 

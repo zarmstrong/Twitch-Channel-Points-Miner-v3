@@ -17008,6 +17008,9 @@ class Twitch(object):
                 # The identity keys of the pending drops' rows this pass saves
                 # (or finds) in the file.
                 covered = set()
+                # Those of them only the file has: kept over later writes
+                # only once the file holds them captured.
+                file_only_found = set()
 
                 def finish_file_row(row) -> bool:
                     if (
@@ -17022,18 +17025,12 @@ class Twitch(object):
                         stored = state.get(key)
                         if stored is None:
                             # Written in an earlier run (only the file has
-                            # it): kept over any later write of the drop, but
-                            # not taken into memory, which the session and
-                            # daily reports read as progress made since the
+                            # it): kept over any later write of the drop once
+                            # the file is saved (file_only_found), but not
+                            # taken into memory, which the session and daily
+                            # reports read as progress made since the
                             # session's baseline.
-                            file_only = getattr(
-                                self, "drop_report_file_only_captured_keys", None
-                            )
-                            if file_only is None:
-                                file_only = self.drop_report_file_only_captured_keys = (
-                                    set()
-                                )
-                            file_only.add(key)
+                            file_only_found.add(key)
                         elif not settled(stored):
                             # Also over an older copy another thread stored
                             # since memory's rows were finished above.
@@ -17065,6 +17062,15 @@ class Twitch(object):
 
                 self.__finish_report_file_rows(finish_file_row, rows_missing_from)
                 with mutex:
+                    # Saved: a write of the drop that waits for the file's
+                    # lock, held here, now finds the key.
+                    if file_only_found:
+                        file_only = getattr(
+                            self, "drop_report_file_only_captured_keys", None
+                        )
+                        if file_only is None:
+                            file_only = self.drop_report_file_only_captured_keys = set()
+                        file_only.update(file_only_found)
                     # A row another thread stored after the file was read
                     # (its own write waits for the file's lock, held here) is
                     # finished and kept now, so that write saves it captured.

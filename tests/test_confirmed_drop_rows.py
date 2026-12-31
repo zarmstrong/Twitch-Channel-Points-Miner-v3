@@ -1013,6 +1013,53 @@ def test_a_restart_before_the_award_shows_leaves_it_to_the_startup_scrape(
     assert set(claim_keys(recorded)) == {CLAIM_KEY}
 
 
+def test_a_captured_snapshot_keeps_a_confirmed_row_for_the_startup_scrape(
+    miner, recorded
+):
+    """A later captured write replaced the whole row, marker and all, in this
+    run and in the startup scrape before its reconcile (review loop round 7)."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    miner.sync(miner.in_progress(REQUIRED))
+    assert [row.get("captured_on_confirmation") for row in miner.memory_rows()] == [
+        True
+    ]
+    assert [row.get("captured_on_confirmation") for row in miner.file_rows()] == [True]
+    assert recorded == []
+
+    miner.new_session()
+    miner.inventory.append(
+        {
+            "dropCampaignsInProgress": [miner.in_progress(REQUIRED)],
+            "gameEventDrops": [AWARD],
+        }
+    )
+    miner.twitch.scrape_drop_progress_from_inventory()
+
+    assert [row.get("captured_on_confirmation") for row in miner.file_rows()] == [True]
+    assert claim_keys(recorded) == [CLAIM_KEY]
+
+
+def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
+    """The row was kept over later writes before the file held it captured
+    (review loop round 7)."""
+    miner.sync(miner.in_progress(18))
+    miner.new_session()
+    with miner.monkeypatch.context() as patch:
+        patch.setattr(os, "replace", failing_replace)
+        with contextlib.suppress(OSError):
+            miner.check_channel("CLAIMED")
+    assert [
+        (row["status"], row["current_minutes_watched"]) for row in miner.file_rows()
+    ] == [("in_progress", 18)]
+
+    miner.sync(miner.in_progress(REQUIRED))
+
+    assert [
+        (row["status"], row["current_minutes_watched"]) for row in miner.file_rows()
+    ] == [("captured", REQUIRED)]
+
+
 @pytest.mark.parametrize("hours, expected", [(23, [CLAIM_KEY]), (25, [])])
 def test_an_award_is_waited_for_a_day(miner, recorded, hours, expected):
     miner.restored_at_25()
