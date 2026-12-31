@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
+from TwitchChannelPointsMiner.classes.entities.ChannelBanStatus import ChannelBanStatus
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import (
     TRACK_SELECTION_REFRESH_SECONDS,
     TrackSelections,
@@ -774,3 +775,79 @@ def test_rows_filed_under_several_categories_count_once(monkeypatch):
     assert twitch.drop_watch_health[live_slug]["progress"] == (
         progress_row(REWARD_ID, name=REWARD_NAME),
     )
+
+
+# -- Alternatives the selector won't pick (#711) ----------------------------
+
+
+def category_stall_case():
+    """master's category-tier stall: a category channel in Game with frozen
+    rows under game, and another category channel in Game."""
+    pick = badge_streamer({"id": "5", "displayName": "Game"}, "stalled", badge=False)
+    pick.is_watching = True
+    alternative = badge_streamer(
+        {"id": "5", "displayName": "Game"}, "alternative", badge=False
+    )
+    twitch = stall_twitch(
+        {"game": (progress_row("campaign-1"),)},
+        {("game", "stalled"): (1, 1), ("game", "alternative"): (1, 1)},
+    )
+    return twitch, pick, alternative, "game", "stalled"
+
+
+def badge_stall_case():
+    twitch, pick, alternative, live_slug = special_events_case()
+    return twitch, pick, alternative, live_slug, "badge-channel"
+
+
+def banned(twitch, streamer):
+    streamer.channel_id = "banned-channel"
+    twitch.channel_bans = {
+        "banned-channel": (ChannelBanStatus(True, permanent=True), 10**9)
+    }
+
+
+def at_points_limit(twitch, streamer):
+    streamer.channel_points = 500
+    streamer.settings.points_limit = 100
+
+
+def streak_only(twitch, streamer):
+    streamer.settings.streak_only = True
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+@pytest.mark.parametrize(
+    "unpickable",
+    [banned, at_points_limit, streak_only],
+    ids=["banned", "points-limit", "streak-only"],
+)
+def test_alternative_the_selector_wont_pick_is_none(
+    monkeypatch, caplog, case, unpickable
+):
+    caplog.set_level(logging.WARNING)
+    twitch, pick, alternative, live_slug, username = case()
+    unpickable(twitch, alternative)
+
+    assert stall_calls(twitch, [pick, alternative]) == [set(), set()]
+    assert "rotating" not in caplog.text
+    assert twitch.drop_watch_health[live_slug]["waiting_for_alternative"] == username
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+def test_alternative_at_its_points_limit_with_a_streak_due_is_picked(monkeypatch, case):
+    # The selector watches a channel past its points limit for a pending
+    # watch streak.
+    twitch, pick, alternative, live_slug, username = case()
+    at_points_limit(twitch, alternative)
+    alternative.settings.watch_streak = True
+    alternative.stream.watch_streak_missing = True
+
+    assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, username)},
+    ]

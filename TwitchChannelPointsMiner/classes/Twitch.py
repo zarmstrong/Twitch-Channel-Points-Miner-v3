@@ -1994,6 +1994,19 @@ class Twitch(object):
             )
         )
 
+    def __selector_would_pick(self, candidate, now) -> bool:
+        """Whether MinuteWatchedSelector.select can give the candidate a
+        slot at all, by the filters it applies besides being online and
+        Drops-eligible: no active ban, and under its points limit and not
+        streak-only, or with a streak worth watching (#711). A stall
+        rotation to a channel it would drop leaves the Drops slot empty."""
+        if self.__channel_ban_active(candidate, now):
+            return False
+        return (
+            self._has_reached_points_limit(candidate) is False
+            and not self._is_streak_only(candidate)
+        ) or self._streak_worth_watching(candidate)
+
     def __drop_progress_streamer_cooldowns(
         self, streamers, now: float, stall_seconds: float
     ) -> set:
@@ -2158,6 +2171,7 @@ class Twitch(object):
                         candidate, game_slug, campaign_ids, progress_by_game
                     )
                     or self.__drops_condition(candidate) is not True
+                    or not self.__selector_would_pick(candidate, now)
                     or blocked_until.get(candidate.username, 0) > now
                     # Benched in its own live game (another game's state for
                     # a badge channel's stall; this one for the others).
