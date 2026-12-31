@@ -965,6 +965,50 @@ def test_badge_channel_doesnt_hide_a_category_picks_stall_in_its_game(
     assert "rotating to another eligible Game channel (alternative)" in caplog.text
 
 
+def test_two_badge_channels_in_one_game_are_judged_apart(monkeypatch, caplog):
+    # The first listed earns campaign A, which moves; the second's campaign
+    # B stays frozen and has a channel that earns it to rotate to.
+    game = {"id": "5", "displayName": "Game"}
+    moving = badge_streamer(game, "moving-badge")
+    frozen = badge_streamer(game, "frozen-badge")
+    for streamer, campaign_id in ((moving, "campaign-a"), (frozen, "campaign-b")):
+        streamer.is_watching = True
+        streamer.stream.campaigns_ids = [campaign_id]
+    alternative = badge_streamer(
+        {"id": "6", "displayName": "Other Game"}, "alternative", badge=False
+    )
+    alternative.stream.campaigns_ids = ["campaign-b"]
+    twitch = stall_twitch(
+        {"other-game": (progress_row("campaign-b"),)},
+        {
+            ("game", "moving-badge"): (1, 1),
+            ("game", "frozen-badge"): (1, 1),
+            ("other-game", "alternative"): (1, 1),
+        },
+    )
+    results = []
+    for now, minutes in [(1000, 0), (1700, 1)]:
+        twitch.drop_inventory_progress["special-events"] = (
+            progress_row("campaign-a", current=minutes),
+        )
+        results.extend(stall_calls(twitch, [moving, frozen, alternative], times=(now,)))
+
+    assert results == [set(), {("game", "frozen-badge")}]
+    assert "for these campaigns (alternative)" in caplog.text
+
+
+def test_stale_inventory_keeps_a_badge_channels_cooldown(monkeypatch):
+    # With the cache stale the check judges nothing, but what it benched
+    # stays benched, under the (live game, login) the selector filters by.
+    twitch, pick, alternative, live_slug = special_events_case()
+    stall_calls(twitch, [pick, alternative])
+
+    twitch.drop_inventory_progress_updated_at = 1000
+    assert twitch._Twitch__drop_progress_streamer_cooldowns(
+        [pick, alternative], now=1800, stall_seconds=600
+    ) == {(live_slug, "badge-channel")}
+
+
 def test_two_watched_category_channels_in_one_game_dont_reset_each_other(
     monkeypatch, caplog
 ):
