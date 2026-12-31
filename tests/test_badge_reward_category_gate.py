@@ -17,6 +17,8 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+
+from TwitchChannelPointsMiner.classes.Settings import Priority
 import requests
 
 from TwitchChannelPointsMiner.classes.entities.Campaign import Campaign
@@ -604,13 +606,14 @@ def stall_twitch(progress, eligibility):
     return twitch
 
 
-def stall_calls(twitch, streamers, times=(1000, 1700)):
+def stall_calls(twitch, streamers, times=(1000, 1700), priority=None):
     results = []
+    extra = {} if priority is None else {"priority": priority}
     for now in times:
         twitch.drop_inventory_progress_updated_at = now
         results.append(
             twitch._Twitch__drop_progress_streamer_cooldowns(
-                streamers, now=now, stall_seconds=600
+                streamers, now=now, stall_seconds=600, **extra
             )
         )
     return results
@@ -1114,6 +1117,137 @@ def test_alternative_at_its_points_limit_with_a_streak_due_is_picked(monkeypatch
     alternative.stream.watch_streak_missing = True
 
     assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, username)},
+    ]
+
+
+# Zach review round 3: incompletely answered reward groups, replacements
+# outside the reward's categories, priorities that won't take the
+# replacement, and time a channel wasn't watched.
+
+
+@pytest.mark.parametrize(
+    "unknown", [False, True], ids=["progress-known", "progress-unknown"]
+)
+def test_record_with_groups_answered_incompletely_counts_anywhere(monkeypatch, unknown):
+    # A group whose categories weren't answered can count in the live game:
+    # the categories stored say nothing against it.
+    record = unknown_progress_record() if unknown else go_and_unite_record()
+    record["_watch_reward"]["groups_incomplete"] = True
+    twitch = gate_twitch(monkeypatch, [record])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+
+
+def test_incomplete_record_with_nothing_left_to_earn_still_does_not_count(
+    monkeypatch,
+):
+    record = go_and_unite_record()
+    record["_watch_reward"]["groups_incomplete"] = True
+    for drop in record["timeBasedDrops"]:
+        drop["_reward_group"] = dict(drop["_reward_group"], finished=True)
+    twitch = gate_twitch(monkeypatch, [record])
+
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+@pytest.mark.parametrize("badge", [True, False], ids=["badge", "category"])
+def test_replacement_live_outside_the_rewards_categories_is_none(
+    monkeypatch, caplog, badge
+):
+    # It resolved the stalled reward and is Drops-eligible for something
+    # else, but the reward counts only in Pokémon GO and UNITE.
+    caplog.set_level(logging.WARNING)
+    twitch, pick, _alternative, live_slug = linked_reward_case()
+    outside = badge_streamer(GENERIC, username="outside", badge=badge)
+    outside.stream.campaigns_ids = [REWARD_ID]
+    real = Twitch._Twitch__drops_condition
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drops_condition",
+        lambda self, streamer: (
+            True if streamer.username == "outside" else real(self, streamer)
+        ),
+    )
+
+    assert stall_calls(twitch, [pick, outside]) == [set(), set()]
+    assert "rotating" not in caplog.text
+    assert (
+        twitch.drop_watch_health[(live_slug, "badge-channel")][
+            "waiting_for_alternative"
+        ]
+        == "badge-channel"
+    )
+
+
+def with_traits(streamer, subscribed=False, favorite=False, streak=False):
+    streamer.viewer_has_points_multiplier = lambda: subscribed
+    streamer.settings.favorite = favorite
+    streamer.settings.watch_streak = streak
+    streamer.stream.watch_streak_missing = streak
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+@pytest.mark.parametrize(
+    "priority,traits,pickable",
+    [
+        ([Priority.SUBSCRIBED], {}, False),
+        ([Priority.SUBSCRIBED], {"subscribed": True}, True),
+        ([Priority.FAVORITE], {}, False),
+        ([Priority.FAVORITE], {"favorite": True}, True),
+        ([Priority.STREAK], {}, False),
+        ([Priority.STREAK], {"streak": True}, True),
+        ([Priority.SUBSCRIBED, Priority.DROPS], {}, True),
+        ([Priority.ORDER], {}, True),
+        ([Priority.POINTS_ASCENDING], {}, True),
+        ([Priority.POINTS_DESCENDING], {}, True),
+    ],
+    ids=[
+        "subscribed-not",
+        "subscribed",
+        "favorite-not",
+        "favorite",
+        "streak-not",
+        "streak",
+        "then-drops",
+        "order",
+        "points-ascending",
+        "points-descending",
+    ],
+)
+def test_alternative_needs_a_configured_priority_that_takes_it(
+    monkeypatch, case, priority, traits, pickable
+):
+    # Discovered channels get no backfill: a replacement no priority takes
+    # leaves the slot empty, so the stalled channel keeps it.
+    twitch, pick, alternative, live_slug, username = case()
+    with_traits(pick)
+    with_traits(alternative, **traits)
+
+    expected = {(live_slug, username)} if pickable else set()
+    assert stall_calls(twitch, [pick, alternative], priority=priority) == [
+        set(),
+        expected,
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", [category_stall_case, badge_stall_case], ids=["category", "badge"]
+)
+def test_time_the_channel_wasnt_watched_isnt_a_stall(monkeypatch, case):
+    # Watched at 1000, another source has the slot at 1300, back at 1700:
+    # its clock starts again then, and only 600 s watched since is a stall.
+    twitch, pick, alternative, live_slug, username = case()
+    assert stall_calls(twitch, [pick, alternative], times=(1000,)) == [set()]
+    pick.is_watching = False
+    assert stall_calls(twitch, [pick, alternative], times=(1300,)) == [set()]
+    pick.is_watching = True
+
+    assert stall_calls(twitch, [pick, alternative], times=(1700, 2200, 2400)) == [
+        set(),
         set(),
         {(live_slug, username)},
     ]

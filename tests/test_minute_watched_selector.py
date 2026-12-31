@@ -381,8 +381,8 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
         ),
     )
 
-    def _cooldowns(self, snapshot, now, stall_seconds):
-        calls.append(("cooldowns", now, stall_seconds))
+    def _cooldowns(self, snapshot, now, stall_seconds, priority=None):
+        calls.append(("cooldowns", now, stall_seconds, priority))
         return cooldowns
 
     monkeypatch.setattr(Twitch, "_Twitch__drop_progress_streamer_cooldowns", _cooldowns)
@@ -428,7 +428,7 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
         "select",
     ]
     assert calls[0] == ("reconcile", NOW, 30)
-    assert calls[1] == ("cooldowns", NOW, 600.0)
+    assert calls[1] == ("cooldowns", NOW, 600.0, [Priority.ORDER])
     assert calls[2] == ("check_online", "stale")
     _, hooks, snapshot, selected_state, kwargs = calls[4]
     assert snapshot == streamers and snapshot is not streamers

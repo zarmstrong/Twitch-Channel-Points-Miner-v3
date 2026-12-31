@@ -1974,11 +1974,13 @@ class Twitch(object):
 
         def earns(row):
             # A quest tied to one game counts only where the channel's tray
-            # lists it (#563): its row names no channels.
+            # lists it (#563): its row names no channels. A watch reward
+            # counts only in its categories, wherever the row is filed.
             return (
                 row[0] in campaign_ids
                 and (row[6] is None or candidate.username in row[6])
                 and self.__quest_participates(row[0], candidate)
+                and self.__reward_counts_on_live_game(row[0], candidate)
             )
 
         if any(
@@ -2002,18 +2004,54 @@ class Twitch(object):
             )
         )
 
-    def __selector_would_pick(self, candidate, now) -> bool:
+    def __selector_would_pick(self, candidate, now, priority=None) -> bool:
         """Whether MinuteWatchedSelector.select can give the candidate a
         slot at all, by the filters it applies besides being online and
         Drops-eligible: no active ban, and under its points limit and not
-        streak-only, or with a streak worth watching (#711). A stall
-        rotation to a channel it would drop leaves the Drops slot empty."""
+        streak-only, or with a streak worth watching (#711); and one of the
+        configured priorities (when given) takes it: ORDER, POINTS_* and
+        DROPS take any channel left (a Drops-eligible one for DROPS), STREAK
+        one with a streak pending, SUBSCRIBED one with a points multiplier,
+        FAVORITE a favorite. A stall rotation to a channel it would drop
+        leaves the Drops slot empty: discovered channels get no backfill."""
         if self.__channel_ban_active(candidate, now):
             return False
-        return (
-            self._has_reached_points_limit(candidate) is False
-            and not self._is_streak_only(candidate)
-        ) or self._streak_worth_watching(candidate)
+        if not (
+            (
+                self._has_reached_points_limit(candidate) is False
+                and not self._is_streak_only(candidate)
+            )
+            or self._streak_worth_watching(candidate)
+        ):
+            return False
+        if priority is None:
+            return True
+        from TwitchChannelPointsMiner.classes.Settings import Priority
+
+        for prior in priority:
+            if prior in (
+                Priority.ORDER,
+                Priority.POINTS_ASCENDING,
+                Priority.POINTS_DESCENDING,
+                Priority.DROPS,
+            ):
+                return True
+            if (
+                (
+                    prior == Priority.STREAK
+                    and self._has_pending_watch_streak(candidate) is True
+                )
+                or (
+                    prior == Priority.SUBSCRIBED
+                    and candidate.viewer_has_points_multiplier()
+                )
+                or (
+                    prior == Priority.FAVORITE
+                    and getattr(getattr(candidate, "settings", None), "favorite", False)
+                )
+            ):
+                return True
+        return False
 
     @staticmethod
     def __health_cooldowns(health, now) -> set:
@@ -2028,8 +2066,12 @@ class Twitch(object):
         }
 
     def __drop_progress_streamer_cooldowns(
-        self, streamers, now: float, stall_seconds: float
+        self, streamers, now: float, stall_seconds: float, priority=None
     ) -> set:
+        """The (live game slug, login) pairs the watch selection skips this
+        pass because their Drop progress stalled while watched. priority,
+        the configured selection priorities, decides which replacements the
+        selector can watch (see __selector_would_pick)."""
         if stall_seconds <= 0:
             self.drop_watch_health = {}
             return set()
@@ -2120,6 +2162,12 @@ class Twitch(object):
         judged_names: dict = {}
         for streamer, _, _, key, _, _ in judged:
             judged_names.setdefault(key, set()).add(streamer.username)
+        # A state nobody watched this pass waits: no progress while its
+        # channel wasn't watched (another source had the slot, or it was
+        # benched) isn't a stall, so its clock restarts when it's back.
+        for key, state in health.items():
+            if key not in judged_names:
+                state["unwatched"] = True
         for streamer, game_name, game_slug, key, campaign_ids, progress in judged:
             state = health.setdefault(
                 key,
@@ -2141,7 +2189,7 @@ class Twitch(object):
                 state["campaign_ids"] = campaign_ids
             blocked_until = state["blocked_until"]
 
-            if owner != streamer.username:
+            if state.pop("unwatched", False) or owner != streamer.username:
                 state["username"] = streamer.username
                 state["progress"] = progress
                 state["last_progress_at"] = now
@@ -2207,7 +2255,7 @@ class Twitch(object):
                         candidate, game_slug, campaign_ids, progress_by_game
                     )
                     or self.__drops_condition(candidate) is not True
-                    or not self.__selector_would_pick(candidate, now)
+                    or not self.__selector_would_pick(candidate, now, priority)
                     or blocked_until.get(candidate.username, 0) > now
                     or (
                         self.__slugify(candidate.stream.game_name() or ""),
@@ -7404,20 +7452,30 @@ class Twitch(object):
         answered) keeps its categories but no drops (see
         __remember_watch_reward_campaign): nothing says whether it is finished,
         so it counts in a game among its categories, or anywhere when it
-        names none."""
+        names none.
+
+        A record whose reward groups were answered incompletely
+        (_watch_reward.groups_incomplete) has its earnable drops count
+        anywhere: a group whose categories are missing can count in the
+        game."""
         if self.__is_open_drop_campaign(
             record
         ) is not True or self.__quest_named_closed(record.get("id")):
             return False
         details = record.get("_watch_reward") or {}
+        # Some group's categories weren't answered: the ones stored don't
+        # say where the record can't count.
+        incomplete = details.get("groups_incomplete") is True
         if details.get("progress_known") is not True:
             categories = [
                 category
                 for category in details.get("categories") or []
                 if isinstance(category, dict)
             ]
-            return not categories or self.__counts_in_categories(
-                categories, game_id, game_slug
+            return (
+                incomplete
+                or not categories
+                or self.__counts_in_categories(categories, game_id, game_slug)
             )
         now = utc_now()
         accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
@@ -7453,7 +7511,7 @@ class Twitch(object):
                 for category in group.get("categories") or []
                 if isinstance(category, dict)
             ]
-            if not categories:
+            if incomplete or not categories:
                 return True
             if self.__counts_in_categories(categories, game_id, game_slug):
                 return True
@@ -7478,15 +7536,22 @@ class Twitch(object):
         category."""
         if StreamerSource.BADGES not in discovery_sources(streamer):
             return False
+        return not self.__reward_counts_on_live_game(campaign_id, streamer)
+
+    def __reward_counts_on_live_game(self, campaign_id, streamer) -> bool:
+        """Whether watching the channel's live game can earn the campaign,
+        as far as stored watch-reward records say: False only when the
+        campaign links to records (see __linked_reward_records) and none of
+        them can still earn a drop there (see __reward_record_counts_in)."""
         stream = getattr(streamer, "stream", None)
         if stream is None:
-            return False
+            return True
         game_slug = self.__slugify(stream.game_name() or "")
         records = self.__linked_reward_records(campaign_id, game_slug)
         if not records:
-            return False
+            return True
         game_id = (getattr(stream, "game", None) or {}).get("id")
-        return not any(
+        return any(
             self.__reward_record_counts_in(record, game_id, game_slug)
             for record in records
         )
@@ -10724,6 +10789,7 @@ class Twitch(object):
             streamers_snapshot,
             now,
             max(float(drop_progress_stall_minutes), 0) * 60,
+            priority=priority,
         )
         # Refresh eligibility for every online streamer before filtering
         # streamers_index below - a category streamer excluded here for a
