@@ -1377,3 +1377,113 @@ def test_time_watched_in_another_game_isnt_a_stall_here(monkeypatch, case):
         set(),
         {(live_slug, username)},
     ]
+
+
+def go_or_unite_case():
+    """A badge channel live in Pokémon GO whose campaign has a GO-only and a
+    UNITE-only group: each drop's row is filed under its own category."""
+    record = reward_record(watch_group("go", [GO]), watch_group("unite", [UNITE]))
+    drop_of = {
+        drop["_reward_group"]["categories"][0]["id"]: str(drop["id"])
+        for drop in record["timeBasedDrops"]
+    }
+    assert set(drop_of) == {GO["id"], UNITE["id"]}
+    pick = badge_streamer(GO)
+    pick.is_watching = True
+    pick.stream.campaigns_ids = [REWARD_ID]
+    twitch = stall_twitch(
+        {},
+        {
+            ("pokemon-go", "badge-channel"): (1, 1),
+            ("pokemon-go", "go-channel"): (1, 1),
+            ("pokemon-unite", "unite-channel"): (1, 1),
+        },
+    )
+    twitch.watch_reward_campaigns = {REWARD_ID: record}
+
+    def rows(go_minutes, unite_minutes):
+        twitch.drop_inventory_progress = {
+            "pokemon-go": (
+                progress_row(REWARD_ID, go_minutes, REWARD_NAME, drop_of[GO["id"]]),
+            ),
+            "pokemon-unite": (
+                progress_row(
+                    REWARD_ID, unite_minutes, REWARD_NAME, drop_of[UNITE["id"]]
+                ),
+            ),
+        }
+
+    return twitch, pick, rows
+
+
+def test_another_categorys_group_moving_doesnt_hide_a_stall(monkeypatch, caplog):
+    # The UNITE drop advances (watched elsewhere); the GO drop this channel
+    # earns stays at 0: a stall, and a GO channel can take over.
+    twitch, pick, rows = go_or_unite_case()
+    go_channel = badge_streamer(GO, username="go-channel", badge=False)
+    go_channel.stream.campaigns_ids = [REWARD_ID]
+    results = []
+    for now, unite_minutes in [(1000, 1), (1700, 5)]:
+        rows(0, unite_minutes)
+        results.extend(stall_calls(twitch, [pick, go_channel], times=(now,)))
+
+    assert results == [set(), {("pokemon-go", "badge-channel")}]
+    assert "for these campaigns (go-channel)" in caplog.text
+
+
+def test_channel_earning_only_another_categorys_group_is_no_alternative(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.WARNING)
+    twitch, pick, rows = go_or_unite_case()
+    unite_channel = badge_streamer(UNITE, username="unite-channel", badge=False)
+    unite_channel.stream.campaigns_ids = [REWARD_ID]
+    rows(0, 0)
+
+    assert stall_calls(twitch, [pick, unite_channel]) == [set(), set()]
+    assert "rotating" not in caplog.text
+    assert "no other eligible live channel for these campaigns" in caplog.text
+
+
+def test_incompletely_answered_groups_keep_every_drops_row(monkeypatch):
+    # Which category the UNITE group counts in may be unknown: its moving
+    # row still counts for the GO channel, so no stall is called.
+    twitch, pick, rows = go_or_unite_case()
+    twitch.watch_reward_campaigns[REWARD_ID]["_watch_reward"][
+        "groups_incomplete"
+    ] = True
+    go_channel = badge_streamer(GO, username="go-channel", badge=False)
+    go_channel.stream.campaigns_ids = [REWARD_ID]
+    results = []
+    for now, unite_minutes in [(1000, 1), (1700, 5)]:
+        rows(0, unite_minutes)
+        results.extend(stall_calls(twitch, [pick, go_channel], times=(now,)))
+
+    assert results == [set(), set()]
+
+
+def test_row_of_a_group_naming_no_category_counts_anywhere(monkeypatch):
+    # A row (filed wherever) for a drop whose group names no category is
+    # this channel's too: frozen, it is a stall.
+    record = reward_record(watch_group("anywhere", [GO]))
+    (drop,) = record["timeBasedDrops"]
+    drop["_reward_group"] = dict(drop["_reward_group"], categories=[])
+    pick = badge_streamer(GO)
+    pick.is_watching = True
+    pick.stream.campaigns_ids = [REWARD_ID]
+    go_channel = badge_streamer(GO, username="go-channel", badge=False)
+    go_channel.stream.campaigns_ids = [REWARD_ID]
+    row = progress_row(REWARD_ID, 0, REWARD_NAME, str(drop["id"]))
+    twitch = stall_twitch(
+        {"special-events": (row,)},
+        {
+            ("pokemon-go", "badge-channel"): (1, 1),
+            ("pokemon-go", "go-channel"): (1, 1),
+        },
+    )
+    twitch.watch_reward_campaigns = {REWARD_ID: record}
+
+    assert stall_calls(twitch, [pick, go_channel]) == [
+        set(),
+        {("pokemon-go", "badge-channel")},
+    ]

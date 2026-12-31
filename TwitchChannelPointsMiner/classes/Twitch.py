@@ -1951,8 +1951,48 @@ class Twitch(object):
         }
         return frozenset(campaign_ids | linked)
 
+    def __row_counts_on_live_game(self, row, streamer) -> bool:
+        """Whether watching the channel's live game can advance the drop a
+        progress-cache row stands for. A reward campaign's groups can count
+        in different categories (one in Pokémon GO, another in UNITE), so
+        its rows are judged one drop at a time, by its group's categories
+        (game ID first, slug as fallback, see __counts_in_categories): a
+        group naming none, or a record whose groups were answered
+        incompletely, counts anywhere. A row of no stored reward record (a
+        Drop campaign's) counts, and so does one whose drop the record no
+        longer lists, if the campaign counts there at all."""
+        record = self.__watch_reward_campaigns().get(str(row[0]))
+        if not isinstance(record, dict):
+            return True
+        drop = next(
+            (
+                drop
+                for drop in record.get("timeBasedDrops") or []
+                if isinstance(drop, dict) and str(drop.get("id")) == str(row[2])
+            ),
+            None,
+        )
+        if drop is None:
+            return self.__reward_counts_on_live_game(row[0], streamer)
+        categories = [
+            category
+            for category in (drop.get("_reward_group") or {}).get("categories") or []
+            if isinstance(category, dict)
+        ]
+        details = record.get("_watch_reward") or {}
+        if not categories or details.get("groups_incomplete") is True:
+            return True
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return True
+        return self.__counts_in_categories(
+            categories,
+            (getattr(stream, "game", None) or {}).get("id"),
+            self.__slugify(stream.game_name() or ""),
+        )
+
     def __stall_alternative_earns(
-        self, candidate, game_slug, campaign_ids, progress_by_game
+        self, candidate, game_slug, campaign_ids, progress_by_game, stalled_rows=()
     ) -> bool:
         """Whether the candidate can take over from a channel whose Drop
         progress stalled, apart from the checks every candidate gets (live,
@@ -1974,14 +2014,18 @@ class Twitch(object):
 
         def earns(row):
             # A quest tied to one game counts only where the channel's tray
-            # lists it (#563): its row names no channels. A watch reward
-            # counts only in its categories, wherever the row is filed.
+            # lists it (#563): its row names no channels. A watch reward's
+            # drop counts only in its group's categories, wherever the row
+            # is filed, and it must be one of the drops that stalled.
             return (
                 row[0] in campaign_ids
                 and (row[6] is None or candidate.username in row[6])
+                and (row[0], row[2]) in stalled_drops
                 and self.__quest_participates(row[0], candidate)
-                and self.__reward_counts_on_live_game(row[0], candidate)
+                and self.__row_counts_on_live_game(row, candidate)
             )
+
+        stalled_drops = {(row[0], row[2]) for row in stalled_rows or ()}
 
         if any(
             earns(row) for row in (progress_by_game or {}).get(candidate_slug) or ()
@@ -2180,7 +2224,14 @@ class Twitch(object):
             key = game_slug
             if StreamerSource.BADGES in discovery_sources(streamer):
                 campaign_ids = self.__badge_pick_progress_campaigns(streamer)
-                progress = self.__progress_rows_of(progress_by_game, campaign_ids)
+                # Only the drops its live game can advance: another
+                # category's group of the same campaign moving (watched
+                # elsewhere) says nothing about this channel.
+                progress = tuple(
+                    row
+                    for row in self.__progress_rows_of(progress_by_game, campaign_ids)
+                    if self.__row_counts_on_live_game(row, streamer)
+                )
                 # Its own state: another channel live in the game is judged
                 # by other rows, which must not restart its clock.
                 key = (game_slug, streamer.username)
@@ -2282,7 +2333,11 @@ class Twitch(object):
                     candidate.username == streamer.username
                     or candidate.is_online is not True
                     or not self.__stall_alternative_earns(
-                        candidate, game_slug, campaign_ids, progress_by_game
+                        candidate,
+                        game_slug,
+                        campaign_ids,
+                        progress_by_game,
+                        stalled_rows=progress,
                     )
                     or self.__drops_condition(candidate) is not True
                     or not self.__selector_would_pick(
