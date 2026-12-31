@@ -16752,9 +16752,6 @@ class Twitch(object):
         now_ms = round(now * 1000)
         now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         finished = set()
-        # The pending drops' rows only the file has (or should have): kept
-        # over later writes once the file holds them captured.
-        file_only_found = set()
 
         def finish(row) -> bool:
             # Called with the analytics lock held.
@@ -16781,45 +16778,14 @@ class Twitch(object):
             finished.add(str(row["drop_id"]))
             return True
 
-        # Whether each memory row this pass finishes carried the marker
-        # before: one that didn't is not this session's confirmation.
-        marked_before = {}
-        # The keys whose file row was confirmed in an earlier run, with no
-        # confirmation of this session in memory.
-        earlier = set()
-
-        def leave_out_of_memory(key):
-            """Take an earlier run's confirmed drop's row (an older copy
-            stored in this session) out of memory, which the session
-            and daily reports count as this session's progress, and keep
-            later writes of the drop out of it (file_only_found), as
-            DropReport does for a write that finds such a row in the file:
-            a captured row restored from an earlier session's daily state
-            too, which can be older than the confirmation. Called with the
-            analytics lock held."""
-            state.pop(key, None)
-            file_only_found.add(key)
-
         def finish_memory_rows():
             """The pending drops' rows in memory, all made captured and kept
-            over a later write, except an earlier run's confirmed drop's
-            (see leave_out_of_memory). Called with the analytics lock
-            held."""
+            over a later write. Called with the analytics lock held."""
             rows = []
-            for key, row in list(state.items()):
+            for key, row in state.items():
                 if isinstance(row, dict) and str(row.get("drop_id") or "") in pending:
-                    marked_before.setdefault(
-                        key, row.get("captured_on_confirmation") is True
-                    )
-                    if key in earlier:
-                        leave_out_of_memory(key)
-                        continue
                     finish(row)
-                    # Also a row captured by its minutes alone, which finish
-                    # leaves as it is: the marker says this session's memory
-                    # knows the confirmation the file gets (see
-                    # DropReport._confirmed_in_earlier_run).
-                    row["captured_on_confirmation"] = True
+                    # Also a row captured by its minutes alone.
                     captured_keys.add(key)
                     rows.append(row)
             return rows
@@ -16843,6 +16809,9 @@ class Twitch(object):
                 # The identity keys of the pending drops' rows this pass saves
                 # (or finds) in the file.
                 covered = set()
+                # Those of them only the file has: kept over later writes
+                # only once the file holds them captured.
+                file_only_found = set()
 
                 def finish_file_row(row) -> bool:
                     if (
@@ -16852,23 +16821,9 @@ class Twitch(object):
                         return False
                     key = self.__drop_report_identity_key(row)
                     covered.add(key)
-                    # Confirmed before this pass, in this run or an earlier.
-                    confirmed = (
-                        row.get("captured_on_confirmation") is True
-                        and row.get("status") == "captured"
-                    )
                     with mutex:
                         changed = finish(row)
                         stored = state.get(key)
-                        if confirmed and (
-                            stored is None
-                            or not marked_before.get(
-                                key, stored.get("captured_on_confirmation") is True
-                            )
-                        ):
-                            # An earlier run's: also a copy stored after this
-                            # stays out of memory (finish_memory_rows).
-                            earlier.add(key)
                         if stored is None:
                             # Written in an earlier run (only the file has
                             # it): kept over any later write of the drop once
@@ -16877,31 +16832,14 @@ class Twitch(object):
                             # reports read as progress made since the
                             # session's baseline.
                             file_only_found.add(key)
-                        elif key in earlier:
-                            leave_out_of_memory(key)
-                        else:
-                            # The file and memory both carry the marker of
-                            # this session's confirmation, also on a row
-                            # captured by its minutes alone, which finish
-                            # leaves as it is: a write of the drop that finds
-                            # it in the file and not in memory takes memory's
-                            # row for an earlier run's copy (see
-                            # DropReport._confirmed_in_earlier_run).
-                            if row.get("captured_on_confirmation") is not True:
-                                row["captured_on_confirmation"] = True
-                                changed = True
-                            if not settled(stored):
-                                # Also over an older copy another thread
-                                # stored since memory's rows were finished
-                                # above.
-                                state[key] = row.copy()
-                                captured_keys.add(key)
-                            else:
-                                stored["captured_on_confirmation"] = True
-                                if changed:
-                                    # The file keeps what the report holds.
-                                    row.update(stored)
-
+                        elif not settled(stored):
+                            # Also over an older copy another thread stored
+                            # since memory's rows were finished above.
+                            state[key] = row.copy()
+                            captured_keys.add(key)
+                        elif changed:
+                            # The file keeps what the report holds.
+                            row.update(stored)
                     return changed
 
                 def rows_missing_from(file_rows):
@@ -16925,6 +16863,15 @@ class Twitch(object):
 
                 self.__finish_report_file_rows(finish_file_row, rows_missing_from)
                 with mutex:
+                    # Saved: a write of the drop that waits for the file's
+                    # lock, held here, now finds the key.
+                    if file_only_found:
+                        file_only = getattr(
+                            self, "drop_report_file_only_captured_keys", None
+                        )
+                        if file_only is None:
+                            file_only = self.drop_report_file_only_captured_keys = set()
+                        file_only.update(file_only_found)
                     # A row another thread stored after the file was read
                     # (its own write waits for the file's lock, held here) is
                     # finished and kept now, so that write saves it captured.
@@ -16936,15 +16883,6 @@ class Twitch(object):
                         if Settings.enable_analytics is True
                         and self.__drop_report_identity_key(row) not in covered
                     }
-                    # Saved: a write of the drop that waits for the file's
-                    # lock, held here, now finds the key.
-                    if file_only_found:
-                        file_only = getattr(
-                            self, "drop_report_file_only_captured_keys", None
-                        )
-                        if file_only is None:
-                            file_only = self.drop_report_file_only_captured_keys = set()
-                        file_only.update(file_only_found)
                     self.confirmed_drop_rows_finished.update(
                         dict.fromkeys(pending - late, now)
                     )

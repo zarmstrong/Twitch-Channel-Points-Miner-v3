@@ -116,22 +116,6 @@ def _keep_confirmed_row(previous, row):
     return kept
 
 
-def _confirmed_in_earlier_run(saved, row):
-    """Whether the file's row of a drop (`saved`) was marked captured on
-    Twitch's confirmation (see Twitch.__finish_confirmed_drop_rows) while the
-    row written now (`row`, memory's) doesn't know it: memory's row of a
-    drop this session confirmed carries the marker too (finished in memory
-    first, then kept by _keep_confirmed_row), so the file's came from an
-    earlier run."""
-    return (
-        isinstance(saved, dict)
-        and saved.get("captured_on_confirmation") is True
-        and saved.get("status") == "captured"
-        and isinstance(row, dict)
-        and row.get("captured_on_confirmation") is not True
-    )
-
-
 class DropReportHooks:
     """The Twitch state and calls the drop report uses.
 
@@ -525,10 +509,7 @@ class DropReport:
             # In the place of the drop's saved row, or last when it has none.
             # A row confirmed in an earlier run, which memory doesn't hold,
             # is kept as _keep_confirmed_row says.
-            saved = compacted.get(report_key)
-            if _confirmed_in_earlier_run(saved, row):
-                self.__leave_earlier_confirmed_row_out_of_memory(report_key)
-            row = _keep_confirmed_row(saved, row)
+            row = _keep_confirmed_row(compacted.get(report_key), row)
             compacted[report_key] = row
             data["drops"] = list(compacted.values())
 
@@ -545,33 +526,6 @@ class DropReport:
                 remove_temporary(temp_file)
                 raise
             fsync_directory(os.path.dirname(analytics_file))
-
-    def __leave_earlier_confirmed_row_out_of_memory(self, report_key):
-        """The file holds the drop's row confirmed captured in an earlier
-        run (see _confirmed_in_earlier_run): this session's row of it, an
-        older copy (a lagging Inventory answer after a restart), comes out
-        of memory, which the session and daily reports count as this
-        session's progress, and later writes of the drop stay out of it
-        (drop_report_file_only_captured_keys), as for a row Twitch confirms
-        while only the file has it. That includes a captured row restored
-        from an earlier session's daily state (restore_drop_report_state),
-        which can be older than the confirmation; a session's own claim of a
-        drop confirmed earned in an earlier run can't be accepted. Called
-        with the report file's lock held."""
-        with self._state.analytics_mutex:
-            stored = self._state.drop_report_state.get(report_key)
-            if (
-                isinstance(stored, dict)
-                and stored.get("captured_on_confirmation") is True
-            ):
-                return
-            self._state.drop_report_state.pop(report_key, None)
-            file_only = getattr(
-                self._state, "drop_report_file_only_captured_keys", None
-            )
-            if file_only is None:
-                file_only = self._state.drop_report_file_only_captured_keys = set()
-            file_only.add(report_key)
 
     def drop_report_snapshot(self):
         """Return the latest structured drop state tracked by this session."""
