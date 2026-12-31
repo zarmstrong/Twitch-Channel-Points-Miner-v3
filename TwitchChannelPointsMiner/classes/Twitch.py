@@ -10776,13 +10776,15 @@ class Twitch(object):
 
         - ``_reconcile_due_watch_streaks`` clears confirmed pending streaks
           before the slots are chosen;
-        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
-          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
-          log, reading the previous cycle's ``is_watching``. Its result
-          feeds the eligibility filter;
         - ``check_streamer_online`` (Twitch requests) refreshes stale
           streamers before they are filtered;
-        - ``__refresh_channel_bans`` (Twitch requests) updates ban state.
+        - ``__refresh_channel_bans`` (Twitch requests) updates ban state;
+        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
+          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
+          log, reading the previous cycle's ``is_watching`` and the online
+          and ban state just refreshed (a replacement found offline or
+          banned this cycle isn't rotated to). Its result feeds the
+          eligibility filter.
 
         The decisions themselves (the eligibility filter, the priority and
         source order, Drops stickiness, the one-Drops-slot arbitration and
