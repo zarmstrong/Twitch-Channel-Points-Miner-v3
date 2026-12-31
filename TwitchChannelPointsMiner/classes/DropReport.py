@@ -424,8 +424,8 @@ class DropReport:
             if stored is None and report_key in (
                 getattr(self._state, "drop_report_file_only_captured_keys", None) or ()
             ):
-                # A row captured before this run that only the file holds, of
-                # a drop Twitch has confirmed earned (see
+                # A row only the file holds, written in an earlier run, of a
+                # drop Twitch has confirmed earned (see
                 # Twitch.__finish_confirmed_drop_rows): kept in the file
                 # whatever this write says, and left out of memory, which the
                 # session and daily reports count as this session's progress.

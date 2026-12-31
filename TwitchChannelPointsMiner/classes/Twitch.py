@@ -16874,12 +16874,13 @@ class Twitch(object):
         The campaign can leave the inventory before the next sync, and then
         nothing else writes the drop's last row. A finished row is kept over
         a later write of the drop from an older copy
-        (drop_report_captured_keys). One only the file has is taken into the
-        in-memory report too, finished, or such a write would replace it in
-        the file; one the file has captured already stays out of memory
-        (the session and daily reports would count it as this session's
-        progress) and is kept by drop_report_file_only_captured_keys
-        instead. One only memory has, because its write
+        (drop_report_captured_keys). One only the file has (written in an
+        earlier run) is finished in the file alone and stays out of memory,
+        which the session and daily reports count as this session's
+        progress; drop_report_file_only_captured_keys keeps it over any
+        later write of the drop. A captured row whose minutes lag behind
+        (a claimed snapshot with fewer minutes) is finished again. One only
+        memory has, because its write
         failed, is added to the file. A drop without a row gets none. One
         with a row, in memory or in the file, that was not captured before is
         noted with that row for 24 hours, for __journal_confirmed_awards.
@@ -16904,9 +16905,14 @@ class Twitch(object):
         drop_ids -= self.__stored_reward_drop_ids()
 
         def settled(row):
+            # Captured with all its minutes: a claimed snapshot whose minutes
+            # lag behind (isClaimed with fewer minutes) is finished again.
             return (
                 row.get("status") == "captured"
                 and row.get("awaiting_claim") is not True
+                and (row.get("current_minutes_watched") or 0)
+                >= (row.get("minutes_required") or 0)
+                and (row.get("percentage_progress") or 0) >= 100
             )
 
         now = time.time()
@@ -16936,16 +16942,18 @@ class Twitch(object):
             ):
                 return False
             row.pop("awaiting_claim", None)
-            if row.get("status") != "captured":
-                row["status"] = "captured"
-                row["failed_to_achieve"] = False
-                row["x"] = now_ms
-                row["datetime"] = now_dt
-                row["current_minutes_watched"] = max(
-                    row.get("current_minutes_watched") or 0,
-                    row.get("minutes_required") or 0,
-                )
-                row["percentage_progress"] = 100
+            flipped = row.get("status") != "captured"
+            # Newer than the write it replaces (a lagging claimed one too).
+            row["x"] = now_ms
+            row["datetime"] = now_dt
+            row["status"] = "captured"
+            row["failed_to_achieve"] = False
+            row["current_minutes_watched"] = max(
+                row.get("current_minutes_watched") or 0,
+                row.get("minutes_required") or 0,
+            )
+            row["percentage_progress"] = 100
+            if flipped:
                 # Before the file is saved: if that fails, the next try finds
                 # the in-memory row captured already.
                 self.confirmed_drop_awards_pending.setdefault(
@@ -16995,15 +17003,14 @@ class Twitch(object):
                     key = self.__drop_report_identity_key(row)
                     covered.add(key)
                     with mutex:
-                        was_captured = row.get("status") == "captured"
                         changed = finish(row)
                         stored = state.get(key)
-                        if stored is None and was_captured:
-                            # Captured before this run (only the file has
-                            # it): kept over a later write of the drop from
-                            # an older copy, but not taken into memory, which
-                            # the session and daily reports read as progress
-                            # made since the session's baseline.
+                        if stored is None:
+                            # Written in an earlier run (only the file has
+                            # it): kept over any later write of the drop, but
+                            # not taken into memory, which the session and
+                            # daily reports read as progress made since the
+                            # session's baseline.
                             file_only = getattr(
                                 self, "drop_report_file_only_captured_keys", None
                             )
@@ -17012,7 +17019,7 @@ class Twitch(object):
                                     set()
                                 )
                             file_only.add(key)
-                        elif stored is None or not settled(stored):
+                        elif not settled(stored):
                             # Also over an older copy another thread stored
                             # since memory's rows were finished above.
                             state[key] = row.copy()

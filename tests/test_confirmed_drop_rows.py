@@ -455,15 +455,52 @@ def test_a_claimed_drop_without_a_row_gets_none(miner):
 
 
 def test_a_row_only_the_file_has_is_finished_and_kept(miner):
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
     miner.sync(miner.in_progress(18))
     miner.new_session()
     assert miner.memory_rows() == []
+    baseline = miner.twitch.drop_report_snapshot()
 
     miner.check_channel("CLAIMED")
-    miner.assert_rows("captured", 30)
+    assert [
+        (row["status"], row["current_minutes_watched"], row["percentage_progress"])
+        for row in miner.file_rows()
+    ] == [("captured", REQUIRED, 100)]
+    # Its minutes came in an earlier run: not this session's progress
+    # (review loop round 4).
+    assert miner.memory_rows() == []
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
+    finished = miner.file_rows()
 
     miner.sync(miner.in_progress(28))
-    miner.assert_rows("captured", 30)
+    assert miner.file_rows() == finished
+    assert miner.memory_rows() == []
+
+
+def test_a_lagging_claimed_snapshot_is_finished_again(miner):
+    """A claimed snapshot with fewer minutes than the drop needs (an
+    Inventory read lagging behind) overwrote the finished row; the next
+    confirmation puts its minutes back (review loop round 4)."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", REQUIRED)
+    lagging = miner.in_progress(25)
+    lagging["timeBasedDrops"][0]["self"]["isClaimed"] = True
+
+    miner.sync(lagging)
+    rows = miner.memory_rows()
+    assert [(row["status"], row["current_minutes_watched"]) for row in rows] == [
+        ("captured", 25)
+    ]
+
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", REQUIRED)
 
 
 def test_a_captured_row_only_the_file_has_is_kept(miner, recorded):
