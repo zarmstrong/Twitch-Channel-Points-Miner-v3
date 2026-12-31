@@ -84,9 +84,9 @@ channel and the drops credited to it.
     dates only once the inventory has listed it in progress in the same run.
     The drop is recorded once an inventory read shows such an award, in the
     same run and within a day of the row being marked. If the miner stops
-    first, the next startup inventory scrape (when it is on) records it, by
-    the drop's own reward IDs and dates only, when that award can be no other
-    drop row's.
+    first, the drop isn't recorded: the restored row is captured, which the
+    startup scrape skips. A missed record is preferred over recording an
+    award that may be another drop's.
 
   A drop whose row was marked captured before (by a version without this, or
   in a run whose journal couldn't start; the journal runs whenever analytics

@@ -95,10 +95,9 @@ def _keep_confirmed_row(previous, row):
     Twitch.__finish_confirmed_drop_rows) is kept over a later write of its
     drop as anything but captured, e.g. an unclaimed Inventory snapshot from
     before the claim after a restart. Over a later captured write it keeps
-    that marker and its confirmed benefit IDs, which the startup scrape's
-    reconcile records the award by, and its full minutes: an Inventory
-    answer can lag behind with fewer minutes on a claimed drop, and nothing
-    may come to finish it again once its campaign is gone."""
+    that marker and its full minutes: an Inventory answer can lag behind
+    with fewer minutes on a claimed drop, and nothing may come to finish it
+    again once its campaign is gone."""
     if not (
         isinstance(previous, dict)
         and previous.get("captured_on_confirmation") is True
@@ -110,9 +109,6 @@ def _keep_confirmed_row(previous, row):
         return dict(previous)
     kept: dict[str, Any] = dict(row)
     kept["captured_on_confirmation"] = True
-    for field in ("confirmed_benefit_ids", "confirmed_award_not_before"):
-        if field in previous:
-            kept[field] = previous[field]
     for field in ("current_minutes_watched", "percentage_progress"):
         kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
     return kept
@@ -683,8 +679,6 @@ class DropReport:
         updated = 0
         # Copies of the rows marked captured, for History once they are saved.
         journalled = []
-        # Copies of the rows the miner marked captured on confirmation.
-        confirmed = []
 
         # Only the file is changed, as before #392, so analytics_mutex isn't
         # needed. The in-memory row is left as it was: the reward is matched
@@ -705,19 +699,6 @@ class DropReport:
                 if not isinstance(item, dict):
                     continue
                 if item.get("status") == "captured":
-                    if (
-                        item.get("captured_on_confirmation") is True
-                        and item.get("item_name") in awarded_by_name
-                        and isinstance(item.get("confirmed_benefit_ids"), list)
-                        and isinstance(item.get("confirmed_award_not_before"), str)
-                    ):
-                        # Marked captured on Twitch's confirmation (see
-                        # Twitch.__finish_confirmed_drop_rows), maybe before
-                        # an earlier run could record its award: recorded
-                        # after the save, by the drop's own benefit IDs and
-                        # dates only. Recorded before, it has the same claim
-                        # key, which History counts once.
-                        confirmed.append(dict(item))
                     continue
 
                 item_name = item.get("item_name")
@@ -766,27 +747,6 @@ class DropReport:
 
         # Outside the file lock, and only once the file was saved.
         self.__journal_awarded_game_event_drops(rewards, journalled, drops)
-        for item in confirmed:
-            not_before = self._hooks.parse_twitch_datetime(
-                item["confirmed_award_not_before"]
-            )
-            ids = {str(benefit_id) for benefit_id in item["confirmed_benefit_ids"]}
-            own = []
-            for reward in rewards:
-                awarded_at = (
-                    self._hooks.parse_twitch_datetime(reward.get("lastAwardedAt"))
-                    if isinstance(reward, dict)
-                    else None
-                )
-                if (
-                    not_before is not None
-                    and awarded_at is not None
-                    and awarded_at >= not_before
-                    and str(reward.get("id")) in ids
-                ):
-                    own.append(reward)
-            if own:
-                self.__journal_awarded_game_event_drops(own, [item], drops)
 
         if updated > 0:
             self._hooks.log_drop_check(
@@ -818,11 +778,8 @@ class DropReport:
         claim (the inventory's gameEventDrops), one record per report row
         __reconcile_awarded_game_event_drops marked captured and saved.
 
-        Only what that reconcile marks captured is recorded here, and the
-        rows the miner marked captured on Twitch's confirmation
-        (captured_on_confirmation; see Twitch.__finish_confirmed_drop_rows,
-        whose own record, journal_confirmed_award, a restart can cut short),
-        so
+        Only what that reconcile marks captured is recorded here (a row the
+        miner finished before it is left to journal_confirmed_award), so
         nothing is recorded while analytics is off or drops_by_category.json is
         missing (it returns before marking anything).  A row is recorded
         only in the pass that marks it captured: one already captured (by
@@ -953,11 +910,11 @@ class DropReport:
 
         A row captured from a channel listing whose award no inventory read
         shows within 24 hours is not recorded here (see
-        Twitch.__journal_confirmed_awards). Nor is one whose award this run
-        hadn't recorded by a shutdown or restart; the row keeps
-        captured_on_confirmation, and the startup inventory scrape
-        (reconcile_awarded_game_event_drops) records it then, when the
-        scrape is on and the award still shows."""
+        Twitch.__journal_confirmed_awards), nor is one whose award this run
+        hadn't recorded by a shutdown or restart: the restored row is
+        captured, and the startup reconcile skips captured rows. A missed
+        record is accepted over recording an award that may be another
+        drop's."""
         try:
             drop_id = str(row.get("drop_id") or "").strip()
             awarded_at = self._hooks.parse_twitch_datetime(award.get("lastAwardedAt"))

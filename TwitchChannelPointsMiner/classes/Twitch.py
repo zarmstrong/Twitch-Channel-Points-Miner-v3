@@ -17027,32 +17027,9 @@ class Twitch(object):
             )
             row["percentage_progress"] = 100
             if flipped or str(row["drop_id"]) in self.confirmed_drop_awards_pending:
-                # In the file too: a restart before this run records its
-                # award leaves the startup inventory scrape to record it (see
-                # DropReport.reconcile_awarded_game_event_drops), by these
-                # benefit IDs only, when every one of the drop's is known.
+                # In the file too: a later write of the drop keeps the row
+                # (see DropReport._keep_confirmed_row).
                 row["captured_on_confirmation"] = True
-                known_drop = (getattr(self, "known_drop_benefits", None) or {}).get(
-                    str(row["drop_id"])
-                ) or {}
-                if (
-                    known_drop.get("benefit_ids")
-                    and known_drop.get("from_inventory")
-                    and not known_drop.get("incomplete", True)
-                ):
-                    row["confirmed_benefit_ids"] = sorted(known_drop["benefit_ids"])
-                    # No award made before this is the drop's, as
-                    # __awarded_drop_ids rules: its start, or the earliest a
-                    # read allowed its minutes in, less the clocks' tolerance.
-                    not_before = known_drop["start_at"]
-                    if known_drop.get("done_no_earlier_than") is not None:
-                        not_before = max(
-                            not_before,
-                            known_drop["done_no_earlier_than"] - AWARD_CLOCK_TOLERANCE,
-                        )
-                    row["confirmed_award_not_before"] = not_before.strftime(
-                        "%Y-%m-%dT%H:%M:%S.%fZ"
-                    )
             if flipped:
                 # Before the file is saved: if that fails, the next try finds
                 # the in-memory row captured already.

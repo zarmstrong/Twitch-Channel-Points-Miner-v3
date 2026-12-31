@@ -1031,11 +1031,13 @@ def test_a_claimed_drop_is_recorded_once_its_award_shows(miner, recorded):
     assert miner.twitch.confirmed_drop_awards_pending == {}
 
 
-def test_a_restart_before_the_award_shows_leaves_it_to_the_startup_scrape(
+def test_a_restart_before_the_award_shows_keeps_the_row_and_records_nothing(
     miner, recorded
 ):
-    """Review loop round 6: the pending award lived only in memory, and the
-    startup scrape skips captured rows."""
+    """The pending award lives only in memory (review loop rounds 6 and 11):
+    after a restart the startup scrape skips the captured row, so the award
+    goes unrecorded, as a missed record is preferred over a wrong one. The
+    row stays captured with its minutes."""
     miner.restored_at_25()
     miner.check_channel("CLAIMED")
     assert recorded == []
@@ -1044,23 +1046,15 @@ def test_a_restart_before_the_award_shows_leaves_it_to_the_startup_scrape(
     miner.new_session()
     miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]})
     miner.twitch.scrape_drop_progress_from_inventory()
-    assert claim_keys(recorded) == [CLAIM_KEY]
+    assert recorded == []
     assert [
         (row["status"], row["current_minutes_watched"]) for row in miner.file_rows()
     ] == [("captured", REQUIRED)]
 
-    # Recorded again after another restart: History counts it once.
-    miner.new_session()
-    miner.inventory.append({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]})
-    miner.twitch.scrape_drop_progress_from_inventory()
-    assert set(claim_keys(recorded)) == {CLAIM_KEY}
 
-
-def test_a_captured_snapshot_keeps_a_confirmed_row_for_the_startup_scrape(
-    miner, recorded
-):
+def test_a_captured_snapshot_keeps_a_confirmed_row_after_a_restart(miner, recorded):
     """A later captured write replaced the whole row, marker and all, in this
-    run and in the startup scrape before its reconcile (review loop round 7)."""
+    run and in the startup scrape (review loop round 7)."""
     miner.restored_at_25()
     miner.check_channel("CLAIMED")
     miner.sync(miner.in_progress(REQUIRED))
@@ -1068,7 +1062,6 @@ def test_a_captured_snapshot_keeps_a_confirmed_row_for_the_startup_scrape(
         True
     ]
     assert [row.get("captured_on_confirmation") for row in miner.file_rows()] == [True]
-    assert recorded == []
 
     miner.new_session()
     miner.inventory.append(
@@ -1080,26 +1073,6 @@ def test_a_captured_snapshot_keeps_a_confirmed_row_for_the_startup_scrape(
     miner.twitch.scrape_drop_progress_from_inventory()
 
     assert [row.get("captured_on_confirmation") for row in miner.file_rows()] == [True]
-    assert claim_keys(recorded) == [CLAIM_KEY]
-
-
-def test_the_startup_scrape_records_only_the_confirmed_drops_own_award(miner, recorded):
-    """Another benefit's award of the same name and image is not the row's
-    (review loop round 9)."""
-    miner.restored_at_25()
-    miner.check_channel("CLAIMED")
-    assert [row["confirmed_benefit_ids"] for row in miner.file_rows()] == [[BENEFIT_ID]]
-
-    miner.new_session()
-    miner.inventory.append(
-        {
-            "dropCampaignsInProgress": [],
-            "gameEventDrops": [award(benefit_id="another-benefit")],
-        }
-    )
-    miner.twitch.scrape_drop_progress_from_inventory()
-
-    assert recorded == []
 
 
 def test_the_startup_scrape_keeps_declining_an_award_made_before_the_drop_was_short(
@@ -1176,9 +1149,7 @@ def test_a_drop_finished_by_its_award_is_recorded_once(miner, recorded):
 
     reconcile = miner.twitch._Twitch__reconcile_awarded_game_event_drops
     assert reconcile({"gameEventDrops": [AWARD]}) == 0
-    # Recorded again by the reconcile (captured_on_confirmation), under the
-    # same claim key, which History counts once.
-    assert set(claim_keys(recorded)) == {CLAIM_KEY}
+    assert claim_keys(recorded) == [CLAIM_KEY]
 
     # The reconcile records the same claim when it is the one to finish it.
     (miner.tmp_path / "drops_by_category.json").write_text(
