@@ -439,6 +439,46 @@ def test_a_sync_reads_its_awards_before_the_drops_they_could_be(miner):
     miner.assert_rows("in_progress", 25)
 
 
+def test_a_drop_with_a_null_benefit_keeps_awards_ambiguous(miner):
+    """An edge whose benefit is null could be any benefit (review loop
+    round 13)."""
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(29), "twin-drop", "twin-only")
+    twin["timeBasedDrops"][0]["benefitEdges"].append({"benefit": None})
+    other_inventory_read(miner, miner.in_progress(25), twin)
+    assert miner.twitch.known_drop_benefits["twin-drop"]["incomplete"] is True
+
+    miner.sync(miner.in_progress(25), awards=[award()])
+
+    miner.assert_rows("in_progress", 25)
+
+
+def test_an_award_made_ambiguous_while_waiting_for_the_file_confirms_nothing(
+    miner,
+):
+    """The sync matched the award, then waited for the report file's lock
+    while another Inventory read listed a rival (review loop round 13)."""
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(29), "twin-drop", BENEFIT_ID)
+    file_lock = twitch_module._drops_report_file_lock
+    raced = []
+
+    def racing_file_lock(twitch):
+        if not raced:
+            raced.append(True)
+            other_inventory_read(miner, miner.in_progress(25), twin)
+        return file_lock(twitch)
+
+    miner.monkeypatch.setattr(
+        twitch_module, "_drops_report_file_lock", racing_file_lock
+    )
+    miner.sync(miner.in_progress(25), awards=[award()])
+
+    assert raced == [True]
+    assert "twin-drop" in miner.twitch.known_drop_benefits
+    miner.assert_rows("in_progress", 25)
+
+
 def test_a_drop_first_seen_without_a_benefits_id_keeps_awards_ambiguous(miner):
     """A rival whose benefit ID no read has listed could be any award's
     (review loop round 9): confirm nothing in its window."""

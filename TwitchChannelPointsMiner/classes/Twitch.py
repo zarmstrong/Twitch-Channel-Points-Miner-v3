@@ -16694,9 +16694,10 @@ class Twitch(object):
         updates = {}
 
         def remember(drop_id, edges, start_at, end_at, campaign_id, **source):
+            edges = list(edges or [])
             benefits = [
                 edge["benefit"]
-                for edge in edges or []
+                for edge in edges
                 if isinstance(edge, dict) and isinstance(edge.get("benefit"), dict)
             ]
             benefit_ids = frozenset(
@@ -16708,10 +16709,12 @@ class Twitch(object):
                 return
             updates[str(drop_id)] = {
                 "benefit_ids": benefit_ids,
-                # A benefit without an ID (or none listed) could be any:
-                # the drop then makes every award its window holds
-                # ambiguous (see __awarded_drop_ids).
-                "incomplete": not benefits or len(benefit_ids) < len(benefits),
+                # An edge without a benefit, or a benefit without an ID (or
+                # none listed), could be any: the drop then makes every
+                # award its window holds ambiguous (see __awarded_drop_ids).
+                "incomplete": not edges
+                or len(benefits) < len(edges)
+                or len(benefit_ids) < len(benefits),
                 "start_at": start_at,
                 "end_at": end_at,
                 "campaign_id": campaign_id,
@@ -16934,7 +16937,7 @@ class Twitch(object):
         for row, award in due:
             self.__drop_report().journal_confirmed_award(row, award)
 
-    def __finish_confirmed_drop_rows(self, drop_ids, source):
+    def __finish_confirmed_drop_rows(self, drop_ids, source, recheck=None):
         """Mark captured the report rows of the Drop campaign drops Twitch
         confirmed earned: a channel listing's CLAIMED, never CLAIMABLE (see
         __remember_finished_reward_groups), or an award that can only be the
@@ -17052,6 +17055,14 @@ class Twitch(object):
         try:
             # The locks are taken as in __finish_earned_reward_rows.
             with _drops_report_file_lock(self):
+                if recheck is not None:
+                    # The evidence again, now the file's lock is held: while
+                    # this waited for it, another Inventory read can have
+                    # made an award ambiguous. A drop no longer confirmed is
+                    # left as it is.
+                    pending &= {str(drop_id) for drop_id in recheck() or ()}
+                    if not pending:
+                        return
                 with mutex:
                     state = getattr(self, "drop_report_state", None)
                     if state is None:
@@ -17304,7 +17315,9 @@ class Twitch(object):
         # as its last drop is awarded. With the awards earlier Inventory reads
         # showed too: this one's can be missing (a partial answer).
         self.__finish_confirmed_drop_rows(
-            self.__awarded_drop_ids(inventory, cached=True), "the inventory's awards"
+            self.__awarded_drop_ids(inventory, cached=True),
+            "the inventory's awards",
+            recheck=lambda: self.__awarded_drop_ids(inventory, cached=True),
         )
         # Also the drops a channel listing confirmed before their award showed.
         self.__journal_confirmed_awards(inventory)
