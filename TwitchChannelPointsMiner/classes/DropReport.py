@@ -97,7 +97,8 @@ def _keep_confirmed_row(previous, row):
     before the claim after a restart. Over a later captured write it keeps
     that marker and its full minutes: an Inventory answer can lag behind
     with fewer minutes on a claimed drop, and nothing may come to finish it
-    again once its campaign is gone."""
+    again once its campaign is gone. Nor is it marked failed: such a write
+    after the drop's end says it expired short of its minutes."""
     if not (
         isinstance(previous, dict)
         and previous.get("captured_on_confirmation") is True
@@ -109,6 +110,7 @@ def _keep_confirmed_row(previous, row):
         return dict(previous)
     kept: dict[str, Any] = dict(row)
     kept["captured_on_confirmation"] = True
+    kept["failed_to_achieve"] = False
     for field in ("current_minutes_watched", "percentage_progress"):
         kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
     return kept

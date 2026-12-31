@@ -345,6 +345,51 @@ def test_a_lagging_claimed_snapshot_keeps_the_confirmed_minutes(miner):
     ] == [("captured", REQUIRED, 100)]
 
 
+def test_a_lagging_claimed_snapshot_after_the_deadline_keeps_the_row_achieved(
+    monkeypatch, tmp_path
+):
+    """Past the drop's end, a claimed snapshot short of its minutes is
+    written captured but failed (review loop round 15): the confirmed row
+    keeps its minutes and is not shown as expired."""
+    miner = Miner(monkeypatch, tmp_path, end_at=twitch_time(minutes=-10))
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    miner.assert_rows("captured", REQUIRED)
+    lagging = miner.in_progress(28)
+    lagging["timeBasedDrops"][0]["self"]["isClaimed"] = True
+    later = utc_now() + timedelta(minutes=20)
+    monkeypatch.setattr(twitch_module, "utc_now", lambda: later)
+
+    miner.sync(lagging)
+    miner.assert_rows("captured", REQUIRED)
+
+    # Also over a row confirmed in an earlier run, which memory doesn't hold.
+    miner.new_session()
+    miner.sync(lagging)
+    assert [
+        (row["status"], row["current_minutes_watched"], row["failed_to_achieve"])
+        for row in miner.file_rows()
+    ] == [("captured", REQUIRED, False)]
+
+
+def test_a_confirmation_clears_a_captured_rows_failed_mark(miner):
+    """A captured row with all its minutes but marked failed (as round 15's
+    bug left it) shows as expired: the next CLAIMED listing repairs it."""
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    for row in miner.twitch.drop_report_state.values():
+        row["failed_to_achieve"] = True
+    path = miner.tmp_path / "drops_by_category.json"
+    data = json.loads(path.read_text())
+    for row in data["drops"]:
+        row["failed_to_achieve"] = True
+    path.write_text(json.dumps(data))
+
+    miner.check_channel("CLAIMED")
+
+    miner.assert_rows("captured", REQUIRED)
+
+
 def test_a_lagging_claimed_row_finished_later_keeps_its_minutes(miner):
     """A row first captured from a claimed snapshot short of its minutes,
     then confirmed by a channel listing, keeps its full minutes over the

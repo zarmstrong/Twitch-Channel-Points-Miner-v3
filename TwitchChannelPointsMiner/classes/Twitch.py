@@ -16724,10 +16724,12 @@ class Twitch(object):
 
         def settled(row):
             # Captured with all its minutes: a claimed snapshot whose minutes
-            # lag behind (isClaimed with fewer minutes) is finished again.
+            # lag behind (isClaimed with fewer minutes, marked failed past
+            # the drop's end) is finished again.
             return (
                 row.get("status") == "captured"
                 and row.get("awaiting_claim") is not True
+                and row.get("failed_to_achieve") is not True
                 and (row.get("current_minutes_watched") or 0)
                 >= (row.get("minutes_required") or 0)
                 and (row.get("percentage_progress") or 0) >= 100
