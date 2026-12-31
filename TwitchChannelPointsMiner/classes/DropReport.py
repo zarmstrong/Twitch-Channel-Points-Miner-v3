@@ -883,7 +883,9 @@ class DropReport:
         shows within 24 hours is not recorded (see
         Twitch.__journal_confirmed_awards), nor is it after a restart: the
         restored row is captured, and that reconcile skips captured
-        rows."""
+        rows. Nor is one whose row was saved just before History's journal
+        stopped for a shutdown or restart, as with that reconcile, which
+        also records only once the file is saved."""
         try:
             drop_id = str(row.get("drop_id") or "").strip()
             awarded_at = self._hooks.parse_twitch_datetime(award.get("lastAwardedAt"))

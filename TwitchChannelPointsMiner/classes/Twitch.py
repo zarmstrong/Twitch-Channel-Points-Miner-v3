@@ -16746,11 +16746,17 @@ class Twitch(object):
         with self.__drop_state_lock("known_drop_benefits_lock"):
             known = dict(getattr(self, "known_drop_benefits", None) or {})
             for drop_id, drop in updates.items():
-                if not drop["from_inventory"] and (known.get(drop_id) or {}).get(
-                    "from_inventory"
-                ):
+                previous = known.get(drop_id) or {}
+                if not drop["from_inventory"] and previous.get("from_inventory"):
                     continue
-                known[drop_id] = drop
+                # A drop's rewards don't change: an answer that leaves one's
+                # ID out must not make an award of it look like another
+                # drop's alone.
+                known[drop_id] = {
+                    **drop,
+                    "benefit_ids": drop["benefit_ids"]
+                    | previous.get("benefit_ids", frozenset()),
+                }
             self.known_drop_benefits = {
                 drop_id: drop
                 for drop_id, drop in known.items()

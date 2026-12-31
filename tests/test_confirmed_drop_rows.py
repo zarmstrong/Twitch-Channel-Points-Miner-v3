@@ -342,6 +342,65 @@ def test_a_drop_only_another_inventory_read_listed_makes_an_award_ambiguous(mine
     assert set(miner.twitch.known_drop_benefits) == {DROP_ID, "twin-drop"}
 
 
+class _PublishedAwards(dict):
+    """The award cache, noting which drops were known as each award came."""
+
+    def __init__(self, twitch):
+        super().__init__()
+        self.twitch, self.known_at_publish = twitch, []
+
+    def __setitem__(self, key, value):
+        self.known_at_publish.append(
+            set(getattr(self.twitch, "known_drop_benefits", None) or {})
+        )
+        super().__setitem__(key, value)
+
+
+def test_an_inventory_read_knows_its_drops_before_it_publishes_its_awards(miner):
+    """Another thread's sync matches the cached awards: once one shows, the
+    drops the same answer lists must be known (review loop round 5)."""
+    twin = other_drop(miner.in_progress(12), "twin-drop", BENEFIT_ID)
+    answer = {
+        "dropCampaignsInProgress": [miner.in_progress(25), twin],
+        "gameEventDrops": [AWARD],
+    }
+    miner.twitch.gql = SimpleNamespace(
+        get_inventory=lambda: SimpleNamespace(
+            inventory=copy.deepcopy(answer), errors=[]
+        )
+    )
+    cache = miner.twitch.awarded_game_event_drops = _PublishedAwards(miner.twitch)
+
+    # The read every Inventory reader goes through (DropInventory).
+    assert miner.twitch._Twitch__drop_inventory().get_inventory()
+
+    assert list(cache) == [BENEFIT_ID]
+    assert cache.known_at_publish == [{DROP_ID, "twin-drop"}]
+
+
+def test_an_answer_without_a_benefits_id_keeps_the_award_ambiguous(miner):
+    """A drop's rewards don't change: one answer leaving a benefit's ID out
+    must not make that benefit's award look like the other drop's alone
+    (review loop round 5)."""
+    miner.restored_at_25()
+    twin = other_drop(miner.in_progress(12), "twin-drop", BENEFIT_ID)
+    twin["timeBasedDrops"][0]["benefitEdges"].append(
+        {"benefit": {"id": "twin-only", "name": "Twin Only"}}
+    )
+    other_inventory_read(miner, miner.in_progress(25), twin)
+    partial = copy.deepcopy(twin)
+    partial["timeBasedDrops"][0]["benefitEdges"][0]["benefit"]["id"] = None
+    other_inventory_read(miner, miner.in_progress(25), partial)
+    assert miner.twitch.known_drop_benefits["twin-drop"]["benefit_ids"] == {
+        BENEFIT_ID,
+        "twin-only",
+    }
+
+    miner.sync(miner.in_progress(25), awards=[award()])
+
+    miner.assert_rows("in_progress", 25)
+
+
 def test_a_drop_only_another_inventory_read_listed_is_confirmed(miner):
     miner.sync(miner.in_progress(18))
     snapshot = miner.twitch.drop_report_snapshot()
