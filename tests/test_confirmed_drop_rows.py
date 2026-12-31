@@ -104,9 +104,9 @@ def award(benefit_id=BENEFIT_ID, awarded_at=None, name="ARC Logo"):
 class Miner:
     """A Twitch object whose inventory and channel tray the test answers."""
 
-    def __init__(self, monkeypatch, tmp_path, start_at=None):
+    def __init__(self, monkeypatch, tmp_path, start_at=None, end_at=None):
         self.monkeypatch, self.tmp_path = monkeypatch, tmp_path
-        self.start_at = start_at
+        self.start_at, self.end_at = start_at, end_at
         self.inventory = []
         self.new_session()
 
@@ -123,6 +123,8 @@ class Miner:
         )
         if self.start_at:
             drop["startAt"] = self.start_at
+        if self.end_at:
+            drop["endAt"] = self.end_at
 
     def sync(self, *entries, awards=(), campaigns=()):
         self.inventory.append(
@@ -274,18 +276,51 @@ def test_an_award_does_not_finish_a_drop_known_from_a_synced_campaign_only(
 
 
 def test_a_synced_campaign_keeps_the_inventorys_dates_of_a_drop(monkeypatch, tmp_path):
-    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(days=2))
+    """The synced campaign's drop has the campaign's wider dates: a recent
+    award inside those but before the drop's own start doesn't finish it."""
+    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(hours=1))
     miner.restored_at_25()
     campaign = listed_campaign(miner, startAt=twitch_time(days=20))
 
     miner.sync(
-        awards=[award(awarded_at=twitch_time(days=10))],
+        awards=[award(awarded_at=twitch_time(hours=2))],
         campaigns=[copy.deepcopy(campaign)],
     )
     miner.assert_rows("in_progress", 25)
+    known = miner.twitch.known_drop_benefits[DROP_ID]
+    assert known["from_inventory"] is True
+    assert (
+        utc_now() - timedelta(hours=1, minutes=5)
+        < known["start_at"]
+        < utc_now() - timedelta(minutes=55)
+    )
 
     miner.sync(awards=[award()], campaigns=[campaign])
     miner.assert_rows("captured", 30)
+
+
+@pytest.mark.parametrize(
+    "dates, awarded_ago",
+    [
+        ({"start_at": twitch_time(hours=1)}, {"hours": 2}),
+        ({"end_at": twitch_time(hours=1)}, {"minutes": 30}),
+    ],
+    ids=["before the drop's start", "after the drop's end"],
+)
+def test_a_recent_award_outside_the_drops_dates_leaves_its_row(
+    monkeypatch, tmp_path, dates, awarded_ago
+):
+    """Within the last day, so only the drop's own dates rule it out."""
+    miner = Miner(monkeypatch, tmp_path, **dates)
+    miner.sync(miner.in_progress(25))
+    before = (miner.memory_rows(), miner.file_rows())
+    assert len(before[0]) == 1 and before[1] == before[0]
+    assert miner.twitch.known_drop_benefits[DROP_ID]["from_inventory"] is True
+
+    miner.sync(awards=[award(awarded_at=twitch_time(**awarded_ago))])
+
+    assert (miner.memory_rows(), miner.file_rows()) == before
+    assert before[0][0]["status"] != "captured"
 
 
 def test_a_drop_known_from_a_synced_campaign_only_makes_an_award_ambiguous(miner):
@@ -301,11 +336,10 @@ def test_a_drop_known_from_a_synced_campaign_only_makes_an_award_ambiguous(miner
     "awarded",
     [
         award(benefit_id="another-benefit"),
-        award(awarded_at=twitch_time(days=30)),
         award(awarded_at="not a time"),
         {**award(), "lastAwardedAt": None},
     ],
-    ids=["same name, other id", "before the drop", "unreadable time", "no time"],
+    ids=["same name, other id", "unreadable time", "no time"],
 )
 def test_an_award_that_is_not_the_drops_leaves_its_row(monkeypatch, tmp_path, awarded):
     miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(days=2))
@@ -807,13 +841,14 @@ def test_a_drop_captured_by_its_minutes_is_not_recorded(miner, recorded):
 
 @pytest.mark.parametrize(
     "other",
-    [award(benefit_id="another-benefit"), award(awarded_at=twitch_time(days=30))],
+    [award(benefit_id="another-benefit"), award(awarded_at=twitch_time(hours=2))],
     ids=["another drop's benefit", "before the drop"],
 )
 def test_an_award_that_is_not_the_drops_is_not_recorded(
     monkeypatch, tmp_path, recorded, other
 ):
-    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(days=2))
+    # The drop started an hour ago: a recent award before that isn't its.
+    miner = Miner(monkeypatch, tmp_path, start_at=twitch_time(hours=1))
     miner.restored_at_25()
     cache_awards(miner, other)
 
