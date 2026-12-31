@@ -681,7 +681,8 @@ def test_badge_channel_in_the_same_game_is_an_alternative(monkeypatch, caplog):
     other = badge_streamer(
         {"id": "1", "displayName": "Example Game"}, username="other-badge"
     )
-    other.stream.campaigns_ids = ["campaign-9"]
+    # Its own check resolved the same campaign.
+    other.stream.campaigns_ids = ["campaign-1"]
     twitch.category_campaign_eligibility[("example-game", "other-badge")] = (1, 1)
     # Rows of the live game, other campaigns': a category channel's stall
     # would be judged by them, a badge channel's isn't.
@@ -692,6 +693,57 @@ def test_badge_channel_in_the_same_game_is_an_alternative(monkeypatch, caplog):
         {(live_slug, "badge-channel")},
     ]
     assert "for these campaigns (other-badge)" in caplog.text
+
+
+@pytest.mark.parametrize("badge", [True, False], ids=["badge", "category"])
+def test_same_game_channel_earning_other_campaigns_is_no_alternative(
+    monkeypatch, caplog, badge
+):
+    # Live in the badge channel's game, Drops-eligible for a campaign of its
+    # own: watching it can't earn the stalled one.
+    caplog.set_level(logging.WARNING)
+    twitch, pick, _alternative, live_slug = special_events_case()
+    other = badge_streamer(
+        {"id": "1", "displayName": "Example Game"}, username="other", badge=badge
+    )
+    other.stream.campaigns_ids = ["campaign-9"]
+    twitch.category_campaign_eligibility[("example-game", "other")] = (1, 1)
+    twitch.drop_inventory_progress["example-game"] = (progress_row("campaign-9"),)
+
+    assert stall_calls(twitch, [pick, other]) == [set(), set()]
+    assert "no other eligible live channel for these campaigns" in caplog.text
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "live-where-filed"])
+@pytest.mark.parametrize(
+    "allowed, rotates",
+    [(("badge-channel",), False), (("alternative", "badge-channel"), True)],
+    ids=["left-out", "listed"],
+)
+def test_alternative_must_be_on_the_campaigns_allow_list(
+    monkeypatch, caplog, shared, allowed, rotates
+):
+    caplog.set_level(logging.WARNING)
+    twitch, pick, alternative, live_slug = special_events_case()
+    # The campaign is allow-listed: its row names the channels earning it.
+    row = (*progress_row("campaign-1")[:6], allowed)
+    twitch.drop_inventory_progress = {"special-events": (row,)}
+    if shared:
+        # Live elsewhere; its own check resolved the campaign.
+        alternative.stream.game = {"id": "3", "displayName": "Other Game"}
+        alternative.stream.game_name = lambda: "Other Game"
+        twitch.category_campaign_eligibility[("other-game", "alternative")] = (1, 1)
+    else:
+        # Live where the row is filed; its own check resolved nothing.
+        alternative.stream.campaigns_ids = []
+
+    assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, "badge-channel")} if rotates else set(),
+    ]
+    assert (
+        "no other eligible live channel for these campaigns" in caplog.text
+    ) is not rotates
 
 
 def test_alternative_benched_in_its_own_game_is_none(monkeypatch, caplog):

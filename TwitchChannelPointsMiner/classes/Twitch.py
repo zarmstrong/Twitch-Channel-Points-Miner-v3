@@ -1953,24 +1953,28 @@ class Twitch(object):
         """Whether the candidate can take over from a channel whose Drop
         progress stalled, apart from the checks every candidate gets (live,
         Drops-eligible, not benched, not just online). For a stall found by
-        the live game game_slug (campaign_ids None, a
-        category or wildcard channel's): a category or wildcard channel live
-        in the same game, as before. For a Drop badge channel's stall, found
-        by its campaigns (#709, see __badge_pick_progress_campaigns): a
-        category, wildcard or badge channel live in the same game, live in a
-        game the campaigns' rows are filed under, or whose own campaigns
-        share one of them."""
+        the live game game_slug (campaign_ids None, a category or wildcard
+        channel's): a category or wildcard channel live in the same game, as
+        before. For a Drop badge channel's stall, found by its campaigns
+        (#709, see __badge_pick_progress_campaigns): a category, wildcard or
+        badge channel that earns one of them, by a row of one that allows it
+        (a row of an allow-listed campaign names its channels): a row filed
+        under the game it is live in, or one of its own campaigns' rows. Its
+        live game alone says nothing: its campaigns can be others."""
         candidate_slug = self.__slugify(candidate.stream.game_name() or "")
         if campaign_ids is None:
             return is_category_tier(candidate) and candidate_slug == game_slug
         badge = StreamerSource.BADGES in discovery_sources(candidate)
         if not (is_category_tier(candidate) or badge):
             return False
-        if candidate_slug == game_slug:
-            return True
+
+        def earns(row):
+            return row[0] in campaign_ids and (
+                row[6] is None or candidate.username in row[6]
+            )
+
         if any(
-            row[0] in campaign_ids
-            for row in (progress_by_game or {}).get(candidate_slug) or ()
+            earns(row) for row in (progress_by_game or {}).get(candidate_slug) or ()
         ):
             return True
         candidate_ids = (
@@ -1983,8 +1987,11 @@ class Twitch(object):
                 )
             )
         )
-        return bool(
-            self.__progress_rows_of(progress_by_game, candidate_ids & campaign_ids)
+        return any(
+            earns(row)
+            for row in self.__progress_rows_of(
+                progress_by_game, candidate_ids & campaign_ids
+            )
         )
 
     def __drop_progress_streamer_cooldowns(
