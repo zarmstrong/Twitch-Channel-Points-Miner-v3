@@ -806,6 +806,53 @@ def test_an_unclaimed_snapshot_after_a_restart_keeps_the_confirmed_row(miner):
     assert miner.file_rows() == confirmed
 
 
+def confirmed_fields(miner):
+    """What the file's rows of the drop say of its progress."""
+    return [
+        (
+            row["status"],
+            row["current_minutes_watched"],
+            row["percentage_progress"],
+            row["failed_to_achieve"],
+            row.get("captured_on_confirmation"),
+        )
+        for row in miner.file_rows()
+    ]
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["unclaimed", "claimed"])
+def test_a_stale_snapshot_after_a_restart_adds_no_session_progress(miner, claimed):
+    """A drop confirmed in an earlier run, then a lagging Inventory answer
+    at 25 minutes right after a restart (the startup scrape's, before the
+    session's baseline): memory must not hold that copy, or the next
+    confirmation reads as minutes gained this session (review loop round
+    16)."""
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    confirmed = confirmed_fields(miner)
+    miner.new_session()
+    stale = miner.in_progress(25)
+    stale["timeBasedDrops"][0]["self"]["isClaimed"] = claimed
+
+    miner.sync(stale)
+    assert confirmed_fields(miner) == confirmed
+    assert miner.memory_rows() == []
+    baseline = miner.twitch.drop_report_snapshot()
+
+    miner.check_channel("CLAIMED")
+    miner.sync(stale)
+    assert confirmed_fields(miner) == confirmed
+    assert miner.memory_rows() == []
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
+
+
 def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
     """The row was kept over later writes before the file held it captured
     (review loop round 7)."""
