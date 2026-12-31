@@ -921,7 +921,7 @@ def test_alternative_the_stalled_quest_doesnt_count_on_is_none(monkeypatch, capl
     # campaign of its own and live where the quest's row is filed.
     caplog.set_level(logging.WARNING)
     twitch, pick, alternative, live_slug = special_events_case()
-    alternative.stream.campaigns_ids = ["campaign-r"]
+    alternative.stream.campaigns_ids = ["campaign-1", "campaign-r"]
     real = Twitch._Twitch__quest_participates
 
     def participates(self, campaign_id, streamer):
@@ -1163,16 +1163,48 @@ def test_record_with_groups_answered_incompletely_counts_anywhere(monkeypatch, u
     assert checked_condition(twitch, badge_streamer(GENERIC)) is True
 
 
-def test_incomplete_record_with_nothing_left_to_earn_still_does_not_count(
+def test_incomplete_record_whose_known_drops_are_finished_keeps_the_fallback(
     monkeypatch,
 ):
+    # The groups answered are all finished, but the answer left some out:
+    # one of those may count here and still have something to watch for.
     record = go_and_unite_record()
     record["_watch_reward"]["groups_incomplete"] = True
     for drop in record["timeBasedDrops"]:
         drop["_reward_group"] = dict(drop["_reward_group"], finished=True)
     twitch = gate_twitch(monkeypatch, [record])
 
+    assert checked_condition(twitch, badge_streamer(GENERIC)) is True
+
+
+def test_complete_record_whose_drops_are_finished_does_not_count(monkeypatch):
+    record = go_and_unite_record()
+    for drop in record["timeBasedDrops"]:
+        drop["_reward_group"] = dict(drop["_reward_group"], finished=True)
+    twitch = gate_twitch(monkeypatch, [record])
+
     assert checked_condition(twitch, badge_streamer(GENERIC)) is False
+
+
+def test_same_game_channel_resolving_other_campaigns_is_no_alternative(
+    monkeypatch, caplog
+):
+    # Live in Pokémon GO, where the reward's row is filed, but its own check
+    # resolved another campaign only: it isn't watched for this one.
+    caplog.set_level(logging.WARNING)
+    twitch, pick, alternative, live_slug = linked_reward_case()
+    alternative.stream.campaigns_ids = ["other-campaign"]
+    real = Twitch._Twitch__drops_condition
+    monkeypatch.setattr(
+        Twitch,
+        "_Twitch__drops_condition",
+        lambda self, streamer: (
+            True if streamer.username == "alternative" else real(self, streamer)
+        ),
+    )
+
+    assert stall_calls(twitch, [pick, alternative]) == [set(), set()]
+    assert "rotating" not in caplog.text
 
 
 @pytest.mark.parametrize("badge", [True, False], ids=["badge", "category"])

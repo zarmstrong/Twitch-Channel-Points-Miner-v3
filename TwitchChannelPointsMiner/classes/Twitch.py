@@ -2026,11 +2026,6 @@ class Twitch(object):
             )
 
         stalled_drops = {(row[0], row[2]) for row in stalled_rows or ()}
-
-        if any(
-            earns(row) for row in (progress_by_game or {}).get(candidate_slug) or ()
-        ):
-            return True
         candidate_ids = (
             self.__badge_pick_progress_campaigns(candidate)
             if badge
@@ -2041,6 +2036,14 @@ class Twitch(object):
                 )
             )
         )
+
+        # A row filed under its live game: the campaign counts there, unless
+        # the candidate's own check resolved campaigns and this isn't one.
+        if any(
+            earns(row) and (not candidate_ids or row[0] in candidate_ids)
+            for row in (progress_by_game or {}).get(candidate_slug) or ()
+        ):
+            return True
         return any(
             earns(row)
             for row in self.__progress_rows_of(
@@ -7542,9 +7545,9 @@ class Twitch(object):
         names none.
 
         A record whose reward groups were answered incompletely
-        (_watch_reward.groups_incomplete) has its earnable drops count
-        anywhere: a group whose categories are missing can count in the
-        game."""
+        (_watch_reward.groups_incomplete) counts anywhere unless it is
+        closed: a group whose categories are missing can count in the game,
+        and one missing altogether can still have something to watch for."""
         if self.__is_open_drop_campaign(
             record
         ) is not True or self.__quest_named_closed(record.get("id")):
@@ -7602,7 +7605,9 @@ class Twitch(object):
                 return True
             if self.__counts_in_categories(categories, game_id, game_slug):
                 return True
-        return False
+        # A group the answer left out may still count here and have
+        # something to watch for: missing data keeps the campaign.
+        return incomplete
 
     def __outside_reward_categories(self, campaign_id, streamer) -> bool:
         """Whether a campaign counted for a Drop badge channel can't be
