@@ -645,22 +645,24 @@ def special_events_case():
     return twitch, pick, alternative, "example-game"
 
 
-def linked_reward_case():
+def linked_reward_case(alternative_game=GO):
     """A badge channel live in a renamed Pokémon GO (its game ID is the
     reward's) whose check resolved the catalog campaign: the reward's rows
-    are filed under pokemon-go and pokemon-unite."""
+    are filed under pokemon-go and pokemon-unite, for its stored drop."""
     renamed = {"id": GO["id"], "displayName": "Pokémon GO Fest"}
     pick = badge_streamer(renamed)
     pick.is_watching = True
     pick.stream.campaigns_ids = [GIST_ID]
-    alternative = badge_streamer(GO, username="alternative", badge=False)
+    alternative = badge_streamer(alternative_game, username="alternative", badge=False)
     alternative.stream.campaigns_ids = [REWARD_ID]
-    row = progress_row(REWARD_ID, name=REWARD_NAME)
+    record = go_and_unite_record()
+    (drop,) = record["timeBasedDrops"]
+    row = progress_row(REWARD_ID, name=REWARD_NAME, drop_id=str(drop["id"]))
     twitch = stall_twitch(
         {"pokemon-go": (row,), "pokemon-unite": (row,)},
         {
             ("pokemon-go-fest", "badge-channel"): (1, 1),
-            ("pokemon-go", "alternative"): (1, 1),
+            (slug(alternative_game), "alternative"): (1, 1),
         },
     )
     twitch.twitchdrops_app_campaigns = {
@@ -673,8 +675,24 @@ def linked_reward_case():
             }
         ]
     }
-    twitch.watch_reward_campaigns = {REWARD_ID: go_and_unite_record()}
+    twitch.watch_reward_campaigns = {REWARD_ID: record}
     return twitch, pick, alternative, "pokemon-go-fest"
+
+
+def test_replacement_in_a_renamed_reward_category_is_matched_by_game_id(
+    monkeypatch, caplog
+):
+    # Live in Pokémon GO under another name (its game ID is GO's): the
+    # stalled drop counts there.
+    twitch, pick, alternative, live_slug = linked_reward_case(
+        {"id": GO["id"], "displayName": "Pokémon GO Tour"}
+    )
+
+    assert stall_calls(twitch, [pick, alternative]) == [
+        set(),
+        {(live_slug, "badge-channel")},
+    ]
+    assert "for these campaigns (alternative)" in caplog.text
 
 
 CASES = [special_events_case, linked_reward_case]
@@ -1043,9 +1061,10 @@ def test_two_watched_category_channels_in_one_game_dont_reset_each_other(
 def test_rows_filed_under_several_categories_count_once(monkeypatch):
     twitch, pick, alternative, live_slug = linked_reward_case()
     stall_calls(twitch, [pick, alternative], times=(1000,))
+    (drop,) = twitch.watch_reward_campaigns[REWARD_ID]["timeBasedDrops"]
 
     assert twitch.drop_watch_health[(live_slug, "badge-channel")]["progress"] == (
-        progress_row(REWARD_ID, name=REWARD_NAME),
+        progress_row(REWARD_ID, name=REWARD_NAME, drop_id=str(drop["id"])),
     )
 
 
