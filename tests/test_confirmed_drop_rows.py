@@ -853,6 +853,84 @@ def test_a_stale_snapshot_after_a_restart_adds_no_session_progress(miner, claime
     )
 
 
+@pytest.mark.parametrize("during", ["read", "write"])
+def test_a_stale_copy_stored_during_a_confirmation_stays_out_of_memory(miner, during):
+    """After a restart, a sync stores a lagging copy of a drop confirmed in
+    an earlier run while a channel confirmation reads or saves the file,
+    then writes it once the confirmation is done (review loop round 17):
+    neither may put the drop in memory as this session's progress."""
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
+    miner.restored_at_25()
+    miner.check_channel("CLAIMED")
+    confirmed = confirmed_fields(miner)
+    miner.new_session()
+    baseline = miner.twitch.drop_report_snapshot()
+    assert miner.memory_rows() == []
+    # A later CLAIMED listing reads and saves the file again.
+    miner.twitch.confirmed_drop_rows_finished = {}
+    stored, write = threading.Event(), threading.Event()
+    report_file_lock = drop_report_module._drops_report_file_lock
+
+    def lock_after_the_writer(state):
+        stored.set()
+        assert write.wait(10)
+        return report_file_lock(state)
+
+    sync = threading.Thread(
+        target=miner.sync, args=(miner.in_progress(25),), daemon=True
+    )
+
+    def while_the_sync_stores(original):
+        def wrapped(*args):
+            if not stored.is_set():
+                sync.start()
+                assert stored.wait(10)
+                assert [row["status"] for row in miner.memory_rows()] == ["in_progress"]
+            return original(*args)
+
+        return wrapped
+
+    miner.monkeypatch.setattr(
+        drop_report_module, "_drops_report_file_lock", lock_after_the_writer
+    )
+    if during == "read":
+        miner.monkeypatch.setattr(
+            twitch_module,
+            "_read_drops_report_file",
+            while_the_sync_stores(twitch_module._read_drops_report_file),
+        )
+    else:
+        # The file is saved only when a row changed: one left unfinished.
+        path = miner.tmp_path / "drops_by_category.json"
+        data = json.loads(path.read_text())
+        data["drops"][0]["datetime"] = "older"
+        data["drops"][0]["current_minutes_watched"] = 29
+        path.write_text(json.dumps(data))
+        miner.monkeypatch.setattr(
+            twitch_module,
+            "flush_to_disk",
+            while_the_sync_stores(twitch_module.flush_to_disk),
+        )
+    try:
+        miner.check_channel("CLAIMED")
+        assert stored.is_set()
+        assert miner.memory_rows() == []
+    finally:
+        write.set()
+        sync.join(10)
+    assert not sync.is_alive()
+
+    assert miner.memory_rows() == []
+    assert confirmed_fields(miner) == confirmed
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
+
+
 def test_a_failed_confirmation_of_a_file_only_row_lets_later_writes_in(miner):
     """The row was kept over later writes before the file held it captured
     (review loop round 7)."""
