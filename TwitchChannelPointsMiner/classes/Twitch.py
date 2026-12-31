@@ -559,6 +559,7 @@ class Twitch(object):
         "last_watch_status_logged_at",
         "drop_report_state",
         "drop_report_captured_keys",
+        "drop_report_file_only_captured_keys",
         "confirmed_drop_rows_finished",
         "confirmed_drop_awards_pending",
         "known_drop_benefits",
@@ -16874,8 +16875,11 @@ class Twitch(object):
         nothing else writes the drop's last row. A finished row is kept over
         a later write of the drop from an older copy
         (drop_report_captured_keys). One only the file has is taken into the
-        in-memory report too, captured already or not, or such a write would
-        replace it in the file. One only memory has, because its write
+        in-memory report too, finished, or such a write would replace it in
+        the file; one the file has captured already stays out of memory
+        (the session and daily reports would count it as this session's
+        progress) and is kept by drop_report_file_only_captured_keys
+        instead. One only memory has, because its write
         failed, is added to the file. A drop without a row gets none. One
         with a row, in memory or in the file, that was not captured before is
         noted with that row for 24 hours, for __journal_confirmed_awards.
@@ -16991,9 +16995,24 @@ class Twitch(object):
                     key = self.__drop_report_identity_key(row)
                     covered.add(key)
                     with mutex:
+                        was_captured = row.get("status") == "captured"
                         changed = finish(row)
                         stored = state.get(key)
-                        if stored is None or not settled(stored):
+                        if stored is None and was_captured:
+                            # Captured before this run (only the file has
+                            # it): kept over a later write of the drop from
+                            # an older copy, but not taken into memory, which
+                            # the session and daily reports read as progress
+                            # made since the session's baseline.
+                            file_only = getattr(
+                                self, "drop_report_file_only_captured_keys", None
+                            )
+                            if file_only is None:
+                                file_only = self.drop_report_file_only_captured_keys = (
+                                    set()
+                                )
+                            file_only.add(key)
+                        elif stored is None or not settled(stored):
                             # Also over an older copy another thread stored
                             # since memory's rows were finished above.
                             state[key] = row.copy()

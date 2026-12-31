@@ -467,19 +467,31 @@ def test_a_row_only_the_file_has_is_finished_and_kept(miner):
 
 
 def test_a_captured_row_only_the_file_has_is_kept(miner, recorded):
+    from TwitchChannelPointsMiner.TwitchChannelPointsMiner import (
+        _drop_progress_report_entries,
+    )
+
     miner.sync(miner.in_progress(REQUIRED))
     captured = miner.file_rows()
     assert [row["status"] for row in captured] == ["captured"]
     miner.new_session()
     assert miner.memory_rows() == []
+    # The startup scrape's baseline, before the confirmation.
+    baseline = miner.twitch.drop_report_snapshot()
 
     miner.check_channel("CLAIMED")
-    miner.assert_rows("captured", 30)
-    # Captured before: its award is not this run's to record.
+    assert miner.file_rows() == captured
+    # Captured before this run: not this session's progress (review loop
+    # round 2), and its award is not this run's to record.
+    assert miner.memory_rows() == []
+    assert (
+        _drop_progress_report_entries(baseline, miner.twitch.drop_report_snapshot())
+        == []
+    )
     assert miner.twitch.confirmed_drop_awards_pending == {}
 
     miner.sync(miner.in_progress(25), awards=[AWARD])
-    miner.assert_rows("captured", 30)
+    assert miner.memory_rows() == []
     assert miner.file_rows() == captured
     assert recorded == []
 

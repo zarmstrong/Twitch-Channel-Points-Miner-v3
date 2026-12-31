@@ -425,6 +425,14 @@ class DropReport:
                 self._state.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
                     captured_keys.add(report_key)
+            elif stored is None and report_key in (
+                getattr(self._state, "drop_report_file_only_captured_keys", None) or ()
+            ):
+                # A captured row only the file holds, of a drop Twitch has
+                # confirmed earned (see Twitch.__finish_confirmed_drop_rows):
+                # kept in the file, and left out of memory, which the session
+                # and daily reports count as this session's progress.
+                return
             elif not (
                 isinstance(stored, dict)
                 and stored.get("status") == "captured"
