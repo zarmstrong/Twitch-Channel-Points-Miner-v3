@@ -837,13 +837,13 @@ def test_the_startup_reconcile_skips_a_row_a_channel_listing_finished(miner, rec
     miner.check_channel("CLAIMED")
     reconcile = miner.twitch._Twitch__reconcile_awarded_game_event_drops
 
-    assert reconcile({"gameEventDrops": [AWARD]}) == 0
+    assert reconcile({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]}) == 0
     assert recorded == []
 
     (miner.tmp_path / "drops_by_category.json").write_text(
         json.dumps({"drops": before})
     )
-    assert reconcile({"gameEventDrops": [AWARD]}) == 1
+    assert reconcile({"dropCampaignsInProgress": [], "gameEventDrops": [AWARD]}) == 1
     assert [drop_id for drop_id, _, _ in recorded] == [DROP_ID]
 
 

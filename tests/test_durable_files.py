@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -124,6 +125,8 @@ def save_progress(twitch, drop_id="d"):
             current_minutes_watched=10,
             minutes_required=60,
             percentage_progress=16,
+            # Before the awards the tests list (2026-12-01).
+            start_at=datetime(2026, 11, 1),
             end_at=None,
             item_art_url=None,
         ),
@@ -189,9 +192,10 @@ def test_awarded_drops_reconcile_write_is_durable(monkeypatch, analytics, twitch
     assert (
         twitch._Twitch__reconcile_awarded_game_event_drops(
             {
+                "dropCampaignsInProgress": [],
                 "gameEventDrops": [
                     {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
-                ]
+                ],
             }
         )
         == 1
@@ -463,9 +467,10 @@ def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(
 def _reconcile_awarded(twitch):
     twitch._Twitch__reconcile_awarded_game_event_drops(
         {
+            "dropCampaignsInProgress": [],
             "gameEventDrops": [
                 {"name": "Reward first", "lastAwardedAt": "2026-12-01T00:00:00Z"}
-            ]
+            ],
         }
     )
 

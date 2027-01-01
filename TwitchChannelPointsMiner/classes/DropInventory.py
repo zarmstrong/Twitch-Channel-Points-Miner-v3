@@ -44,6 +44,28 @@ def _completed_badge_signature_lock(twitch):
 _drop_inventory_state = local()
 
 
+def inventory_progress_errored(inventory):
+    """Whether a GraphQL error may have nulled or cut this inventory's
+    campaigns in progress (dropCampaignsInProgress): the answer of the last
+    inventory read on this thread, when that read returned this very
+    inventory, had an error on that list, inside it, on a parent path, or
+    without a path. An inventory from anywhere else carries no error
+    evidence (False). A null list without such an error is how Twitch
+    answers an account with no campaigns in progress."""
+    error_paths = (
+        getattr(_drop_inventory_state, "error_paths", ())
+        if getattr(_drop_inventory_state, "inventory", None) is inventory
+        else ()
+    )
+    progress_path = ("currentUser", "inventory", "dropCampaignsInProgress")
+    return any(
+        progress_path[: len(path)] == path
+        or path[: len(progress_path)] == progress_path
+        or path[:1] == ("dropCampaignsInProgress",)
+        for path in error_paths
+    )
+
+
 class DropInventoryHooks:
     """The Twitch state and calls the drops inventory uses.
 

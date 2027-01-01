@@ -48,6 +48,7 @@ from TwitchChannelPointsMiner.classes.DropInventory import (
     DropInventory,
     DropInventoryHooks,
     _drop_inventory_state,
+    inventory_progress_errored,
 )
 from TwitchChannelPointsMiner.classes.DropReport import (
     DropReport,
@@ -17474,18 +17475,7 @@ class Twitch(object):
             if isinstance(inventory, dict)
             else None
         )
-        error_paths = (
-            getattr(_drop_inventory_state, "error_paths", ())
-            if getattr(_drop_inventory_state, "inventory", None) is inventory
-            else ()
-        )
-        progress_path = ("currentUser", "inventory", "dropCampaignsInProgress")
-        progress_errored = any(
-            progress_path[: len(path)] == path
-            or path[: len(progress_path)] == progress_path
-            or path[:1] == ("dropCampaignsInProgress",)
-            for path in error_paths
-        )
+        progress_errored = inventory_progress_errored(inventory)
         self.drop_full_inventory_loaded = (
             isinstance(inventory, dict)
             and bool(inventory)
