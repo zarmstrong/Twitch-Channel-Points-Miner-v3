@@ -484,11 +484,14 @@ def test_retry_keeps_a_newer_captured_row_of_the_drop(
     assert second["kept"] == []
 
 
+@pytest.mark.parametrize("newer_row", [None, "written", "write fails"])
 def test_claim_whose_row_never_reached_memory_is_written_again_whole(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, newer_row
 ):
     # Only when the in-memory report holds no captured row of the claim is
-    # the claim's own row written again.
+    # the claim's own row written again, and never with fewer minutes than
+    # a captured row memory holds by then (an inventory sync's, which no
+    # claim confirmed).
     twitch = report_twitch(monkeypatch, tmp_path)
     drop = make_drop()
     save_progress(twitch, drop)
@@ -503,8 +506,20 @@ def test_claim_whose_row_never_reached_memory_is_written_again_whole(
         return real_save(report, *args, **kwargs)
 
     monkeypatch.setattr(report_class, "save_drop_claim_analytics", refused_once)
+    replace = FailingReplace(monkeypatch)
     loop = SyncPasses(monkeypatch, twitch, tmp_path)
-    loop.claims[0] = lambda: claim(twitch, drop)
+    # Accepted with lagging minutes when a newer row follows.
+    loop.claims[0] = lambda: claim(twitch, drop, earned=newer_row is None)
+
+    def inventory_reads_it_claimed():
+        if newer_row == "write fails":
+            replace.fail(OSError("disk full"))
+            with pytest.raises(OSError):
+                inventory_snapshot(twitch, 10)
+        elif newer_row == "written":
+            inventory_snapshot(twitch, 10)
+
+    loop.between[0] = inventory_reads_it_claimed
 
     with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
         loop.run(2)

@@ -18712,19 +18712,37 @@ class Twitch(object):
         when the claim had fewer), which the claim's own payload, written
         again, would replace. Only when memory holds no such row (the
         claim's write failed before storing it) is the claim written
-        again."""
+        again, with no fewer minutes than a captured row of the drop that
+        memory holds unconfirmed."""
         key = self.__claim_report_key(claim_rows)
         mutex = getattr(self, "analytics_mutex", None)
         held = False
+        stored_progress = None
         if key is not None and mutex is not None:
             with mutex:
                 stored = (getattr(self, "drop_report_state", None) or {}).get(key)
-                held = (
-                    isinstance(stored, dict)
-                    and stored.get("status") == "captured"
-                    and key in (getattr(self, "drop_report_captured_keys", None) or ())
-                )
+                if isinstance(stored, dict) and stored.get("status") == "captured":
+                    held = key in (
+                        getattr(self, "drop_report_captured_keys", None) or ()
+                    )
+                    stored_progress = (
+                        stored.get("current_minutes_watched") or 0,
+                        stored.get("percentage_progress") or 0,
+                    )
         if not held or not claim_rows["variants"]:
+            if stored_progress is not None:
+                # A captured row of the drop that no claim confirmed (a
+                # progress snapshot read as captured, see
+                # DropReport.save_drop_claim_analytics), which the claim's
+                # row replaces: not with fewer minutes than it has.
+                drop = copy.copy(claim_rows["drop"])
+                drop.current_minutes_watched = max(
+                    drop.current_minutes_watched or 0, stored_progress[0]
+                )
+                drop.percentage_progress = max(
+                    drop.percentage_progress or 0, stored_progress[1]
+                )
+                claim_rows = {**claim_rows, "drop": drop}
             return self.__write_claim_rows(claim_rows)
         drop = claim_rows["drop"]
         # The drop's rewards share its row; the last one's is what memory
