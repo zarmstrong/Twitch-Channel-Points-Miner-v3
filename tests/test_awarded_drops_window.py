@@ -5,10 +5,11 @@ names only its reward, so an earlier award of a reward of the same name (a
 previous campaign's drop) must not mark an unrelated row captured."""
 
 import json
+from datetime import timedelta
 
 import pytest
 
-from TwitchChannelPointsMiner.classes.entities.Drop import parse_datetime
+from TwitchChannelPointsMiner.classes.entities.Drop import parse_datetime, utc_now
 from tests.test_confirmed_drop_rows import REQUIRED, Miner, award, twitch_time
 
 DROP_STARTS = twitch_time(days=2)
@@ -41,9 +42,28 @@ def file_row(miner):
 def test_the_row_keeps_the_drops_start(miner):
     miner.sync(miner.in_progress(10))
 
-    expected = parse_datetime(DROP_STARTS).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected = parse_datetime(DROP_STARTS).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     assert [row.get("drop_start_at") for row in miner.file_rows()] == [expected]
     assert [row.get("drop_start_at") for row in miner.memory_rows()] == [expected]
+
+
+def test_an_award_made_a_moment_before_the_drop_started_leaves_it(
+    monkeypatch, tmp_path
+):
+    """The start is kept to the microsecond (review round 1): cut to the
+    second, an award made within the start's second but before it got in."""
+    starts = utc_now().replace(microsecond=500_000) - timedelta(days=2)
+    fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+    just_before = (starts - timedelta(milliseconds=400)).strftime(fmt)
+    assert just_before[:19] == starts.strftime(fmt)[:19]
+    miner = Miner(
+        monkeypatch, tmp_path, start_at=starts.strftime(fmt), end_at=DROP_ENDS
+    )
+    miner.sync(miner.in_progress(10))
+
+    scrape(miner, awards=[award(awarded_at=just_before)])
+
+    assert file_row(miner) == ("in_progress", 10)
 
 
 def test_an_earlier_award_of_the_reward_leaves_the_row_in_progress(miner):

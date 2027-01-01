@@ -382,9 +382,10 @@ class DropReport:
             "percentage_progress": min(100, drop.percentage_progress),
             # The drop's window, in Twitch's time: the reconcile of awarded
             # rewards (reconcile_awarded_game_event_drops) only takes an
-            # award made inside it as the drop's.
+            # award made inside it as the drop's. To the microsecond, so an
+            # award made just before the start isn't let in.
             "drop_start_at": (
-                drop.start_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                drop.start_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
                 if getattr(drop, "start_at", None) is not None
                 else None
             ),
