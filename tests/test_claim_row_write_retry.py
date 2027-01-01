@@ -543,6 +543,131 @@ def test_claim_whose_row_never_reached_memory_is_given_up(
     assert "the report holds no captured row of it" in caplog.text
 
 
+class WatcherPasses:
+    """The real minute watcher (send_minute_watched_events) with no
+    campaign sync thread, its cycle and bonus poll stood in for; `claims[n]`
+    runs as pass n's cycle, and `seen` gets the report after each pass."""
+
+    def __init__(self, monkeypatch, twitch, tmp_path):
+        self.twitch = twitch
+        self.tmp_path = tmp_path
+        self.passes = 0
+        self.limit = 0
+        self.claims = {}
+        self.seen = []
+        twitch.running = True
+
+        def cycle(twitch, *args, **kwargs):
+            self.claims.get(self.passes, lambda: None)()
+
+        for name, stand_in in {
+            "_send_minute_watched_cycle": cycle,
+            "_poll_bonus_claims_without_push": lambda twitch, s, st, c: None,
+            "_Twitch__chuncked_sleep": lambda twitch, seconds, chunk_size=3: (
+                self.slept()
+            ),
+        }.items():
+            monkeypatch.setattr(Twitch, name, stand_in)
+
+    def observe(self):
+        return {"file": file_rows(self.tmp_path), "kept": kept(self.twitch)}
+
+    def slept(self):
+        self.seen.append(self.observe())
+        self.passes += 1
+        if self.passes >= self.limit:
+            self.twitch.running = False
+
+    def run(self, passes):
+        self.limit = passes
+        self.twitch.send_minute_watched_events([], priority=[])
+        return self
+
+
+def test_minute_watcher_retries_claim_rows_when_no_campaign_sync_runs(
+    monkeypatch, tmp_path, caplog
+):
+    # A quest can be claimed by the category evaluation while no campaign
+    # sync thread runs (no channel loaded with claim_drops): the minute
+    # watcher, which always runs, writes the claim's rows with its next
+    # pass.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch)
+    loop = WatcherPasses(monkeypatch, twitch, tmp_path)
+
+    def claim_on_a_failing_disk():
+        replace.fail(OSError("disk full"))
+        claim(twitch, drop)
+
+    loop.claims[0] = claim_on_a_failing_disk
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        loop.run(2)
+
+    assert "Exception raised in send minute watched" not in caplog.text
+    assert len(replace.raised) == 1
+    states = [(progress_of(seen["file"]["drop-1"]), seen["kept"]) for seen in loop.seen]
+    # Written in the pass of the claim: the retry runs after the cycle.
+    assert states == [(("captured", 10), []), (("captured", 10), [])]
+
+
+def test_minute_watcher_tries_claim_rows_once_more_as_it_ends(monkeypatch, tmp_path):
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch)
+    loop = WatcherPasses(monkeypatch, twitch, tmp_path)
+
+    def claim_on_a_failing_disk():
+        # The pass's own retry fails too.
+        replace.fail(OSError("disk full"), OSError("still full"))
+        claim(twitch, drop)
+
+    loop.claims[0] = claim_on_a_failing_disk
+    loop.run(1)
+
+    assert len(replace.raised) == 2
+    [last_pass] = loop.seen
+    assert progress_of(last_pass["file"]["drop-1"]) == ("in_progress", 5)
+    after = loop.observe()
+    assert progress_of(after["file"]["drop-1"]) == ("captured", 10)
+    assert after["kept"] == []
+
+
+def test_minute_watcher_pass_with_nothing_to_retry_takes_no_report_lock(
+    monkeypatch, tmp_path
+):
+    # Another row's write can hold the report-order lock on a stalled disk:
+    # with no claim to write again, the watcher's pass doesn't wait for it.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    save_progress(twitch, make_drop())
+    loop = WatcherPasses(monkeypatch, twitch, tmp_path)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def stalled_writer():
+        with twitch.drop_report_order_lock:
+            holding.set()
+            release.wait(timeout=30)
+
+    writer = threading.Thread(target=stalled_writer, daemon=True)
+    writer.start()
+    watcher = threading.Thread(target=loop.run, args=(2,), daemon=True)
+    try:
+        assert holding.wait(timeout=5)
+        watcher.start()
+        watcher.join(timeout=5)
+        finished_meanwhile = not watcher.is_alive()
+    finally:
+        release.set()
+    writer.join(timeout=5)
+    watcher.join(timeout=5)
+    assert finished_meanwhile
+    assert loop.passes == 2
+
+
 def test_claim_rows_are_tried_once_more_as_the_sync_thread_ends(monkeypatch, tmp_path):
     # The sync thread ends as the miner stops, and shutdown waits for it: a
     # claim of its last pass whose rows could not be written gets one more

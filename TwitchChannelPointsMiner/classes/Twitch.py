@@ -1059,8 +1059,9 @@ class Twitch(object):
         self.watch_reward_unwritten_rows = {}
         # The accepted claims whose Drops report rows could not be written,
         # by (drop ID, instance ID), oldest first: written again with each
-        # sync pass (see __retry_unwritten_claim_rows). Replaced wholesale
-        # under the report-order lock.
+        # campaign sync and minute watcher pass (see
+        # __retry_unwritten_claim_rows). Replaced wholesale under the
+        # report-order lock.
         self.drop_claim_unwritten_rows = {}
         self.watch_reward_opening_unevaluated = False
         self.campaign_names = {}
@@ -9989,6 +9990,11 @@ class Twitch(object):
                     )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
+            # Every pass too, as a claim can be accepted with no campaign
+            # sync running (a quest claimed by the category evaluation):
+            # the rows of claims that could not be written (see
+            # __save_claim_rows). Nothing to do costs no lock.
+            self.__retry_unwritten_claim_rows()
             try:
                 self._poll_bonus_claims_without_push(
                     streamers, state, claims_push_available
@@ -10005,6 +10011,9 @@ class Twitch(object):
                     20 - (time.time() - iteration_started_at),
                     chunk_size=chunk_size,
                 )
+        # The last try, as the miner stops, for the claims whose rows could
+        # not be written, also when no campaign sync runs to make it.
+        self.__retry_unwritten_claim_rows()
 
     def _poll_bonus_claims_without_push(self, streamers, state, claims_push_available):
         """Claim the watched channels' bonuses without PubSub, or without
@@ -18843,6 +18852,10 @@ class Twitch(object):
         time. Never takes the claim lock or the claim pass lock. A claim can
         wait behind one claim's retry, as behind any row's write (see
         __mark_drop_accepted). Never raises."""
+        if not getattr(self, "drop_claim_unwritten_rows", None):
+            # Replaced whole, so read without the lock: a pass with nothing
+            # to write never waits for a write of another row.
+            return
         try:
             with _drop_report_order_lock(self):
                 pending = list(
