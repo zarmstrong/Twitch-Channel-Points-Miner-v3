@@ -18,6 +18,7 @@ from datetime import timezone
 from threading import Lock, RLock
 from typing import Any, Callable
 
+from TwitchChannelPointsMiner.classes.DropInventory import inventory_progress_errored
 from TwitchChannelPointsMiner.classes.entities.RewardCampaign import is_repeat_drop_id
 from TwitchChannelPointsMiner.classes.Settings import (
     DROPS_FILE_MUTEX,
@@ -114,6 +115,13 @@ def _keep_confirmed_row(previous, row):
     for field in ("current_minutes_watched", "percentage_progress"):
         kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
     return kept
+
+
+def _exact_twitch_time(value):
+    """A drop's start or end as Twitch writes it, to the microsecond (the
+    first format Twitch.__parse_twitch_datetime reads); None when the drop
+    has none."""
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if value is not None else None
 
 
 class DropReportHooks:
@@ -383,12 +391,12 @@ class DropReport:
             # The drop's window, in Twitch's time: the reconcile of awarded
             # rewards (reconcile_awarded_game_event_drops) only takes an
             # award made inside it as the drop's. To the microsecond, so an
-            # award made just before the start isn't let in.
-            "drop_start_at": (
-                drop.start_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                if getattr(drop, "start_at", None) is not None
-                else None
-            ),
+            # award made just before the start or just after the end isn't
+            # let in, nor one in the end's last second left out
+            # (drop_end_at, which other readers match on, stays cut to the
+            # second).
+            "drop_start_at": _exact_twitch_time(getattr(drop, "start_at", None)),
+            "drop_end_at_exact": _exact_twitch_time(getattr(drop, "end_at", None)),
             "drop_end_at": (
                 drop.end_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                 if getattr(drop, "end_at", None) is not None
@@ -672,7 +680,9 @@ class DropReport:
         if os.path.isfile(analytics_file) is False:
             return 0
 
-        listed_drop_ids = self.__inventory_drop_ids(inventory)
+        listed_drop_ids = self.__inventory_drop_ids(
+            inventory, inventory_progress_errored(inventory)
+        )
         if listed_drop_ids is None:
             # Which drops the inventory still lists isn't known (a partial
             # answer), so an award can't be told from a listed drop's.
@@ -859,8 +869,8 @@ class DropReport:
         with the row's image and those without one are counted, so an award
         with another image isn't one the row could be.  An award made
         outside the row's drop window can't be the drop's and is left out:
-        after it ended (its drop_end_at, saved to the second, so an award
-        within that second is kept), or before it started (its
+        after it ended (its drop_end_at_exact, else its drop_end_at), or
+        before it started (its
         drop_start_at; lastAwardedAt is the reward's latest award, so one
         dated before the drop started was made for an earlier drop and the
         drop hasn't been awarded it since).  An award time that can't be
@@ -892,17 +902,15 @@ class DropReport:
             ]
 
         starts_at = self.__row_time(item, "drop_start_at")
-        ends_at = self.__row_time(item, "drop_end_at")
+        # To the microsecond where the row has it: drop_end_at is cut to the
+        # second, which drops an award in the end's last second.
+        ends_at = self.__row_time(item, "drop_end_at_exact") or self.__row_time(
+            item, "drop_end_at"
+        )
         candidates: dict[Any, Any] = {}
         for reward in named:
             awarded_at = self._hooks.parse_twitch_datetime(reward.get("lastAwardedAt"))
-            if (
-                awarded_at is not None
-                and ends_at is not None
-                # drop_end_at is saved to the second, so an award within
-                # that last second can still be inside the window.
-                and awarded_at.replace(microsecond=0) > ends_at.replace(microsecond=0)
-            ):
+            if awarded_at is not None and ends_at is not None and awarded_at > ends_at:
                 continue
             if (
                 awarded_at is not None
@@ -930,15 +938,20 @@ class DropReport:
         )
 
     @staticmethod
-    def __inventory_drop_ids(inventory):
+    def __inventory_drop_ids(inventory, progress_errored):
         """The IDs of the drops the inventory lists in its campaigns in
         progress (dropCampaignsInProgress[].timeBasedDrops[].id), or None
-        when that list can't be read in full: missing or null (a GraphQL
-        error nulls the list, or an entry or field in it, on a partial
-        answer), or an entry, its drops or a drop's ID that isn't what
-        Twitch sends. The drop a row is of could be the one left out."""
-        listed = set()
+        when that list can't be read in full. A null list is none listed
+        (how Twitch answers an account with no campaigns in progress) unless
+        a GraphQL error may have nulled it (``progress_errored``, see
+        inventory_progress_errored). A missing list, or an entry, its drops
+        or a drop's ID that isn't what Twitch sends (an error nulls what it
+        hits on a partial answer), also can't be read in full: the drop a
+        row is of could be the one left out."""
+        listed: set[str] = set()
         campaigns = inventory.get("dropCampaignsInProgress")
+        if campaigns is None and "dropCampaignsInProgress" in inventory:
+            return None if progress_errored else listed
         if not isinstance(campaigns, list):
             return None
         for campaign in campaigns:
