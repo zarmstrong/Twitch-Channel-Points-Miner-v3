@@ -90,10 +90,10 @@ def save_progress(twitch, drop):
     )
 
 
-def claim(twitch, drop, defer_report=False):
-    # Earned by now.
-    drop.current_minutes_watched = drop.minutes_required
-    drop.percentage_progress = 100
+def claim(twitch, drop, defer_report=False, earned=True):
+    if earned:
+        drop.current_minutes_watched = drop.minutes_required
+        drop.percentage_progress = 100
     assert (
         twitch.claim_drop(
             drop,
@@ -418,6 +418,103 @@ def test_retry_never_puts_back_an_older_copy_of_the_captured_row(
     assert progress_of(second["memory"]["drop-1"]) == ("captured", 10)
     assert second["file"]["drop-1"] == second["memory"]["drop-1"]
     assert second["memory"]["drop-1"]["x"] >= first["memory"]["drop-1"]["x"]
+    assert second["kept"] == []
+
+
+def inventory_snapshot(twitch, minutes):
+    """The row the inventory sync writes for the drop, claimed."""
+    twitch._Twitch__save_drop_snapshot_from_dict(
+        {
+            "id": "drop-1",
+            "name": "Reward",
+            "benefitEdges": [{"benefit": {"name": "Badge"}}],
+            "requiredMinutesWatched": 10,
+            "startAt": "2020-01-01T00:00:00Z",
+            "endAt": "2099-01-01T00:00:00Z",
+            "self": {
+                "hasPreconditionsMet": True,
+                "currentMinutesWatched": minutes,
+                "dropInstanceID": "instance-drop-1",
+                "isClaimed": True,
+            },
+        },
+        campaign_name_override=CAMPAIGN_NAME,
+        category_name_override=CATEGORY_NAME,
+    )
+
+
+@pytest.mark.parametrize("newer_write_fails", [False, True])
+def test_retry_keeps_a_newer_captured_row_of_the_drop(
+    monkeypatch, tmp_path, caplog, newer_write_fails
+):
+    # Twitch accepted the claim while the drop read 5 of its 10 minutes, and
+    # the claim's write failed. An inventory sync then stores the claimed
+    # drop with all its minutes (and its own write may fail too). The retry
+    # must bring the file up to that row, not put the claim's 5 minutes
+    # back in memory and the file.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop(minutes=5)
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch)
+    loop = SyncPasses(monkeypatch, twitch, tmp_path)
+
+    def lagging_claim_on_a_failing_disk():
+        replace.fail(OSError("disk full"))
+        claim(twitch, drop, earned=False)
+
+    def inventory_reads_it_claimed():
+        if newer_write_fails:
+            replace.fail(OSError("disk full"))
+            with pytest.raises(OSError):
+                inventory_snapshot(twitch, 10)
+        else:
+            inventory_snapshot(twitch, 10)
+
+    loop.claims[0] = lagging_claim_on_a_failing_disk
+    loop.between[0] = inventory_reads_it_claimed
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        loop.run(2)
+
+    no_pass_errors(caplog)
+    first, second = loop.seen
+    assert progress_of(first["memory"]["drop-1"]) == ("captured", 5)
+    assert progress_of(second["memory"]["drop-1"]) == ("captured", 10)
+    assert second["file"]["drop-1"] == second["memory"]["drop-1"]
+    assert second["kept"] == []
+
+
+def test_claim_whose_row_never_reached_memory_is_written_again_whole(
+    monkeypatch, tmp_path, caplog
+):
+    # Only when the in-memory report holds no captured row of the claim is
+    # the claim's own row written again.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    report_class = type(twitch._Twitch__drop_report())
+    real_save = report_class.save_drop_claim_analytics
+    refused = []
+
+    def refused_once(report, *args, **kwargs):
+        if not refused and kwargs.get("status", "captured") == "captured":
+            refused.append(True)
+            raise OSError("report file unavailable")
+        return real_save(report, *args, **kwargs)
+
+    monkeypatch.setattr(report_class, "save_drop_claim_analytics", refused_once)
+    loop = SyncPasses(monkeypatch, twitch, tmp_path)
+    loop.claims[0] = lambda: claim(twitch, drop)
+
+    with caplog.at_level(logging.DEBUG, logger=twitch_module.__name__):
+        loop.run(2)
+
+    no_pass_errors(caplog)
+    assert refused == [True]
+    first, second = loop.seen
+    assert progress_of(first["memory"]["drop-1"]) == ("in_progress", 5)
+    assert progress_of(second["memory"]["drop-1"]) == ("captured", 10)
+    assert second["file"]["drop-1"] == second["memory"]["drop-1"]
     assert second["kept"] == []
 
 
