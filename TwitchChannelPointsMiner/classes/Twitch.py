@@ -693,6 +693,8 @@ class Twitch(object):
         "watch_reward_finished_rows",
         "watch_reward_earned_rows",
         "watch_reward_unwritten_rows",
+        "drop_claim_unwritten_rows",
+        "drop_claim_retry_running",
         "reward_track_selections",
         "quest_participation",
         "quest_participation_logged",
@@ -1064,6 +1066,13 @@ class Twitch(object):
         self.watch_reward_finished_rows = frozenset()
         self.watch_reward_earned_rows = frozenset()
         self.watch_reward_unwritten_rows = {}
+        # The accepted claims whose Drops report rows could not be written,
+        # by (drop ID, instance ID), oldest first, written again by a claim
+        # thread (see __request_claim_row_retries). Replaced wholesale under
+        # the report-order lock.
+        self.drop_claim_unwritten_rows = {}
+        # Whether that thread runs; under drop_claim_report_lock.
+        self.drop_claim_retry_running = False
         self.watch_reward_opening_unevaluated = False
         self.campaign_names = {}
         # Campaign IDs confirmed to require a subscription/gift/cheer rather
@@ -10530,6 +10539,9 @@ class Twitch(object):
                     )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
+            # Claims whose report rows wait to be written again, when no
+            # thread could be started for them: no write here.
+            self.__keep_claim_row_retries_going()
             try:
                 self._poll_bonus_claims_without_push(
                     streamers, state, claims_push_available
@@ -19454,6 +19466,346 @@ class Twitch(object):
             extra={"emoji": ":link:", "event": Events.DROP_LINK_REQUIRED},
         )
 
+    # Most accepted claims kept for their report rows to be written again
+    # (see __save_claim_rows); past it the oldest is given up.
+    DROP_CLAIM_UNWRITTEN_LIMIT = 100
+    # How long the claim thread writing kept claims' rows again waits
+    # between tries (see __claim_row_retries).
+    DROP_CLAIM_RETRY_SECONDS = 60
+
+    def __write_claim_rows(self, claim_rows) -> bool:
+        """Write the Drops report rows of a claim Twitch accepted, one per
+        reward of the drop, in order. One reward that fails to save doesn't
+        stop the others. The rewards of a drop share its row, so the row is
+        the last one's, as when every write went through.
+
+        False when a write failed with an OSError or ValueError (a full or
+        failing disk, the file locked on Windows), which another try can get
+        past. Any other error is logged, and not tried again."""
+        drop = claim_rows["drop"]
+        written = True
+        for variant in claim_rows["variants"]:
+            try:
+                self.__save_drop_claim_analytics(
+                    drop,
+                    campaign=claim_rows["campaign"],
+                    streamer_username=claim_rows["streamer_username"],
+                    campaign_name_override=claim_rows["campaign_name_override"],
+                    category_name_override=claim_rows["category_name_override"],
+                    item_name_override=variant.get("name"),
+                    benefit_override=variant.get("benefit"),
+                    item_art_url_override=variant.get("item_art_url"),
+                )
+            except (OSError, ValueError):
+                written = False
+                logger.debug(
+                    f"Unable to save claimed drop {drop.id} to the Drops data; "
+                    "trying again with the next pass",
+                    exc_info=True,
+                )
+            except Exception:
+                logger.debug(
+                    "Unable to save a claimed drop to the Drops data",
+                    exc_info=True,
+                )
+        return written
+
+    def __retry_claim_rows(self, claim_rows) -> bool:
+        """Write again the rows of an accepted claim that could not be
+        written (see __write_claim_rows for the result).
+
+        The claim's write stored its row in the in-memory report, captured
+        in this session, before touching the file, and such a row is only
+        ever replaced by another captured one (see
+        DropReport.save_drop_claim_analytics). Each write of the drop puts
+        in the file the row memory holds, so a write that leaves memory as
+        it is brings the file up to it. The claim's own payload is not
+        written again: memory can hold a newer row of the drop by now (an
+        inventory sync that read it with all its minutes, when the claim
+        had fewer), which it would replace.
+
+        With no such row in memory (the claim's write failed before storing
+        one, or its drop has no ID), nothing is known to be right to write:
+        the claim is given up on, as before there were retries."""
+        key = self.__claim_report_key(claim_rows)
+        mutex = getattr(self, "analytics_mutex", None)
+        held = False
+        if key is not None and mutex is not None:
+            with mutex:
+                stored = (getattr(self, "drop_report_state", None) or {}).get(key)
+                held = (
+                    isinstance(stored, dict)
+                    and stored.get("status") == "captured"
+                    and key in (getattr(self, "drop_report_captured_keys", None) or ())
+                )
+        drop = claim_rows["drop"]
+        if not held:
+            logger.debug(
+                f"Not writing claimed drop {drop.id} to the Drops data again: "
+                "the report holds no captured row of it"
+            )
+            return True
+        if not claim_rows["variants"]:
+            return True
+        # The drop's rewards share its row; the last one's is what memory
+        # holds. Not captured, so the captured row in memory is kept and
+        # written (see DropReport.save_drop_claim_analytics).
+        variant = claim_rows["variants"][-1]
+        try:
+            self.__save_drop_claim_analytics(
+                drop,
+                campaign=claim_rows["campaign"],
+                streamer_username=claim_rows["streamer_username"],
+                status="in_progress",
+                campaign_name_override=claim_rows["campaign_name_override"],
+                category_name_override=claim_rows["category_name_override"],
+                item_name_override=variant.get("name"),
+                benefit_override=variant.get("benefit"),
+                item_art_url_override=variant.get("item_art_url"),
+            )
+        except (OSError, ValueError):
+            logger.debug(
+                f"Unable to save claimed drop {drop.id} to the Drops data; "
+                "trying again with the next pass",
+                exc_info=True,
+            )
+            return False
+        except Exception:
+            logger.debug(
+                "Unable to save a claimed drop to the Drops data", exc_info=True
+            )
+        return True
+
+    @staticmethod
+    def __claim_report_key(claim_rows):
+        """The in-memory report key of an accepted claim's row, as
+        DropReport.save_drop_claim_analytics files it (the category as
+        DropReport.__drop_report_category reads it), or None for a drop
+        without an ID, whose rewards are filed apart."""
+        drop_id = getattr(claim_rows["drop"], "id", None)
+        if not drop_id:
+            return None
+        campaign = claim_rows["campaign"]
+        category = claim_rows["category_name_override"] or "Unknown"
+        if campaign is not None:
+            game = getattr(campaign, "game", None) or {}
+            category = (
+                claim_rows["category_name_override"]
+                or game.get("displayName")
+                or game.get("name")
+                or "Unknown"
+            )
+        return Twitch.__drop_report_identity_key(
+            {"drop_id": drop_id, "category": category}
+        )
+
+    def __note_claim_rows(self, claim_rows, written, retry=False):
+        """Keep an accepted claim whose rows could not be written, or forget
+        it once they were. With the report-order lock held.
+
+        A claim's rows are written once, as Twitch accepts it: nothing else
+        writes a claimed drop's row again, so the report file would keep an
+        older one (often in progress) for good. Kept by (drop ID, instance
+        ID), at most DROP_CLAIM_UNWRITTEN_LIMIT of them. A retry that went
+        through forgets only the claim it wrote, not one kept for the same
+        drop meanwhile."""
+        unwritten = dict(getattr(self, "drop_claim_unwritten_rows", None) or {})
+        key = claim_rows["key"]
+        if written:
+            if not retry or unwritten.get(key) is claim_rows:
+                unwritten.pop(key, None)
+        else:
+            # Last: the newest.
+            unwritten.pop(key, None)
+            unwritten[key] = claim_rows
+            while len(unwritten) > self.DROP_CLAIM_UNWRITTEN_LIMIT:
+                oldest = next(iter(unwritten))
+                del unwritten[oldest]
+                logger.debug(
+                    f"Giving up on writing claimed drop {oldest[0]} to the Drops "
+                    f"data; more than {self.DROP_CLAIM_UNWRITTEN_LIMIT} claims "
+                    "wait for it"
+                )
+        self.drop_claim_unwritten_rows = unwritten
+
+    def __save_claim_rows(self, claim_rows):
+        """Write the rows of a claim Twitch accepted (see
+        __write_claim_rows), keeping the claim to be written again (see
+        __request_claim_row_retries) when they could not be written. Runs
+        under the claim lock (an ordinary claim) or under the report-order
+        lock (a quest claim, see __defer_claim_report), and takes that one.
+        Never raises."""
+        try:
+            written = self.__write_claim_rows(claim_rows)
+            with _drop_report_order_lock(self):
+                self.__note_claim_rows(claim_rows, written)
+            if not written:
+                # Kept first: a retry thread about to end sees it.
+                self.__request_claim_row_retries()
+        except Exception:
+            logger.debug(
+                "Unable to save a claimed drop to the Drops data", exc_info=True
+            )
+
+    def __request_claim_row_retries(self, try_here=True):
+        """Have the kept claims' rows written again, by a claim thread that
+        tries every DROP_CLAIM_RETRY_SECONDS until none is left, and once
+        more as the miner stops (see __claim_row_retries). Not on the
+        campaign sync or the minute watcher: no campaign sync may run (a
+        quest claimed by the category evaluation), and a write waiting on
+        a stalled disk must not hold up either.
+
+        Starts none while one runs. When none can be started (the miner is
+        stopping, so shutdown joins the claim threads, or no thread could
+        be started), tries once here, on the thread that kept the claim,
+        unless try_here is False; the minute watcher asks again with its
+        next pass (see __keep_claim_row_retries_going)."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        with lock:
+            if getattr(self, "drop_claim_retry_running", False) is True:
+                return
+            self.drop_claim_retry_running = True
+        # Outside the leaf lock: starting a thread takes the claim threads'.
+        if self.__start_drop_claim_thread(
+            self.__claim_row_retries,
+            "Drop claim report retry",
+            unstarted_note=(
+                "the claimed drops' report rows are tried again after the "
+                "next minute watcher pass"
+            ),
+        ):
+            return
+        with lock:
+            self.drop_claim_retry_running = False
+        if try_here:
+            self.__retry_unwritten_claim_rows(at_stop=self.__claims_stopping())
+
+    def __keep_claim_row_retries_going(self):
+        """On each minute watcher pass: start the retry thread for claims
+        kept while none could be started (a thread limit; see
+        __request_claim_row_retries). Writes nothing here and waits for no
+        write: with nothing kept, or the thread running, it takes no lock.
+        Never raises."""
+        try:
+            if not getattr(self, "drop_claim_unwritten_rows", None) or (
+                getattr(self, "drop_claim_retry_running", False) is True
+            ):
+                return
+            self.__request_claim_row_retries(try_here=False)
+        except Exception:
+            logger.debug(
+                "Unable to start writing claimed drops to the Drops data again",
+                exc_info=True,
+            )
+
+    def __claim_row_retries(self):
+        """The claim thread of __request_claim_row_retries. Ends once no
+        claim is kept after a try, or, once the miner stops, once every
+        claim kept has had its one try since the stop (one still failing
+        then is not tried again, see __retry_unwritten_claim_rows). Marked
+        ended under the lock that a request checks, after a claim is kept,
+        so a claim kept meanwhile is either tried here or starts another
+        thread (or, while stopping, is tried by its own)."""
+        lock = self.__drop_state_lock("drop_claim_report_lock")
+        try:
+            stopping = False
+            while True:
+                if not stopping:
+                    stopping = self.__pause_claims(self.DROP_CLAIM_RETRY_SECONDS)
+                self.__retry_unwritten_claim_rows(at_stop=stopping)
+                with lock:
+                    kept = list(
+                        (
+                            getattr(self, "drop_claim_unwritten_rows", None) or {}
+                        ).values()
+                    )
+                    if not kept or (
+                        stopping
+                        and all(entry.get("tried_at_stop") is True for entry in kept)
+                    ):
+                        self.drop_claim_retry_running = False
+                        return
+        except BaseException:
+            with lock:
+                self.drop_claim_retry_running = False
+            raise
+
+    def __retry_claim_rows_at_shutdown(self, timeout) -> list:
+        """At shutdown, once the claim threads are joined: the one try
+        since the stop for claims no retry thread got to (kept while none
+        could be started, see __request_claim_row_retries), on a thread
+        waited for at most `timeout` seconds, so a stalled disk doesn't
+        hold shutdown up. Returns its name when still running then."""
+        kept = list((getattr(self, "drop_claim_unwritten_rows", None) or {}).values())
+        if (
+            not any(entry.get("tried_at_stop") is not True for entry in kept)
+            or getattr(self, "drop_claim_retry_running", False) is True
+        ):
+            return []
+        final = Thread(
+            target=self.__retry_unwritten_claim_rows,
+            kwargs={"at_stop": True},
+            name="Drop claim report retry",
+            daemon=True,
+        )
+        try:
+            final.start()
+        except RuntimeError:
+            logger.debug(
+                "Unable to write claimed drops to the Drops data again",
+                exc_info=True,
+            )
+            return []
+        final.join(max(0.0, timeout))
+        return [final.name] if final.is_alive() else []
+
+    def __retry_unwritten_claim_rows(self, at_stop=False) -> list:
+        """Write again the rows of the accepted claims that could not be
+        written (see __save_claim_rows), oldest first; one that fails again
+        is kept for the next try. The file gets the row the report holds
+        in memory then (see __retry_claim_rows). Returns the claims it
+        took to try.
+
+        With at_stop (the miner is stopping), only those not tried since
+        the stop, each marked tried: shutdown waits for these tries, and a
+        disk that keeps failing gets one per claim.
+
+        Under the report-order lock, as the claim report writer writes a
+        quest claim's rows (see __write_claim_reports), one claim at a
+        time. Never takes the claim lock or the claim pass lock. A claim can
+        wait behind one claim's retry, as behind any row's write (see
+        __mark_drop_accepted). Never raises."""
+        pending: list = []
+        if not getattr(self, "drop_claim_unwritten_rows", None):
+            # Replaced whole, so read without the lock: with nothing to
+            # write, no wait for a write of another row.
+            return pending
+        try:
+            with _drop_report_order_lock(self):
+                pending = [
+                    entry
+                    for entry in (
+                        getattr(self, "drop_claim_unwritten_rows", None) or {}
+                    ).values()
+                    if not at_stop or entry.get("tried_at_stop") is not True
+                ]
+            for claim_rows in pending:
+                with _drop_report_order_lock(self):
+                    unwritten = getattr(self, "drop_claim_unwritten_rows", None) or {}
+                    if unwritten.get(claim_rows["key"]) is not claim_rows:
+                        # Given up on or replaced meanwhile.
+                        continue
+                    if at_stop:
+                        claim_rows["tried_at_stop"] = True
+                    written = self.__retry_claim_rows(claim_rows)
+                    self.__note_claim_rows(claim_rows, written, retry=True)
+        except Exception:
+            logger.debug(
+                "Unable to write claimed drops to the Drops data again",
+                exc_info=True,
+            )
+        return pending
+
     def claim_drop(
         self,
         drop,
@@ -19856,27 +20208,22 @@ class Twitch(object):
                         )
                 variants = journal_claim(status == "DROP_INSTANCE_ALREADY_CLAIMED")
 
+                claim_rows = {
+                    "key": (str(drop.id or ""), str(drop.drop_instance_id or "")),
+                    "drop": drop,
+                    "campaign": campaign,
+                    "streamer_username": streamer_username,
+                    "campaign_name_override": campaign_name_override,
+                    "category_name_override": category_name_override,
+                    "variants": list(variants),
+                }
+
                 def save_claim_rows():
                     # Twitch accepted the claim: the Drops data entries can't
-                    # make this report it as failed, and one reward that fails
-                    # to save doesn't stop the others.
-                    for variant in variants:
-                        try:
-                            self.__save_drop_claim_analytics(
-                                drop,
-                                campaign=campaign,
-                                streamer_username=streamer_username,
-                                campaign_name_override=campaign_name_override,
-                                category_name_override=category_name_override,
-                                item_name_override=variant.get("name"),
-                                benefit_override=variant.get("benefit"),
-                                item_art_url_override=variant.get("item_art_url"),
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Unable to save a claimed drop to the Drops data",
-                                exc_info=True,
-                            )
+                    # make this report it as failed. Rows that could not be
+                    # written are written again later (see
+                    # __save_claim_rows).
+                    self.__save_claim_rows(claim_rows)
 
                 if defer_report:
                     if variants:
@@ -20083,10 +20430,17 @@ class Twitch(object):
             event.wait(seconds)
         return self.__claims_stopping()
 
-    def __start_drop_claim_thread(self, target, name, args=()):
+    def __start_drop_claim_thread(
+        self,
+        target,
+        name,
+        args=(),
+        unstarted_note="the next claim pass will claim the drop",
+    ):
         """Start a claim thread that stop_drop_claim_workers and
         join_drop_claim_workers know of.  Starts none once the miner is
-        stopping; returns whether it started one."""
+        stopping; returns whether it started one. unstarted_note says in
+        the warning what happens when none could be started."""
 
         lock = self.__drop_claim_threads_lock()
 
@@ -20116,8 +20470,7 @@ class Twitch(object):
                 # wait for at shutdown; the next claim pass claims the drop.
                 threads.discard(thread)
                 logger.warning(
-                    f"Unable to start the {name} thread; the next claim pass "
-                    "will claim the drop",
+                    f"Unable to start the {name} thread; {unstarted_note}",
                     exc_info=True,
                 )
                 return False
@@ -20180,7 +20533,12 @@ class Twitch(object):
         for thread in threads:
             if thread is not current_thread():
                 thread.join(max(0.0, deadline - time.monotonic()))
-        return [thread.name for thread in threads if thread.is_alive()]
+        still_running = [thread.name for thread in threads if thread.is_alive()]
+        # After them: a claim of theirs can keep its report rows to be
+        # written again.
+        return still_running + self.__retry_claim_rows_at_shutdown(
+            deadline - time.monotonic()
+        )
 
     def __drop_state_lock(self, name):
         lock = getattr(self, name, None)
