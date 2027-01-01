@@ -104,6 +104,43 @@ def test_an_award_made_after_the_drop_ended_leaves_it(monkeypatch, tmp_path):
     assert [row["status"] for row in ended.file_rows()] == ["failed"]
 
 
+def test_an_award_in_the_drops_last_second_captures_it(monkeypatch, tmp_path):
+    """drop_end_at is saved to the second, so an award within the end's
+    second may be inside the window (review loop round 1)."""
+    fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+    ends = utc_now().replace(microsecond=500_000) - timedelta(days=2)
+    ended = Miner(
+        monkeypatch, tmp_path, start_at=twitch_time(days=9), end_at=ends.strftime(fmt)
+    )
+    ended.sync(ended.in_progress(10))
+    assert [row["status"] for row in ended.file_rows()] == ["failed"]
+    assert [row["drop_end_at"] for row in ended.file_rows()] == [
+        ends.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ]
+
+    in_last_second = (ends - timedelta(milliseconds=250)).strftime(fmt)
+    scrape(ended, awards=[award(awarded_at=in_last_second)])
+
+    assert [row["status"] for row in ended.file_rows()] == ["captured"]
+
+
+def test_a_partial_inventory_answer_marks_nothing(miner):
+    """An error nulled the campaigns in progress: the drop may still be
+    listed there, 10 minutes in (review loop round 1)."""
+    miner.sync(miner.in_progress(10))
+
+    miner.new_session()
+    miner.inventory.append(
+        {
+            "dropCampaignsInProgress": None,
+            "gameEventDrops": [award(awarded_at=AWARD_IN_WINDOW)],
+        }
+    )
+    miner.twitch.scrape_drop_progress_from_inventory()
+
+    assert file_row(miner) == ("in_progress", 10)
+
+
 def test_an_award_in_the_window_captures_the_row_once_its_campaign_left(miner):
     """What the reconcile is for: Twitch awarded the drop without a claim, and
     its campaign is no longer in the inventory."""

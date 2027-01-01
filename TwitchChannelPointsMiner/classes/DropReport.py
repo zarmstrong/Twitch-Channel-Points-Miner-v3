@@ -667,10 +667,20 @@ class DropReport:
             for reward in rewards
         ):
             return 0
-        listed_drop_ids = self.__inventory_drop_ids(inventory)
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
+            return 0
+
+        listed_drop_ids = self.__inventory_drop_ids(inventory)
+        if listed_drop_ids is None:
+            # Which drops the inventory still lists isn't known (a partial
+            # answer), so an award can't be told from a listed drop's.
+            self._hooks.log_drop_check(
+                "not reconciling awarded gameEventDrops: the inventory's"
+                " campaigns in progress couldn't be read in full",
+                level=logging.DEBUG,
+            )
             return 0
 
         temp_file = analytics_file + ".temp"
@@ -849,7 +859,8 @@ class DropReport:
         with the row's image and those without one are counted, so an award
         with another image isn't one the row could be.  An award made
         outside the row's drop window can't be the drop's and is left out:
-        after it ended (its drop_end_at), or before it started (its
+        after it ended (its drop_end_at, saved to the second, so an award
+        within that second is kept), or before it started (its
         drop_start_at; lastAwardedAt is the reward's latest award, so one
         dated before the drop started was made for an earlier drop and the
         drop hasn't been awarded it since).  An award time that can't be
@@ -885,7 +896,13 @@ class DropReport:
         candidates: dict[Any, Any] = {}
         for reward in named:
             awarded_at = self._hooks.parse_twitch_datetime(reward.get("lastAwardedAt"))
-            if awarded_at is not None and ends_at is not None and awarded_at > ends_at:
+            if (
+                awarded_at is not None
+                and ends_at is not None
+                # drop_end_at is saved to the second, so an award within
+                # that last second can still be inside the window.
+                and awarded_at.replace(microsecond=0) > ends_at.replace(microsecond=0)
+            ):
                 continue
             if (
                 awarded_at is not None
@@ -915,25 +932,35 @@ class DropReport:
     @staticmethod
     def __inventory_drop_ids(inventory):
         """The IDs of the drops the inventory lists in its campaigns in
-        progress (dropCampaignsInProgress[].timeBasedDrops[].id)."""
+        progress (dropCampaignsInProgress[].timeBasedDrops[].id), or None
+        when that list can't be read in full: missing or null (a GraphQL
+        error nulls the list, or an entry or field in it, on a partial
+        answer), or an entry, its drops or a drop's ID that isn't what
+        Twitch sends. The drop a row is of could be the one left out."""
         listed = set()
         campaigns = inventory.get("dropCampaignsInProgress")
-        for campaign in campaigns if isinstance(campaigns, list) else ():
-            if not isinstance(campaign, dict):
-                continue
-            drops = campaign.get("timeBasedDrops")
-            for drop in drops if isinstance(drops, list) else ():
-                if not isinstance(drop, dict):
-                    continue
-                drop_id = drop.get("id")
-                if isinstance(drop_id, (str, int)) and not isinstance(drop_id, bool):
-                    drop_id = str(drop_id).strip()
-                    if drop_id:
-                        listed.add(drop_id)
+        if not isinstance(campaigns, list):
+            return None
+        for campaign in campaigns:
+            drops = (
+                campaign.get("timeBasedDrops") if isinstance(campaign, dict) else None
+            )
+            if not isinstance(drops, list):
+                return None
+            for drop in drops:
+                drop_id = drop.get("id") if isinstance(drop, dict) else None
+                if not isinstance(drop_id, (str, int)) or isinstance(drop_id, bool):
+                    return None
+                drop_id = str(drop_id).strip()
+                if not drop_id:
+                    return None
+                listed.add(drop_id)
         return listed
 
     def __award_can_finish_row(self, rewards, item, listed_drop_ids):
-        """Whether an award lets the reconcile mark a report row captured.
+        """Whether an award lets the reconcile mark a report row captured
+        (the caller has checked the inventory's campaigns in progress were
+        read in full, see __inventory_drop_ids).
 
         Not for a drop the inventory lists in its campaigns in progress:
         that entry's own state (its minutes, isClaimed) is what the scrape

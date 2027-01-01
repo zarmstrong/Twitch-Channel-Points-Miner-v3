@@ -621,6 +621,7 @@ def test_reconcile_marks_awarded_rows_captured_and_journals_them(analytics, jour
     )
     report, state, fake = make_report(is_watch_reward_drop=True)
     inventory = {
+        "dropCampaignsInProgress": [],
         "gameEventDrops": [
             {
                 "id": "reward-1",
@@ -629,7 +630,7 @@ def test_reconcile_marks_awarded_rows_captured_and_journals_them(analytics, jour
                 "lastAwardedAt": "2026-01-02T03:04:05Z",
             },
             {"id": "reward-2", "name": "Other", "lastAwardedAt": None},
-        ]
+        ],
     }
 
     assert report.reconcile_awarded_game_event_drops(inventory) == 1

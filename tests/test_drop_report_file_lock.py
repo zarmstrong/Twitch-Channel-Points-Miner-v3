@@ -147,7 +147,8 @@ def test_stalled_reconcile_of_awarded_drops_does_not_hold_up_the_report_readers(
     save_progress(twitch, drop("first", name="Badge"))
     stalled = StalledReplace(monkeypatch, "drops_by_category.json")
     inventory = {
-        "gameEventDrops": [{"name": "Badge", "lastAwardedAt": "2026-12-01T00:00:00Z"}]
+        "dropCampaignsInProgress": [],
+        "gameEventDrops": [{"name": "Badge", "lastAwardedAt": "2026-12-01T00:00:00Z"}],
     }
     results = []
     reconciling = run(
@@ -702,9 +703,10 @@ def test_row_finished_as_earned_is_not_put_back_in_progress_by_a_later_write(
 
 def awarded(*names):
     return {
+        "dropCampaignsInProgress": [],
         "gameEventDrops": [
             {"name": name, "lastAwardedAt": "2026-12-01T00:00:00Z"} for name in names
-        ]
+        ],
     }
 
 
@@ -786,10 +788,11 @@ def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
     save_progress(twitch, drop("d", minutes=10))
     save_progress(twitch, drop("e", minutes=10))
     inventory = {
+        "dropCampaignsInProgress": [],
         "gameEventDrops": [
             {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"},
             {"name": "Reward e", "lastAwardedAt": "2026-12-01T00:00:00Z"},
-        ]
+        ],
     }
     results = []
 

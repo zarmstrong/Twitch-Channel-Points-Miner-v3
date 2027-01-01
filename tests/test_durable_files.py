@@ -192,9 +192,10 @@ def test_awarded_drops_reconcile_write_is_durable(monkeypatch, analytics, twitch
     assert (
         twitch._Twitch__reconcile_awarded_game_event_drops(
             {
+                "dropCampaignsInProgress": [],
                 "gameEventDrops": [
                     {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"}
-                ]
+                ],
             }
         )
         == 1
@@ -466,9 +467,10 @@ def test_a_failed_fsync_fails_the_other_writers_like_a_failed_write(
 def _reconcile_awarded(twitch):
     twitch._Twitch__reconcile_awarded_game_event_drops(
         {
+            "dropCampaignsInProgress": [],
             "gameEventDrops": [
                 {"name": "Reward first", "lastAwardedAt": "2026-12-01T00:00:00Z"}
-            ]
+            ],
         }
     )
 

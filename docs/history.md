@@ -73,7 +73,9 @@ channel and the drops credited to it.
   made inside the drop's own window (not before the drop started, nor after
   it ended, so a drop claimed after its end isn't marked this way), Twitch
   says when it was made, and the inventory doesn't list the drop in its
-  campaigns in progress (that entry's own progress is used instead). A row
+  campaigns in progress (that entry's own progress is used instead; when
+  that list can't be read in full, as in a partial answer, nothing is
+  marked). A row
   written by a version that didn't save the drop's start isn't marked this
   way either. When the inventory lists several awards the drop could be (the
   same reward awarded more than once, with nothing to tell them apart), the
