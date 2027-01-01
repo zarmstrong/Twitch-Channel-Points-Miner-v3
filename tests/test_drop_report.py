@@ -685,6 +685,108 @@ def test_reconcile_does_nothing_without_the_file_or_analytics(
     assert fake.calls == []
 
 
+@pytest.mark.parametrize(
+    "reward_image, row_image, journalled_image",
+    [
+        # An award's image that isn't a string counts as none: the row's
+        # image is then the one History gets.
+        (["https://example.invalid/a.png"], "https://example.invalid/badge.png", "row"),
+        ({"url": "https://example.invalid/a.png"}, None, None),
+        # A row's image that isn't a string counts as none: any award of
+        # that name can be the row's.
+        ("https://example.invalid/badge.png", ["x"], "award"),
+        ("https://example.invalid/badge.png", {"url": "x"}, "award"),
+        # Neither is a string.
+        (["a"], {"b": 1}, None),
+    ],
+)
+def test_reconcile_treats_a_non_string_image_as_missing(
+    analytics, journal, reward_image, row_image, journalled_image
+):
+    # #721: a malformed inventory or Drops data file with an unhashable
+    # image (a list or dict) used to raise TypeError out of the reconcile.
+    row = {
+        "drop_id": "d1",
+        "item_name": "Badge",
+        "category": "Game",
+        "status": "in_progress",
+        "current_minutes_watched": 20,
+        "minutes_required": 60,
+        "drop_start_at": "2026-01-01T00:00:00Z",
+        "x": 1,
+    }
+    if row_image is not None:
+        row["item_art_url"] = row_image
+    (analytics / "drops_by_category.json").write_text(
+        json.dumps({"drops": [row]}), encoding="utf-8"
+    )
+    report, _, _ = make_report(state=make_state(track_drop_item_art=True))
+    inventory = {
+        "dropCampaignsInProgress": [],
+        "gameEventDrops": [
+            {
+                "id": "reward-1",
+                "name": "Badge",
+                "imageURL": reward_image,
+                "lastAwardedAt": "2026-01-02T03:04:05Z",
+            }
+        ],
+    }
+
+    assert report.reconcile_awarded_game_event_drops(inventory) == 1
+
+    [saved] = read_file(analytics)["drops"]
+    assert saved["status"] == "captured"
+    assert saved.get("item_art_url") == row_image
+    [(args, kwargs)] = journal.records
+    assert args == ("d1", "game-event|reward-1|2026-01-02T03:04:05.000000Z")
+    expected = {"row": row_image, "award": reward_image, None: None}[journalled_image]
+    assert kwargs["image"] == expected
+
+
+def test_reconcile_keeps_rejecting_an_award_with_another_string_image(
+    analytics, journal
+):
+    # A non-string award image next to one of another string image: the
+    # string one still rules the row out, as before #721.
+    row = {
+        "drop_id": "d1",
+        "item_name": "Badge",
+        "item_art_url": "https://example.invalid/badge.png",
+        "category": "Game",
+        "status": "in_progress",
+        "drop_start_at": "2026-01-01T00:00:00Z",
+        "x": 1,
+    }
+    (analytics / "drops_by_category.json").write_text(
+        json.dumps({"drops": [row]}), encoding="utf-8"
+    )
+    report, _, _ = make_report()
+    inventory = {
+        "dropCampaignsInProgress": [],
+        "gameEventDrops": [
+            {
+                "id": "reward-1",
+                "name": "Badge",
+                "imageURL": ["https://example.invalid/badge.png"],
+                "lastAwardedAt": "2026-01-02T03:04:05Z",
+            },
+            {
+                "id": "reward-2",
+                "name": "Badge",
+                "imageURL": "https://example.invalid/other.png",
+                "lastAwardedAt": "2026-01-02T03:04:05Z",
+            },
+        ],
+    }
+
+    assert report.reconcile_awarded_game_event_drops(inventory) == 0
+
+    [saved] = read_file(analytics)["drops"]
+    assert saved["status"] == "in_progress"
+    assert journal.records == []
+
+
 # ---- Twitch wiring ----------------------------------------------------------------
 
 
