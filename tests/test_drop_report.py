@@ -611,6 +611,7 @@ def test_reconcile_marks_awarded_rows_captured_and_journals_them(analytics, jour
             "current_minutes_watched": 20,
             "minutes_required": 60,
             "percentage_progress": 33,
+            "drop_start_at": "2026-01-01T00:00:00Z",
             "x": 1,
         },
         {"drop_id": "d2", "item_name": "Other", "status": "in_progress", "x": 1},

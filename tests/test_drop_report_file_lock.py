@@ -5,6 +5,7 @@ import copy
 import json
 import threading
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,9 @@ def drop(drop_id, minutes=10, name=None):
         current_minutes_watched=minutes,
         minutes_required=60,
         percentage_progress=minutes * 100 // 60,
+        # Before the awards the tests list (2026-12-01), so the awarded
+        # drops reconcile can take them as the drop's.
+        start_at=datetime(2026, 11, 1),
         end_at=None,
         item_art_url=None,
     )

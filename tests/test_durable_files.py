@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -124,6 +125,8 @@ def save_progress(twitch, drop_id="d"):
             current_minutes_watched=10,
             minutes_required=60,
             percentage_progress=16,
+            # Before the awards the tests list (2026-12-01).
+            start_at=datetime(2026, 11, 1),
             end_at=None,
             item_art_url=None,
         ),

@@ -380,6 +380,14 @@ class DropReport:
             ),
             "minutes_required": drop.minutes_required,
             "percentage_progress": min(100, drop.percentage_progress),
+            # The drop's window, in Twitch's time: the reconcile of awarded
+            # rewards (reconcile_awarded_game_event_drops) only takes an
+            # award made inside it as the drop's.
+            "drop_start_at": (
+                drop.start_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+                if getattr(drop, "start_at", None) is not None
+                else None
+            ),
             "drop_end_at": (
                 drop.end_at.strftime("%Y-%m-%dT%H:%M:%SZ")
                 if getattr(drop, "end_at", None) is not None
@@ -651,25 +659,14 @@ class DropReport:
         if not isinstance(rewards, list) or rewards == []:
             return 0
 
-        awarded_by_name: dict[Any, set[Any]] = {}
-        for reward in rewards:
-            if not isinstance(reward, dict):
-                continue
-            if reward.get("lastAwardedAt") in [None, ""]:
-                continue
-
-            reward_name = reward.get("name")
-            if reward_name in [None, ""]:
-                continue
-
-            reward_image = reward.get("imageURL")
-            if reward_name not in awarded_by_name:
-                awarded_by_name[reward_name] = set()
-            if reward_image not in [None, ""]:
-                awarded_by_name[reward_name].add(reward_image)
-
-        if awarded_by_name == {}:
+        if not any(
+            isinstance(reward, dict)
+            and reward.get("lastAwardedAt") not in [None, ""]
+            and reward.get("name") not in [None, ""]
+            for reward in rewards
+        ):
             return 0
+        listed_drop_ids = self.__inventory_drop_ids(inventory)
 
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
         if os.path.isfile(analytics_file) is False:
@@ -684,9 +681,9 @@ class DropReport:
 
         # Only the file is changed, as before #392, so analytics_mutex isn't
         # needed. The in-memory row is left as it was: the reward is matched
-        # by its name, and an award of it for another drop or an earlier
-        # window would show in the session and daily reports, which read
-        # memory, as minutes the drop was never watched. So this is the one
+        # by its name (see __award_can_finish_row), and an award of it for
+        # another drop would show in the session and daily reports, which
+        # read memory, as minutes the drop was never watched. So this is the one
         # writer whose row the file can hold and memory not, until the
         # drop's next write puts memory's row back in the file, and the
         # next inventory scrape reconciles it again.
@@ -702,18 +699,7 @@ class DropReport:
                     continue
                 if item.get("status") == "captured":
                     continue
-
-                item_name = item.get("item_name")
-                if item_name not in awarded_by_name:
-                    continue
-
-                known_images = awarded_by_name.get(item_name, set())
-                item_art_url = item.get("item_art_url")
-                if (
-                    known_images
-                    and item_art_url not in [None, ""]
-                    and item_art_url not in known_images
-                ):
+                if not self.__award_can_finish_row(rewards, item, listed_drop_ids):
                     continue
 
                 item["status"] = "captured"
@@ -775,8 +761,9 @@ class DropReport:
         reward counts as a new claim.
 
         An award names only its reward, and the reconcile matches rows by
-        that name (and image), so an award can match a row of another drop,
-        e.g. an earlier drop's row that memory put back in progress.  A
+        that name (and image) within the drop's window, so an award can
+        match a row of another drop, e.g. an earlier drop's row that memory
+        put back in progress.  A
         captured row is recorded only when the award behind it is the one
         award it can be (see __game_event_award_candidates), and that award
         can be no other drop's: no other row in the file (``rows``, all the
@@ -857,13 +844,16 @@ class DropReport:
         time): (reward, award time as a naive UTC datetime, or None when it
         can't be read)}: the awards (those with a lastAwardedAt) whose name
         is the row's item name; none when the row has an image and the
-        awards have images but not the row's (the reconcile rejects that
-        row too).  This is stricter than the reconcile's match rule: the
-        reconcile marks a row captured when its image is any of the awards'
-        images, while this also narrows the awards to those with the row's
-        image and those without one, so an award with another image isn't
-        counted as one the row could be.  An award made after the row's drop
-        ended (its drop_end_at) can't be the drop's and is left out."""
+        awards have images but not the row's.  Of those, only the awards
+        with the row's image and those without one are counted, so an award
+        with another image isn't one the row could be.  An award made
+        outside the row's drop window can't be the drop's and is left out:
+        after it ended (its drop_end_at), or before it started (its
+        drop_start_at; lastAwardedAt is the reward's latest award, so one
+        dated before the drop started was made for an earlier drop and the
+        drop hasn't been awarded it since).  An award time that can't be
+        read is kept.  The reconcile marks a row captured from these
+        candidates too (see __award_can_finish_row)."""
         item_name = item.get("item_name")
         if item_name in [None, ""]:
             return {}
@@ -889,16 +879,18 @@ class DropReport:
                 if reward.get("imageURL") in [None, "", item_art_url]
             ]
 
-        drop_end_at = item.get("drop_end_at")
-        ends_at = (
-            self._hooks.parse_twitch_datetime(drop_end_at)
-            if isinstance(drop_end_at, str)
-            else None
-        )
+        starts_at = self.__row_time(item, "drop_start_at")
+        ends_at = self.__row_time(item, "drop_end_at")
         candidates: dict[Any, Any] = {}
         for reward in named:
             awarded_at = self._hooks.parse_twitch_datetime(reward.get("lastAwardedAt"))
             if awarded_at is not None and ends_at is not None and awarded_at > ends_at:
+                continue
+            if (
+                awarded_at is not None
+                and starts_at is not None
+                and awarded_at < starts_at
+            ):
                 continue
             when = (
                 awarded_at.isoformat()
@@ -910,6 +902,61 @@ class DropReport:
                 (reward, awarded_at),
             )
         return candidates
+
+    def __row_time(self, item, field):
+        # A row's drop_start_at / drop_end_at as a naive UTC datetime, or
+        # None when the row has none or it can't be read.
+        value = item.get(field)
+        return (
+            self._hooks.parse_twitch_datetime(value) if isinstance(value, str) else None
+        )
+
+    @staticmethod
+    def __inventory_drop_ids(inventory):
+        """The IDs of the drops the inventory lists in its campaigns in
+        progress (dropCampaignsInProgress[].timeBasedDrops[].id)."""
+        listed = set()
+        campaigns = inventory.get("dropCampaignsInProgress")
+        for campaign in campaigns if isinstance(campaigns, list) else ():
+            if not isinstance(campaign, dict):
+                continue
+            drops = campaign.get("timeBasedDrops")
+            for drop in drops if isinstance(drops, list) else ():
+                if not isinstance(drop, dict):
+                    continue
+                drop_id = drop.get("id")
+                if isinstance(drop_id, (str, int)) and not isinstance(drop_id, bool):
+                    drop_id = str(drop_id).strip()
+                    if drop_id:
+                        listed.add(drop_id)
+        return listed
+
+    def __award_can_finish_row(self, rewards, item, listed_drop_ids):
+        """Whether an award lets the reconcile mark a report row captured.
+
+        Not for a drop the inventory lists in its campaigns in progress:
+        that entry's own state (its minutes, isClaimed) is what the scrape
+        wrote the row from, so an award, which names only its reward and
+        not the drop, is never taken over it.  Otherwise the award must be
+        one the row could be (__game_event_award_candidates: its name and
+        image) with an award time that can be read and falls inside the
+        drop's window.  A row without a drop_start_at it can read (written
+        by a version before the field, or by a writer that doesn't know the
+        drop's start) isn't marked: with no start, an earlier award of a
+        reward of the same name, made for another drop before this one
+        started, can't be told from the drop's own."""
+        drop_id = item.get("drop_id")
+        if isinstance(drop_id, (str, int)) and not isinstance(drop_id, bool):
+            if str(drop_id).strip() in listed_drop_ids:
+                return False
+        if self.__row_time(item, "drop_start_at") is None:
+            return False
+        return any(
+            awarded_at is not None
+            for _, awarded_at in self.__game_event_award_candidates(
+                rewards, item
+            ).values()
+        )
 
     @staticmethod
     def __game_event_reward_identity(reward):

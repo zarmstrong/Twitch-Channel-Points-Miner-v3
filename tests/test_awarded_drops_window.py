@@ -1,0 +1,109 @@
+"""The startup scrape's reconcile of awarded inventory rewards (gameEventDrops)
+takes an award as a drop's only when the award falls inside the drop's own
+window, and never for a drop the inventory itself lists (#706): an award
+names only its reward, so an earlier award of a reward of the same name (a
+previous campaign's drop) must not mark an unrelated row captured."""
+
+import json
+
+import pytest
+
+from TwitchChannelPointsMiner.classes.entities.Drop import parse_datetime
+from tests.test_confirmed_drop_rows import REQUIRED, Miner, award, twitch_time
+
+DROP_STARTS = twitch_time(days=2)
+DROP_ENDS = twitch_time(days=-5)
+# A previous campaign's drop of a reward with the same name.
+EARLIER_AWARD = twitch_time(days=30)
+# Made while the drop ran: it could be the drop's own.
+AWARD_IN_WINDOW = twitch_time(minutes=1)
+
+
+@pytest.fixture
+def miner(monkeypatch, tmp_path):
+    return Miner(monkeypatch, tmp_path, start_at=DROP_STARTS, end_at=DROP_ENDS)
+
+
+def scrape(miner, *listed, awards):
+    """A restart's startup scrape of an Inventory answer."""
+    miner.new_session()
+    miner.inventory.append(
+        {"dropCampaignsInProgress": list(listed), "gameEventDrops": list(awards)}
+    )
+    miner.twitch.scrape_drop_progress_from_inventory()
+
+
+def file_row(miner):
+    (row,) = miner.file_rows()
+    return row["status"], row["current_minutes_watched"]
+
+
+def test_the_row_keeps_the_drops_start(miner):
+    miner.sync(miner.in_progress(10))
+
+    expected = parse_datetime(DROP_STARTS).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert [row.get("drop_start_at") for row in miner.file_rows()] == [expected]
+    assert [row.get("drop_start_at") for row in miner.memory_rows()] == [expected]
+
+
+def test_an_earlier_award_of_the_reward_leaves_the_row_in_progress(miner):
+    """The issue's scenario: the drop is in progress, and the inventory lists
+    an award of a reward of the same name made before the drop started."""
+    scrape(miner, miner.in_progress(10), awards=[award(awarded_at=EARLIER_AWARD)])
+
+    assert file_row(miner) == ("in_progress", 10)
+
+
+def test_an_award_leaves_a_drop_the_inventory_lists(miner):
+    """The inventory's own entry says the drop is 10 minutes in: an award of
+    its reward, even one made while it ran, is another drop's."""
+    scrape(miner, miner.in_progress(10), awards=[award(awarded_at=AWARD_IN_WINDOW)])
+
+    assert file_row(miner) == ("in_progress", 10)
+
+
+def test_an_award_made_before_the_drop_started_leaves_it_once_its_campaign_left(
+    miner,
+):
+    miner.sync(miner.in_progress(10))
+
+    scrape(miner, awards=[award(awarded_at=EARLIER_AWARD)])
+
+    assert file_row(miner) == ("in_progress", 10)
+
+
+def test_an_award_made_after_the_drop_ended_leaves_it(monkeypatch, tmp_path):
+    ended = Miner(
+        monkeypatch, tmp_path, start_at=twitch_time(days=9), end_at=twitch_time(days=2)
+    )
+    ended.sync(ended.in_progress(10))
+    assert [row["status"] for row in ended.file_rows()] == ["failed"]
+
+    scrape(ended, awards=[award(awarded_at=AWARD_IN_WINDOW)])
+
+    assert [row["status"] for row in ended.file_rows()] == ["failed"]
+
+
+def test_an_award_in_the_window_captures_the_row_once_its_campaign_left(miner):
+    """What the reconcile is for: Twitch awarded the drop without a claim, and
+    its campaign is no longer in the inventory."""
+    miner.sync(miner.in_progress(10))
+
+    scrape(miner, awards=[award(awarded_at=AWARD_IN_WINDOW)])
+
+    assert file_row(miner) == ("captured", REQUIRED)
+
+
+def test_a_row_saved_without_a_start_isnt_captured(miner):
+    """A row an older version wrote has no drop_start_at, so an earlier award
+    can't be told from the drop's own."""
+    miner.sync(miner.in_progress(10))
+    path = miner.tmp_path / "drops_by_category.json"
+    data = json.loads(path.read_text())
+    for row in data["drops"]:
+        row.pop("drop_start_at", None)
+    path.write_text(json.dumps(data))
+
+    scrape(miner, awards=[award(awarded_at=AWARD_IN_WINDOW)])
+
+    assert file_row(miner) == ("in_progress", 10)
