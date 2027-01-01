@@ -167,6 +167,7 @@ from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     GQLOperations,
 )
+from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
@@ -558,6 +559,8 @@ class Twitch(object):
         "last_watch_status_logged_at",
         "drop_report_state",
         "drop_report_captured_keys",
+        "drop_report_file_only_captured_keys",
+        "confirmed_drop_rows_finished",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "reward_group_finished_lock",
@@ -14008,20 +14011,28 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __finish_report_file_rows(finish):
+    def __finish_report_file_rows(finish, missing_rows=None):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the report file's lock held, and not
-        the analytics lock."""
+        if it changed one. `missing_rows`, when given, is then called with
+        the file's rows and returns the ones to add at its end; with rows to
+        add, a report file that doesn't exist is created. Called with the
+        report file's lock held, and not the analytics lock."""
         if Settings.enable_analytics is not True:
             return
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
-        if os.path.isfile(analytics_file) is False:
+        if missing_rows is None and os.path.isfile(analytics_file) is False:
             return
         # A file that can't be read is moved aside and has no rows to finish;
         # the report's next write recreates it.
         data = _read_drops_report_file(analytics_file)
-        if not [row for row in data.get("drops", []) if finish(row)]:
+        rows = data.get("drops", [])
+        changed = [row for row in rows if finish(row)]
+        added = missing_rows(rows) if missing_rows is not None else []
+        if not changed and not added:
             return
+        if added:
+            data["drops"] = rows + added
+            data["version"] = ANALYTICS_DATA_VERSION
         temp_file = analytics_file + ".temp"
         try:
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
@@ -17218,6 +17229,237 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
 
+    def __prune_confirmed_drops(self, now):
+        """Forget the drops handled more than 2 days ago
+        (confirmed_drop_rows_finished), creating it when missing. Called
+        with the analytics lock held."""
+        self.confirmed_drop_rows_finished = {
+            drop_id: handled_at
+            for drop_id, handled_at in (
+                getattr(self, "confirmed_drop_rows_finished", None) or {}
+            ).items()
+            if now - handled_at <= 2 * 24 * 60 * 60
+        }
+
+    def __finish_confirmed_drop_rows(self, drop_ids, source):
+        """Mark captured the report rows of the Drop campaign drops Twitch
+        confirmed earned by their own ID: a channel listing's CLAIMED, never
+        CLAIMABLE (see __remember_finished_reward_groups). `source` names it
+        in the log. The drops of stored reward campaigns are left to
+        __finish_earned_reward_rows. An inventory award (gameEventDrops)
+        finishes nothing here: it names a benefit, not a drop, and several
+        drops can give the same benefit.
+
+        The campaign can leave the inventory before the next sync, and then
+        nothing else writes the drop's last row. A finished row is kept over
+        a later write of the drop from an older copy
+        (drop_report_captured_keys), and carries captured_on_confirmation,
+        which keeps it, with its full minutes, over a later write in the
+        file too (see DropReport._keep_confirmed_row). One only the file has
+        (written in an earlier run) is finished in the file alone and stays
+        out of memory, which the session and daily reports count as this
+        session's progress; drop_report_file_only_captured_keys keeps it
+        over any later write of the drop. A captured row whose minutes lag
+        behind (a claimed snapshot with fewer minutes) is finished again.
+        One only memory has, because its write failed, is added to the file.
+        A drop without a row gets none. Nothing is written to History: the
+        startup reconcile of awarded inventory rewards skips captured rows,
+        so the award of a drop finished here is not recorded there.
+
+        A drop is done when its rows could be read and written and the file
+        has every row memory has of it. That is remembered for 2 days
+        (confirmed_drop_rows_finished): until then it is done again only if
+        the in-memory report has got an unfinished row of it since, and after
+        that once more, for one read of the file. Done again, it is forgotten
+        until its rows are saved: a row captured in memory doesn't say that
+        the file has it. The caller must not hold the claim lock,
+        drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
+        analytics_mutex or reward_group_finished_lock."""
+        mutex = getattr(self, "analytics_mutex", None)
+        if mutex is None or not drop_ids:
+            # No report to update, or nothing to update it with.
+            return
+        drop_ids = {str(drop_id) for drop_id in drop_ids}
+        drop_ids -= self.__stored_reward_drop_ids()
+
+        def settled(row):
+            # Captured with all its minutes: a claimed snapshot whose minutes
+            # lag behind (isClaimed with fewer minutes, marked failed past
+            # the drop's end) is finished again.
+            return (
+                row.get("status") == "captured"
+                and row.get("awaiting_claim") is not True
+                and row.get("failed_to_achieve") is not True
+                and (row.get("current_minutes_watched") or 0)
+                >= (row.get("minutes_required") or 0)
+                and (row.get("percentage_progress") or 0) >= 100
+            )
+
+        now = time.time()
+        with mutex:
+            self.__prune_confirmed_drops(now)
+            done = set(self.confirmed_drop_rows_finished)
+            captured_keys = getattr(self, "drop_report_captured_keys", None) or ()
+            state = getattr(self, "drop_report_state", None) or {}
+            unfinished = {
+                str(row.get("drop_id") or "")
+                for key, row in state.items()
+                if isinstance(row, dict) and not (settled(row) and key in captured_keys)
+            }
+        pending = drop_ids - (done - unfinished)
+        if not pending:
+            return
+        now_ms = round(now * 1000)
+        now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        finished = set()
+
+        def finish(row) -> bool:
+            # Called with the analytics lock held.
+            if (
+                not isinstance(row, dict)
+                or str(row.get("drop_id") or "") not in pending
+                or settled(row)
+            ):
+                return False
+            row.pop("awaiting_claim", None)
+            # Newer than the write it replaces (a lagging claimed one too).
+            row["x"] = now_ms
+            row["datetime"] = now_dt
+            row["status"] = "captured"
+            row["failed_to_achieve"] = False
+            row["current_minutes_watched"] = max(
+                row.get("current_minutes_watched") or 0,
+                row.get("minutes_required") or 0,
+            )
+            row["percentage_progress"] = 100
+            # In the file too: a later write of the drop keeps the row (see
+            # DropReport._keep_confirmed_row).
+            row["captured_on_confirmation"] = True
+            finished.add(str(row["drop_id"]))
+            return True
+
+        def finish_memory_rows():
+            """The pending drops' rows in memory, all made captured and kept
+            over a later write. Called with the analytics lock held."""
+            rows = []
+            for key, row in state.items():
+                if isinstance(row, dict) and str(row.get("drop_id") or "") in pending:
+                    finish(row)
+                    # Also a row captured by its minutes alone.
+                    captured_keys.add(key)
+                    rows.append(row)
+            return rows
+
+        try:
+            # The locks are taken as in __finish_earned_reward_rows.
+            with _drops_report_file_lock(self):
+                with mutex:
+                    state = getattr(self, "drop_report_state", None)
+                    if state is None:
+                        state = self.drop_report_state = {}
+                    captured_keys = getattr(self, "drop_report_captured_keys", None)
+                    if captured_keys is None:
+                        captured_keys = self.drop_report_captured_keys = set()
+                    # Before memory's rows change: put back once the file is
+                    # saved.
+                    for drop_id in pending:
+                        self.confirmed_drop_rows_finished.pop(drop_id, None)
+                    finish_memory_rows()
+
+                # The identity keys of the pending drops' rows this pass saves
+                # (or finds) in the file.
+                covered = set()
+                # Those of them only the file has: kept over later writes
+                # only once the file holds them captured.
+                file_only_found = set()
+
+                def finish_file_row(row) -> bool:
+                    if (
+                        not isinstance(row, dict)
+                        or str(row.get("drop_id") or "") not in pending
+                    ):
+                        return False
+                    key = self.__drop_report_identity_key(row)
+                    covered.add(key)
+                    with mutex:
+                        changed = finish(row)
+                        stored = state.get(key)
+                        if stored is None:
+                            # Written in an earlier run (only the file has
+                            # it): kept over any later write of the drop once
+                            # the file is saved (file_only_found), but not
+                            # taken into memory, which the session and daily
+                            # reports read as progress made since the
+                            # session's baseline.
+                            file_only_found.add(key)
+                        elif not settled(stored):
+                            # Also over an older copy another thread stored
+                            # since memory's rows were finished above.
+                            state[key] = row.copy()
+                            captured_keys.add(key)
+                        elif changed:
+                            # The file keeps what the report holds.
+                            row.update(stored)
+                    return changed
+
+                def rows_missing_from(file_rows):
+                    keys = {
+                        self.__drop_report_identity_key(row)
+                        for row in file_rows
+                        if isinstance(row, dict)
+                    }
+                    with mutex:
+                        # Finished again: another thread can have stored a
+                        # drop's first row since memory's were finished above.
+                        added = [
+                            row.copy()
+                            for row in finish_memory_rows()
+                            if self.__drop_report_identity_key(row) not in keys
+                        ]
+                    covered.update(
+                        self.__drop_report_identity_key(row) for row in added
+                    )
+                    return added
+
+                self.__finish_report_file_rows(finish_file_row, rows_missing_from)
+                with mutex:
+                    # Saved: a write of the drop that waits for the file's
+                    # lock, held here, now finds the key.
+                    if file_only_found:
+                        file_only = getattr(
+                            self, "drop_report_file_only_captured_keys", None
+                        )
+                        if file_only is None:
+                            file_only = self.drop_report_file_only_captured_keys = set()
+                        file_only.update(file_only_found)
+                    # A row another thread stored after the file was read
+                    # (its own write waits for the file's lock, held here) is
+                    # finished and kept now, so that write saves it captured.
+                    # Its drop is done only once a pass has saved every row
+                    # of it: until then the next confirmation does it again.
+                    late = {
+                        str(row.get("drop_id") or "")
+                        for row in finish_memory_rows()
+                        if Settings.enable_analytics is True
+                        and self.__drop_report_identity_key(row) not in covered
+                    }
+                    self.confirmed_drop_rows_finished.update(
+                        dict.fromkeys(pending - late, now)
+                    )
+        except (OSError, ValueError) as error:
+            # Tried again the next time Twitch confirms the drops.
+            self.__log_drop_check(
+                f"unable to mark confirmed drop rows in the report: {error}",
+                level=logging.DEBUG,
+            )
+            return
+        if finished:
+            self.__log_drop_check(
+                f"report rows marked captured from {source}: "
+                + ", ".join(sorted(finished)),
+                level=logging.DEBUG,
+            )
+
     def __sync_campaigns(self, campaigns):
         self.__log_drop_check("sync cycle: checking inventory for drop progress")
         # We need the inventory only for get the real updated value/progress
@@ -18010,7 +18252,10 @@ class Twitch(object):
         __prune_ended_reward_groups). A drop just past its end is still
         recorded, so the campaign sync's entity of it, built while it ran,
         doesn't read as watchable again; one past its end plus the grace is
-        neither recorded nor warned about."""
+        neither recorded nor warned about.
+
+        A drop whose newest word is claimed also has its report row finished
+        (see __finish_confirmed_drop_rows)."""
         now = utc_now()
         grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
         found = {}
@@ -18144,6 +18389,14 @@ class Twitch(object):
                 f"(Twitch: {mark.get('status')})",
                 level=logging.DEBUG,
             )
+        self.__finish_confirmed_drop_rows(
+            {
+                drop_id
+                for drop_id in newest
+                if drop_id in latest and latest[drop_id][1] in CLAIMED_GROUP_STATUSES
+            },
+            "a channel listing",
+        )
 
     @staticmethod
     def __finished_drop_expiry(drop_end, campaign_end=None, recorded_at=None):

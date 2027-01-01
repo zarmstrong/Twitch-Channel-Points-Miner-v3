@@ -89,6 +89,33 @@ def _read_drops_report_file(analytics_file):
         return {}
 
 
+def _keep_confirmed_row(previous, row):
+    """The row to store for a write of `row` over `previous`. A row the miner
+    marked captured on Twitch's confirmation (captured_on_confirmation; see
+    Twitch.__finish_confirmed_drop_rows) is kept over a later write of its
+    drop as anything but captured, e.g. an unclaimed Inventory snapshot from
+    before the claim after a restart. Over a later captured write it keeps
+    that marker and its full minutes: an Inventory answer can lag behind
+    with fewer minutes on a claimed drop, and nothing may come to finish it
+    again once its campaign is gone. Nor is it marked failed: such a write
+    after the drop's end says it expired short of its minutes."""
+    if not (
+        isinstance(previous, dict)
+        and previous.get("captured_on_confirmation") is True
+        and previous.get("status") == "captured"
+        and isinstance(row, dict)
+    ):
+        return row
+    if row.get("status") != "captured":
+        return dict(previous)
+    kept: dict[str, Any] = dict(row)
+    kept["captured_on_confirmation"] = True
+    kept["failed_to_achieve"] = False
+    for field in ("current_minutes_watched", "percentage_progress"):
+        kept[field] = max(row.get(field) or 0, previous.get(field) or 0)
+    return kept
+
+
 class DropReportHooks:
     """The Twitch state and calls the drop report uses.
 
@@ -421,7 +448,17 @@ class DropReport:
             # start over after a restart when nothing was saved for the
             # group, so a new repeat can come under the key of one captured
             # before it) or still awaits its claim.
+            if stored is None and report_key in (
+                getattr(self._state, "drop_report_file_only_captured_keys", None) or ()
+            ):
+                # A row only the file holds, written in an earlier run, of a
+                # drop Twitch has confirmed earned (see
+                # Twitch.__finish_confirmed_drop_rows): kept in the file
+                # whatever this write says, and left out of memory, which the
+                # session and daily reports count as this session's progress.
+                return
             if payload["status"] == "captured":
+                payload = _keep_confirmed_row(stored, payload)
                 self._state.drop_report_state[report_key] = payload.copy()
                 if status == "captured" and status_override is None:
                     captured_keys.add(report_key)
@@ -470,6 +507,9 @@ class DropReport:
                     compacted[identity_key] = item
 
             # In the place of the drop's saved row, or last when it has none.
+            # A row confirmed in an earlier run, which memory doesn't hold,
+            # is kept as _keep_confirmed_row says.
+            row = _keep_confirmed_row(compacted.get(report_key), row)
             compacted[report_key] = row
             data["drops"] = list(compacted.values())
 
