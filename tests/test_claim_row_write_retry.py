@@ -671,3 +671,135 @@ def test_retry_takes_the_report_order_lock_and_neither_claim_lock(
     assert written_while_held
     assert order_lock_free == [False]
     assert progress_of(file_rows(tmp_path)["drop-1"]) == ("captured", 10)
+
+
+class WatcherPasses:
+    """The real minute watcher (send_minute_watched_events), its cycle and
+    bonus poll stood in for, `passes` passes long."""
+
+    def __init__(self, monkeypatch, twitch):
+        self.twitch = twitch
+        self.passes = 0
+        self.limit = 0
+        self.errors = []
+
+        for name, stand_in in {
+            "_send_minute_watched_cycle": lambda twitch, *args, **kwargs: None,
+            "_poll_bonus_claims_without_push": lambda twitch, s, st, c: None,
+            "_Twitch__chuncked_sleep": lambda twitch, seconds, chunk_size=3: (
+                self.slept()
+            ),
+        }.items():
+            monkeypatch.setattr(Twitch, name, stand_in)
+
+    def slept(self):
+        self.passes += 1
+        if self.passes >= self.limit:
+            self.twitch.running = False
+
+    def run(self, passes):
+        self.limit = passes
+        self.twitch.running = True
+        try:
+            self.twitch.send_minute_watched_events([], priority=[])
+        except BaseException as error:  # pragma: no cover - asserted empty
+            self.errors.append(error)
+        finally:
+            # Not stopping the claim threads: running only says the
+            # watcher's passes are done.
+            self.twitch.running = True
+
+
+def refuse_retry_threads(monkeypatch, times):
+    """Thread.start refusing the retry thread `times` times, as at a thread
+    limit (__start_drop_claim_thread catches the RuntimeError)."""
+    refusals = [RETRY_THREAD] * times
+
+    class RefusingThread(threading.Thread):
+        def start(self):
+            if self.name in refusals:
+                refusals.remove(self.name)
+                raise RuntimeError("can't start new thread")
+            return super().start()
+
+    monkeypatch.setattr(twitch_module, "Thread", RefusingThread)
+    return refusals
+
+
+def test_claim_kept_when_no_retry_thread_starts_gets_one_with_the_next_watcher_pass(
+    monkeypatch, tmp_path, caplog
+):
+    # No thread could be started for the retry, and the try made on the
+    # claim's own thread failed too: the minute watcher's next pass starts
+    # the retry thread, which writes the row.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch, [OSError("disk full"), OSError("full")])
+    clock = RetryClock(twitch, tmp_path)
+    refusals = refuse_retry_threads(monkeypatch, 1)
+    started = record_started_threads(monkeypatch)
+
+    claim(twitch, drop)
+
+    assert (refusals, len(replace.raised)) == ([], 2)
+    assert kept(twitch) == ["drop-1"] and retry_thread_ended(twitch)
+    assert progress_of(file_rows(tmp_path)["drop-1"]) == ("in_progress", 5)
+
+    watcher = WatcherPasses(monkeypatch, twitch)
+    clock.go.set()
+    with caplog.at_level(logging.ERROR, logger=twitch_module.__name__):
+        watcher.run(1)
+    join_claim_threads(twitch)
+
+    assert watcher.errors == []
+    assert "Exception raised in send minute watched" not in caplog.text
+    assert started == [RETRY_THREAD, RETRY_THREAD]
+    after = observe(twitch, tmp_path)
+    assert progress_of(after["file"]["drop-1"]) == ("captured", 10)
+    assert after["kept"] == [] and retry_thread_ended(twitch)
+
+
+def test_watcher_pass_never_writes_or_waits_for_a_kept_claim(monkeypatch, tmp_path):
+    # Another row's write holds the report-order lock on a stalled disk. A
+    # watcher pass that can't start the retry thread either doesn't try the
+    # write itself, so it doesn't wait.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch, [OSError("disk full"), OSError("full")])
+    RetryClock(twitch, tmp_path)
+    refuse_retry_threads(monkeypatch, 2)
+    started = record_started_threads(monkeypatch)
+    claim(twitch, drop)
+    assert kept(twitch) == ["drop-1"]
+    watcher = WatcherPasses(monkeypatch, twitch)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def stalled_writer():
+        with twitch.drop_report_order_lock:
+            holding.set()
+            release.wait(timeout=30)
+
+    writer = threading.Thread(target=stalled_writer, daemon=True)
+    writer.start()
+    watching = threading.Thread(target=watcher.run, args=(2,), daemon=True)
+    try:
+        assert holding.wait(timeout=5)
+        watching.start()
+        watching.join(timeout=5)
+        finished_meanwhile = not watching.is_alive()
+    finally:
+        release.set()
+    writer.join(timeout=5)
+    watching.join(timeout=5)
+
+    assert finished_meanwhile and watcher.errors == []
+    assert watcher.passes == 2
+    # Asked on the first pass (refused), started on the second.
+    assert started == [RETRY_THREAD, RETRY_THREAD, RETRY_THREAD]
+    assert len(replace.raised) == 2
+    twitch.drop_claim_stop_event.go.set()
+    join_claim_threads(twitch)
+    assert kept(twitch) == []

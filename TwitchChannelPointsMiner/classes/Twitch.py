@@ -9992,6 +9992,9 @@ class Twitch(object):
                     )
             except Exception:
                 logger.error("Exception raised in send minute watched", exc_info=True)
+            # Claims whose report rows wait to be written again, when no
+            # thread could be started for them: no write here.
+            self.__keep_claim_row_retries_going()
             try:
                 self._poll_bonus_claims_without_push(
                     streamers, state, claims_push_available
@@ -18841,7 +18844,7 @@ class Twitch(object):
                 "Unable to save a claimed drop to the Drops data", exc_info=True
             )
 
-    def __request_claim_row_retries(self):
+    def __request_claim_row_retries(self, try_here=True):
         """Have the kept claims' rows written again, by a claim thread that
         tries every DROP_CLAIM_RETRY_SECONDS until none is left, and once
         more as the miner stops (see __claim_row_retries). Not on the
@@ -18851,7 +18854,9 @@ class Twitch(object):
 
         Starts none while one runs. When none can be started (the miner is
         stopping, so shutdown joins the claim threads, or no thread could
-        be started), tries once here, on the thread that kept the claim."""
+        be started), tries once here, on the thread that kept the claim,
+        unless try_here is False; the minute watcher asks again with its
+        next pass (see __keep_claim_row_retries_going)."""
         lock = self.__drop_state_lock("drop_claim_report_lock")
         with lock:
             if getattr(self, "drop_claim_retry_running", False) is True:
@@ -18864,7 +18869,26 @@ class Twitch(object):
             return
         with lock:
             self.drop_claim_retry_running = False
-        self.__retry_unwritten_claim_rows()
+        if try_here:
+            self.__retry_unwritten_claim_rows()
+
+    def __keep_claim_row_retries_going(self):
+        """On each minute watcher pass: start the retry thread for claims
+        kept while none could be started (a thread limit; see
+        __request_claim_row_retries). Writes nothing here and waits for no
+        write: with nothing kept, or the thread running, it takes no lock.
+        Never raises."""
+        try:
+            if not getattr(self, "drop_claim_unwritten_rows", None) or (
+                getattr(self, "drop_claim_retry_running", False) is True
+            ):
+                return
+            self.__request_claim_row_retries(try_here=False)
+        except Exception:
+            logger.debug(
+                "Unable to start writing claimed drops to the Drops data again",
+                exc_info=True,
+            )
 
     def __claim_row_retries(self):
         """The claim thread of __request_claim_row_retries. Ends once no
