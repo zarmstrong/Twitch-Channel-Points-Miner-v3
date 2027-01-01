@@ -381,8 +381,8 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
         ),
     )
 
-    def _cooldowns(self, snapshot, now, stall_seconds):
-        calls.append(("cooldowns", now, stall_seconds))
+    def _cooldowns(self, snapshot, now, stall_seconds, priority=None, **kwargs):
+        calls.append(("cooldowns", now, stall_seconds, priority, kwargs))
         return cooldowns
 
     monkeypatch.setattr(Twitch, "_Twitch__drop_progress_streamer_cooldowns", _cooldowns)
@@ -408,6 +408,7 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
     stale.stream.update_elapsed = lambda: 601
     streamers = [_watch_streamer("fresh"), stale]
     state = Twitch._MinuteWatchedLoopState()
+    state.source_priority = [StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES]
 
     returned = twitch._select_minute_watched_streamers(
         streamers,
@@ -422,14 +423,22 @@ def test_twitch_runs_pre_selection_steps_then_selector_with_bound_hooks(
     assert returned is result
     assert [call[0] for call in calls] == [
         "reconcile",
-        "cooldowns",
         "check_online",
         "bans",
+        "cooldowns",
         "select",
     ]
     assert calls[0] == ("reconcile", NOW, 30)
-    assert calls[1] == ("cooldowns", NOW, 600.0)
-    assert calls[2] == ("check_online", "stale")
+    # The stall check runs after the online and ban refreshes, so it doesn't
+    # rotate to a replacement this cycle's refresh found offline or banned.
+    assert calls[3] == (
+        "cooldowns",
+        NOW,
+        600.0,
+        [Priority.ORDER],
+        {"source_priority": [StreamerSource.FOLLOWERS, StreamerSource.CATEGORIES]},
+    )
+    assert calls[1] == ("check_online", "stale")
     _, hooks, snapshot, selected_state, kwargs = calls[4]
     assert snapshot == streamers and snapshot is not streamers
     assert selected_state is state
