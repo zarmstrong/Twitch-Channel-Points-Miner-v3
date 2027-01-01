@@ -867,7 +867,9 @@ class DropReport:
         is the row's item name; none when the row has an image and the
         awards have images but not the row's.  Of those, only the awards
         with the row's image and those without one are counted, so an award
-        with another image isn't one the row could be.  An award made
+        with another image isn't one the row could be.  An image that isn't
+        a non-empty string (a malformed inventory or Drops data file) counts
+        as none.  An award made
         outside the row's drop window can't be the drop's and is left out:
         after it ended (its drop_end_at_exact, else its drop_end_at), or
         before it started (its
@@ -886,19 +888,21 @@ class DropReport:
             and reward.get("lastAwardedAt") not in [None, ""]
             and reward.get("name") == item_name
         ]
+        # An image that isn't a non-empty string (a malformed inventory or
+        # Drops data file) counts as none, so it can't raise here.
         known_images = {
-            reward.get("imageURL")
-            for reward in named
-            if reward.get("imageURL") not in [None, ""]
+            image
+            for image in (self.__image_url(reward.get("imageURL")) for reward in named)
+            if image is not None
         }
-        item_art_url = item.get("item_art_url")
-        if item_art_url not in [None, ""] and known_images:
+        item_art_url = self.__image_url(item.get("item_art_url"))
+        if item_art_url is not None and known_images:
             if item_art_url not in known_images:
                 return {}
             named = [
                 reward
                 for reward in named
-                if reward.get("imageURL") in [None, "", item_art_url]
+                if self.__image_url(reward.get("imageURL")) in [None, item_art_url]
             ]
 
         starts_at = self.__row_time(item, "drop_start_at")
@@ -928,6 +932,12 @@ class DropReport:
                 (reward, awarded_at),
             )
         return candidates
+
+    @staticmethod
+    def __image_url(value):
+        # An award's imageURL or a row's item_art_url, or None when it isn't
+        # a non-empty string.
+        return value if isinstance(value, str) and value != "" else None
 
     def __row_time(self, item, field):
         # A row's drop_start_at / drop_end_at as a naive UTC datetime, or
@@ -1057,7 +1067,9 @@ class DropReport:
             quest = False
         image = None
         if getattr(self._state, "track_drop_item_art", False) is True:
-            image = reward.get("imageURL") or item.get("item_art_url")
+            image = self.__image_url(reward.get("imageURL")) or self.__image_url(
+                item.get("item_art_url")
+            )
         # The drop's own ID: the History import and the Drops data import
         # count one claim per drop, so this merges with the drop's copy from
         # the Drops data and any claim of it, and it goes to the channel
