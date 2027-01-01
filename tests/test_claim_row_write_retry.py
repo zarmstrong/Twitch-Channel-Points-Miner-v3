@@ -133,6 +133,7 @@ class FailingReplace:
     def __init__(self, monkeypatch, errors=()):
         self.errors = list(errors)
         self.raised = []
+        self.calls = 0
         self.real_replace = twitch_module.os.replace
         monkeypatch.setattr(twitch_module.os, "replace", self)
 
@@ -140,6 +141,8 @@ class FailingReplace:
         self.errors.extend(errors)
 
     def __call__(self, source, target, *args, **kwargs):
+        if str(target).endswith(REPORT_FILE):
+            self.calls += 1
         if str(target).endswith(REPORT_FILE) and self.errors:
             error = self.errors.pop(0)
             self.raised.append(error)
@@ -485,13 +488,15 @@ def test_retry_keeps_a_newer_captured_row_of_the_drop(
 
 
 @pytest.mark.parametrize("newer_row", [None, "written", "write fails"])
-def test_claim_whose_row_never_reached_memory_is_written_again_whole(
+def test_claim_whose_row_never_reached_memory_is_given_up(
     monkeypatch, tmp_path, caplog, newer_row
 ):
-    # Only when the in-memory report holds no captured row of the claim is
-    # the claim's own row written again, and never with fewer minutes than
-    # a captured row memory holds by then (an inventory sync's, which no
-    # claim confirmed).
+    # A claim is kept because memory holds its captured row that the file
+    # lacks. Should memory hold none (the claim's save failed before storing
+    # it), the claim's own row is not written from the claim: it could
+    # replace a newer row of the drop (an inventory sync's, with all its
+    # minutes). It is given up on, as before there were retries, and the
+    # retry writes nothing.
     twitch = report_twitch(monkeypatch, tmp_path)
     drop = make_drop()
     save_progress(twitch, drop)
@@ -510,6 +515,7 @@ def test_claim_whose_row_never_reached_memory_is_written_again_whole(
     loop = SyncPasses(monkeypatch, twitch, tmp_path)
     # Accepted with lagging minutes when a newer row follows.
     loop.claims[0] = lambda: claim(twitch, drop, earned=newer_row is None)
+    before_retry = {}
 
     def inventory_reads_it_claimed():
         if newer_row == "write fails":
@@ -518,6 +524,7 @@ def test_claim_whose_row_never_reached_memory_is_written_again_whole(
                 inventory_snapshot(twitch, 10)
         elif newer_row == "written":
             inventory_snapshot(twitch, 10)
+        before_retry.update(loop.observe(), replaces=replace.calls)
 
     loop.between[0] = inventory_reads_it_claimed
 
@@ -528,9 +535,12 @@ def test_claim_whose_row_never_reached_memory_is_written_again_whole(
     assert refused == [True]
     first, second = loop.seen
     assert progress_of(first["memory"]["drop-1"]) == ("in_progress", 5)
-    assert progress_of(second["memory"]["drop-1"]) == ("captured", 10)
-    assert second["file"]["drop-1"] == second["memory"]["drop-1"]
-    assert second["kept"] == []
+    # The retry changed neither memory nor the file, and wrote nothing.
+    assert second["memory"] == before_retry["memory"]
+    assert second["file"] == before_retry["file"]
+    assert replace.calls == before_retry["replaces"]
+    assert (first["kept"], second["kept"]) == (["drop-1"], [])
+    assert "the report holds no captured row of it" in caplog.text
 
 
 def test_claim_rows_are_tried_once_more_as_the_sync_thread_ends(monkeypatch, tmp_path):

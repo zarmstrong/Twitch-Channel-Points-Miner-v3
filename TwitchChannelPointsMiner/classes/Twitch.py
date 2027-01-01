@@ -18702,49 +18702,39 @@ class Twitch(object):
         """Write again the rows of an accepted claim that could not be
         written (see __write_claim_rows for the result).
 
-        The claim's write stored its row in the in-memory report before the
-        file write failed, as captured in this session, and such a row is
-        only ever replaced by another captured one (see
+        The claim's write stored its row in the in-memory report, captured
+        in this session, before touching the file, and such a row is only
+        ever replaced by another captured one (see
         DropReport.save_drop_claim_analytics). Each write of the drop puts
         in the file the row memory holds, so a write that leaves memory as
-        it is brings the file up to it: memory can hold a newer row of the
-        drop by now (an inventory sync that read it with all its minutes,
-        when the claim had fewer), which the claim's own payload, written
-        again, would replace. Only when memory holds no such row (the
-        claim's write failed before storing it) is the claim written
-        again, with no fewer minutes than a captured row of the drop that
-        memory holds unconfirmed."""
+        it is brings the file up to it. The claim's own payload is not
+        written again: memory can hold a newer row of the drop by now (an
+        inventory sync that read it with all its minutes, when the claim
+        had fewer), which it would replace.
+
+        With no such row in memory (the claim's write failed before storing
+        one, or its drop has no ID), nothing is known to be right to write:
+        the claim is given up on, as before there were retries."""
         key = self.__claim_report_key(claim_rows)
         mutex = getattr(self, "analytics_mutex", None)
         held = False
-        stored_progress = None
         if key is not None and mutex is not None:
             with mutex:
                 stored = (getattr(self, "drop_report_state", None) or {}).get(key)
-                if isinstance(stored, dict) and stored.get("status") == "captured":
-                    held = key in (
-                        getattr(self, "drop_report_captured_keys", None) or ()
-                    )
-                    stored_progress = (
-                        stored.get("current_minutes_watched") or 0,
-                        stored.get("percentage_progress") or 0,
-                    )
-        if not held or not claim_rows["variants"]:
-            if stored_progress is not None:
-                # A captured row of the drop that no claim confirmed (a
-                # progress snapshot read as captured, see
-                # DropReport.save_drop_claim_analytics), which the claim's
-                # row replaces: not with fewer minutes than it has.
-                drop = copy.copy(claim_rows["drop"])
-                drop.current_minutes_watched = max(
-                    drop.current_minutes_watched or 0, stored_progress[0]
+                held = (
+                    isinstance(stored, dict)
+                    and stored.get("status") == "captured"
+                    and key in (getattr(self, "drop_report_captured_keys", None) or ())
                 )
-                drop.percentage_progress = max(
-                    drop.percentage_progress or 0, stored_progress[1]
-                )
-                claim_rows = {**claim_rows, "drop": drop}
-            return self.__write_claim_rows(claim_rows)
         drop = claim_rows["drop"]
+        if not held:
+            logger.debug(
+                f"Not writing claimed drop {drop.id} to the Drops data again: "
+                "the report holds no captured row of it"
+            )
+            return True
+        if not claim_rows["variants"]:
+            return True
         # The drop's rewards share its row; the last one's is what memory
         # holds. Not captured, so the captured row in memory is kept and
         # written (see DropReport.save_drop_claim_analytics).
