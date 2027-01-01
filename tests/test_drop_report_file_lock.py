@@ -5,6 +5,7 @@ import copy
 import json
 import threading
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,9 @@ def drop(drop_id, minutes=10, name=None):
         current_minutes_watched=minutes,
         minutes_required=60,
         percentage_progress=minutes * 100 // 60,
+        # Before the awards the tests list (2026-12-01), so the awarded
+        # drops reconcile can take them as the drop's.
+        start_at=datetime(2026, 11, 1),
         end_at=None,
         item_art_url=None,
     )
@@ -143,7 +147,8 @@ def test_stalled_reconcile_of_awarded_drops_does_not_hold_up_the_report_readers(
     save_progress(twitch, drop("first", name="Badge"))
     stalled = StalledReplace(monkeypatch, "drops_by_category.json")
     inventory = {
-        "gameEventDrops": [{"name": "Badge", "lastAwardedAt": "2026-12-01T00:00:00Z"}]
+        "dropCampaignsInProgress": [],
+        "gameEventDrops": [{"name": "Badge", "lastAwardedAt": "2026-12-01T00:00:00Z"}],
     }
     results = []
     reconciling = run(
@@ -698,17 +703,18 @@ def test_row_finished_as_earned_is_not_put_back_in_progress_by_a_later_write(
 
 def awarded(*names):
     return {
+        "dropCampaignsInProgress": [],
         "gameEventDrops": [
             {"name": name, "lastAwardedAt": "2026-12-01T00:00:00Z"} for name in names
-        ]
+        ],
     }
 
 
 def test_reconcile_of_awarded_rewards_changes_the_file_only(tmp_path, twitch):
-    # The reward is matched by its name: an award of it for another drop or
-    # an earlier window must not show in the session and daily reports, which
-    # read memory, as minutes the drop was never watched. The drop's next
-    # write puts memory's row back in the file, as before #392.
+    # The reward is matched by its name (within the drop's window): an award
+    # of it for another drop must not show in the session and daily reports,
+    # which read memory, as minutes the drop was never watched. The drop's
+    # next write puts memory's row back in the file, as before #392.
     save_progress(twitch, drop("d", minutes=10), streamer="watcher")
 
     assert twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 1
@@ -782,10 +788,11 @@ def test_row_read_while_the_awarded_drops_reconcile_writes_is_still_written(
     save_progress(twitch, drop("d", minutes=10))
     save_progress(twitch, drop("e", minutes=10))
     inventory = {
+        "dropCampaignsInProgress": [],
         "gameEventDrops": [
             {"name": "Reward d", "lastAwardedAt": "2026-12-01T00:00:00Z"},
             {"name": "Reward e", "lastAwardedAt": "2026-12-01T00:00:00Z"},
-        ]
+        ],
     }
     results = []
 

@@ -48,6 +48,7 @@ from TwitchChannelPointsMiner.classes.DropInventory import (
     DropInventory,
     DropInventoryHooks,
     _drop_inventory_state,
+    inventory_progress_errored,
 )
 from TwitchChannelPointsMiner.classes.DropReport import (
     DropReport,
@@ -167,6 +168,7 @@ from TwitchChannelPointsMiner.constants import (
     WATCH_STREAK_RETRY_ROUNDS_DEFAULT,
     GQLOperations,
 )
+from TwitchChannelPointsMiner.data_migration import ANALYTICS_DATA_VERSION
 from TwitchChannelPointsMiner.durable_files import (
     flush_to_disk,
     fsync_directory,
@@ -558,6 +560,8 @@ class Twitch(object):
         "last_watch_status_logged_at",
         "drop_report_state",
         "drop_report_captured_keys",
+        "drop_report_file_only_captured_keys",
+        "confirmed_drop_rows_finished",
         "drop_inventory_progress",
         "drop_inventory_cache_lock",
         "reward_group_finished_lock",
@@ -619,6 +623,7 @@ class Twitch(object):
         "twitchdrops_app_stand_down_logged_at",
         "twitchdrops_app_campaign_filtered_slugs",
         "twitchdrops_app_open_reported_names",
+        "twitchdrops_app_known_campaigns",
         "twitch_campaign_names_by_game",
         "active_drop_campaigns",
         "active_drop_campaign_deadlines",
@@ -866,6 +871,9 @@ class Twitch(object):
         self.unevaluated_category_slugs = set()
         self.awarded_game_event_drops = {}
         self.twitchdrops_app_campaigns = {}
+        # {catalog campaign ID: (name, ends_at)}, kept across catalog
+        # refreshes (see __linked_reward_records).
+        self.twitchdrops_app_known_campaigns = {}
         self.twitchdrops_app_game_names = {}
         self.game_directory_slugs = {}
         self.category_game_slugs = {}
@@ -1913,9 +1921,229 @@ class Twitch(object):
             labels.append(f"{len(progress) - 3} more")
         return ", ".join(labels)
 
+    @staticmethod
+    def __progress_rows_of(progress_by_game, campaign_ids) -> tuple:
+        """The progress-cache rows of the campaigns campaign_ids, under
+        whichever game they are filed, once each (a reward campaign's row
+        is filed under every category it counts in)."""
+        if not campaign_ids:
+            return ()
+        return tuple(
+            sorted(
+                {
+                    row
+                    for rows in (progress_by_game or {}).values()
+                    for row in rows
+                    if row[0] in campaign_ids
+                }
+            )
+        )
+
+    def __badge_pick_progress_campaigns(self, streamer) -> frozenset:
+        """The campaign IDs whose progress rows tell whether a Drop badge
+        channel is earning (#709): those its last check resolved
+        (stream.campaigns_ids) and those of the stored watch-reward records
+        they stand for (see __linked_reward_records). The stall check reads
+        rows by the live game, and a badge channel's campaigns can be filed
+        under other games: a reward's under each category it counts in, a
+        special-events campaign under Special Events."""
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return frozenset()
+        game_slug = self.__slugify(stream.game_name() or "")
+        campaign_ids = {
+            str(campaign_id)
+            for campaign_id in (getattr(stream, "campaigns_ids", None) or [])
+            if campaign_id not in [None, ""]
+        }
+        linked = {
+            str(record.get("id"))
+            for campaign_id in campaign_ids
+            for record in self.__linked_reward_records(campaign_id, game_slug)
+            if record.get("id") not in [None, ""]
+        }
+        return frozenset(campaign_ids | linked)
+
+    def __row_counts_on_live_game(self, row, streamer) -> bool:
+        """Whether watching the channel's live game can advance the drop a
+        progress-cache row stands for. A reward campaign's groups can count
+        in different categories (one in Pokémon GO, another in UNITE), so
+        its rows are judged one drop at a time, by its group's categories
+        (game ID first, slug as fallback, see __counts_in_categories): a
+        group naming none, or a record whose groups were answered
+        incompletely, counts anywhere. A row of no stored reward record (a
+        Drop campaign's) counts, and so does one whose drop the record no
+        longer lists, if the campaign counts there at all."""
+        record = self.__watch_reward_campaigns().get(str(row[0]))
+        if not isinstance(record, dict):
+            return True
+        drop = next(
+            (
+                drop
+                for drop in record.get("timeBasedDrops") or []
+                if isinstance(drop, dict) and str(drop.get("id")) == str(row[2])
+            ),
+            None,
+        )
+        if drop is None:
+            return self.__reward_counts_on_live_game(row[0], streamer)
+        categories = [
+            category
+            for category in (drop.get("_reward_group") or {}).get("categories") or []
+            if isinstance(category, dict)
+        ]
+        details = record.get("_watch_reward") or {}
+        if not categories or details.get("groups_incomplete") is True:
+            return True
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return True
+        return self.__counts_in_categories(
+            categories,
+            (getattr(stream, "game", None) or {}).get("id"),
+            self.__slugify(stream.game_name() or ""),
+        )
+
+    def __stall_alternative_earns(
+        self, candidate, game_slug, campaign_ids, progress_by_game, stalled_rows=()
+    ) -> bool:
+        """Whether the candidate can take over from a channel whose Drop
+        progress stalled, apart from the checks every candidate gets (live,
+        Drops-eligible, not benched, not just online). For a stall found by
+        the live game game_slug (campaign_ids None, a category or wildcard
+        channel's): a category or wildcard channel live in the same game, as
+        before. For a Drop badge channel's stall, found by its campaigns
+        (#709, see __badge_pick_progress_campaigns): a category, wildcard or
+        badge channel that earns one of them, by a row of one that allows it
+        (a row of an allow-listed campaign names its channels): a row filed
+        under the game it is live in, or one of its own campaigns' rows. Its
+        live game alone says nothing: its campaigns can be others."""
+        candidate_slug = self.__slugify(candidate.stream.game_name() or "")
+        if campaign_ids is None:
+            return is_category_tier(candidate) and candidate_slug == game_slug
+        badge = StreamerSource.BADGES in discovery_sources(candidate)
+        if not (is_category_tier(candidate) or badge):
+            return False
+
+        def earns(row):
+            # A quest tied to one game counts only where the channel's tray
+            # lists it (#563): its row names no channels. A watch reward's
+            # drop counts only in its group's categories, wherever the row
+            # is filed, and it must be one of the drops that stalled.
+            return (
+                row[0] in campaign_ids
+                and (row[6] is None or candidate.username in row[6])
+                and (row[0], row[2]) in stalled_drops
+                and self.__quest_participates(row[0], candidate)
+                and self.__row_counts_on_live_game(row, candidate)
+            )
+
+        stalled_drops = {(row[0], row[2]) for row in stalled_rows or ()}
+        # Its resolved campaigns, with the reward records a catalog
+        # campaign among them stands for (a category channel's check can
+        # fall back to the catalog too).
+        candidate_ids = self.__badge_pick_progress_campaigns(candidate)
+
+        # A row filed under its live game: the campaign counts there, unless
+        # the candidate's own check resolved campaigns and this isn't one.
+        if any(
+            earns(row) and (not candidate_ids or row[0] in candidate_ids)
+            for row in (progress_by_game or {}).get(candidate_slug) or ()
+        ):
+            return True
+        return any(
+            earns(row)
+            for row in self.__progress_rows_of(
+                progress_by_game, candidate_ids & campaign_ids
+            )
+        )
+
+    def __selector_would_pick(
+        self, candidate, now, priority=None, source_priority=None
+    ) -> bool:
+        """Whether MinuteWatchedSelector.select can give the candidate a
+        slot at all, by the filters it applies besides being online and
+        Drops-eligible: no active ban, and under its points limit and not
+        streak-only, or with a streak worth watching (#711); and one of the
+        configured priorities (when given) takes it: ORDER, POINTS_* and
+        DROPS take any channel left (a Drops-eligible one for DROPS), STREAK
+        one with a streak pending, SUBSCRIBED one with a points multiplier,
+        FAVORITE a favorite. A stall rotation to a channel it would drop
+        leaves the Drops slot empty: discovered channels get no backfill. A
+        channel ranked under another of its sources (a followed one that
+        category discovery found too, by source_priority, see
+        discovery_source) can be backfilled into the freed slot whatever
+        the priorities."""
+        if self.__channel_ban_active(candidate, now):
+            return False
+        if not (
+            (
+                self._has_reached_points_limit(candidate) is False
+                and not self._is_streak_only(candidate)
+            )
+            or self._streak_worth_watching(candidate)
+        ):
+            return False
+        if priority is None:
+            return True
+        from TwitchChannelPointsMiner.classes.entities.Streamer import (
+            DROP_DISCOVERY_SOURCES,
+            discovery_source,
+        )
+        from TwitchChannelPointsMiner.classes.Settings import Priority
+
+        if discovery_source(candidate, source_priority) not in DROP_DISCOVERY_SOURCES:
+            return True
+        for prior in priority:
+            if prior in (
+                Priority.ORDER,
+                Priority.POINTS_ASCENDING,
+                Priority.POINTS_DESCENDING,
+                Priority.DROPS,
+            ):
+                return True
+            if (
+                (
+                    prior == Priority.STREAK
+                    and self._has_pending_watch_streak(candidate) is True
+                )
+                or (
+                    prior == Priority.SUBSCRIBED
+                    and candidate.viewer_has_points_multiplier()
+                )
+                or (
+                    prior == Priority.FAVORITE
+                    and getattr(getattr(candidate, "settings", None), "favorite", False)
+                )
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def __health_cooldowns(health, now) -> set:
+        """The (live game slug, login) pairs benched now by the stall
+        states in health, which the selector skips. A Drop badge channel's
+        state is keyed (live game slug, login), the others' by the slug."""
+        return {
+            (key[0] if isinstance(key, tuple) else key, username)
+            for key, state in health.items()
+            for username, deadline in state.get("blocked_until", {}).items()
+            if deadline > now
+        }
+
     def __drop_progress_streamer_cooldowns(
-        self, streamers, now: float, stall_seconds: float
+        self,
+        streamers,
+        now: float,
+        stall_seconds: float,
+        priority=None,
+        source_priority=None,
     ) -> set:
+        """The (live game slug, login) pairs the watch selection skips this
+        pass because their Drop progress stalled while watched. priority
+        and source_priority, the configured selection priorities and source
+        order, decide which replacements the selector can watch (see
+        __selector_would_pick)."""
         if stall_seconds <= 0:
             self.drop_watch_health = {}
             return set()
@@ -1924,29 +2152,53 @@ class Twitch(object):
         health = getattr(self, "drop_watch_health", {})
         self.drop_watch_health = health
 
-        for game_slug in list(health):
-            if game_slug not in progress_by_game:
-                health.pop(game_slug, None)
+        for key in list(health):
+            # A Drop badge channel's state is its own, filed under its live
+            # game and its login, and kept by its campaigns' rows (see below).
+            entry = health[key]
+            if "campaign_ids" in entry:
+                has_rows = bool(
+                    self.__progress_rows_of(progress_by_game, entry["campaign_ids"])
+                )
+            else:
+                has_rows = key in progress_by_game
+            if not has_rows:
+                health.pop(key, None)
                 continue
-            blocked_until = health[game_slug].get("blocked_until", {})
+            blocked_until = health[key].get("blocked_until", {})
             for username, deadline in list(blocked_until.items()):
                 if deadline <= now:
                     blocked_until.pop(username, None)
 
+        # A state whose channel wasn't watched this pass waits: no progress
+        # while another source had the slot, while it was benched, or while
+        # it was live in another game isn't a stall, so its clock restarts
+        # when it's back. Watched but not judged (its Drops condition
+        # briefly not True, the selector keeping it as a pick still farming)
+        # isn't a gap. Recorded on stale-inventory passes too, which judge
+        # nothing.
+        watching_now = {
+            (self.__slugify(streamer.stream.game_name() or ""), streamer.username)
+            for streamer in streamers
+            if streamer.is_watching is True
+            and getattr(streamer, "stream", None) is not None
+        }
+        for key, state in health.items():
+            state_slug = key[0] if isinstance(key, tuple) else key
+            if (state_slug, state.get("username")) not in watching_now:
+                state["unwatched"] = True
+
         inventory_updated_at = getattr(self, "drop_inventory_progress_updated_at", 0)
         if inventory_updated_at == 0 or (now - inventory_updated_at) > 3 * 60:
-            return {
-                (game_slug, username)
-                for game_slug, state in health.items()
-                for username, deadline in state.get("blocked_until", {}).items()
-                if deadline > now
-            }
+            return self.__health_cooldowns(health, now)
 
         # A configured or followed stream that took the Drops slot from a
         # discovered pick it covers is watched for stalls too. When Twitch
         # does not credit it, it stops covering discovered picks for the rest
         # of that broadcast and the slot goes back to the rules it had before
-        # covering existed; the stream itself is not benched.
+        # covering existed; the stream itself is not benched. So is a Drop
+        # badge channel (#709), which badge discovery finds by a catalog
+        # slug that may be no category its campaigns count in.
         covering_streamer = getattr(self, "drop_slot_covering_streamer", None)
         current_broadcasts = {
             streamer.username: getattr(streamer.stream, "broadcast_id", None)
@@ -1963,6 +2215,7 @@ class Twitch(object):
             if streamer.is_watching is True
             and (
                 is_category_tier(streamer)
+                or StreamerSource.BADGES in discovery_sources(streamer)
                 or (
                     covering_streamer is not None
                     and streamer.username == covering_streamer
@@ -1970,15 +2223,45 @@ class Twitch(object):
             )
             and self.__drops_condition(streamer) is True
         ]
+        judged = []
         for streamer in watched_streamers:
             game_name = streamer.stream.game_name() or ""
             game_slug = self.__slugify(game_name)
-            progress = progress_by_game.get(game_slug)
-            if not progress:
-                continue
-
+            # A Drop badge channel is judged by its own campaigns' rows,
+            # whichever game they are filed under: its live game's rows can
+            # be other campaigns' (see __badge_pick_progress_campaigns).
+            campaign_ids = None
+            key = game_slug
+            if StreamerSource.BADGES in discovery_sources(streamer):
+                campaign_ids = self.__badge_pick_progress_campaigns(streamer)
+                # Only the drops its live game can advance: another
+                # category's group of the same campaign moving (watched
+                # elsewhere) says nothing about this channel.
+                progress = tuple(
+                    row
+                    for row in self.__progress_rows_of(progress_by_game, campaign_ids)
+                    if self.__row_counts_on_live_game(row, streamer)
+                )
+                # Its own state: another channel live in the game is judged
+                # by other rows, which must not restart its clock.
+                key = (game_slug, streamer.username)
+            else:
+                progress = progress_by_game.get(game_slug)
+            if progress:
+                judged.append(
+                    (streamer, game_name, game_slug, key, campaign_ids, progress)
+                )
+        # The channels judged under each state this pass. Two category or
+        # wildcard channels watched at once in one game (one in the Drops
+        # slot, one the Followers list loaded too, say) share its state and
+        # its rows: the one it follows keeps it, or each would restart the
+        # other's clock on every pass.
+        judged_names: dict = {}
+        for streamer, _, _, key, _, _ in judged:
+            judged_names.setdefault(key, set()).add(streamer.username)
+        for streamer, game_name, game_slug, key, campaign_ids, progress in judged:
             state = health.setdefault(
-                game_slug,
+                key,
                 {
                     "username": streamer.username,
                     "progress": progress,
@@ -1988,9 +2271,16 @@ class Twitch(object):
                     "waiting_for_alternative": None,
                 },
             )
+            owner = state.get("username")
+            if owner != streamer.username and owner in judged_names[key]:
+                continue
+            if campaign_ids is None:
+                state.pop("campaign_ids", None)
+            else:
+                state["campaign_ids"] = campaign_ids
             blocked_until = state["blocked_until"]
 
-            if state.get("username") != streamer.username:
+            if state.pop("unwatched", False) or owner != streamer.username:
                 state["username"] = streamer.username
                 state["progress"] = progress
                 state["last_progress_at"] = now
@@ -2045,19 +2335,41 @@ class Twitch(object):
                 continue
 
             alternatives = []
+            # Benched channels, as the selector skips them: by their own
+            # live game, whichever state benched them.
+            benched = self.__health_cooldowns(health, now)
             for candidate in streamers:
                 if (
                     candidate.username == streamer.username
                     or candidate.is_online is not True
-                    or not is_category_tier(candidate)
-                    or self.__slugify(candidate.stream.game_name() or "") != game_slug
+                    or not self.__stall_alternative_earns(
+                        candidate,
+                        game_slug,
+                        campaign_ids,
+                        progress_by_game,
+                        stalled_rows=progress,
+                    )
                     or self.__drops_condition(candidate) is not True
+                    or not self.__selector_would_pick(
+                        candidate, now, priority, source_priority
+                    )
                     or blocked_until.get(candidate.username, 0) > now
+                    or (
+                        self.__slugify(candidate.stream.game_name() or ""),
+                        candidate.username,
+                    )
+                    in benched
                     or (candidate.online_at != 0 and (now - candidate.online_at) <= 30)
                 ):
                     continue
                 alternatives.append(candidate.username)
 
+            # Rows found by a badge channel's campaigns are no game's.
+            channel_label = (
+                f"{game_name} channel"
+                if campaign_ids is None
+                else "channel for these campaigns"
+            )
             if alternatives:
                 blocked_until[streamer.username] = now + stall_seconds
                 state["username"] = None
@@ -2066,7 +2378,7 @@ class Twitch(object):
                 logger.warning(
                     f"{Fore.YELLOW}Drop progress has not changed for "
                     f"{stalled_for / 60:.0f}m on {streamer.username}; rotating to "
-                    f"another eligible {game_name} channel ({', '.join(alternatives)}). "
+                    f"another eligible {channel_label} ({', '.join(alternatives)}). "
                     f"Current progress: {self.__drop_progress_label(progress)}"
                     f"{Fore.RESET}",
                     extra={
@@ -2079,18 +2391,13 @@ class Twitch(object):
                 logger.warning(
                     f"{Fore.YELLOW}Drop progress has not changed for "
                     f"{stalled_for / 60:.0f}m on {streamer.username}, but no other "
-                    f"eligible live {game_name} channel is available; continuing to "
+                    f"eligible live {channel_label} is available; continuing to "
                     f"watch. Current progress: {self.__drop_progress_label(progress)}"
                     f"{Fore.RESET}",
                     extra={"emoji": ":warning:", "event": Events.DROP_STATUS},
                 )
 
-        return {
-            (game_slug, username)
-            for game_slug, state in health.items()
-            for username, deadline in state.get("blocked_until", {}).items()
-            if deadline > now
-        }
+        return self.__health_cooldowns(health, now)
 
     def __drop_variant_entries(self, drop_dict):
         benefit_edges = drop_dict.get("benefitEdges", []) or []
@@ -5947,6 +6254,26 @@ class Twitch(object):
 
             if campaigns:
                 self.twitchdrops_app_campaigns[requested_slug] = campaigns
+                # Kept when the next refresh clears the catalog first, so
+                # that a channel's catalog campaign still links to its
+                # reward record meanwhile (see __linked_reward_records).
+                self.twitchdrops_app_known_campaigns = {
+                    **{
+                        campaign_id: known
+                        for campaign_id, known in (
+                            getattr(self, "twitchdrops_app_known_campaigns", None) or {}
+                        ).items()
+                        if (self.__parse_twitch_datetime(known[1]) or now) >= now
+                    },
+                    **{
+                        str(campaign["id"]): (
+                            str(campaign.get("name") or ""),
+                            campaign.get("ends_at"),
+                        )
+                        for campaign in campaigns
+                        if campaign.get("id")
+                    },
+                }
                 report_game_name = str(report.get("game") or "").strip()
                 if report_game_name:
                     self.twitchdrops_app_game_names[requested_slug] = report_game_name
@@ -7117,6 +7444,221 @@ class Twitch(object):
             if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
         }
 
+    def __linked_reward_records(self, campaign_id, game_slug) -> list:
+        """The stored watch-reward records (see watch_reward_campaigns) a
+        campaign ID a channel's check resolved stands for (#709): the record
+        stored under that ID, or, for a campaign of the Twitch Drops gist
+        catalog for game_slug, the records with the catalog campaign's name
+        and end time. The catalog's IDs are its own ("twitchdrops-app-...",
+        see TwitchDropsApp.parse_campaign) and never Twitch's, so name and
+        end time are the only link, the same pair (with the game) that joins
+        completedRewardCampaigns to the catalog (see
+        completed_signature_matches, __twitchdrops_app_fallback); the game
+        can't be compared here, since the catalog's (Pokémon) need not be one
+        of the reward's categories (Pokémon GO, ...). Names are compared by
+        __campaign_name_key or by slug, which also drops accents: the
+        catalog writes "Pokemon" where Twitch writes "Pokémon". End times
+        must agree within a second; another edition or another game's
+        campaign of the same name ends at another time.
+
+        The catalog campaign is looked up in the catalog, and failing that in
+        twitchdrops_app_known_campaigns: a refresh clears the catalog before
+        it reads it again, and a channel's last check can still name the
+        campaign meanwhile.
+
+        Empty when nothing links it: a Drop campaign, a dashboard or
+        authoritative summary, or a catalog campaign whose reward record
+        isn't stored (or ends at another time)."""
+        records = list(self.__watch_reward_campaigns().values())
+        if not records:
+            return []
+        campaign_id = str(campaign_id)
+        stored = self.__watch_reward_campaigns().get(campaign_id)
+        if stored is not None:
+            return [stored]
+        catalog = [
+            (str(campaign.get("name") or ""), campaign.get("ends_at"))
+            for campaign in (
+                (getattr(self, "twitchdrops_app_campaigns", None) or {}).get(game_slug)
+                or []
+            )
+            if isinstance(campaign, dict)
+            and str(campaign.get("id") or "") == campaign_id
+        ]
+        if not catalog:
+            known = (getattr(self, "twitchdrops_app_known_campaigns", None) or {}).get(
+                campaign_id
+            )
+            catalog = [known] if known is not None else []
+
+        def links(entry, record):
+            name, ends_at = entry
+            key = self.__campaign_name_key(name)
+            name_slug = self.__slugify(name)
+            if not (
+                (key and self.__campaign_name_key(record.get("name")) == key)
+                or (
+                    name_slug
+                    and self.__slugify(str(record.get("name") or "")) == name_slug
+                )
+            ):
+                return False
+            entry_end = self.__parse_twitch_datetime(ends_at)
+            record_end = self.__parse_twitch_datetime(record.get("endAt"))
+            return (
+                entry_end is not None
+                and record_end is not None
+                and abs((entry_end - record_end).total_seconds()) <= 1
+            )
+
+        return [
+            record
+            for record in records
+            if isinstance(record, dict)
+            and any(links(entry, record) for entry in catalog)
+        ]
+
+    def __counts_in_categories(self, categories, game_id, game_slug) -> bool:
+        """Whether a stream of the game with ID game_id (slug game_slug)
+        counts in one of the reward categories: one has the game's ID or,
+        failing that, its slug (the rule of Campaign.reward_category_for)."""
+        if game_id not in [None, ""] and any(
+            str(category.get("id") or "") == str(game_id) for category in categories
+        ):
+            return True
+        return bool(game_slug) and any(
+            self.__slugify(category.get("displayName") or category.get("name") or "")
+            == game_slug
+            for category in categories
+        )
+
+    def __reward_record_counts_in(self, record, game_id, game_slug) -> bool:
+        """Whether watching a stream of the game with ID game_id (slug
+        game_slug) can still earn a drop of the stored watch-reward record:
+        the record is open and not named closed, and one of its drops is
+        neither claimed, claimable nor finished, its window is open, it
+        needs more minutes, its subscription requirement is met, its lane is
+        selected now (see lane_drop_selected), and it counts in that game.
+        A drop counts in a game when one of its group's categories has the
+        game's ID or, failing that, its slug (the rule of
+        Campaign.reward_category_for), or when the group names no category.
+        These are the drops a progress row stands for (see
+        __watch_reward_progress_rows).
+
+        A record stored with no progress known (only the reward-group lookup
+        answered) keeps its categories but no drops (see
+        __remember_watch_reward_campaign): nothing says whether it is finished,
+        so it counts in a game among its categories, or anywhere when it
+        names none.
+
+        A record whose reward groups were answered incompletely
+        (_watch_reward.groups_incomplete) counts anywhere unless it is
+        closed: a group whose categories are missing can count in the game,
+        and one missing altogether can still have something to watch for."""
+        if self.__is_open_drop_campaign(
+            record
+        ) is not True or self.__quest_named_closed(record.get("id")):
+            return False
+        details = record.get("_watch_reward") or {}
+        # Some group's categories weren't answered, or a group limited to
+        # channels was left out at conversion: the ones stored don't say
+        # where the record can't count.
+        incomplete = (
+            details.get("groups_incomplete") is True
+            or details.get("channel_limited_groups") is True
+        )
+        if details.get("progress_known") is not True:
+            categories = [
+                category
+                for category in details.get("categories") or []
+                if isinstance(category, dict)
+            ]
+            return (
+                incomplete
+                or not categories
+                or self.__counts_in_categories(categories, game_id, game_slug)
+            )
+        now = utc_now()
+        accepted_ids = getattr(self, "accepted_drop_ids", None) or ()
+        selections = getattr(self, "reward_track_selections", None)
+        for drop in record.get("timeBasedDrops") or []:
+            if not isinstance(drop, dict):
+                continue
+            group = drop.get("_reward_group") or {}
+            drop_self = drop.get("self") or {}
+            if (
+                drop_self.get("isClaimed") is True
+                or group.get("claimable") is True
+                or group.get("finished") is True
+                or str(drop.get("id")) in accepted_ids
+            ):
+                continue
+            starts_at = self.__parse_twitch_datetime(drop.get("startAt"))
+            ends_at = self.__parse_twitch_datetime(drop.get("endAt"))
+            if (starts_at is not None and starts_at > now) or (
+                ends_at is not None and ends_at <= now
+            ):
+                continue
+            required = drop.get("requiredMinutesWatched") or 0
+            current = drop_self.get("currentMinutesWatched") or 0
+            if required <= 0 or current >= required:
+                continue
+            if drop_sub_requirement_unmet(drop):
+                continue
+            if not lane_drop_selected(drop, selections):
+                continue
+            categories = [
+                category
+                for category in group.get("categories") or []
+                if isinstance(category, dict)
+            ]
+            if incomplete or not categories:
+                return True
+            if self.__counts_in_categories(categories, game_id, game_slug):
+                return True
+        # A group the answer left out may still count here and have
+        # something to watch for: missing data keeps the campaign.
+        return incomplete
+
+    def __outside_reward_categories(self, campaign_id, streamer) -> bool:
+        """Whether a campaign counted for a Drop badge channel can't be
+        earned there because it is a watch reward that counts only in other
+        categories (#709). Badge discovery finds channels by the catalog's
+        game slug, which can be a parent category (Pokémon) of the ones the
+        reward's groups count in (Pokémon GO, Pokémon UNITE, ...), and a
+        channel listing that leaves the campaign out sends the check to the
+        catalog campaign instead, which carries no categories.
+
+        True only when the campaign links to stored reward records (see
+        __linked_reward_records) and none of them can still earn a drop in
+        the channel's live game (see __reward_record_counts_in). A campaign
+        that links to no record is kept: Twitch's listing can leave out a
+        campaign that runs on the channel, and without the record nothing
+        says where it counts. Channels of other sources are judged as
+        before: a category channel's campaigns are those of its own
+        category."""
+        if StreamerSource.BADGES not in discovery_sources(streamer):
+            return False
+        return not self.__reward_counts_on_live_game(campaign_id, streamer)
+
+    def __reward_counts_on_live_game(self, campaign_id, streamer) -> bool:
+        """Whether watching the channel's live game can earn the campaign,
+        as far as stored watch-reward records say: False only when the
+        campaign links to records (see __linked_reward_records) and none of
+        them can still earn a drop there (see __reward_record_counts_in)."""
+        stream = getattr(streamer, "stream", None)
+        if stream is None:
+            return True
+        game_slug = self.__slugify(stream.game_name() or "")
+        records = self.__linked_reward_records(campaign_id, game_slug)
+        if not records:
+            return True
+        game_id = (getattr(stream, "game", None) or {}).get("id")
+        return any(
+            self.__reward_record_counts_in(record, game_id, game_slug)
+            for record in records
+        )
+
     def __earnable_campaign_ids(self, campaign_ids, game_slug, streamer):
         """What a channel's cached positive eligibility in a category still
         rests on: (counted, earnable), counted being the campaigns it rests
@@ -7124,11 +7666,14 @@ class Twitch(object):
         __counted_campaign_ids, __quest_named_closed), and earnable those of
         them still earnable on the channel. Every exclusion is applied to
         each campaign: a quest that has nothing to watch for on a lane
-        selected now in the channel's category (see __lane_waiting_ids), and
-        a quest tied to one game the channel does not take part in (#563,
-        see __quest_participates), are not earnable. Any other campaign (a
-        Drop campaign, a sitewide quest, a game-tied quest the channel takes
-        part in, on a lane selected or none) is.
+        selected now in the channel's category (see __lane_waiting_ids), a
+        quest tied to one game the channel does not take part in (#563,
+        see __quest_participates), and, on a Drop badge channel, a watch
+        reward that counts only in categories other than the channel's
+        live game (#709, see __outside_reward_categories), are not
+        earnable. Any other campaign (a Drop campaign, a sitewide quest, a
+        game-tied quest the channel takes part in, on a lane selected or
+        none) is.
 
         Decided from the lanes and trays known now, each time the channel is
         judged: the count is only replaced by the next check or discovery
@@ -7149,6 +7694,7 @@ class Twitch(object):
             for campaign_id in counted
             if campaign_id not in waiting
             and self.__quest_participates(campaign_id, streamer)
+            and not self.__outside_reward_categories(campaign_id, streamer)
         }
         return counted, earnable
 
@@ -7218,9 +7764,10 @@ class Twitch(object):
                 )
                 if counted and not earnable:
                     # Counted only for quests not earnable here, whatever
-                    # the reason for each: a lane no longer selected, or a
+                    # the reason for each: a lane no longer selected, a
                     # game-tied quest this channel's tray does not list
-                    # (#563). See __earnable_campaign_ids.
+                    # (#563), or a reward counting only in other categories
+                    # (#709). See __earnable_campaign_ids.
                     return False
             return eligible_campaigns > 0
 
@@ -10303,13 +10850,15 @@ class Twitch(object):
 
         - ``_reconcile_due_watch_streaks`` clears confirmed pending streaks
           before the slots are chosen;
-        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
-          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
-          log, reading the previous cycle's ``is_watching``. Its result
-          feeds the eligibility filter;
         - ``check_streamer_online`` (Twitch requests) refreshes stale
           streamers before they are filtered;
-        - ``__refresh_channel_bans`` (Twitch requests) updates ban state.
+        - ``__refresh_channel_bans`` (Twitch requests) updates ban state;
+        - the Drops stall check (``__drop_progress_streamer_cooldowns``)
+          updates ``drop_watch_health`` and ``drop_cover_revoked`` and may
+          log, reading the previous cycle's ``is_watching`` and the online
+          and ban state just refreshed (a replacement found offline or
+          banned this cycle isn't rotated to). Its result feeds the
+          eligibility filter.
 
         The decisions themselves (the eligibility filter, the priority and
         source order, Drops stickiness, the one-Drops-slot arbitration and
@@ -10344,11 +10893,6 @@ class Twitch(object):
             max_minutes=watch_streak_max_minutes,
             **retry_kwargs,
         )
-        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
-            streamers_snapshot,
-            now,
-            max(float(drop_progress_stall_minutes), 0) * 60,
-        )
         # Refresh eligibility for every online streamer before filtering
         # streamers_index below - a category streamer excluded here for a
         # stale/negative __drops_condition result would otherwise never be
@@ -10381,6 +10925,17 @@ class Twitch(object):
             # Never let the ban check stop the watcher; channels keep
             # their last known state.
             logger.debug(f"Channel ban check failed: {e}")
+
+        # After the online and ban refreshes: a stall rotation must not
+        # count on a replacement this cycle's refresh just found offline or
+        # banned, which would leave the slot empty for the whole cooldown.
+        drop_progress_cooldowns = self.__drop_progress_streamer_cooldowns(
+            streamers_snapshot,
+            now,
+            max(float(drop_progress_stall_minutes), 0) * 60,
+            priority=priority,
+            source_priority=getattr(state, "source_priority", None),
+        )
 
         hooks = MinuteWatchedSelectionHooks(
             drop_state=self,
@@ -13469,20 +14024,28 @@ class Twitch(object):
         )
 
     @staticmethod
-    def __finish_report_file_rows(finish):
+    def __finish_report_file_rows(finish, missing_rows=None):
         """Apply `finish` to the rows of the saved report, and save it again
-        if it changed one. Called with the report file's lock held, and not
-        the analytics lock."""
+        if it changed one. `missing_rows`, when given, is then called with
+        the file's rows and returns the ones to add at its end; with rows to
+        add, a report file that doesn't exist is created. Called with the
+        report file's lock held, and not the analytics lock."""
         if Settings.enable_analytics is not True:
             return
         analytics_file = os.path.join(Settings.analytics_path, "drops_by_category.json")
-        if os.path.isfile(analytics_file) is False:
+        if missing_rows is None and os.path.isfile(analytics_file) is False:
             return
         # A file that can't be read is moved aside and has no rows to finish;
         # the report's next write recreates it.
         data = _read_drops_report_file(analytics_file)
-        if not [row for row in data.get("drops", []) if finish(row)]:
+        rows = data.get("drops", [])
+        changed = [row for row in rows if finish(row)]
+        added = missing_rows(rows) if missing_rows is not None else []
+        if not changed and not added:
             return
+        if added:
+            data["drops"] = rows + added
+            data["version"] = ANALYTICS_DATA_VERSION
         temp_file = analytics_file + ".temp"
         try:
             with open(temp_file, "w", encoding="utf-8") as temp_handle:
@@ -14114,6 +14677,12 @@ class Twitch(object):
                     details["categories"] = (
                         list(details.get("categories") or []) + added
                     )
+                # Whether a channel-limited watch group was left out, as the
+                # newest answer says (an older one doesn't replace it).
+                if request_order >= (details.get("groups_order") or 0):
+                    details["channel_limited_groups"] = (
+                        campaign["_watch_reward"].get("channel_limited_groups") is True
+                    )
                 self.__take_lane_tracks(campaign["_watch_reward"], details)
             # Whether every group answered this time, whatever was left to
             # watch for: a group may have been added since that failed now,
@@ -14160,6 +14729,9 @@ class Twitch(object):
             if category["id"] not in known_ids
         ]
         details["groups_incomplete"] = source_details.get("groups_incomplete") is True
+        details["channel_limited_groups"] = (
+            source_details.get("channel_limited_groups") is True
+        )
         details["groups_order"] = source_details.get("groups_order") or 0
         Twitch.__take_lane_tracks(source_details, details)
 
@@ -16670,6 +17242,237 @@ class Twitch(object):
                 level=logging.DEBUG,
             )
 
+    def __prune_confirmed_drops(self, now):
+        """Forget the drops handled more than 2 days ago
+        (confirmed_drop_rows_finished), creating it when missing. Called
+        with the analytics lock held."""
+        self.confirmed_drop_rows_finished = {
+            drop_id: handled_at
+            for drop_id, handled_at in (
+                getattr(self, "confirmed_drop_rows_finished", None) or {}
+            ).items()
+            if now - handled_at <= 2 * 24 * 60 * 60
+        }
+
+    def __finish_confirmed_drop_rows(self, drop_ids, source):
+        """Mark captured the report rows of the Drop campaign drops Twitch
+        confirmed earned by their own ID: a channel listing's CLAIMED, never
+        CLAIMABLE (see __remember_finished_reward_groups). `source` names it
+        in the log. The drops of stored reward campaigns are left to
+        __finish_earned_reward_rows. An inventory award (gameEventDrops)
+        finishes nothing here: it names a benefit, not a drop, and several
+        drops can give the same benefit.
+
+        The campaign can leave the inventory before the next sync, and then
+        nothing else writes the drop's last row. A finished row is kept over
+        a later write of the drop from an older copy
+        (drop_report_captured_keys), and carries captured_on_confirmation,
+        which keeps it, with its full minutes, over a later write in the
+        file too (see DropReport._keep_confirmed_row). One only the file has
+        (written in an earlier run) is finished in the file alone and stays
+        out of memory, which the session and daily reports count as this
+        session's progress; drop_report_file_only_captured_keys keeps it
+        over any later write of the drop. A captured row whose minutes lag
+        behind (a claimed snapshot with fewer minutes) is finished again.
+        One only memory has, because its write failed, is added to the file.
+        A drop without a row gets none. Nothing is written to History: the
+        startup reconcile of awarded inventory rewards skips captured rows,
+        so the award of a drop finished here is not recorded there.
+
+        A drop is done when its rows could be read and written and the file
+        has every row memory has of it. That is remembered for 2 days
+        (confirmed_drop_rows_finished): until then it is done again only if
+        the in-memory report has got an unfinished row of it since, and after
+        that once more, for one read of the file. Done again, it is forgotten
+        until its rows are saved: a row captured in memory doesn't say that
+        the file has it. The caller must not hold the claim lock,
+        drop_report_order_lock, drops_report_file_lock, watch_reward_lock,
+        analytics_mutex or reward_group_finished_lock."""
+        mutex = getattr(self, "analytics_mutex", None)
+        if mutex is None or not drop_ids:
+            # No report to update, or nothing to update it with.
+            return
+        drop_ids = {str(drop_id) for drop_id in drop_ids}
+        drop_ids -= self.__stored_reward_drop_ids()
+
+        def settled(row):
+            # Captured with all its minutes: a claimed snapshot whose minutes
+            # lag behind (isClaimed with fewer minutes, marked failed past
+            # the drop's end) is finished again.
+            return (
+                row.get("status") == "captured"
+                and row.get("awaiting_claim") is not True
+                and row.get("failed_to_achieve") is not True
+                and (row.get("current_minutes_watched") or 0)
+                >= (row.get("minutes_required") or 0)
+                and (row.get("percentage_progress") or 0) >= 100
+            )
+
+        now = time.time()
+        with mutex:
+            self.__prune_confirmed_drops(now)
+            done = set(self.confirmed_drop_rows_finished)
+            captured_keys = getattr(self, "drop_report_captured_keys", None) or ()
+            state = getattr(self, "drop_report_state", None) or {}
+            unfinished = {
+                str(row.get("drop_id") or "")
+                for key, row in state.items()
+                if isinstance(row, dict) and not (settled(row) and key in captured_keys)
+            }
+        pending = drop_ids - (done - unfinished)
+        if not pending:
+            return
+        now_ms = round(now * 1000)
+        now_dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        finished = set()
+
+        def finish(row) -> bool:
+            # Called with the analytics lock held.
+            if (
+                not isinstance(row, dict)
+                or str(row.get("drop_id") or "") not in pending
+                or settled(row)
+            ):
+                return False
+            row.pop("awaiting_claim", None)
+            # Newer than the write it replaces (a lagging claimed one too).
+            row["x"] = now_ms
+            row["datetime"] = now_dt
+            row["status"] = "captured"
+            row["failed_to_achieve"] = False
+            row["current_minutes_watched"] = max(
+                row.get("current_minutes_watched") or 0,
+                row.get("minutes_required") or 0,
+            )
+            row["percentage_progress"] = 100
+            # In the file too: a later write of the drop keeps the row (see
+            # DropReport._keep_confirmed_row).
+            row["captured_on_confirmation"] = True
+            finished.add(str(row["drop_id"]))
+            return True
+
+        def finish_memory_rows():
+            """The pending drops' rows in memory, all made captured and kept
+            over a later write. Called with the analytics lock held."""
+            rows = []
+            for key, row in state.items():
+                if isinstance(row, dict) and str(row.get("drop_id") or "") in pending:
+                    finish(row)
+                    # Also a row captured by its minutes alone.
+                    captured_keys.add(key)
+                    rows.append(row)
+            return rows
+
+        try:
+            # The locks are taken as in __finish_earned_reward_rows.
+            with _drops_report_file_lock(self):
+                with mutex:
+                    state = getattr(self, "drop_report_state", None)
+                    if state is None:
+                        state = self.drop_report_state = {}
+                    captured_keys = getattr(self, "drop_report_captured_keys", None)
+                    if captured_keys is None:
+                        captured_keys = self.drop_report_captured_keys = set()
+                    # Before memory's rows change: put back once the file is
+                    # saved.
+                    for drop_id in pending:
+                        self.confirmed_drop_rows_finished.pop(drop_id, None)
+                    finish_memory_rows()
+
+                # The identity keys of the pending drops' rows this pass saves
+                # (or finds) in the file.
+                covered = set()
+                # Those of them only the file has: kept over later writes
+                # only once the file holds them captured.
+                file_only_found = set()
+
+                def finish_file_row(row) -> bool:
+                    if (
+                        not isinstance(row, dict)
+                        or str(row.get("drop_id") or "") not in pending
+                    ):
+                        return False
+                    key = self.__drop_report_identity_key(row)
+                    covered.add(key)
+                    with mutex:
+                        changed = finish(row)
+                        stored = state.get(key)
+                        if stored is None:
+                            # Written in an earlier run (only the file has
+                            # it): kept over any later write of the drop once
+                            # the file is saved (file_only_found), but not
+                            # taken into memory, which the session and daily
+                            # reports read as progress made since the
+                            # session's baseline.
+                            file_only_found.add(key)
+                        elif not settled(stored):
+                            # Also over an older copy another thread stored
+                            # since memory's rows were finished above.
+                            state[key] = row.copy()
+                            captured_keys.add(key)
+                        elif changed:
+                            # The file keeps what the report holds.
+                            row.update(stored)
+                    return changed
+
+                def rows_missing_from(file_rows):
+                    keys = {
+                        self.__drop_report_identity_key(row)
+                        for row in file_rows
+                        if isinstance(row, dict)
+                    }
+                    with mutex:
+                        # Finished again: another thread can have stored a
+                        # drop's first row since memory's were finished above.
+                        added = [
+                            row.copy()
+                            for row in finish_memory_rows()
+                            if self.__drop_report_identity_key(row) not in keys
+                        ]
+                    covered.update(
+                        self.__drop_report_identity_key(row) for row in added
+                    )
+                    return added
+
+                self.__finish_report_file_rows(finish_file_row, rows_missing_from)
+                with mutex:
+                    # Saved: a write of the drop that waits for the file's
+                    # lock, held here, now finds the key.
+                    if file_only_found:
+                        file_only = getattr(
+                            self, "drop_report_file_only_captured_keys", None
+                        )
+                        if file_only is None:
+                            file_only = self.drop_report_file_only_captured_keys = set()
+                        file_only.update(file_only_found)
+                    # A row another thread stored after the file was read
+                    # (its own write waits for the file's lock, held here) is
+                    # finished and kept now, so that write saves it captured.
+                    # Its drop is done only once a pass has saved every row
+                    # of it: until then the next confirmation does it again.
+                    late = {
+                        str(row.get("drop_id") or "")
+                        for row in finish_memory_rows()
+                        if Settings.enable_analytics is True
+                        and self.__drop_report_identity_key(row) not in covered
+                    }
+                    self.confirmed_drop_rows_finished.update(
+                        dict.fromkeys(pending - late, now)
+                    )
+        except (OSError, ValueError) as error:
+            # Tried again the next time Twitch confirms the drops.
+            self.__log_drop_check(
+                f"unable to mark confirmed drop rows in the report: {error}",
+                level=logging.DEBUG,
+            )
+            return
+        if finished:
+            self.__log_drop_check(
+                f"report rows marked captured from {source}: "
+                + ", ".join(sorted(finished)),
+                level=logging.DEBUG,
+            )
+
     def __sync_campaigns(self, campaigns):
         self.__log_drop_check("sync cycle: checking inventory for drop progress")
         # We need the inventory only for get the real updated value/progress
@@ -16684,18 +17487,7 @@ class Twitch(object):
             if isinstance(inventory, dict)
             else None
         )
-        error_paths = (
-            getattr(_drop_inventory_state, "error_paths", ())
-            if getattr(_drop_inventory_state, "inventory", None) is inventory
-            else ()
-        )
-        progress_path = ("currentUser", "inventory", "dropCampaignsInProgress")
-        progress_errored = any(
-            progress_path[: len(path)] == path
-            or path[: len(progress_path)] == progress_path
-            or path[:1] == ("dropCampaignsInProgress",)
-            for path in error_paths
-        )
+        progress_errored = inventory_progress_errored(inventory)
         self.drop_full_inventory_loaded = (
             isinstance(inventory, dict)
             and bool(inventory)
@@ -17462,7 +18254,10 @@ class Twitch(object):
         __prune_ended_reward_groups). A drop just past its end is still
         recorded, so the campaign sync's entity of it, built while it ran,
         doesn't read as watchable again; one past its end plus the grace is
-        neither recorded nor warned about."""
+        neither recorded nor warned about.
+
+        A drop whose newest word is claimed also has its report row finished
+        (see __finish_confirmed_drop_rows)."""
         now = utc_now()
         grace = timedelta(seconds=self.__reward_group_prune_grace_seconds())
         found = {}
@@ -17596,6 +18391,14 @@ class Twitch(object):
                 f"(Twitch: {mark.get('status')})",
                 level=logging.DEBUG,
             )
+        self.__finish_confirmed_drop_rows(
+            {
+                drop_id
+                for drop_id in newest
+                if drop_id in latest and latest[drop_id][1] in CLAIMED_GROUP_STATUSES
+            },
+            "a channel listing",
+        )
 
     @staticmethod
     def __finished_drop_expiry(drop_end, campaign_end=None, recorded_at=None):
