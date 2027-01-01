@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from TwitchChannelPointsMiner.classes import Twitch as twitch_module
+from TwitchChannelPointsMiner.classes import DropInventory as drop_inventory_module
 from TwitchChannelPointsMiner.classes.Twitch import Twitch
 from TwitchChannelPointsMiner.history import journal as journal_module
 from TwitchChannelPointsMiner.history.importer import JournalImporter
@@ -81,6 +82,9 @@ def row(drop_id="d1", item_name="M16A1", status="in_progress", **fields):
         "percentage_progress": 16,
         "failed_to_achieve": False,
         "item_art_url": None,
+        # Before every award the tests list, so the reconcile can take one
+        # as the drop's.
+        "drop_start_at": "2026-05-01T00:00:00Z",
     }
     entry.update(fields)
     return entry
@@ -109,7 +113,8 @@ def award(name="M16A1", last_awarded_at=AWARDED, reward_id="r-1", image=IMAGE):
 
 
 def inventory(*rewards):
-    return {"gameEventDrops": list(rewards)}
+    # No campaigns in progress: the rows' campaigns left the inventory.
+    return {"dropCampaignsInProgress": [], "gameEventDrops": list(rewards)}
 
 
 def reconcile(twitch, the_inventory):
@@ -220,7 +225,9 @@ def test_a_later_award_goes_to_its_drop_not_an_ended_drop_put_back_in_progress(
     )
 
     later = award(last_awarded_at="2026-07-10T09:00:00Z")
-    assert reconcile(twitch, inventory(later)) == 2
+    # Made after d1 ended, the award can only be d2's: d1 stays in progress.
+    assert reconcile(twitch, inventory(later)) == 1
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
 
     assert [record["drop_id"] for record in written(journal)] == ["d1", "d2"]
     assert imported(store, journal) == [
@@ -344,14 +351,14 @@ def test_a_row_without_a_drop_id_still_competes_for_an_award(tmp_path, twitch, j
     assert written(journal) == []
 
 
-def test_an_award_made_after_the_drop_ended_is_not_recorded_for_it(
+def test_an_award_made_after_the_drop_ended_doesnt_capture_or_record_it(
     tmp_path, twitch, journal
 ):
     write_rows(tmp_path, row(drop_end_at="2026-07-01T00:00:00Z"))
 
-    assert reconcile(twitch, inventory(award())) == 1
+    assert reconcile(twitch, inventory(award())) == 0
 
-    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
     assert written(journal) == []
 
 
@@ -363,6 +370,229 @@ def test_an_award_made_before_the_drop_ended_is_recorded(tmp_path, twitch, journ
         reconcile(twitch, inventory(award(last_awarded_at="2026-07-03T18:25:20Z"))) == 1
     )
     assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+def test_an_award_made_before_the_drop_started_doesnt_capture_or_record_it(
+    tmp_path, twitch, journal
+):
+    # lastAwardedAt is the reward's latest award: dated before the drop
+    # started, it was made for an earlier drop of a reward of that name.
+    write_rows(tmp_path, row(drop_start_at="2026-07-05T00:00:00Z"))
+
+    assert reconcile(twitch, inventory(award())) == 0
+
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
+    assert written(journal) == []
+
+
+def test_an_award_made_as_the_drop_started_is_recorded(tmp_path, twitch, journal):
+    write_rows(tmp_path, row(drop_start_at="2026-07-03T18:25:20Z"))
+
+    assert (
+        reconcile(twitch, inventory(award(last_awarded_at="2026-07-03T18:25:20Z"))) == 1
+    )
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+def test_a_row_of_a_drop_that_started_after_the_award_doesnt_block_it(
+    tmp_path, twitch, journal
+):
+    # d2 started after the award was made, so the award can only be d1's.
+    write_rows(tmp_path, row(), row(drop_id="d2", drop_start_at="2026-07-05T00:00:00Z"))
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    rows = read_rows(tmp_path)
+    assert (rows["d1"]["status"], rows["d2"]["status"]) == ("captured", "in_progress")
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+@pytest.mark.parametrize(
+    "start",
+    [None, "", "soon", 1_783_000_000, "missing"],
+    ids=["null", "empty", "unreadable", "number", "missing"],
+)
+def test_a_row_without_a_drop_start_it_can_read_isnt_captured(
+    tmp_path, twitch, journal, start
+):
+    # Written before rows kept the drop's start: an earlier award of a reward
+    # of that name can't be told from the drop's own.
+    entry = row()
+    if start == "missing":
+        del entry["drop_start_at"]
+    else:
+        entry["drop_start_at"] = start
+    write_rows(tmp_path, entry)
+
+    assert reconcile(twitch, inventory(award())) == 0
+
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
+    assert written(journal) == []
+
+
+def test_an_award_whose_time_cant_be_read_captures_nothing(tmp_path, twitch, journal):
+    write_rows(tmp_path, row())
+
+    assert reconcile(twitch, inventory(award(last_awarded_at="yesterday"))) == 0
+
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
+    assert written(journal) == []
+
+
+def in_progress(*drop_ids):
+    """An inventory's dropCampaignsInProgress listing these drops."""
+    return [{"id": "campaign", "timeBasedDrops": [{"id": i} for i in drop_ids]}]
+
+
+def test_an_award_doesnt_capture_a_drop_the_inventory_lists(tmp_path, twitch, journal):
+    # The inventory's own entry for d1 is what the scrape wrote its row
+    # from; d2's campaign has left the inventory.
+    write_rows(tmp_path, row(), row(drop_id="d2"))
+    the_inventory = inventory(award())
+    the_inventory["dropCampaignsInProgress"] = in_progress(" d1 ", "other")
+
+    assert reconcile(twitch, the_inventory) == 1
+
+    rows = read_rows(tmp_path)
+    assert (rows["d1"]["status"], rows["d2"]["status"]) == ("in_progress", "captured")
+    # d1's row still names the award, so History can't tell whose it is.
+    assert written(journal) == []
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        [],
+        [{"id": "campaign", "timeBasedDrops": []}],
+        [{"id": "campaign", "timeBasedDrops": [{"id": "other"}, {"id": 7}]}],
+    ],
+)
+def test_an_inventory_that_doesnt_list_the_drop_leaves_it_to_the_award(
+    tmp_path, twitch, journal, listed
+):
+    write_rows(tmp_path, row())
+    the_inventory = inventory(award())
+    the_inventory["dropCampaignsInProgress"] = listed
+
+    assert reconcile(twitch, the_inventory) == 1
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        "missing",
+        {},
+        "d1",
+        [None],
+        [{"timeBasedDrops": None}],
+        [{"id": "campaign"}],
+        [{"timeBasedDrops": "d1"}],
+        [{"timeBasedDrops": [None]}],
+        [{"timeBasedDrops": [{"id": "other"}, {"id": None}]}],
+        [{"timeBasedDrops": [{}]}],
+        [{"timeBasedDrops": [{"id": True}]}],
+        [{"timeBasedDrops": [{"id": " "}]}],
+        [{"timeBasedDrops": [{"id": ["d1"]}]}],
+    ],
+)
+def test_an_inventory_whose_campaigns_cant_be_read_in_full_marks_nothing(
+    tmp_path, twitch, journal, listed
+):
+    # A partial answer nulls what an error hit (the list, a campaign, its
+    # drops, a drop's ID): the drop left out could be the row's own.
+    write_rows(tmp_path, row())
+    the_inventory = inventory(award())
+    if listed == "missing":
+        del the_inventory["dropCampaignsInProgress"]
+    else:
+        the_inventory["dropCampaignsInProgress"] = listed
+
+    assert reconcile(twitch, the_inventory) == 0
+
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
+    assert written(journal) == []
+
+
+def test_a_null_campaign_list_is_none_in_progress_unless_an_error_nulled_it(
+    tmp_path, twitch, journal, monkeypatch
+):
+    # A null list without an error is Twitch's answer for no campaigns in
+    # progress (review loop round 2), as __sync_campaigns reads it.
+    write_rows(tmp_path, row(), row(drop_id="d2"))
+    the_inventory = inventory(award())
+    the_inventory["dropCampaignsInProgress"] = None
+    # This thread's last inventory read returned this answer, with an error
+    # on the campaign list.
+    state = drop_inventory_module._drop_inventory_state
+    monkeypatch.setattr(state, "inventory", the_inventory, raising=False)
+    monkeypatch.setattr(
+        state,
+        "error_paths",
+        frozenset({("currentUser", "inventory", "dropCampaignsInProgress")}),
+        raising=False,
+    )
+
+    assert reconcile(twitch, the_inventory) == 0
+    assert read_rows(tmp_path)["d1"]["status"] == "in_progress"
+
+    monkeypatch.setattr(
+        state,
+        "error_paths",
+        frozenset({("currentUser", "inventory", "gameEventDrops")}),
+    )
+
+    assert reconcile(twitch, the_inventory) == 2
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+
+
+def test_an_award_made_in_the_drops_last_second_is_recorded(tmp_path, twitch, journal):
+    # drop_end_at is cut to the second; drop_end_at_exact keeps the end as
+    # Twitch gave it, so an award before a fractional end is inside the
+    # window (review loop round 1).
+    write_rows(
+        tmp_path,
+        row(
+            drop_end_at="2026-07-03T18:25:20Z",
+            drop_end_at_exact="2026-07-03T18:25:20.999000Z",
+        ),
+    )
+
+    assert reconcile(twitch, inventory(award())) == 1
+
+    assert read_rows(tmp_path)["d1"]["status"] == "captured"
+    assert [record["drop_id"] for record in written(journal)] == ["d1"]
+
+
+def test_an_award_made_a_moment_after_the_exact_end_isnt_taken(
+    tmp_path, twitch, journal
+):
+    # An end at a whole second: the award 0.366 s later is after it (review
+    # loop round 2). A row without drop_end_at_exact (written before it
+    # existed) is read the same way, against its drop_end_at.
+    write_rows(
+        tmp_path,
+        row(
+            drop_end_at="2026-07-03T18:25:20Z",
+            drop_end_at_exact="2026-07-03T18:25:20.000000Z",
+        ),
+        row(drop_id="d2", drop_end_at="2026-07-03T18:25:20Z"),
+    )
+
+    assert reconcile(twitch, inventory(award())) == 0
+
+    rows = read_rows(tmp_path)
+    assert (rows["d1"]["status"], rows["d2"]["status"]) == ("in_progress",) * 2
+    assert written(journal) == []
+
+
+def test_a_numeric_drop_id_the_inventory_lists_is_matched(tmp_path, twitch, journal):
+    write_rows(tmp_path, row(drop_id=7))
+    the_inventory = inventory(award())
+    the_inventory["dropCampaignsInProgress"] = in_progress("7")
+
+    assert reconcile(twitch, the_inventory) == 0
 
 
 def test_rows_of_one_drop_in_several_categories_record_the_award_once(
@@ -402,8 +632,6 @@ def test_a_row_captured_before_isnt_recorded_by_a_later_pass(tmp_path, twitch, j
 @pytest.mark.parametrize(
     "entry, rewards",
     [
-        # The award time can't be read.
-        (row(), [award(last_awarded_at="yesterday")]),
         # The row has no drop ID.
         (row(drop_id=""), [award()]),
         (row(drop_id=None), [award()]),
