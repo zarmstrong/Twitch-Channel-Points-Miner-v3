@@ -709,10 +709,10 @@ def awarded(*names):
 
 
 def test_reconcile_of_awarded_rewards_changes_the_file_only(tmp_path, twitch):
-    # The reward is matched by its name: an award of it for another drop or
-    # an earlier window must not show in the session and daily reports, which
-    # read memory, as minutes the drop was never watched. The drop's next
-    # write puts memory's row back in the file, as before #392.
+    # The reward is matched by its name (within the drop's window): an award
+    # of it for another drop must not show in the session and daily reports,
+    # which read memory, as minutes the drop was never watched. The drop's
+    # next write puts memory's row back in the file, as before #392.
     save_progress(twitch, drop("d", minutes=10), streamer="watcher")
 
     assert twitch._Twitch__reconcile_awarded_game_event_drops(awarded("Reward d")) == 1
