@@ -18864,13 +18864,18 @@ class Twitch(object):
             self.drop_claim_retry_running = True
         # Outside the leaf lock: starting a thread takes the claim threads'.
         if self.__start_drop_claim_thread(
-            self.__claim_row_retries, "Drop claim report retry"
+            self.__claim_row_retries,
+            "Drop claim report retry",
+            unstarted_note=(
+                "the claimed drops' report rows are tried again after the "
+                "next minute watcher pass"
+            ),
         ):
             return
         with lock:
             self.drop_claim_retry_running = False
         if try_here:
-            self.__retry_unwritten_claim_rows()
+            self.__retry_unwritten_claim_rows(at_stop=self.__claims_stopping())
 
     def __keep_claim_row_retries_going(self):
         """On each minute watcher pass: start the retry thread for claims
@@ -18893,17 +18898,18 @@ class Twitch(object):
     def __claim_row_retries(self):
         """The claim thread of __request_claim_row_retries. Ends once no
         claim is kept after a try, or, once the miner stops, once every
-        claim kept has had a try since (one still failing then is not tried
-        again). Marked ended under the lock that a request checks, after a
-        claim is kept, so a claim kept meanwhile is either tried here or
-        starts another thread (or, while stopping, is tried by its own)."""
+        claim kept has had its one try since the stop (one still failing
+        then is not tried again, see __retry_unwritten_claim_rows). Marked
+        ended under the lock that a request checks, after a claim is kept,
+        so a claim kept meanwhile is either tried here or starts another
+        thread (or, while stopping, is tried by its own)."""
         lock = self.__drop_state_lock("drop_claim_report_lock")
         try:
             stopping = False
             while True:
                 if not stopping:
                     stopping = self.__pause_claims(self.DROP_CLAIM_RETRY_SECONDS)
-                tried = self.__retry_unwritten_claim_rows()
+                self.__retry_unwritten_claim_rows(at_stop=stopping)
                 with lock:
                     kept = list(
                         (
@@ -18912,7 +18918,7 @@ class Twitch(object):
                     )
                     if not kept or (
                         stopping
-                        and all(any(entry is done for done in tried) for entry in kept)
+                        and all(entry.get("tried_at_stop") is True for entry in kept)
                     ):
                         self.drop_claim_retry_running = False
                         return
@@ -18921,12 +18927,45 @@ class Twitch(object):
                 self.drop_claim_retry_running = False
             raise
 
-    def __retry_unwritten_claim_rows(self) -> list:
+    def __retry_claim_rows_at_shutdown(self, timeout) -> list:
+        """At shutdown, once the claim threads are joined: the one try
+        since the stop for claims no retry thread got to (kept while none
+        could be started, see __request_claim_row_retries), on a thread
+        waited for at most `timeout` seconds, so a stalled disk doesn't
+        hold shutdown up. Returns its name when still running then."""
+        kept = list((getattr(self, "drop_claim_unwritten_rows", None) or {}).values())
+        if (
+            not any(entry.get("tried_at_stop") is not True for entry in kept)
+            or getattr(self, "drop_claim_retry_running", False) is True
+        ):
+            return []
+        final = Thread(
+            target=self.__retry_unwritten_claim_rows,
+            kwargs={"at_stop": True},
+            name="Drop claim report retry",
+            daemon=True,
+        )
+        try:
+            final.start()
+        except RuntimeError:
+            logger.debug(
+                "Unable to write claimed drops to the Drops data again",
+                exc_info=True,
+            )
+            return []
+        final.join(max(0.0, timeout))
+        return [final.name] if final.is_alive() else []
+
+    def __retry_unwritten_claim_rows(self, at_stop=False) -> list:
         """Write again the rows of the accepted claims that could not be
         written (see __save_claim_rows), oldest first; one that fails again
         is kept for the next try. The file gets the row the report holds
         in memory then (see __retry_claim_rows). Returns the claims it
         took to try.
+
+        With at_stop (the miner is stopping), only those not tried since
+        the stop, each marked tried: shutdown waits for these tries, and a
+        disk that keeps failing gets one per claim.
 
         Under the report-order lock, as the claim report writer writes a
         quest claim's rows (see __write_claim_reports), one claim at a
@@ -18940,15 +18979,21 @@ class Twitch(object):
             return pending
         try:
             with _drop_report_order_lock(self):
-                pending = list(
-                    (getattr(self, "drop_claim_unwritten_rows", None) or {}).values()
-                )
+                pending = [
+                    entry
+                    for entry in (
+                        getattr(self, "drop_claim_unwritten_rows", None) or {}
+                    ).values()
+                    if not at_stop or entry.get("tried_at_stop") is not True
+                ]
             for claim_rows in pending:
                 with _drop_report_order_lock(self):
                     unwritten = getattr(self, "drop_claim_unwritten_rows", None) or {}
                     if unwritten.get(claim_rows["key"]) is not claim_rows:
                         # Given up on or replaced meanwhile.
                         continue
+                    if at_stop:
+                        claim_rows["tried_at_stop"] = True
                     written = self.__retry_claim_rows(claim_rows)
                     self.__note_claim_rows(claim_rows, written, retry=True)
         except Exception:
@@ -19582,10 +19627,17 @@ class Twitch(object):
             event.wait(seconds)
         return self.__claims_stopping()
 
-    def __start_drop_claim_thread(self, target, name, args=()):
+    def __start_drop_claim_thread(
+        self,
+        target,
+        name,
+        args=(),
+        unstarted_note="the next claim pass will claim the drop",
+    ):
         """Start a claim thread that stop_drop_claim_workers and
         join_drop_claim_workers know of.  Starts none once the miner is
-        stopping; returns whether it started one."""
+        stopping; returns whether it started one. unstarted_note says in
+        the warning what happens when none could be started."""
 
         lock = self.__drop_claim_threads_lock()
 
@@ -19615,8 +19667,7 @@ class Twitch(object):
                 # wait for at shutdown; the next claim pass claims the drop.
                 threads.discard(thread)
                 logger.warning(
-                    f"Unable to start the {name} thread; the next claim pass "
-                    "will claim the drop",
+                    f"Unable to start the {name} thread; {unstarted_note}",
                     exc_info=True,
                 )
                 return False
@@ -19679,7 +19730,12 @@ class Twitch(object):
         for thread in threads:
             if thread is not current_thread():
                 thread.join(max(0.0, deadline - time.monotonic()))
-        return [thread.name for thread in threads if thread.is_alive()]
+        still_running = [thread.name for thread in threads if thread.is_alive()]
+        # After them: a claim of theirs can keep its report rows to be
+        # written again.
+        return still_running + self.__retry_claim_rows_at_shutdown(
+            deadline - time.monotonic()
+        )
 
     def __drop_state_lock(self, name):
         lock = getattr(self, name, None)

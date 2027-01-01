@@ -228,9 +228,9 @@ def record_started_threads(monkeypatch):
     started = []
     real_start = Twitch._Twitch__start_drop_claim_thread
 
-    def recording(self, target, name, args=()):
+    def recording(self, target, name, *args, **kwargs):
         started.append(name)
-        return real_start(self, target, name, args)
+        return real_start(self, target, name, *args, **kwargs)
 
     monkeypatch.setattr(Twitch, "_Twitch__start_drop_claim_thread", recording)
     return started
@@ -740,11 +740,15 @@ def test_claim_kept_when_no_retry_thread_starts_gets_one_with_the_next_watcher_p
     refusals = refuse_retry_threads(monkeypatch, 1)
     started = record_started_threads(monkeypatch)
 
-    claim(twitch, drop)
+    with caplog.at_level(logging.WARNING, logger=twitch_module.__name__):
+        claim(twitch, drop)
 
     assert (refusals, len(replace.raised)) == ([], 2)
     assert kept(twitch) == ["drop-1"] and retry_thread_ended(twitch)
     assert progress_of(file_rows(tmp_path)["drop-1"]) == ("in_progress", 5)
+    # Not the claim's outcome: Twitch accepted it.
+    assert "the next claim pass will claim the drop" not in caplog.text
+    assert "report rows are tried again after the next minute" in caplog.text
 
     watcher = WatcherPasses(monkeypatch, twitch)
     clock.go.set()
@@ -803,3 +807,76 @@ def test_watcher_pass_never_writes_or_waits_for_a_kept_claim(monkeypatch, tmp_pa
     twitch.drop_claim_stop_event.go.set()
     join_claim_threads(twitch)
     assert kept(twitch) == []
+
+
+def test_shutdown_tries_a_claim_no_retry_thread_got_to(monkeypatch, tmp_path):
+    # No retry thread could be started and the try on the claim's thread
+    # failed; the disk recovers before any watcher pass. Shutdown, once it
+    # has joined the claim threads, gives the claim its try.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    drop = make_drop()
+    save_progress(twitch, drop)
+    replace = FailingReplace(monkeypatch, [OSError("disk full"), OSError("full")])
+    clock = RetryClock(twitch, tmp_path)
+    refuse_retry_threads(monkeypatch, 1)
+    claim(twitch, drop)
+    assert kept(twitch) == ["drop-1"] and retry_thread_ended(twitch)
+
+    twitch.running = False
+    assert twitch.join_drop_claim_workers(timeout=10) == []
+
+    assert clock.stopped and len(replace.raised) == 2
+    after = observe(twitch, tmp_path)
+    assert progress_of(after["file"]["drop-1"]) == ("captured", 10)
+    assert after["kept"] == []
+
+
+def test_claim_still_failing_at_the_stop_gets_one_try_whatever_comes_after(
+    monkeypatch, tmp_path
+):
+    # The retry thread's try at the stop fails for the first claim; a claim
+    # answered after the stop is kept meanwhile and gets its own try. The
+    # first is not tried again for it, nor by shutdown's join: one try per
+    # claim after the stop, so a disk that keeps failing doesn't eat up
+    # shutdown's time.
+    twitch = report_twitch(monkeypatch, tmp_path)
+    first, second = make_drop("drop-1"), make_drop("drop-2")
+    save_progress(twitch, first)
+    save_progress(twitch, second)
+    replace = FailingReplace(monkeypatch, [OSError("disk full")])
+    clock = RetryClock(twitch, tmp_path, stop_after=0)
+    real_note = Twitch._Twitch__note_claim_rows
+    late_claims = []
+    retried = []
+
+    def note_then_a_late_claim(self, claim_rows, written, retry=False):
+        real_note(self, claim_rows, written, retry)
+        if retry:
+            retried.append((claim_rows["key"][0], written))
+        if retry and not late_claims:
+            late_claims.append(claim_rows["key"])
+            replace.fail(OSError("disk full"))
+            clock.stopped = False
+            claim(twitch, second)
+
+    def answered_after_the_stop(instance_id):
+        clock.stopped = True
+        return SimpleNamespace(status="ELIGIBLE_FOR_ALL", errors=[])
+
+    monkeypatch.setattr(Twitch, "_Twitch__note_claim_rows", note_then_a_late_claim)
+    claim(twitch, first)
+    twitch.gql = SimpleNamespace(claim_drop_rewards=answered_after_the_stop)
+    # The first claim's try at the stop fails.
+    replace.fail(OSError("still full"))
+    clock.go.set()
+    join_claim_threads(twitch)
+    twitch.running = False
+    assert twitch.join_drop_claim_workers(timeout=10) == []
+
+    assert retried == [("drop-1", False), ("drop-2", True)]
+    after = observe(twitch, tmp_path)
+    assert {drop_id: progress_of(row) for drop_id, row in after["file"].items()} == {
+        "drop-1": ("in_progress", 5),
+        "drop-2": ("captured", 10),
+    }
+    assert after["kept"] == ["drop-1"] and retry_thread_ended(twitch)
