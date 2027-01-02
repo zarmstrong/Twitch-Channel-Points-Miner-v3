@@ -580,6 +580,7 @@ class Twitch(object):
         "drop_light_patched",
         "drop_inventory_progress_updated_at",
         "drop_inventory_minutes_by_drop_id",
+        "drop_inventory_campaign_ends",
         "drop_inventory_finished_ids",
         "restored_finished_drop_ids",
         "finished_drop_state",
@@ -799,6 +800,11 @@ class Twitch(object):
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
         self.drop_inventory_minutes_by_drop_id = {}
+        # The name and parsed end time of each campaign the latest full
+        # inventory read listed in progress, by Twitch campaign ID: what a
+        # Drops gist catalog campaign is linked to its rows by (see
+        # __linked_drop_campaign_ids).
+        self.drop_inventory_campaign_ends = {}
         # Drop IDs the latest inventory shows with nothing left to watch:
         # claimed, fully watched and claimable, or with an accepted claim.
         self.drop_inventory_finished_ids = frozenset()
@@ -1645,6 +1651,7 @@ class Twitch(object):
                 else {}
             )
             finished_drops = {}
+            campaign_ends = {}
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
@@ -1657,6 +1664,11 @@ class Twitch(object):
 
                 campaign_id = str(campaign.get("id") or "")
                 campaign_name = str(campaign.get("name") or "Unknown campaign")
+                if campaign_id:
+                    campaign_ends[campaign_id] = (
+                        campaign.get("name"),
+                        self.__parse_twitch_datetime(campaign.get("endAt")),
+                    )
                 # The allow-listed channels, or None when any channel counts. A
                 # record without allow data takes the campaign's last known
                 # scope; failing that, it is still the account's own progress,
@@ -1742,6 +1754,7 @@ class Twitch(object):
                 if drop_id
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
+            self.drop_inventory_campaign_ends = campaign_ends
             self.drop_inventory_progress_updated_at = time.time()
             self.__note_delivered_drops(self.__claimed_inventory_drops(inventory))
             self.__record_finished_drops(finished_drops)
@@ -1939,11 +1952,82 @@ class Twitch(object):
             )
         )
 
+    def __linked_drop_campaign_ids(self, campaign_id, game_slug) -> set:
+        """The Twitch ID of the Drop campaign a Twitch Drops gist catalog
+        campaign a channel's check resolved stands for (#715), by the
+        catalog campaign's name and end time (see __catalog_campaign_entries,
+        __catalog_entry_links), among the campaigns of any game (the
+        catalog's game need not be the Twitch game): those the latest full
+        inventory read listed in progress (drop_inventory_campaign_ends),
+        which are the ones with progress rows, whatever categories are
+        configured; those the last evaluation kept (active_drop_campaigns,
+        whose own end time is in active_drop_campaign_deadlines); and the
+        open campaigns the dashboard listed (discovered_open_drop_campaigns,
+        cleared by each category refresh). An ordinary Drop campaign has no
+        stored watch-reward record to link by (see __linked_reward_records),
+        while its inventory rows carry Twitch's ID, so without this nothing
+        finds them.
+
+        Empty for an ID that isn't a catalog campaign's, or that is one of
+        those campaigns' own IDs (already Twitch's), and when no campaign
+        or more than one distinct campaign matches: two Twitch campaigns of
+        the same name ending at the same second can't be told apart, and
+        linking both could judge the channel by the rows of a campaign it
+        doesn't earn, which could bench it."""
+        campaign_id = str(campaign_id)
+        catalog = self.__catalog_campaign_entries(campaign_id, game_slug)
+        if not catalog:
+            return set()
+        deadlines = getattr(self, "active_drop_campaign_deadlines", None) or {}
+        candidates = (
+            [
+                (str(inventory_id), name, end)
+                for inventory_id, (name, end) in (
+                    getattr(self, "drop_inventory_campaign_ends", None) or {}
+                ).items()
+                if inventory_id not in [None, ""]
+            ]
+            + [
+                (
+                    str(campaign.get("id")),
+                    campaign.get("name"),
+                    deadlines.get(campaign.get("id")),
+                )
+                for campaigns in (
+                    getattr(self, "active_drop_campaigns", None) or {}
+                ).values()
+                for campaign in campaigns or []
+                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+            ]
+            + [
+                (
+                    str(campaign.get("id")),
+                    campaign.get("name"),
+                    self.__parse_twitch_datetime(
+                        campaign.get("endsAt") or campaign.get("endAt")
+                    ),
+                )
+                for campaign in getattr(self, "discovered_open_drop_campaigns", None)
+                or []
+                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+            ]
+        )
+        if any(candidate_id == campaign_id for candidate_id, _, _ in candidates):
+            return set()
+        matches = {
+            candidate_id
+            for candidate_id, name, end in candidates
+            if any(self.__catalog_entry_links(entry, name, end) for entry in catalog)
+        }
+        return matches if len(matches) == 1 else set()
+
     def __badge_pick_progress_campaigns(self, streamer) -> frozenset:
         """The campaign IDs whose progress rows tell whether a Drop badge
         channel is earning (#709): those its last check resolved
-        (stream.campaigns_ids) and those of the stored watch-reward records
-        they stand for (see __linked_reward_records). The stall check reads
+        (stream.campaigns_ids), those of the stored watch-reward records
+        they stand for (see __linked_reward_records), and the Twitch ID of
+        the Drop campaign a catalog campaign among them stands for (#715,
+        see __linked_drop_campaign_ids). The stall check reads
         rows by the live game, and a badge channel's campaigns can be filed
         under other games: a reward's under each category it counts in, a
         special-events campaign under Special Events."""
@@ -1962,7 +2046,12 @@ class Twitch(object):
             for record in self.__linked_reward_records(campaign_id, game_slug)
             if record.get("id") not in [None, ""]
         }
-        return frozenset(campaign_ids | linked)
+        linked_drops = {
+            linked_id
+            for campaign_id in campaign_ids
+            for linked_id in self.__linked_drop_campaign_ids(campaign_id, game_slug)
+        }
+        return frozenset(campaign_ids | linked | linked_drops)
 
     def __row_counts_on_live_game(self, row, streamer) -> bool:
         """Whether watching the channel's live game can advance the drop a
@@ -7466,7 +7555,8 @@ class Twitch(object):
         it reads it again, and a channel's last check can still name the
         campaign meanwhile.
 
-        Empty when nothing links it: a Drop campaign, a dashboard or
+        Empty when nothing links it: a Drop campaign (whose Twitch ID
+        __linked_drop_campaign_ids finds by the same pair), a dashboard or
         authoritative summary, or a catalog campaign whose reward record
         isn't stored (or ends at another time)."""
         records = list(self.__watch_reward_campaigns().values())
@@ -7476,6 +7566,29 @@ class Twitch(object):
         stored = self.__watch_reward_campaigns().get(campaign_id)
         if stored is not None:
             return [stored]
+        catalog = self.__catalog_campaign_entries(campaign_id, game_slug)
+        return [
+            record
+            for record in records
+            if isinstance(record, dict)
+            and any(
+                self.__catalog_entry_links(
+                    entry,
+                    record.get("name"),
+                    self.__parse_twitch_datetime(record.get("endAt")),
+                )
+                for entry in catalog
+            )
+        ]
+
+    def __catalog_campaign_entries(self, campaign_id, game_slug) -> list:
+        """The (name, ends_at) of the Twitch Drops gist catalog campaign
+        with ID campaign_id: from the catalog for game_slug, and failing
+        that from twitchdrops_app_known_campaigns (a refresh clears the
+        catalog before it reads it again, and a channel's last check can
+        still name the campaign meanwhile). Empty for an ID the catalog
+        doesn't know, such as Twitch's own campaign IDs."""
+        campaign_id = str(campaign_id)
         catalog = [
             (str(campaign.get("name") or ""), campaign.get("ends_at"))
             for campaign in (
@@ -7490,33 +7603,28 @@ class Twitch(object):
                 campaign_id
             )
             catalog = [known] if known is not None else []
+        return catalog
 
-        def links(entry, record):
-            name, ends_at = entry
-            key = self.__campaign_name_key(name)
-            name_slug = self.__slugify(name)
-            if not (
-                (key and self.__campaign_name_key(record.get("name")) == key)
-                or (
-                    name_slug
-                    and self.__slugify(str(record.get("name") or "")) == name_slug
-                )
-            ):
-                return False
-            entry_end = self.__parse_twitch_datetime(ends_at)
-            record_end = self.__parse_twitch_datetime(record.get("endAt"))
-            return (
-                entry_end is not None
-                and record_end is not None
-                and abs((entry_end - record_end).total_seconds()) <= 1
-            )
-
-        return [
-            record
-            for record in records
-            if isinstance(record, dict)
-            and any(links(entry, record) for entry in catalog)
-        ]
+    def __catalog_entry_links(self, entry, name, end) -> bool:
+        """Whether a catalog campaign's (name, ends_at) entry (see
+        __catalog_campaign_entries) is the Twitch campaign named name that
+        ends at end (a parsed datetime, or None): the names agree by
+        __campaign_name_key or by slug, which also drops accents, and the
+        end times within a second (see __linked_reward_records)."""
+        entry_name, ends_at = entry
+        key = self.__campaign_name_key(entry_name)
+        name_slug = self.__slugify(entry_name)
+        if not (
+            (key and self.__campaign_name_key(name) == key)
+            or (name_slug and self.__slugify(str(name or "")) == name_slug)
+        ):
+            return False
+        entry_end = self.__parse_twitch_datetime(ends_at)
+        return (
+            entry_end is not None
+            and end is not None
+            and abs((entry_end - end).total_seconds()) <= 1
+        )
 
     def __counts_in_categories(self, categories, game_id, game_slug) -> bool:
         """Whether a stream of the game with ID game_id (slug game_slug)
