@@ -606,15 +606,32 @@ def stall_twitch(progress, eligibility):
     return twitch
 
 
+def listed_at(twitch, now):
+    """Every stored reward record as a channel listing sent at now stored
+    it: a reward's rows are judged only up to its last read (#712)."""
+    for record in (getattr(twitch, "watch_reward_campaigns", None) or {}).values():
+        assert record["_watch_reward"]["progress_known"] is True
+        record["_watch_reward"]["read_at"] = now
+
+
 def stall_calls(
-    twitch, streamers, times=(1000, 1700), priority=None, source_priority=None
+    twitch,
+    streamers,
+    times=(1000, 1700),
+    priority=None,
+    source_priority=None,
+    listed=True,
 ):
+    """The stall check's passes at times, with the inventory fresh and,
+    when listed, every reward record read again at each (see listed_at)."""
     results = []
     extra = {} if priority is None else {"priority": priority}
     if source_priority is not None:
         extra["source_priority"] = source_priority
     for now in times:
         twitch.drop_inventory_progress_updated_at = now
+        if listed:
+            listed_at(twitch, now)
         results.append(
             twitch._Twitch__drop_progress_streamer_cooldowns(
                 streamers, now=now, stall_seconds=600, **extra
@@ -716,6 +733,32 @@ def test_badge_pick_with_frozen_progress_rotates(monkeypatch, caplog, case):
         "rotating to another eligible channel for these campaigns (alternative)"
         in caplog.text
     )
+
+
+@pytest.mark.parametrize("read_again_at", [None, 1300, 1650])
+def test_badge_pick_is_judged_only_up_to_its_rewards_last_read(
+    monkeypatch, caplog, read_again_at
+):
+    # #712: the reward's row is only as new as the listing its record came
+    # from. Frozen since a read at 1000 (or 1300), the inventory marked
+    # fresh at 1700 says nothing of it; read again with the same minutes at
+    # 1650, it has stalled for the window.
+    twitch, pick, alternative, live_slug = linked_reward_case()
+    assert stall_calls(twitch, [pick, alternative], times=(1000,)) == [set()]
+    if read_again_at is not None:
+        listed_at(twitch, read_again_at)
+
+    results = stall_calls(twitch, [pick, alternative], times=(1700,), listed=False)
+
+    if read_again_at == 1650:
+        assert results == [{(live_slug, "badge-channel")}]
+        assert "for these campaigns (alternative)" in caplog.text
+    else:
+        assert results == [set()]
+        assert "rotating" not in caplog.text
+        # Its state and clock wait for the read that confirms the row.
+        state = twitch.drop_watch_health[(live_slug, "badge-channel")]
+        assert (state["username"], state["last_progress_at"]) == ("badge-channel", 1000)
 
 
 @pytest.mark.parametrize("case", CASES, ids=["special-events", "linked-reward"])
