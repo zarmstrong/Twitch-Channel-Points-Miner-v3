@@ -580,6 +580,7 @@ class Twitch(object):
         "drop_light_patched",
         "drop_inventory_progress_updated_at",
         "drop_inventory_minutes_by_drop_id",
+        "drop_inventory_campaign_ends",
         "drop_inventory_finished_ids",
         "restored_finished_drop_ids",
         "finished_drop_state",
@@ -799,6 +800,11 @@ class Twitch(object):
         self.drop_inventory_progress = {}
         self.drop_inventory_progress_updated_at = 0
         self.drop_inventory_minutes_by_drop_id = {}
+        # The name and parsed end time of each campaign the latest full
+        # inventory read listed in progress, by Twitch campaign ID: what a
+        # Drops gist catalog campaign is linked to its rows by (see
+        # __linked_drop_campaign_ids).
+        self.drop_inventory_campaign_ends = {}
         # Drop IDs the latest inventory shows with nothing left to watch:
         # claimed, fully watched and claimable, or with an accepted claim.
         self.drop_inventory_finished_ids = frozenset()
@@ -1645,6 +1651,7 @@ class Twitch(object):
                 else {}
             )
             finished_drops = {}
+            campaign_ends = {}
             for campaign in inventory.get("dropCampaignsInProgress", []) or []:
                 if not isinstance(campaign, dict):
                     continue
@@ -1657,6 +1664,11 @@ class Twitch(object):
 
                 campaign_id = str(campaign.get("id") or "")
                 campaign_name = str(campaign.get("name") or "Unknown campaign")
+                if campaign_id:
+                    campaign_ends[campaign_id] = (
+                        campaign.get("name"),
+                        self.__parse_twitch_datetime(campaign.get("endAt")),
+                    )
                 # The allow-listed channels, or None when any channel counts. A
                 # record without allow data takes the campaign's last known
                 # scope; failing that, it is still the account's own progress,
@@ -1742,6 +1754,7 @@ class Twitch(object):
                 if drop_id
             }
             self.drop_inventory_finished_ids = frozenset(finished_ids)
+            self.drop_inventory_campaign_ends = campaign_ends
             self.drop_inventory_progress_updated_at = time.time()
             self.__note_delivered_drops(self.__claimed_inventory_drops(inventory))
             self.__record_finished_drops(finished_drops)
@@ -1943,11 +1956,14 @@ class Twitch(object):
         """The Twitch ID of the Drop campaign a Twitch Drops gist catalog
         campaign a channel's check resolved stands for (#715), by the
         catalog campaign's name and end time (see __catalog_campaign_entries,
-        __catalog_entry_links), among the campaigns the last evaluation kept
-        for any game (active_drop_campaigns, whose own end time is in
-        active_drop_campaign_deadlines: the catalog's game need not be the
-        Twitch game) and the open campaigns the dashboard listed
-        (discovered_open_drop_campaigns). An ordinary Drop campaign has no
+        __catalog_entry_links), among the campaigns of any game (the
+        catalog's game need not be the Twitch game): those the latest full
+        inventory read listed in progress (drop_inventory_campaign_ends),
+        which are the ones with progress rows, whatever categories are
+        configured; those the last evaluation kept (active_drop_campaigns,
+        whose own end time is in active_drop_campaign_deadlines); and the
+        open campaigns the dashboard listed (discovered_open_drop_campaigns,
+        cleared by each category refresh). An ordinary Drop campaign has no
         stored watch-reward record to link by (see __linked_reward_records),
         while its inventory rows carry Twitch's ID, so without this nothing
         finds them.
@@ -1963,28 +1979,39 @@ class Twitch(object):
         if not catalog:
             return set()
         deadlines = getattr(self, "active_drop_campaign_deadlines", None) or {}
-        candidates = [
-            (
-                str(campaign.get("id")),
-                campaign.get("name"),
-                deadlines.get(campaign.get("id")),
-            )
-            for campaigns in (
-                getattr(self, "active_drop_campaigns", None) or {}
-            ).values()
-            for campaign in campaigns or []
-            if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
-        ] + [
-            (
-                str(campaign.get("id")),
-                campaign.get("name"),
-                self.__parse_twitch_datetime(
-                    campaign.get("endsAt") or campaign.get("endAt")
-                ),
-            )
-            for campaign in getattr(self, "discovered_open_drop_campaigns", None) or []
-            if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
-        ]
+        candidates = (
+            [
+                (str(inventory_id), name, end)
+                for inventory_id, (name, end) in (
+                    getattr(self, "drop_inventory_campaign_ends", None) or {}
+                ).items()
+                if inventory_id not in [None, ""]
+            ]
+            + [
+                (
+                    str(campaign.get("id")),
+                    campaign.get("name"),
+                    deadlines.get(campaign.get("id")),
+                )
+                for campaigns in (
+                    getattr(self, "active_drop_campaigns", None) or {}
+                ).values()
+                for campaign in campaigns or []
+                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+            ]
+            + [
+                (
+                    str(campaign.get("id")),
+                    campaign.get("name"),
+                    self.__parse_twitch_datetime(
+                        campaign.get("endsAt") or campaign.get("endAt")
+                    ),
+                )
+                for campaign in getattr(self, "discovered_open_drop_campaigns", None)
+                or []
+                if isinstance(campaign, dict) and campaign.get("id") not in [None, ""]
+            ]
+        )
         if any(candidate_id == campaign_id for candidate_id, _, _ in candidates):
             return set()
         matches = {

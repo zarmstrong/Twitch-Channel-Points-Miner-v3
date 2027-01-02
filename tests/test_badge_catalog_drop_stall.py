@@ -39,13 +39,42 @@ CATALOG_ENDS_AT = "2099-01-01T00:00:00+00:00"
 DROP_END = datetime(2099, 1, 1)
 
 
+def inventory_campaign(end=DROP_END):
+    """The Drop campaign as the Inventory answer lists it in progress."""
+    return {
+        "id": DROP_ID,
+        "name": DROP_NAME,
+        "status": "ACTIVE",
+        "startAt": "2020-01-01T00:00:00Z",
+        "endAt": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "game": dict(GO),
+        "timeBasedDrops": [
+            {
+                "id": "drop-1",
+                "name": "drop-1 name",
+                "requiredMinutesWatched": 20,
+                "benefitEdges": [],
+                "self": {
+                    "currentMinutesWatched": 0,
+                    "isClaimed": False,
+                    "hasPreconditionsMet": True,
+                    "dropInstanceID": None,
+                },
+            }
+        ],
+    }
+
+
 def drop_case(end=DROP_END, source="active", records=None):
     """A badge channel live in Pokémon (the catalog's game) whose check
     resolved only the catalog campaign of an ordinary Drop campaign of
     Pokémon GO, whose inventory row (Twitch's ID) is filed under
     pokemon-go. The Drop campaign is known from the last evaluation
-    (source "active") or the dashboard ("discovered"); records are the
-    stored watch-reward records (none by default)."""
+    (source "active"), the dashboard ("discovered"), or only from the
+    inventory read that gave its row ("inventory": the evaluation kept no
+    campaign of an unconfigured Pokémon GO, and a category refresh cleared
+    the dashboard's list); records are the stored watch-reward records
+    (none by default)."""
     pick = badge_streamer(GENERIC)
     pick.is_watching = True
     pick.stream.campaigns_ids = [GIST_ID]
@@ -88,7 +117,7 @@ def drop_case(end=DROP_END, source="active", records=None):
             ]
         }
         twitch.active_drop_campaign_deadlines = {DROP_ID: end}
-    else:
+    elif source == "discovered":
         twitch.discovered_open_drop_campaigns = [
             {
                 "id": DROP_ID,
@@ -99,6 +128,20 @@ def drop_case(end=DROP_END, source="active", records=None):
                 "game": dict(GO),
             }
         ]
+    else:
+        assert source == "inventory"
+        # What the category refresh leaves (TwitchChannelPointsMiner
+        # clears it before discovery runs again).
+        twitch.discovered_open_drop_campaigns = None
+        twitch.drop_inventory_progress = {}
+        # The real cache build, from the answer that gives the row.
+        twitch._Twitch__cache_drop_inventory_progress(
+            {"dropCampaignsInProgress": [inventory_campaign(end)]}
+        )
+        # A stored reward record's rows come with it (unrelated-reward-record).
+        assert progress_row(DROP_ID, name=DROP_NAME) in (
+            twitch.drop_inventory_progress["pokemon-go"]
+        )
     # The live game has no rows: only the link finds them.
     assert slug(GENERIC) not in twitch.drop_inventory_progress
     return twitch, pick, alternative
@@ -131,17 +174,21 @@ def assert_no_stall_clock(twitch, pick, alternative, caplog):
     assert "rotating" not in caplog.text
 
 
+SOURCES = ["active", "discovered", "inventory"]
+
+
 @pytest.mark.parametrize(
     "records",
     [{}, {"reward-evolutions": go_and_unite_record()}],
     ids=["no-reward-records", "unrelated-reward-record"],
 )
+@pytest.mark.parametrize("source", SOURCES)
 def test_badge_pick_on_a_catalog_drop_campaign_gets_a_stall_clock(
-    monkeypatch, caplog, records
+    monkeypatch, caplog, records, source
 ):
     # With no watch-reward record stored at all, and with one that doesn't
     # link: the reward link returns early or finds nothing either way.
-    twitch, pick, alternative = drop_case(records=records)
+    twitch, pick, alternative = drop_case(records=records, source=source)
 
     assert linked_ids(twitch, pick) == frozenset({GIST_ID, DROP_ID})
     assert_rotates(twitch, pick, alternative, caplog)
@@ -193,14 +240,14 @@ def test_drop_campaign_progress_moving_resets_the_clock(monkeypatch):
     ],
     ids=["two-seconds-later", "two-seconds-earlier", "another-edition"],
 )
-@pytest.mark.parametrize("source", ["active", "discovered"])
+@pytest.mark.parametrize("source", SOURCES)
 def test_same_name_ending_at_another_time_is_no_link(monkeypatch, caplog, end, source):
     twitch, pick, alternative = drop_case(end=end, source=source)
 
     assert_no_stall_clock(twitch, pick, alternative, caplog)
 
 
-@pytest.mark.parametrize("source", ["active", "discovered"])
+@pytest.mark.parametrize("source", SOURCES)
 def test_end_times_a_second_apart_still_link(monkeypatch, caplog, source):
     twitch, pick, alternative = drop_case(
         end=datetime(2099, 1, 1, 0, 0, 1), source=source
@@ -239,11 +286,14 @@ def test_catalog_campaign_unknown_everywhere_is_no_link(monkeypatch, caplog):
     assert_no_stall_clock(twitch, pick, alternative, caplog)
 
 
-def test_two_drop_campaigns_of_the_same_name_and_end_are_no_link(monkeypatch, caplog):
+@pytest.mark.parametrize("source", ["active", "inventory"])
+def test_two_drop_campaigns_of_the_same_name_and_end_are_no_link(
+    monkeypatch, caplog, source
+):
     # Another game's campaign of the same name ends at the same second: the
     # catalog campaign can't be told to be either, so neither's rows judge
     # the channel.
-    twitch, pick, alternative = drop_case()
+    twitch, pick, alternative = drop_case(source=source)
     twitch.active_drop_campaigns["other-game"] = [
         {"id": "drop-campaign-other", "name": DROP_NAME, "channels": []}
     ]
@@ -255,13 +305,28 @@ def test_two_drop_campaigns_of_the_same_name_and_end_are_no_link(monkeypatch, ca
     assert_no_stall_clock(twitch, pick, alternative, caplog)
 
 
-def test_same_campaign_in_both_sources_is_one_link(monkeypatch, caplog):
-    twitch, pick, alternative = drop_case()
+def test_same_campaign_in_every_source_is_one_link(monkeypatch, caplog):
+    twitch, pick, alternative = drop_case(source="inventory")
+    active, _, _ = drop_case(source="active")
     discovered, _, _ = drop_case(source="discovered")
+    twitch.active_drop_campaigns = active.active_drop_campaigns
+    twitch.active_drop_campaign_deadlines = active.active_drop_campaign_deadlines
     twitch.discovered_open_drop_campaigns = discovered.discovered_open_drop_campaigns
 
     assert linked_ids(twitch, pick) == frozenset({GIST_ID, DROP_ID})
     assert_rotates(twitch, pick, alternative, caplog)
+
+
+def test_next_inventory_read_replaces_the_campaigns_it_links_by(monkeypatch):
+    # A full read that no longer lists the campaign in progress (finished,
+    # or left the inventory) leaves nothing of it to link to.
+    twitch, pick, _alternative = drop_case(source="inventory")
+    assert linked_ids(twitch, pick) == frozenset({GIST_ID, DROP_ID})
+
+    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": []})
+
+    assert twitch.drop_inventory_campaign_ends == {}
+    assert linked_ids(twitch, pick) == frozenset({GIST_ID})
 
 
 def test_twitch_campaign_id_resolved_directly_links_nothing_more(monkeypatch):
@@ -309,8 +374,10 @@ def test_twitch_is_built_without_the_drop_campaign_state(monkeypatch):
         "active_drop_campaigns",
         "active_drop_campaign_deadlines",
         "discovered_open_drop_campaigns",
+        "drop_inventory_campaign_ends",
     ):
-        delattr(twitch, name)
+        if hasattr(twitch, name):
+            delattr(twitch, name)
     assert isinstance(twitch, Twitch)
 
     assert linked_ids(twitch, pick) == frozenset({GIST_ID})
