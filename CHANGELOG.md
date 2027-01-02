@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.32.2](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.32.1...3.32.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** bump apprise from 2.4.0 to 2.5.0 ([#719](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/719)) ([1f5322c](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/1f5322c7051fc56f544029b5a846cb189fc66116))
+* **drops:** capture a drop's report row once a channel listing says it is claimed ([#707](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/707)) ([8e999e4](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/8e999e4bba2124c280b286a1d62d7dda59fdc472))
+* **drops:** retry a claimed drop's report rows after a failed write ([#718](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/718)) ([79e1daa](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/79e1daae39ab678134312dacfdffcbb7953238d6))
+* **drops:** skip badge picks outside a reward's categories and rotate stalled ones ([#710](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/710)) ([40ef625](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/40ef62551bc1fdd22621baedf7d89c11067b2782))
+* **drops:** take an inventory award as a drop's only inside its window ([#722](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/722)) ([a84d9b7](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a84d9b796059f1b4db11fbc56eca52b638aca351))
+* **drops:** treat a non-string award or row image as missing in the awarded-drops reconcile ([#725](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/725)) ([a7bdae9](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/a7bdae990f8ebf26a090d5e0e6a9fe0f06eef8d3)), refs [#721](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/721)
+
+
+### Documentation
+
+* **agents:** list rows finished on a channel listing's claim among those kept in memory ([#723](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/issues/723)) ([d1192fb](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/commit/d1192fbd83ed4e99054ce671bcabda493d7e4f6a))
+
 ## [3.32.1](https://github.com/zarmstrong/Twitch-Channel-Points-Miner-v3/compare/3.32.0...3.32.1) (2026-12-29)
 
 
