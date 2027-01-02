@@ -2131,6 +2131,50 @@ class Twitch(object):
             if deadline > now
         }
 
+    def __progress_confirmed_at(self, progress, now: float) -> float:
+        """The time up to which every progress-cache row in progress is
+        known to have kept its minutes, which a stall is measured to
+        (#712). A Drop campaign's row comes from the inventory, which the
+        stall check reads only while it is fresh: now. A stored watch-reward
+        record's row changes only when a channel listing or tray stores a
+        newer record, while the light progress pass and inventory rebuilds
+        keep the cache marked fresh without reading one: the time the
+        listing that record came from was sent, if the record still reports
+        the row's minutes. Otherwise 0: the row is not the record's (a light
+        pass moved it, or the record stored after the rows were read says
+        otherwise), and no read confirms it yet.
+
+        So a reward whose listings fail, leave it out or are slow is not
+        judged on a row frozen since its last read, and one read again with
+        the same minutes is judged from when its minutes last changed."""
+        confirmed_at = now
+        records = self.__watch_reward_campaigns()
+        for row in progress:
+            record = records.get(str(row[0]))
+            if not isinstance(record, dict):
+                continue
+            details = record.get("_watch_reward") or {}
+            drop = next(
+                (
+                    drop
+                    for drop in record.get("timeBasedDrops") or []
+                    if isinstance(drop, dict) and str(drop.get("id")) == str(row[2])
+                ),
+                None,
+            )
+            read_at = details.get("read_at")
+            if (
+                drop is None
+                or details.get("progress_known") is not True
+                or ((drop.get("self") or {}).get("currentMinutesWatched") or 0)
+                != row[4]
+                or not isinstance(read_at, (int, float))
+                or isinstance(read_at, bool)
+            ):
+                return 0
+            confirmed_at = min(confirmed_at, read_at)
+        return confirmed_at
+
     def __drop_progress_streamer_cooldowns(
         self,
         streamers,
@@ -2143,7 +2187,10 @@ class Twitch(object):
         pass because their Drop progress stalled while watched. priority
         and source_priority, the configured selection priorities and source
         order, decide which replacements the selector can watch (see
-        __selector_would_pick)."""
+        __selector_would_pick). A stall is measured only up to the last
+        read that confirms the rows (see __progress_confirmed_at): a watch
+        reward's unconfirmed rows stay in the cache, so its state and clock
+        are kept while it waits for one."""
         if stall_seconds <= 0:
             self.drop_watch_health = {}
             return set()
@@ -2305,7 +2352,13 @@ class Twitch(object):
                 state["waiting_for_alternative"] = None
                 continue
 
-            stalled_for = now - state["last_progress_at"]
+            # Only as long as the rows are known not to have moved: a watch
+            # reward's row is only as new as the record it came from, which
+            # the passes that keep the cache fresh don't read (#712). Until a
+            # read confirms it, the clock runs on but nothing is judged.
+            stalled_for = (
+                self.__progress_confirmed_at(progress, now) - state["last_progress_at"]
+            )
             if stalled_for < stall_seconds:
                 continue
 

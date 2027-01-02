@@ -6327,6 +6327,164 @@ def test_claimable_reward_goes_into_the_cache_as_finished():
     assert twitch.drop_inventory_finished_ids == {"group-watch#0"}
 
 
+# -- The stall check on a quest's rows (#712) --------------------------------
+
+
+class WallClock:
+    """The time module as Twitch reads it, with time() set by the test, so
+    that a listing's read time, the cache's freshness and the stall
+    check's now are on one clock."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def stall_channel(username):
+    """A category channel live in the quest's category."""
+    return SimpleNamespace(
+        username=username,
+        channel_id=f"{username}-id",
+        from_category=True,
+        from_badge_campaign=False,
+        from_wildcard_category=False,
+        from_followers=False,
+        explicitly_configured=False,
+        is_online=True,
+        is_watching=False,
+        online_at=0,
+        settings=SimpleNamespace(claim_drops=True),
+        stream=SimpleNamespace(
+            game=dict(CATEGORY),
+            game_name=lambda: CATEGORY["displayName"],
+            campaigns_ids=["quest-1"],
+            broadcast_id=None,
+        ),
+    )
+
+
+def list_quest(twitch, minutes):
+    """A channel listing, sent now, that reports the quest at minutes."""
+    twitch._Twitch__remember_watch_reward_campaign(
+        convert(watch_group(progress(minutes=minutes, window=open_window())))
+    )
+
+
+def quest_stall_case(monkeypatch):
+    """A quest listed at 12 of 60 minutes, in a progress cache an inventory
+    read built, watched on a category channel in its category with another
+    one live there to rotate to; and the clock, at the listing."""
+    clock = WallClock(time.time())
+    monkeypatch.setattr(twitch_module, "time", clock)
+    twitch = bare_twitch()
+    twitch.active_drop_campaigns = {}
+    list_quest(twitch, minutes=12)
+    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": None})
+    [row] = twitch.drop_inventory_progress["example-game"]
+    assert (row[0], row[2], row[4]) == ("quest-1", "group-watch#0", 12)
+    pick, alternative = stall_channel("quest-channel"), stall_channel("alternative")
+    pick.is_watching = True
+    for streamer in (pick, alternative):
+        twitch.category_campaign_eligibility[("example-game", streamer.username)] = (
+            1,
+            1,
+        )
+    return twitch, [pick, alternative], clock
+
+
+def stall_pass(twitch, streamers, clock):
+    return twitch._Twitch__drop_progress_streamer_cooldowns(
+        streamers, now=clock.now, stall_seconds=600
+    )
+
+
+def light_pass(twitch, clock, updates=None):
+    """The light progress pass, which marks the cache fresh and reads no
+    reward record."""
+    assert twitch._Twitch__patch_light_drop_progress(updates or {}) == set()
+    assert twitch.drop_inventory_progress_updated_at == clock.now
+
+
+@pytest.mark.parametrize(
+    "listed_again_after", [None, 300], ids=["no-newer-listing", "listed-at-300s"]
+)
+def test_quest_row_no_listing_confirmed_for_the_window_does_not_rotate_the_pick(
+    monkeypatch, caplog, listed_again_after
+):
+    # #712: the light pass and inventory rebuilds keep the cache marked
+    # fresh, but only a listing that stores a newer record moves a quest's
+    # row. Listings failing, leaving it out or slow, the row is frozen at
+    # its last read and says nothing of the minutes since.
+    twitch, streamers, clock = quest_stall_case(monkeypatch)
+    start = clock.now
+    assert stall_pass(twitch, streamers, clock) == set()
+    if listed_again_after is not None:
+        clock.now = start + listed_again_after
+        list_quest(twitch, minutes=12)
+
+    clock.now = start + 700
+    light_pass(twitch, clock)
+    assert stall_pass(twitch, streamers, clock) == set()
+    # Nor does an inventory rebuild, which takes the rows from the record.
+    clock.now = start + 800
+    twitch._Twitch__cache_drop_inventory_progress({"dropCampaignsInProgress": None})
+    assert stall_pass(twitch, streamers, clock) == set()
+
+    assert "rotating" not in caplog.text
+    state = twitch.drop_watch_health["example-game"]
+    assert (state["username"], state["last_progress_at"]) == ("quest-channel", start)
+
+
+def test_quest_listed_again_with_the_same_minutes_still_rotates_the_pick(
+    monkeypatch, caplog
+):
+    # A listing at 650 s confirms the 12 minutes of the start: stalled for
+    # the window, the pick is rotated as before.
+    twitch, streamers, clock = quest_stall_case(monkeypatch)
+    start = clock.now
+    assert stall_pass(twitch, streamers, clock) == set()
+    clock.now = start + 650
+    list_quest(twitch, minutes=12)
+    clock.now = start + 700
+    light_pass(twitch, clock)
+
+    assert stall_pass(twitch, streamers, clock) == {("example-game", "quest-channel")}
+    assert (
+        "has not changed for 11m on quest-channel; rotating to another eligible "
+        "Example Game channel (alternative)" in caplog.text
+    )
+
+
+def test_quest_row_a_light_pass_moved_waits_for_a_listing_to_confirm_it(
+    monkeypatch, caplog
+):
+    # Moved ahead of its record by a light pass, the row is progress; frozen
+    # there, it is a stall only once a listing reports the same minutes.
+    twitch, streamers, clock = quest_stall_case(monkeypatch)
+    start = clock.now
+    assert stall_pass(twitch, streamers, clock) == set()
+    clock.now = start + 60
+    light_pass(twitch, clock, {"group-watch#0": (20, 60, False)})
+    [row] = twitch.drop_inventory_progress["example-game"]
+    assert row[4] == 20
+    assert stall_pass(twitch, streamers, clock) == set()
+    assert twitch.drop_watch_health["example-game"]["last_progress_at"] == start + 60
+
+    clock.now = start + 700
+    light_pass(twitch, clock)
+    assert stall_pass(twitch, streamers, clock) == set()
+    clock.now = start + 1000
+    list_quest(twitch, minutes=20)
+    light_pass(twitch, clock)
+    assert stall_pass(twitch, streamers, clock) == {("example-game", "quest-channel")}
+    assert "rotating to another eligible Example Game channel" in caplog.text
+
+
 def test_finished_one_time_reward_is_kept_across_a_restart():
     # #473: a channel listing after a restart can come later than the channel
     # checks, so a quest reward already claimed is saved like a Drop.
